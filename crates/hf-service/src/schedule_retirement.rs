@@ -1552,7 +1552,7 @@ fn prohibited_active_ids(schedules: &[Schedule], permanently_retired: &[String])
     ids
 }
 
-fn is_retired_campaign(schedule: &Schedule) -> bool {
+pub(crate) fn is_retired_campaign(schedule: &Schedule) -> bool {
     schedule.workflow_id == crate::scheduler::CAMPAIGN_KIND
         && schedule
             .parameter_values

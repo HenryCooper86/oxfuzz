@@ -1,4 +1,6 @@
-use hf_service::scheduler::{CampaignScheduler, CampaignSchedulerError};
+use hf_service::scheduler::{
+    CampaignScheduleSnapshot, CampaignScheduler, CampaignSchedulerError, CampaignView,
+};
 use hf_service::SessionId;
 use std::path::PathBuf;
 
@@ -287,58 +289,82 @@ pub(crate) fn cmd_knowledge(op: KnowledgeOp) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Start a campaign scheduler for a one-shot CLI operation. Background ticking
-/// stops when the process exits; persisted schedules live under the user data
-/// dir (shared with the GUI and web server).
-async fn start_scheduler() -> Result<CampaignScheduler, CampaignSchedulerError> {
+/// The schedules file shared with the desktop app and `oxfuzz serve`.
+fn schedules_path() -> PathBuf {
+    hf_service::init::user_app_dir().join("schedules.json")
+}
+
+/// Read the persisted schedules without starting a scheduler: a running
+/// server or desktop app may own them, and a read must not fire campaigns or
+/// move their cursors.
+async fn schedule_snapshot() -> Result<CampaignScheduleSnapshot, CampaignSchedulerError> {
     let container = crate::approval::bootstrap().await;
-    let store_path = hf_service::init::user_app_dir().join("schedules.json");
-    CampaignScheduler::try_start(container, store_path, None).await
+    CampaignScheduleSnapshot::load(&container, &schedules_path())
+}
+
+/// Open the schedules to change them. Refused while a running server or
+/// desktop app owns them; otherwise the change is written for the next owner
+/// to load, and nothing ticks in this short-lived process.
+async fn schedule_editor() -> Result<CampaignScheduler, CampaignSchedulerError> {
+    let container = crate::approval::bootstrap().await;
+    CampaignScheduler::try_open_for_edit(container, schedules_path()).await
 }
 
 fn recovery_cli_error(error: CampaignSchedulerError) -> anyhow::Error {
     anyhow::Error::new(error.into_public_recovery_error())
 }
 
-pub(crate) async fn cmd_schedule(op: ScheduleOp) -> anyhow::Result<()> {
-    let recovery_command = matches!(&op, ScheduleOp::Recovery { .. });
-    let scheduler = match start_scheduler().await {
-        Ok(scheduler) => scheduler,
-        Err(error) if recovery_command => return Err(recovery_cli_error(error)),
-        Err(error) => return Err(error.into()),
+/// One `schedule list` row. A schedule that never ran prints `last=never`:
+/// its stored `last_fire` may be only the cursor its trigger counts from.
+fn schedule_list_line(view: &CampaignView) -> String {
+    let target = view.target.as_deref().unwrap_or("all promoted targets");
+    let budget = view
+        .max_runs
+        .map(|m| format!(" runs={}/{m}", view.runs_done))
+        .or_else(|| {
+            view.max_total_secs
+                .map(|m| format!(" secs={}/{m}", view.secs_done))
+        })
+        .unwrap_or_default();
+    let last = if view.never_run {
+        "never"
+    } else {
+        view.last_fire.as_deref().unwrap_or("never")
     };
+    let next = view
+        .preview
+        .next_fires
+        .first()
+        .map(|at| format!(" next={at}"))
+        .unwrap_or_default();
+    format!(
+        "{}  {}  [{}]  {}  target={target} engine={} {}s{budget}  last={last}{next}",
+        view.id,
+        view.name,
+        if view.enabled { "enabled" } else { "disabled" },
+        view.trigger,
+        view.engine,
+        view.duration_secs,
+    )
+}
+
+pub(crate) async fn cmd_schedule(op: ScheduleOp) -> anyhow::Result<()> {
     match op {
         ScheduleOp::List => {
-            let views = scheduler.list_views().await?;
+            let views = schedule_snapshot().await?.list_views().await?;
             if views.is_empty() {
                 println!("No scheduled campaigns.");
             }
-            for v in views {
-                let target = v.target.as_deref().unwrap_or("all promoted targets");
-                let budget = v
-                    .max_runs
-                    .map(|m| format!(" runs={}/{m}", v.runs_done))
-                    .or_else(|| {
-                        v.max_total_secs
-                            .map(|m| format!(" secs={}/{m}", v.secs_done))
-                    })
-                    .unwrap_or_default();
-                println!(
-                    "{}  {}  [{}]  {}  target={target} engine={} {}s{budget}  last={}",
-                    v.id,
-                    v.name,
-                    if v.enabled { "enabled" } else { "disabled" },
-                    v.trigger,
-                    v.engine,
-                    v.duration_secs,
-                    v.last_fire.unwrap_or_else(|| "never".to_owned()),
-                );
+            for view in &views {
+                println!("{}", schedule_list_line(view));
             }
         }
         ScheduleOp::Recovery {
             op: ScheduleRecoveryOp::List,
         } => {
-            for recovery in scheduler
+            for recovery in schedule_snapshot()
+                .await
+                .map_err(recovery_cli_error)?
                 .list_one_time_recoveries()
                 .await
                 .map_err(recovery_cli_error)?
@@ -362,7 +388,9 @@ pub(crate) async fn cmd_schedule(op: ScheduleOp) -> anyhow::Result<()> {
         ScheduleOp::Recovery {
             op: ScheduleRecoveryOp::Acknowledge { occurrence_id },
         } => {
-            let recovery = scheduler
+            let recovery = schedule_editor()
+                .await
+                .map_err(recovery_cli_error)?
                 .acknowledge_one_time_recovery(&occurrence_id)
                 .await
                 .map_err(recovery_cli_error)?;
@@ -372,7 +400,7 @@ pub(crate) async fn cmd_schedule(op: ScheduleOp) -> anyhow::Result<()> {
             );
         }
         ScheduleOp::History { limit } => {
-            for e in scheduler.recent_executions(limit).await? {
+            for e in schedule_snapshot().await?.recent_executions(limit).await? {
                 println!(
                     "{}  {}  {}  {}",
                     e.triggered_at, e.campaign, e.status, e.summary
@@ -404,11 +432,14 @@ pub(crate) async fn cmd_schedule(op: ScheduleOp) -> anyhow::Result<()> {
                 max_total_secs,
                 schedule_id: String::new(),
             };
-            scheduler.try_create(&name, &params, trigger).await?;
+            schedule_editor()
+                .await?
+                .try_create(&name, &params, trigger)
+                .await?;
             println!("Created schedule '{name}'.");
         }
         ScheduleOp::Delete { id } => {
-            let msg = if scheduler.try_remove(&id).await? {
+            let msg = if schedule_editor().await?.try_remove(&id).await? {
                 "Deleted."
             } else {
                 "No such schedule."
@@ -416,7 +447,7 @@ pub(crate) async fn cmd_schedule(op: ScheduleOp) -> anyhow::Result<()> {
             println!("{msg}");
         }
         ScheduleOp::Enable { id } => {
-            let msg = if scheduler.try_set_enabled(&id, true).await? {
+            let msg = if schedule_editor().await?.try_set_enabled(&id, true).await? {
                 "Enabled."
             } else {
                 "No such schedule."
@@ -424,7 +455,7 @@ pub(crate) async fn cmd_schedule(op: ScheduleOp) -> anyhow::Result<()> {
             println!("{msg}");
         }
         ScheduleOp::Disable { id } => {
-            let msg = if scheduler.try_set_enabled(&id, false).await? {
+            let msg = if schedule_editor().await?.try_set_enabled(&id, false).await? {
                 "Disabled."
             } else {
                 "No such schedule."
@@ -887,5 +918,24 @@ mod schedule_cli_tests {
         assert_eq!(public, "one-time recovery is temporarily unavailable");
         assert!(!public.contains("STORED_JSON_PRIVATE_MARKER"));
         assert!(!public.contains("/private/source"));
+    }
+
+    #[test]
+    fn cli_recovery_error_names_the_owner_without_its_path() {
+        let public = recovery_cli_error(CampaignSchedulerError::OwnedByAnotherProcess {
+            path: "/private/app/schedules.json".into(),
+        })
+        .to_string();
+
+        assert!(
+            public.contains("owned by a running oxfuzz server or desktop app"),
+            "{public}"
+        );
+        assert!(
+            public.contains("POST /schedule/recovery/{occurrence_id}/acknowledge"),
+            "{public}"
+        );
+        assert!(public.contains("stop that process"), "{public}");
+        assert!(!public.contains("/private/app"), "{public}");
     }
 }
