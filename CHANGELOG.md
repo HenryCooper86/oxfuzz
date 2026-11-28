@@ -122,6 +122,12 @@ retain only the current release; older entries remain here as the record.
   whole flow), the Java template also lets pass the exceptions a method's
   Javadoc `@throws` documents (JSON-java's `Cookie.toJSONObject` and its
   `JSONException`), and the drafting step no longer claims a model.
+- Discovery ranks a project's own data entry points first: candidates in
+  test, example, demo, benchmark or support directories, and functions
+  whose first input is a path or a file system, score lower. One-click
+  fuzzing now picks js-yaml's `loadAll` (930 edges) instead of a browser
+  demo's `decode`, and toml's `Unmarshal` (737 edges) instead of
+  `DecodeFile` (7 edges).
 - `oxfuzz arm` (and the desktop remote-arm panel) report a refused token
   as such and name `HF_WEB_TOKEN`, instead of "internal: ... returned 401
   Unauthorized".
