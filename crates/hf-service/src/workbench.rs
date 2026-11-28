@@ -1327,12 +1327,34 @@ fn issue_description(crash: &Crash, target: Option<&TargetCandidate>) -> String 
     if !crash.stack_signature.is_empty() {
         let _ = writeln!(body, "- Stack signature: `{}`", crash.stack_signature);
     }
+    // A drafted report may quote the host path of the input or the project
+    // (an older fallback did); the tracker gets their last components.
+    let public = |text: &str| {
+        let mut text = text.replace(&crash.input_path.display().to_string(), &input_name);
+        if let Some(target) = target {
+            text = text.replace(&target.project_root.display().to_string(), "<project>");
+        }
+        text
+    };
     if let Some(report) = &crash.bug_report {
         body.push_str("\n## Draft Bug Report\n\n");
-        body.push_str(&report.summary);
+        body.push_str(&public(&report.summary));
         body.push_str("\n\n### Reproduction\n\n");
-        body.push_str(&report.repro_steps);
+        body.push_str(&public(&report.repro_steps));
         body.push('\n');
+        if !report.stack.trim().is_empty() {
+            body.push_str("\n### Stack\n\n```text\n");
+            body.push_str(&public(report.stack.trim_end()));
+            body.push_str("\n```\n");
+        }
+    }
+    if let Some(target) = target {
+        let _ = writeln!(
+            body,
+            "\n## Reproduce\n\n`oxfuzz repro <project> --target {} --crash {}` exports a \
+             self-contained bundle: the harness, the input and the build.",
+            target.symbol, crash.id
+        );
     }
     if let Some(casr) = &crash.casr {
         body.push_str("\n## CASR Stack\n\n```text\n");
@@ -1721,6 +1743,36 @@ mod tests {
         assert!(body.contains("- Project: `libwidget`"), "{body}");
         assert!(body.contains("- Input: `crash-abc`"), "{body}");
         assert!(!body.contains("/Users/someone"), "{body}");
+
+        // libpng: the drafted report's reproduction carried the host path of
+        // the input, and its stack was never shown.
+        let mut drafted = crash.clone();
+        drafted.bug_report = Some(hf_core::crash::BugReport {
+            title: "heap-buffer-overflow".to_owned(),
+            summary: "heap-buffer-overflow".to_owned(),
+            repro_steps: format!(
+                "Run fuzzer with crash input: {}",
+                crash.input_path.display()
+            ),
+            stack: "#0 parse_widget /work/widget.c:12".to_owned(),
+            severity_guess: "high".to_owned(),
+            root_cause: None,
+            suggested_fix: None,
+        });
+        let body = issue_description(&drafted, Some(&target));
+        assert!(!body.contains("/Users/someone"), "{body}");
+        assert!(body.contains("crash-abc"), "{body}");
+        assert!(
+            body.contains("### Stack\n\n```text\n#0 parse_widget /work/widget.c:12\n```"),
+            "{body}"
+        );
+        assert!(
+            body.contains(&format!(
+                "## Reproduce\n\n`oxfuzz repro <project> --target parse_widget --crash {}`",
+                crash.id
+            )),
+            "{body}"
+        );
     }
 
     #[tokio::test]

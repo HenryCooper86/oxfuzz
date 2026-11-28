@@ -343,8 +343,12 @@ pub(crate) async fn cmd_issue(args: crate::args::IssueArgs) -> anyhow::Result<()
 fn print_issue_draft(export: &hf_service::IssueExport) {
     println!("Title:  {}", export.title);
     println!("Labels: {}", export.labels.join(", "));
-    if let Some(url) = &export.issue_url {
-        println!("Open a prefilled issue: {url}");
+    match &export.issue_url {
+        Some(url) => println!("Open a prefilled issue: {url}"),
+        None => println!(
+            "No issue repository is configured, so there is no prefilled issue URL \
+             (configure one in issue_tracker.toml in the config directory)."
+        ),
     }
     println!("\n{}", export.description);
 }

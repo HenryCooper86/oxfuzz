@@ -23,9 +23,15 @@ pub fn bug_report_from_response(crash: &Crash, response: &str) -> BugReport {
                 crash.summary.clone()
             },
             summary: crash.summary.clone(),
+            // The report is meant for an issue tracker: name the input, never
+            // its host path.
             repro_steps: format!(
-                "Run fuzzer with crash input: {}",
-                crash.input_path.display()
+                "Replay the crash input `{}` through the harness. `oxfuzz repro` exports a \
+                 self-contained bundle: the harness, the input and the build.",
+                crash
+                    .input_path
+                    .file_name()
+                    .map_or_else(|| "crash input".into(), |name| name.to_string_lossy())
             ),
             stack: crash
                 .casr
@@ -147,6 +153,44 @@ mod tests {
         );
         assert!(is_fallback_title(&crash, "Asan in target"));
         assert!(!is_fallback_title(&crash, "Heap overflow in decode_utf8"));
+    }
+
+    #[test]
+    fn an_unparseable_answer_reproduces_by_input_name_not_host_path() {
+        // libpng: the fallback report said "Run fuzzer with crash input:
+        // /Users/.../runs/<id>/out/oom-85fe...", a host path in a report
+        // meant for an issue tracker.
+        let crash = Crash {
+            control_replay: None,
+            reproduction: None,
+            id: uuid::Uuid::nil(),
+            run_id: uuid::Uuid::nil(),
+            target_id: uuid::Uuid::nil(),
+            input_path: std::path::PathBuf::from("/Users/someone/app/runs/r/out/oom-85fe"),
+            stack_signature: String::new(),
+            kind: hf_core::crash::CrashKind::Other,
+            summary: "out of memory: malloc(1934642261)".to_owned(),
+            minimized: false,
+            bug_report: None,
+            casr: None,
+            origin: hf_core::crash::CrashOrigin::Unknown,
+        };
+        let report = bug_report_from_response(&crash, "not json");
+        assert!(
+            !report.repro_steps.contains("/Users/someone"),
+            "{}",
+            report.repro_steps
+        );
+        assert!(
+            report.repro_steps.contains("`oom-85fe`"),
+            "{}",
+            report.repro_steps
+        );
+        assert!(
+            report.repro_steps.contains("oxfuzz repro"),
+            "{}",
+            report.repro_steps
+        );
     }
 
     #[test]
