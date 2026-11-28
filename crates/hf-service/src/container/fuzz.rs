@@ -891,7 +891,9 @@ impl ServiceContainer {
                 .partial_cmp(&a.fit_score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        let Some(best) = drivable.first() else {
+        let Some(best) =
+            prefer_template_buildable(&drivable, |candidate| template_buildable(candidate, engine))
+        else {
             if candidates.is_empty() {
                 return Err(ClassifiedError::Validation(no_targets_message(project)));
             }
@@ -998,6 +1000,44 @@ impl ServiceContainer {
     }
 }
 
+/// The first of the fit-sorted `drivable` candidates whose harness can be
+/// built, or the first one when none can (its draft then names the reason).
+///
+/// A Go, Python, Java or JavaScript harness is always the fixed signature
+/// template, which supports a class of parameter lists: JSON-java's top
+/// candidate `XML.stringToValue(String, XMLXsiTypeConverter<?>)` is outside
+/// it, and picking it failed the whole one-click flow while
+/// `XML.toJSONObject(String)` was right there.
+fn prefer_template_buildable<'a>(
+    drivable: &[&'a TargetCandidate],
+    buildable: impl Fn(&TargetCandidate) -> bool,
+) -> Option<&'a TargetCandidate> {
+    drivable
+        .iter()
+        .copied()
+        .find(|candidate| buildable(candidate))
+        .or_else(|| drivable.first().copied())
+}
+
+/// Whether a harness for `candidate` can be drafted without a model: always
+/// for C, C++ and Rust (a model or the C template writes any signature), and
+/// for the fixed-template languages when their template accepts it.
+fn template_buildable(candidate: &TargetCandidate, engine: EngineKind) -> bool {
+    match candidate.language {
+        TargetLanguage::C | TargetLanguage::Cpp | TargetLanguage::Rust => true,
+        TargetLanguage::Go
+        | TargetLanguage::Python
+        | TargetLanguage::Java
+        | TargetLanguage::JavaScript => super::heuristic_draft(
+            candidate,
+            engine,
+            hf_core::target::Sanitizer::Address,
+            false,
+        )
+        .is_ok(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use hf_core::engine::EngineKind;
@@ -1052,5 +1092,53 @@ mod tests {
             })["step"],
             serde_json::json!({ "kind": "compiling", "attempt": 2 })
         );
+    }
+}
+
+#[cfg(test)]
+mod template_pick_tests {
+    use hf_core::target::{
+        InputSurface, Sanitizer, SourceLocation, TargetCandidate, TargetKind, TargetLanguage,
+    };
+    use std::path::PathBuf;
+
+    fn candidate(symbol: &str, fit: f64) -> TargetCandidate {
+        TargetCandidate {
+            id: uuid::Uuid::new_v4(),
+            project_root: PathBuf::from("/project"),
+            language: TargetLanguage::Java,
+            symbol: symbol.to_owned(),
+            kind: TargetKind::Parser,
+            location: SourceLocation {
+                file: PathBuf::from("/project/XML.java"),
+                line: 1,
+                col: 1,
+                end_line: None,
+                end_col: None,
+            },
+            signature: None,
+            input_surface: InputSurface::Bytes,
+            complexity: 1,
+            fit_score: fit,
+            sanitizers: vec![Sanitizer::Address],
+            rationale: String::new(),
+            reachable_functions: Vec::new(),
+            accumulated_complexity: 0,
+        }
+    }
+
+    #[test]
+    fn the_best_buildable_candidate_wins_over_a_higher_unbuildable_one() {
+        let unbuildable = candidate("XML.stringToValue", 0.9);
+        let buildable = candidate("XML.toJSONObject", 0.7);
+        let drivable = [&unbuildable, &buildable];
+        let picked =
+            super::prefer_template_buildable(&drivable, |c| c.symbol == "XML.toJSONObject");
+        assert_eq!(picked.unwrap().symbol, "XML.toJSONObject");
+        // With nothing buildable the top candidate stays, so its draft error
+        // names the reason.
+        let picked = super::prefer_template_buildable(&drivable, |_| false);
+        assert_eq!(picked.unwrap().symbol, "XML.stringToValue");
+        assert!(super::prefer_template_buildable(&[], |_| true).is_none());
     }
 }

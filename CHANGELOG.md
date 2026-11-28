@@ -116,6 +116,12 @@ retain only the current release; older entries remain here as the record.
   coverage is measured for C, C++ and Rust only; and "Refine for coverage"
   is unavailable for a fixed-template harness, which the service now also
   refuses before calling a model.
+- "Fuzz this project" and `oxfuzz fuzz` pick the best target a fixed
+  template can build for Go, Python, Java or JavaScript (JSON-java's top
+  candidate `XML.stringToValue(String, XMLXsiTypeConverter<?>)` failed the
+  whole flow), the Java template also lets pass the exceptions a method's
+  Javadoc `@throws` documents (JSON-java's `Cookie.toJSONObject` and its
+  `JSONException`), and the drafting step no longer claims a model.
 - `oxfuzz arm` (and the desktop remote-arm panel) report a refused token
   as such and name `HF_WEB_TOKEN`, instead of "internal: ... returned 401
   Unauthorized".

@@ -175,7 +175,7 @@ it("lists each preparation step with its time and streams the build log", async 
 
   expect(rows()).toEqual([
     "done: Find the most promising target2s",
-    "done: Draft a harness for parse_number with the model28s",
+    "done: Draft a harness for parse_number28s",
     "failed: Compile attempt 15s",
     "done: Repair 1 of 2 from the compiler output1m 00s",
     "running: Compile attempt 20s",
