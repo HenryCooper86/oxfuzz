@@ -344,3 +344,33 @@ async fn campaign_refuses_a_language_its_engine_cannot_drive_before_picking_a_ta
     );
     assert!(!message.contains("compile the harness first"), "{message}");
 }
+
+/// A Go harness is the fixed template its lint holds it to, and no coverage
+/// build measures it: refinement would pay for a model rewrite the lint then
+/// rejects. It is refused before any work; so are Python, Java and
+/// JavaScript, through the same check.
+#[tokio::test]
+async fn refine_of_a_go_harness_is_refused_as_a_fixed_template() {
+    install_go_native_config();
+    let _workspace_root = common::install_managed_workspace("oxfuzz_lang_gate_it");
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        hf_storage::Store::connect(dir.path().join("gate.db"))
+            .await
+            .unwrap(),
+    );
+    let container = gate_container(&store);
+    let project = go_project(&dir);
+    let error = container
+        .harness_refine(
+            &project,
+            "ParsePacket",
+            EngineKind::GoNative,
+            TargetLanguage::Go,
+            1,
+            hf_service::AiPolicy::Auto,
+        )
+        .await
+        .expect_err("a fixed-template harness has nothing to refine");
+    assert!(error.to_string().contains("fixed template"), "{error}");
+}

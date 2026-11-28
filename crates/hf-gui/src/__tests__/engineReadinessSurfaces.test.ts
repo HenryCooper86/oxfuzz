@@ -21,6 +21,23 @@ describe("engine readiness surfaces", () => {
     expect(engineFlags()).toContain("go_native");
   });
 
+  it("lists every engine flag in the setup wizard's Sandbox step", () => {
+    // The wizard's "Installed fuzzing tools" listed the four C and kernel
+    // engines only.
+    const wizard = read("components/wizard/SandboxSetup.tsx");
+    for (const flag of engineFlags()) {
+      expect(wizard, flag).toContain(`['${flag}',`);
+    }
+  });
+
+  it("shows every engine flag in the status bar", () => {
+    // The footer chips named the four C and kernel engines only.
+    const bar = read("components/StatusBar.tsx");
+    for (const flag of engineFlags()) {
+      expect(bar, flag).toContain(`key: "${flag}"`);
+    }
+  });
+
   it("shows every engine flag on the Dashboard and in the About summary", () => {
     const dashboard = read("views/DashboardView.tsx");
     const about = read("components/settings/AboutTab.tsx");

@@ -85,6 +85,10 @@ pub struct UnreachedSurfaceRequest {
     pub measurements: usize,
 }
 
+/// The [`SurfaceMeasurement::Unavailable`] reason for a project language
+/// source coverage never measures (Go, Python, Java, JavaScript).
+pub const LANGUAGE_NOT_MEASURED: &str = "coverage_not_measured_for_language";
+
 /// Ranked entry points that no retained measurement has covered.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UnreachedSurfaceView {

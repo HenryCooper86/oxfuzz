@@ -37,6 +37,9 @@ export function SurfacePanels({ project, lang }: { project: string; lang: string
   </div>;
 }
 
+/** The service's reason for a language source coverage never measures. */
+const LANGUAGE_NOT_MEASURED = "coverage_not_measured_for_language";
+
 function Panel<C>({ title, state, empty, measuring, row }: { title: string; state: Loaded<View<C>>; empty: string; measuring: string; row: (candidate: C) => React.ReactNode }) {
   const { t } = useI18n();
   return <section className="surface-card flex flex-col gap-2" style={{ padding: "var(--space-md)" }} aria-label={title}>
@@ -45,7 +48,7 @@ function Panel<C>({ title, state, empty, measuring, row }: { title: string; stat
     {state.status === "loading" && <p role="status" className="text-xs text-text-muted m-0">{t("parity.analysis.surface.loading")}</p>}
     {state.status === "error" && <p role="alert" className="text-xs m-0" style={{ color: "var(--error)" }}>{t("parity.analysis.surface.failed", { error: state.error })}</p>}
     {state.status === "ready" && (state.value.measurement.state === "unavailable"
-      ? <p role="status" className="text-xs text-text-muted m-0">{t("parity.analysis.surface.noMeasurement", { reason: state.value.measurement.reason })}</p>
+      ? <p role="status" className="text-xs text-text-muted m-0">{state.value.measurement.reason === LANGUAGE_NOT_MEASURED ? t("parity.analysis.surface.languageNotMeasured") : t("parity.analysis.surface.noMeasurement", { reason: state.value.measurement.reason })}</p>
       : <>
         <p className="text-xs m-0">{t(measuring, { n: state.value.measurement.measurements })}</p>
         {state.value.candidates.length === 0

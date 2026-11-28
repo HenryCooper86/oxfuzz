@@ -109,6 +109,13 @@ retain only the current release; older entries remain here as the record.
     Jazzer.js, and one of those engines alone makes the setup ready.
 - `oxfuzz fuzz --ai off` no longer reports drafting "with the model" or an
   auto-repair budget it cannot use.
+- In the desktop and browser app, a Go, Python, Java or JavaScript target
+  runs under its own engine in the Run step (it ran under the stored
+  libFuzzer selection and reported the harness binary missing); the setup
+  wizard and the status bar list those engines; the Discover panels say
+  coverage is measured for C, C++ and Rust only; and "Refine for coverage"
+  is unavailable for a fixed-template harness, which the service now also
+  refuses before calling a model.
 - `oxfuzz arm` (and the desktop remote-arm panel) report a refused token
   as such and name `HF_WEB_TOKEN`, instead of "internal: ... returned 401
   Unauthorized".

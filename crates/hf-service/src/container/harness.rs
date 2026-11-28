@@ -402,6 +402,18 @@ fn smoke_run_stats(
     }
 }
 
+/// The display name of a language whose harness is always the fixed
+/// signature template (Go, Python, Java, JavaScript), or `None`.
+fn fixed_template_language(language: TargetLanguage) -> Option<&'static str> {
+    match language {
+        TargetLanguage::Go => Some("Go"),
+        TargetLanguage::Python => Some("Python"),
+        TargetLanguage::Java => Some("Java"),
+        TargetLanguage::JavaScript => Some("JavaScript"),
+        TargetLanguage::C | TargetLanguage::Cpp | TargetLanguage::Rust => None,
+    }
+}
+
 /// Whether a draft for `language` comes from the signature template whatever
 /// the AI policy allows. A Go harness is one fuzz test whose package clause,
 /// test name, and recorded package directory the build derives from, and a
@@ -412,12 +424,8 @@ fn smoke_run_stats(
 /// Returns [`ClassifiedError::Validation`] when the caller required a model
 /// draft for such a target.
 fn template_only(language: TargetLanguage, policy: AiPolicy) -> Result<bool, ClassifiedError> {
-    let name = match language {
-        TargetLanguage::Go => "Go",
-        TargetLanguage::Python => "Python",
-        TargetLanguage::Java => "Java",
-        TargetLanguage::JavaScript => "JavaScript",
-        TargetLanguage::C | TargetLanguage::Cpp | TargetLanguage::Rust => return Ok(false),
+    let Some(name) = fixed_template_language(language) else {
+        return Ok(false);
     };
     if policy == AiPolicy::Require {
         return Err(ClassifiedError::Validation(format!(
@@ -1877,6 +1885,16 @@ impl ServiceContainer {
                  refinement path, so an ai policy of `off` cannot run it"
                     .to_owned(),
             ));
+        }
+        if let Some(name) = fixed_template_language(lang) {
+            // An engine that does not run the language is the more specific
+            // refusal ("Go harnesses are not supported by ...").
+            require_fuzzing_harness_engine(engine, lang)?;
+            return Err(ClassifiedError::Validation(format!(
+                "coverage-guided refinement rewrites C, C++ and Rust harnesses; a {name} harness \
+                 is the fixed template generated from the target's signature, which no model \
+                 edit may change, and no coverage build measures it"
+            )));
         }
         self.compilation_store()?;
         require_fuzzing_harness_engine(engine, lang)?;

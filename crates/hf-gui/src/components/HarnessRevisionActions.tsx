@@ -4,6 +4,9 @@ import { useI18n } from "../i18nContext";
 import { Button, Input } from "./ui";
 import { adoptHarnessRevision, refineHarness, UUID_PATTERN, type HarnessAiPolicy } from "../lib/parityHarness";
 
+/** Languages whose harness is always the fixed signature template. */
+const FIXED_TEMPLATE_LANGUAGES: ReadonlySet<string> = new Set(["go", "python", "java", "javascript"]);
+
 interface Props {
   project: string; target: string; engine: string; lang: string;
   ai: HarnessAiPolicy; repairs: number; disabled: boolean;
@@ -21,6 +24,9 @@ export function HarnessRevisionActions({ project, target, engine, lang, ai, repa
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const scope = { project, target, engine, lang };
   const revisionValid = UUID_PATTERN.test(revision.trim());
+  // A Go, Python, Java or JavaScript harness is the fixed signature template:
+  // no model edit may change it and no coverage build measures it.
+  const fixedTemplate = FIXED_TEMPLATE_LANGUAGES.has(lang);
 
   async function run(kind: "refine" | "adopt") {
     if (busy) return;
@@ -46,7 +52,8 @@ export function HarnessRevisionActions({ project, target, engine, lang, ai, repa
   return <section className="surface-card flex flex-col gap-3 text-xs" style={{ padding: "var(--space-md)" }}>
     <h3 className="text-sm font-medium">{t("parityHarness.reviseTitle")}</h3>
     <p className="text-text-muted">{t("parityHarness.refineHelp")}</p>
-    <Button size="sm" className="self-start" disabled={locked} onClick={() => { void run("refine"); }}>{t(busy === "refine" ? "parityHarness.refining" : "parityHarness.refine")}</Button>
+    {fixedTemplate && <p className="text-text-muted">{t("parityHarness.refineFixedTemplate")}</p>}
+    <Button size="sm" className="self-start" disabled={locked || fixedTemplate} onClick={() => { void run("refine"); }}>{t(busy === "refine" ? "parityHarness.refining" : "parityHarness.refine")}</Button>
     <p className="text-text-muted">{t("parityHarness.adoptHelp")}</p>
     <div className="flex gap-2 items-center flex-wrap">
       <Input mono className="w-96 max-w-full" aria-label={t("parityHarness.adoptId")} placeholder="00000000-0000-0000-0000-000000000000" value={revision} disabled={locked}

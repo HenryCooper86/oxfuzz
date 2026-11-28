@@ -100,3 +100,17 @@ it("offers meson, autotools and bazel in the build profile editor", async () => 
   const values = Array.from(host.querySelectorAll('select[aria-label="Build system"] option')).map((o) => (o as HTMLOptionElement).value);
   expect(values).toEqual(["cmake", "make", "meson", "autotools", "bazel"]);
 });
+it("does not offer refine for a fixed-template language", async () => {
+  // tomli in the browser: "Refine for coverage" was enabled for a Python
+  // harness, whose fixed template no model edit may change.
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  await act(async () => root.render(<I18nProvider><HarnessRevisionActions project="/p" target="loads" engine="atheris" lang="python" ai="auto" repairs={0} disabled={false} onChanged={() => {}} /></I18nProvider>));
+  const refine = [...host.querySelectorAll("button")].find((button) => button.textContent === "Refine for coverage");
+  expect(refine?.disabled).toBe(true);
+  expect(host.textContent).toContain("Refinement rewrites C, C++ and Rust harnesses");
+  await act(async () => root.unmount());
+  host.remove();
+});
+

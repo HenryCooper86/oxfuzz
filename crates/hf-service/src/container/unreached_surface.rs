@@ -38,6 +38,13 @@ impl ServiceContainer {
                 "unreached surface requires the persistent store".to_owned(),
             )
         })?;
+        if let Some(measurement) = unmeasured_language(lang) {
+            return Ok(UnreachedSurfaceView {
+                schema_version: crate::unreached_surface::UNREACHED_SURFACE_SCHEMA_VERSION,
+                measurement,
+                candidates: Vec::new(),
+            });
+        }
         let inventory = self.discover(project, lang).await?;
 
         let mut covered_functions: HashSet<String> = HashSet::new();
@@ -128,6 +135,13 @@ impl ServiceContainer {
                 "coverage attribution requires the persistent store".to_owned(),
             ));
         }
+        if let Some(measurement) = unmeasured_language(lang) {
+            return Ok(CoverageAttributionView {
+                schema_version: crate::unreached_surface::COVERAGE_ATTRIBUTION_SCHEMA_VERSION,
+                measurement,
+                candidates: Vec::new(),
+            });
+        }
         let inventory = self.discover(project, lang).await?;
 
         let mut covered_functions: HashSet<String> = HashSet::new();
@@ -159,5 +173,54 @@ impl ServiceContainer {
             covered_functions,
             measurements,
         }))
+    }
+}
+
+/// The reason a language has no coverage measurement to read: source
+/// coverage is an LLVM build of a C, C++ or Rust harness, so a Go, Python,
+/// Java or JavaScript project never gains one, and "nothing measured yet"
+/// would wrongly suggest that one will be.
+fn unmeasured_language(
+    lang: TargetLanguage,
+) -> Option<crate::unreached_surface::SurfaceMeasurement> {
+    matches!(
+        lang,
+        TargetLanguage::Go
+            | TargetLanguage::Python
+            | TargetLanguage::Java
+            | TargetLanguage::JavaScript
+    )
+    .then(
+        || crate::unreached_surface::SurfaceMeasurement::Unavailable {
+            reason: crate::unreached_surface::LANGUAGE_NOT_MEASURED.to_owned(),
+        },
+    )
+}
+
+#[cfg(test)]
+mod unmeasured_language_tests {
+    use hf_core::target::TargetLanguage;
+
+    #[test]
+    fn a_managed_language_project_is_told_coverage_is_never_measured() {
+        // tomli in the browser: the Discover stage's panels said "nothing can
+        // be reported until something has been measured" for a Python project
+        // that no coverage build can measure.
+        for lang in [
+            TargetLanguage::Go,
+            TargetLanguage::Python,
+            TargetLanguage::Java,
+            TargetLanguage::JavaScript,
+        ] {
+            let Some(crate::unreached_surface::SurfaceMeasurement::Unavailable { reason }) =
+                super::unmeasured_language(lang)
+            else {
+                panic!("{lang:?} has a measurement");
+            };
+            assert_eq!(reason, crate::unreached_surface::LANGUAGE_NOT_MEASURED);
+        }
+        for lang in [TargetLanguage::C, TargetLanguage::Cpp, TargetLanguage::Rust] {
+            assert!(super::unmeasured_language(lang).is_none());
+        }
     }
 }

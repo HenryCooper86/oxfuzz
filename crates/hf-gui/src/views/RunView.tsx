@@ -20,7 +20,7 @@ import { formatDuration } from "../lib/duration";
 import { Play, Activity, AlertTriangle, FolderOpen, Square, RotateCw, RotateCcw } from "lucide-react";
 import type { HarnessReviewItem, ViewType } from "../types";
 import { useFuzzingSettings } from "../hooks/useFuzzingSettings";
-import { enabledEngineOptions } from "../lib/fuzzingSettings";
+import { enabledEngineOptions, engineForLanguage } from "../lib/fuzzingSettings";
 import { FuzzingPolicyNotice } from "../components/FuzzingPolicyNotice";
 import { TargetSelectionRepairNotice } from "../components/TargetSelectionRepairNotice";
 import { canonicalHarnessEngine, matchesTargetSelection } from "../lib/harnessScope";
@@ -68,8 +68,16 @@ export function RunView({
   const [durationOverride, setDurationOverride] = useState<string | null>(null);
   const logRef = useRef<HTMLDivElement>(null);
   const [logOpen, setLogOpen] = useState(false);
+  // A language with its own engine (Go, Python, Java, JavaScript, Rust) runs
+  // under that engine only, as in the Harness step; C and C++ keep every
+  // enabled engine, syzkaller included. Without this the stored selection
+  // (libFuzzer by default) ran a Python target against a binary never built.
+  const languageEngine = targetLang ? engineForLanguage(targetLang) : null;
   const engineOptions = fuzzingSettings
-    ? enabledEngineOptions(fuzzingSettings, { includeSyzkaller: true })
+    ? enabledEngineOptions(
+      fuzzingSettings,
+      languageEngine ? { language: targetLang } : { includeSyzkaller: true },
+    )
     : [];
   const selectionBlocked = selectionRepair !== null || storageError !== null;
   const engine = selectionBlocked
