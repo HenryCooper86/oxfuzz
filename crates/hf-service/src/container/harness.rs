@@ -402,6 +402,88 @@ fn smoke_run_stats(
     }
 }
 
+/// The Go toolchain's own line when a module cannot be loaded offline
+/// (go-yaml v3 ships no go.sum: "missing go.sum entry for go.mod file").
+/// That is the project's state, not the harness's, so no repair is spent.
+fn go_module_failure(diagnostics: &str, lang: TargetLanguage) -> Option<String> {
+    if lang != TargetLanguage::Go {
+        return None;
+    }
+    diagnostics
+        .lines()
+        .find(|line| {
+            line.contains("missing go.sum entry") || line.contains("cannot find module providing")
+        })
+        .map(|line| line.trim().to_owned())
+}
+
+/// Why a project's own sources do not compile next to its harness, and what
+/// to do, for `lang`. A C or C++ project needs its build configured; the
+/// other languages build offline against the dependencies they carry, so the
+/// fix is to carry them (jsoup needs `org.jspecify` jars, which Maven fetches
+/// and the repository does not hold).
+fn project_compile_failure(target: &str, error: &str, lang: TargetLanguage) -> String {
+    let remedy = match lang {
+        TargetLanguage::Java => {
+            "The Java build runs offline against the jars the project carries under lib/ or \
+             libs/: put the jars of the dependencies it names there"
+        }
+        TargetLanguage::Go => {
+            "The Go build runs offline: a module that imports packages outside the standard \
+             library, or that lacks go.sum entries, must carry them (`go mod vendor`, `go mod \
+             tidy`)"
+        }
+        TargetLanguage::JavaScript => {
+            "The JavaScript build runs offline against the project's node_modules: install its \
+             dependencies into the project first"
+        }
+        TargetLanguage::Python => {
+            "The Python harness runs offline against the project and vendor/python: put the \
+             pure-Python packages it imports there (`pip install --target vendor/python ...`)"
+        }
+        TargetLanguage::C | TargetLanguage::Cpp | TargetLanguage::Rust => {
+            "Configure the project's build first with `oxfuzz build diagnose` and a build \
+             profile (Build Doctor in the desktop app's Harness step); that generates headers \
+             such as config.h and records the include directories and defines"
+        }
+    };
+    format!(
+        "the project's own sources do not compile next to the harness for '{target}', so no \
+         harness edit can fix it: {error}. {remedy}"
+    )
+}
+
+#[cfg(test)]
+mod project_compile_failure_tests {
+    use hf_core::target::TargetLanguage;
+
+    #[test]
+    fn a_java_project_is_told_to_carry_its_jars_not_to_generate_config_h() {
+        // jsoup: "package org.jspecify.annotations does not exist" came with
+        // advice about Build Doctor and config.h.
+        let message = super::project_compile_failure(
+            "Jsoup.parse",
+            "Connection.java:7: error: package org.jspecify.annotations does not exist",
+            TargetLanguage::Java,
+        );
+        assert!(message.contains("lib/ or libs/"), "{message}");
+        assert!(!message.contains("config.h"), "{message}");
+        let c = super::project_compile_failure("parse", "config.h: not found", TargetLanguage::C);
+        assert!(c.contains("oxfuzz build diagnose"), "{c}");
+    }
+
+    #[test]
+    fn a_go_module_without_go_sum_is_a_project_failure() {
+        // go-yaml v3: the harness build failed with the toolchain's raw error.
+        let diagnostics = "go: gopkg.in/check.v1@v0.0.0-20161208181325-20d25e280405: missing go.sum entry for go.mod file; to add it:\n\tgo mod download gopkg.in/check.v1\n";
+        let line = super::go_module_failure(diagnostics, TargetLanguage::Go).unwrap();
+        assert!(line.contains("missing go.sum entry"), "{line}");
+        assert!(super::go_module_failure(diagnostics, TargetLanguage::C).is_none());
+        let message = super::project_compile_failure("Unmarshal", &line, TargetLanguage::Go);
+        assert!(message.contains("go mod tidy"), "{message}");
+    }
+}
+
 /// The display name of a language whose harness is always the fixed
 /// signature template (Go, Python, Java, JavaScript), or `None`.
 fn fixed_template_language(language: TargetLanguage) -> Option<&'static str> {
@@ -1256,7 +1338,9 @@ impl ServiceContainer {
                     if let Some(error) = hf_harness::generator::project_build_failure(
                         &last_diagnostics,
                         lang.harness_filename(),
-                    ) {
+                    )
+                    .or_else(|| go_module_failure(&last_diagnostics, lang))
+                    {
                         let link_failure = error.contains("undefined reference to")
                             || error.contains("multiple definition of");
                         return Err(ClassifiedError::Harness(if link_failure {
@@ -1268,14 +1352,7 @@ impl ServiceContainer {
                                  history <project> --json` shows the configured build"
                             )
                         } else {
-                            format!(
-                                "the project's own sources do not compile next to the harness for \
-                                 '{target}', so no harness edit can fix it: {error}. Configure the \
-                                 project's build first with `oxfuzz build diagnose` and a build \
-                                 profile (Build Doctor in the desktop app's Harness step); that \
-                                 generates headers such as config.h and records the include \
-                                 directories and defines"
-                            )
+                            project_compile_failure(target, &error, lang)
                         }));
                     }
                     if repairs_used >= max_repairs {

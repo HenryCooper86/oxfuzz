@@ -152,6 +152,9 @@ pub struct PythonTarget {
     /// catches as the target's deliberate rejection of an input
     /// ([`module_errors`]). Empty: every exception is a finding.
     pub expected_errors: Vec<String>,
+    /// Whether the function is a generator (its body yields): the harness
+    /// iterates the result, since calling a generator runs none of it.
+    pub consume: bool,
 }
 
 impl PythonTarget {
@@ -359,8 +362,12 @@ pub fn target_of(candidate: &TargetCandidate) -> Result<PythonTarget, Classified
         function: symbol.to_owned(),
         inputs: input_kinds(signature, symbol)?,
         expected_errors: Vec::new(),
+        consume: false,
     })
 }
+
+/// The directive token that marks a generator target, iterated by the harness.
+const CONSUME_MARK: &str = "consume";
 
 /// Most exception classes one harness catches.
 const MAX_EXPECTED_ERRORS: usize = 8;
@@ -416,6 +423,26 @@ pub fn module_errors(module_source: &str) -> Vec<String> {
             found.push(name);
         }
     }
+    // Error classes a module imports by name (`from .reader import Reader,
+    // ReaderError`) are in its namespace too.
+    for line in module_source.lines() {
+        let Some(rest) = line.strip_prefix("from ") else {
+            continue;
+        };
+        let Some((_, names)) = rest.split_once(" import ") else {
+            continue;
+        };
+        for name in names.trim_matches(|c| c == '(' || c == ')').split(',') {
+            let name = name.split(" as ").last().unwrap_or_default().trim();
+            if is_identifier(name)
+                && (name.ends_with("Error") || name.ends_with("Exception"))
+                && !found.iter().any(|seen| seen == name)
+                && found.len() < MAX_EXPECTED_ERRORS
+            {
+                found.push(name.to_owned());
+            }
+        }
+    }
     for line in module_source.lines() {
         let Some(rest) = line.trim_start().strip_prefix("raise ") else {
             continue;
@@ -434,6 +461,55 @@ pub fn module_errors(module_source: &str) -> Vec<String> {
     found
 }
 
+/// Whether the top-level function `name` in `module_source` is a generator:
+/// its body contains a `yield`. Calling a generator runs none of its body
+/// (`PyYAML`'s `yaml.parse`), so the harness iterates the result.
+#[must_use]
+pub fn is_generator_function(module_source: &str, name: &str) -> bool {
+    let mut lines = module_source.lines();
+    let header = [format!("def {name}("), format!("async def {name}(")];
+    if !lines.any(|line| {
+        header
+            .iter()
+            .any(|header| line.starts_with(header.as_str()))
+    }) {
+        return false;
+    }
+    for line in lines {
+        let trimmed = line.trim_start();
+        if !line.is_empty() && trimmed.len() == line.len() && !trimmed.starts_with('#') {
+            // The next top-level statement ends the function body.
+            if !trimmed.starts_with(')') {
+                break;
+            }
+        }
+        let code = trimmed.split('#').next().unwrap_or_default();
+        if code
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|word| word == "yield")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The sibling modules `module_source` star-imports with a single-dot
+/// relative import (`from .error import *` gives `error`): their public
+/// classes land in the target module's namespace, so their error classes are
+/// the module's own rejections (`PyYAML`'s `YAMLError`).
+#[must_use]
+pub fn star_imported_modules(module_source: &str) -> Vec<String> {
+    module_source
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("from .")?;
+            let (module, names) = rest.split_once(" import ")?;
+            (names.trim() == "*" && is_identifier(module)).then(|| module.to_owned())
+        })
+        .collect()
+}
+
 /// [`template`], catching the exception classes `module_source`, the target
 /// module's text, defines ([`module_errors`]).
 ///
@@ -445,6 +521,8 @@ pub fn template_with_module(
 ) -> Result<String, ClassifiedError> {
     let mut target = target_of(candidate)?;
     target.expected_errors = module_source.map(module_errors).unwrap_or_default();
+    target.consume =
+        module_source.is_some_and(|source| is_generator_function(source, &target.function));
     Ok(render(&target))
 }
 
@@ -492,6 +570,15 @@ pub fn render(target: &PythonTarget) -> String {
             body
         }
     };
+    // A generator's body runs only as it is iterated.
+    let callback = if target.consume {
+        let call_at = callback.rfind("    oxfuzz_target.").unwrap_or(0);
+        let (head, call) = callback.split_at(call_at);
+        let call = call.trim_start().trim_end();
+        format!("{head}\x20   result = {call}\n\x20   for _ in result:\n\x20       pass\n")
+    } else {
+        callback
+    };
     let callback = if target.expected_errors.is_empty() {
         callback
     } else {
@@ -517,6 +604,11 @@ pub fn render(target: &PythonTarget) -> String {
         String::new()
     } else {
         format!(" {}", target.expected_errors.join(","))
+    };
+    let errors = if target.consume {
+        format!("{errors} {CONSUME_MARK}")
+    } else {
+        errors
     };
     let vendored = VENDORED_PACKAGES_DIR
         .split('/')
@@ -581,9 +673,14 @@ pub fn recorded_target(source: &str) -> Result<PythonTarget, ClassifiedError> {
         .find_map(|line| line.strip_prefix(TARGET_DIRECTIVE))
         .ok_or_else(malformed)?;
     let fields: Vec<&str> = line.split(' ').collect();
-    let (root, target, input, errors) = match fields.as_slice() {
-        [root, target, input] => (root, target, input, None),
-        [root, target, input, errors] => (root, target, input, Some(*errors)),
+    let (root, target, input, extra) = match fields.as_slice() {
+        [root, target, input, extra @ ..] if extra.len() <= 2 => (root, target, input, extra),
+        _ => return Err(malformed()),
+    };
+    let consume = extra.last() == Some(&CONSUME_MARK);
+    let errors = match (extra, consume) {
+        ([], _) | ([_], true) => None,
+        ([errors], false) | ([errors, _], true) => Some(*errors),
         _ => return Err(malformed()),
     };
     let expected_errors: Vec<String> = match errors {
@@ -615,6 +712,7 @@ pub fn recorded_target(source: &str) -> Result<PythonTarget, ClassifiedError> {
             .collect::<Option<Vec<_>>>()
             .ok_or_else(malformed)?,
         expected_errors,
+        consume,
     })
 }
 
@@ -723,6 +821,63 @@ mod tests {
             reachable_functions: Vec::new(),
             accumulated_complexity: 0,
         }
+    }
+
+    #[test]
+    fn imported_error_classes_are_rejections_too() {
+        // PyYAML: `yaml/__init__.py` takes YAMLError from `from .error import *`
+        // and ScannerError (a YAMLError) was reported as a crash.
+        let module = "from .error import *\nfrom .tokens import *\nfrom .reader import Reader, ReaderError\nimport io\n\ndef parse(stream):\n    yield 1\n";
+        assert_eq!(
+            super::star_imported_modules(module),
+            vec!["error".to_owned(), "tokens".to_owned()]
+        );
+        let error_py = "__all__ = ['Mark', 'YAMLError', 'MarkedYAMLError']\nclass Mark:\n    pass\nclass YAMLError(Exception):\n    pass\nclass MarkedYAMLError(YAMLError):\n    pass\n";
+        let combined = format!("{module}\n{error_py}");
+        let errors = super::module_errors(&combined);
+        assert!(errors.contains(&"ReaderError".to_owned()), "{errors:?}");
+        assert!(errors.contains(&"YAMLError".to_owned()), "{errors:?}");
+        assert!(!errors.contains(&"Mark".to_owned()), "{errors:?}");
+    }
+
+    #[test]
+    fn a_generator_target_is_iterated() {
+        // PyYAML: `yaml.parse(stream)` is a generator; calling it ran none of
+        // the parser, and smoke reported "Atheris found no coverage".
+        let module = "def parse(stream, Loader=None):\n    loader = Loader(stream)\n    \
+                      try:\n        while loader.check_event():\n            yield loader.get_event()\n    \
+                      finally:\n        loader.dispose()\n\ndef compose(stream):\n    return 1\n";
+        assert!(super::is_generator_function(module, "parse"));
+        assert!(!super::is_generator_function(module, "compose"));
+        let target = candidate(
+            "lib/yaml/__init__.py",
+            "parse",
+            "def parse(stream, Loader=Loader)",
+        );
+        let source = template_with_module(&target, Some(module)).unwrap();
+        assert!(
+            source.contains(" lib.yaml:parse bytes consume\n"),
+            "{source}"
+        );
+        assert!(
+            source.contains(
+                "    result = oxfuzz_target.parse(data)\n    for _ in result:\n        pass\n"
+            ),
+            "{source}"
+        );
+        assert_eq!(render(&recorded_target(&source).unwrap()), source);
+        assert!(
+            lint(&source, "parse").is_empty(),
+            "{:?}",
+            lint(&source, "parse")
+        );
+        // A plain function keeps today's exact text.
+        let plain = template_with_module(
+            &candidate("lib/yaml/__init__.py", "compose", "def compose(stream)"),
+            Some(module),
+        )
+        .unwrap();
+        assert!(!plain.contains("consume"), "{plain}");
     }
 
     #[test]
@@ -971,6 +1126,7 @@ mod tests {
                 function: "parse".to_owned(),
                 inputs: vec![PythonInputKind::Text],
                 expected_errors: Vec::new(),
+                consume: false,
             }
         );
 

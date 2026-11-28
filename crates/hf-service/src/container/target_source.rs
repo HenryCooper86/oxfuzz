@@ -220,6 +220,20 @@ pub(super) fn rust_crate_ident(
 /// for the template drafts that take a clause from it (the Go package, the
 /// Java package). `None` for a file that is outside the project, not
 /// regular, or larger than the prompt-source bound.
+/// The text of the target file's sibling `<name>.py` (or `<name>/__init__.py`)
+/// inside the project, for the Python modules a target module star-imports.
+pub(super) fn sibling_module_text(candidate: &TargetCandidate, name: &str) -> Option<String> {
+    let canonical_root = std::fs::canonicalize(&candidate.project_root).ok()?;
+    let relative = candidate.relative_file();
+    let directory = Path::new(&relative).parent()?;
+    [
+        directory.join(format!("{name}.py")),
+        directory.join(name).join("__init__.py"),
+    ]
+    .iter()
+    .find_map(|path| read_project_file(&canonical_root, path).map(|file| file.text))
+}
+
 pub(super) fn target_file_text(candidate: &TargetCandidate) -> Option<String> {
     let canonical_root = std::fs::canonicalize(&candidate.project_root).ok()?;
     read_project_file(&canonical_root, Path::new(&candidate.relative_file())).map(|file| file.text)
