@@ -37,6 +37,19 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- A running `oxfuzz serve` or desktop app now owns the schedules file. A
+  second server or app on the same data refuses to start instead of sharing
+  it. `oxfuzz schedule create`, `delete`, `enable`, `disable` and
+  `recovery acknowledge` refuse while one runs and say to make the change
+  there (the server's `/schedule` routes or the desktop schedule view) or
+  stop it first; previously the CLI wrote the file behind the server, which
+  never saw the change and failed every later schedule change until
+  restarted. With nothing running they edit the file as before, without
+  starting campaigns.
+- `oxfuzz schedule list`, `history` and `recovery list` only read: they no
+  longer start a scheduler that could fire due campaigns or move their
+  last-fire times. A schedule that has never run lists as `last=never`, with
+  its next fire time.
 - libFuzzer campaigns record their total execution count; the fork-mode
   peak rate is no longer overstated.
 - SARIF export and crash alerts refuse a latest run whose crashing inputs
@@ -135,6 +148,11 @@ retain only the current release; older entries remain here as the record.
   `targetOutputSize, dstCapacity`) the output buffer's capacity instead of
   the input size; `LZ4_decompress_safe_partial` reaches 1,140 edges in 30
   seconds instead of 183.
+- An issue drafted or filed for a crash no longer carries host paths: the
+  no-model report names the input file and points to `oxfuzz repro`, any
+  path a drafted report quotes is reduced to the file name, and the body
+  gains the drafted stack and a "Reproduce" command. `oxfuzz issue --draft`
+  says when no repository is configured for a prefilled URL.
 
 ## 0.9.13 - 2026-11-27
 

@@ -6,8 +6,12 @@
 //! headlessly through the [`ServiceContainer`] when a schedule fires, ticks in
 //! the background, and persists schedules to JSON so they survive restarts.
 
+mod ownership;
+#[cfg(test)]
+mod ownership_tests;
 mod preview;
 mod run_approval;
+mod snapshot;
 #[cfg(test)]
 mod timing_tests;
 pub use hf_scheduler::manager::SchedulerRuntimeStatus;
@@ -22,6 +26,7 @@ pub struct CampaignSchedulerStatus {
 }
 
 pub use preview::{SchedulePreview, SchedulePreviewState};
+pub use snapshot::CampaignScheduleSnapshot;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -139,6 +144,9 @@ struct ScheduleFileStore {
     permanently_retired_ids: AsyncMutex<HashSet<String>>,
     quarantined_schedules: AsyncMutex<HashMap<String, Option<Schedule>>>,
     retirement_faults: RetirementFaults,
+    /// This process's exclusive ownership of `path`, held while it may write
+    /// and released by [`CampaignScheduler::stop`] or on drop.
+    owner: Mutex<Option<ownership::ScheduleOwnerLock>>,
     #[cfg(test)]
     direct_mutation_hook: Mutex<Option<Arc<ScheduleRaceHook>>>,
     #[cfg(test)]
@@ -163,6 +171,7 @@ impl ScheduleFileStore {
             permanently_retired_ids: AsyncMutex::new(HashSet::new()),
             quarantined_schedules: AsyncMutex::new(HashMap::new()),
             retirement_faults: RetirementFaults::default(),
+            owner: Mutex::new(None),
             #[cfg(test)]
             direct_mutation_hook: Mutex::new(None),
             #[cfg(test)]
@@ -176,6 +185,21 @@ impl ScheduleFileStore {
             #[cfg(test)]
             mutation_admission_waiters: AtomicUsize::new(0),
         }
+    }
+
+    fn with_owner(self, owner: ownership::ScheduleOwnerLock) -> Self {
+        *self
+            .owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(owner);
+        self
+    }
+
+    fn release_owner(&self) {
+        self.owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     }
 
     #[cfg(test)]
@@ -1314,8 +1338,12 @@ pub struct CampaignView {
     pub runs_done: u32,
     /// Cumulative measured campaign-work seconds so far.
     pub secs_done: u64,
-    /// Last time the campaign fired (RFC3339), if ever.
+    /// Last time the campaign fired (RFC3339), if ever. For a schedule that
+    /// never ran this can be the cursor its trigger counts from.
     pub last_fire: Option<String>,
+    /// No completed run and no recorded execution: any `last_fire` is then
+    /// only the trigger's cursor, not a time the campaign ran.
+    pub never_run: bool,
     /// Durability state for one-time dispatch admission and recovery.
     pub durability_status: CampaignDurabilityStatus,
     /// Read-only calendar opportunities and remaining successful-work allowance.
@@ -1367,11 +1395,74 @@ fn view_of_execution(ex: &ScheduleExecution, campaign: &str) -> ExecutionView {
     }
 }
 
-/// Map a stored [`Schedule`] to a [`CampaignView`].
+/// Present one recovery-eligible occurrence; `names` maps live schedule ids to
+/// their names.
+fn recovery_view(
+    occurrence: OneTimeOccurrence,
+    names: &HashMap<String, String>,
+) -> OneTimeRecoveryView {
+    OneTimeRecoveryView {
+        schedule_name: names.get(&occurrence.schedule_id).cloned(),
+        schedule_exists: names.contains_key(&occurrence.schedule_id),
+        occurrence_id: occurrence.id,
+        schedule_id: occurrence.schedule_id,
+        execution_id: occurrence.execution_id,
+        triggered_at: occurrence.triggered_at.to_rfc3339(),
+        state: occurrence.state.to_string(),
+        recovery_detail: occurrence.recovery_detail,
+    }
+}
+
+/// Oldest first, then by occurrence id.
+fn sort_recoveries(recoveries: &mut [OneTimeRecoveryView]) {
+    recoveries.sort_by(|left, right| {
+        left.triggered_at
+            .cmp(&right.triggered_at)
+            .then_with(|| left.occurrence_id.cmp(&right.occurrence_id))
+    });
+}
+
+/// The latest `limit` persisted executions, newest first.
+async fn stored_execution_views(
+    store: &Store,
+    limit: usize,
+) -> Result<Vec<ExecutionView>, CampaignSchedulerError> {
+    let rows = store
+        .list_schedule_executions(i64::try_from(limit).unwrap_or(i64::MAX))
+        .await
+        .map_err(|error| CampaignSchedulerError::History(error.to_string()))?;
+    rows.iter()
+        .map(|json| {
+            serde_json::from_str::<ScheduleExecution>(json)
+                .map(|execution| view_of_execution(&execution, ""))
+                .map_err(|error| CampaignSchedulerError::History(error.to_string()))
+        })
+        .collect()
+}
+
+/// The latest persisted fire per schedule id (RFC3339).
+async fn latest_recorded_fires(
+    store: Option<&Store>,
+) -> Result<HashMap<String, String>, CampaignSchedulerError> {
+    match store {
+        Some(store) => Ok(store
+            .latest_schedule_fires()
+            .await
+            .map_err(|error| CampaignSchedulerError::History(error.to_string()))?
+            .into_iter()
+            .collect()),
+        None => Ok(HashMap::new()),
+    }
+}
+
+/// Map a stored [`Schedule`] to a [`CampaignView`]. `recorded_fire` is the
+/// latest persisted execution of the schedule (RFC3339), if any; it back-fills
+/// a missing cursor after a restart.
 fn view_of(
     schedule: &Schedule,
     progress: CampaignRuntimeState,
     durability: CampaignDurabilityStatus,
+    recorded_fire: Option<&str>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> CampaignView {
     let (params, preview) = match serde_json::from_value::<CampaignParams>(
@@ -1409,7 +1500,11 @@ fn view_of(
         max_total_secs: params.max_total_secs,
         runs_done: progress.runs_done,
         secs_done: progress.secs_done,
-        last_fire: schedule.last_fire.map(|t| t.to_rfc3339()),
+        last_fire: schedule
+            .last_fire
+            .map(|t| t.to_rfc3339())
+            .or_else(|| recorded_fire.map(ToOwned::to_owned)),
+        never_run: progress.runs_done == 0 && recorded_fire.is_none(),
         durability_status: durability,
         preview,
     }
@@ -2102,6 +2197,15 @@ pub enum CampaignSchedulerError {
     /// Recurring recovery could not be initialized durably.
     #[error("scheduler startup failed: {0}")]
     Startup(String),
+    /// Another live process owns this schedules file and holds the only copy
+    /// that ticks and persists.
+    #[error(
+        "the schedules in {} are owned by a running oxfuzz server or desktop app; make \
+         the change there (the server's /schedule REST routes, such as POST /schedule, \
+         or the desktop app's schedule view), or stop that process and retry",
+        .path.display()
+    )]
+    OwnedByAnotherProcess { path: PathBuf },
     /// A persisted history timestamp was invalid.
     #[error("invalid persisted last-fire timestamp for schedule {schedule_id}: {value}")]
     InvalidLastFire { schedule_id: String, value: String },
@@ -2206,6 +2310,13 @@ impl CampaignSchedulerError {
             | Self::InvalidLastFire { .. }
             | Self::DurabilityUnavailable(_)
             | Self::OccurrenceJournal(_) => RecoveryPublicError::unavailable(),
+            Self::OwnedByAnotherProcess { .. } => RecoveryPublicError {
+                code: RecoveryPublicErrorCode::Unavailable,
+                message: "one-time recovery is owned by a running oxfuzz server or desktop \
+                          app; acknowledge it there (POST \
+                          /schedule/recovery/{occurrence_id}/acknowledge or the desktop \
+                          app's schedule view), or stop that process and retry",
+            },
             Self::Validation(_) | Self::RetiredScheduleRestore { .. } => RecoveryPublicError {
                 code: RecoveryPublicErrorCode::Internal,
                 message: "one-time recovery request failed",
@@ -2360,6 +2471,23 @@ fn occurrence_journal_error(_error: PersistenceError) -> CampaignSchedulerError 
     )
 }
 
+/// How long a starting long-lived scheduler waits for a short-lived holder of
+/// the owner lock, such as an `oxfuzz schedule` edit, before refusing to start.
+const OWNER_STARTUP_WAIT: Duration = Duration::from_secs(10);
+
+/// How long an editor waits for the owner lock. A running server or desktop app
+/// holds it for its whole life; a concurrent edit lets go within this wait.
+const OWNER_EDIT_WAIT: Duration = Duration::from_secs(2);
+
+/// Which kind of owner opened a schedules file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerRole {
+    /// `oxfuzz serve` or the desktop app: ticks for its whole life.
+    LongLived,
+    /// A short-lived edit: loads and persists, never ticks.
+    Editor,
+}
+
 /// The campaign runtime-state sidecar lives beside `schedules.json`.
 fn campaign_state_path(schedules_path: &Path) -> PathBuf {
     schedules_path.parent().map_or_else(
@@ -2378,14 +2506,67 @@ impl CampaignScheduler {
     /// `notifier` (set by the desktop shell) is called when a scheduled run finds
     /// crashes, so the UI can toast; pass `None` for headless CLI/web.
     ///
+    /// The scheduler owns `store_path` until [`Self::stop`] or drop: it holds
+    /// an exclusive lock that keeps any other scheduler or editor from
+    /// starting on the same file. Startup waits briefly for a short-lived
+    /// holder, such as an `oxfuzz schedule create`, to finish.
+    ///
     /// # Errors
-    /// Returns corrupt or unreadable persisted schedule, campaign, or
-    /// execution-history state to the caller instead of silently resetting it,
-    /// before the scheduler begins ticking.
+    /// Returns [`CampaignSchedulerError::OwnedByAnotherProcess`] while another
+    /// live process owns the file, and corrupt or unreadable persisted
+    /// schedule, campaign, or execution-history state to the caller instead of
+    /// silently resetting it, before the scheduler begins ticking.
     pub async fn try_start(
         container: ServiceContainer,
         store_path: PathBuf,
         notifier: Option<CampaignNotifier>,
+    ) -> Result<Self, CampaignSchedulerError> {
+        Self::try_start_with_owner_wait(container, store_path, notifier, OWNER_STARTUP_WAIT).await
+    }
+
+    async fn try_start_with_owner_wait(
+        container: ServiceContainer,
+        store_path: PathBuf,
+        notifier: Option<CampaignNotifier>,
+        owner_wait: Duration,
+    ) -> Result<Self, CampaignSchedulerError> {
+        let owner = ownership::acquire(&store_path, owner_wait).await?;
+        Self::open_owned(container, store_path, notifier, owner, OwnerRole::LongLived).await
+    }
+
+    /// Open the schedules file to change it from a short-lived process, such
+    /// as an `oxfuzz schedule create`, while no long-lived scheduler runs.
+    ///
+    /// The editor takes the same ownership as [`Self::try_start`] and loads
+    /// the file the same way, but never ticks: it does not fire campaigns or
+    /// replay missed work, which is the next long-lived owner's job.
+    ///
+    /// # Errors
+    /// Returns [`CampaignSchedulerError::OwnedByAnotherProcess`] while a
+    /// running server or desktop app owns the file, and the same state errors
+    /// as [`Self::try_start`].
+    pub async fn try_open_for_edit(
+        container: ServiceContainer,
+        store_path: PathBuf,
+    ) -> Result<Self, CampaignSchedulerError> {
+        Self::try_open_for_edit_with_owner_wait(container, store_path, OWNER_EDIT_WAIT).await
+    }
+
+    async fn try_open_for_edit_with_owner_wait(
+        container: ServiceContainer,
+        store_path: PathBuf,
+        owner_wait: Duration,
+    ) -> Result<Self, CampaignSchedulerError> {
+        let owner = ownership::acquire(&store_path, owner_wait).await?;
+        Self::open_owned(container, store_path, None, owner, OwnerRole::Editor).await
+    }
+
+    async fn open_owned(
+        container: ServiceContainer,
+        store_path: PathBuf,
+        notifier: Option<CampaignNotifier>,
+        owner: ownership::ScheduleOwnerLock,
+        role: OwnerRole,
     ) -> Result<Self, CampaignSchedulerError> {
         let scheduler_config = crate::config::effective_scheduler_config()
             .map_err(|error| CampaignSchedulerError::Validation(format!("oxfuzz.toml: {error}")))?;
@@ -2395,7 +2576,7 @@ impl CampaignScheduler {
         // Grab the DB handle (for persisted execution history) before the
         // container is moved into the dispatcher.
         let store = container.store().cloned();
-        let schedules = Arc::new(ScheduleFileStore::new(store_path.clone()));
+        let schedules = Arc::new(ScheduleFileStore::new(store_path.clone()).with_owner(owner));
         let retirement_storage = match container.persistence_availability() {
             PersistenceAvailability::Available => store
                 .as_deref()
@@ -2412,8 +2593,11 @@ impl CampaignScheduler {
         let gate = Arc::new(ConcurrencyGate::new(state.max_concurrent()));
         let notifier: NotifierSlot = Arc::new(Mutex::new(notifier));
         // Let every clone of the service container emit scheduler events
-        // (crash found, run terminated) into this manager's event bridge.
-        container.bind_scheduler_events(&manager);
+        // (crash found, run terminated) into this manager's event bridge. An
+        // editor never ticks, so it has no bridge to feed.
+        if role == OwnerRole::LongLived {
+            container.bind_scheduler_events(&manager);
+        }
         // A weak handle: the manager owns the dispatcher that owns this gate.
         let armed = {
             let manager = Arc::downgrade(&manager);
@@ -2647,12 +2831,14 @@ impl CampaignScheduler {
             manager.register(schedule).await;
         }
         drop(retirement);
-        manager.start(TICK).await;
-        if manager.runtime_status() == SchedulerRuntimeStatus::Failed {
-            manager.stop().await;
-            return Err(CampaignSchedulerError::Startup(
-                "recovery state could not be initialized".to_owned(),
-            ));
+        if role == OwnerRole::LongLived {
+            manager.start(TICK).await;
+            if manager.runtime_status() == SchedulerRuntimeStatus::Failed {
+                manager.stop().await;
+                return Err(CampaignSchedulerError::Startup(
+                    "recovery state could not be initialized".to_owned(),
+                ));
+            }
         }
         Ok(Self {
             manager,
@@ -2896,15 +3082,7 @@ impl CampaignScheduler {
         roots: Option<&[PathBuf]>,
     ) -> Result<Vec<CampaignView>, CampaignSchedulerError> {
         let schedules = self.manager.list_schedules().await;
-        let fires: std::collections::HashMap<String, String> = match &self.store {
-            Some(store) => store
-                .latest_schedule_fires()
-                .await
-                .map_err(|error| CampaignSchedulerError::History(error.to_string()))?
-                .into_iter()
-                .collect(),
-            None => std::collections::HashMap::new(),
-        };
+        let fires = latest_recorded_fires(self.store.as_deref()).await?;
         if self.store.is_some() {
             self.refresh_one_time_receipt_statuses(&schedules).await?;
         }
@@ -2930,11 +3108,13 @@ impl CampaignScheduler {
                     }
                 };
             }
-            let mut view = view_of(schedule, progress, durability, now);
-            if view.last_fire.is_none() {
-                view.last_fire = fires.get(&schedule.id).cloned();
-            }
-            views.push(view);
+            views.push(view_of(
+                schedule,
+                progress,
+                durability,
+                fires.get(&schedule.id).map(String::as_str),
+                now,
+            ));
         }
         Ok(views)
     }
@@ -2988,22 +3168,9 @@ impl CampaignScheduler {
                     continue;
                 }
             }
-            recoveries.push(OneTimeRecoveryView {
-                schedule_name: names.get(&occurrence.schedule_id).cloned(),
-                schedule_exists: names.contains_key(&occurrence.schedule_id),
-                occurrence_id: occurrence.id,
-                schedule_id: occurrence.schedule_id,
-                execution_id: occurrence.execution_id,
-                triggered_at: occurrence.triggered_at.to_rfc3339(),
-                state: occurrence.state.to_string(),
-                recovery_detail: occurrence.recovery_detail,
-            });
+            recoveries.push(recovery_view(occurrence, &names));
         }
-        recoveries.sort_by(|left, right| {
-            left.triggered_at
-                .cmp(&right.triggered_at)
-                .then_with(|| left.occurrence_id.cmp(&right.occurrence_id))
-        });
+        sort_recoveries(&mut recoveries);
         Ok(recoveries)
     }
 
@@ -3272,18 +3439,7 @@ impl CampaignScheduler {
         limit: usize,
     ) -> Result<Vec<ExecutionView>, CampaignSchedulerError> {
         if let Some(store) = &self.store {
-            let rows = store
-                .list_schedule_executions(i64::try_from(limit).unwrap_or(i64::MAX))
-                .await
-                .map_err(|error| CampaignSchedulerError::History(error.to_string()))?;
-            return rows
-                .iter()
-                .map(|json| {
-                    serde_json::from_str::<ScheduleExecution>(json)
-                        .map(|execution| view_of_execution(&execution, ""))
-                        .map_err(|error| CampaignSchedulerError::History(error.to_string()))
-                })
-                .collect();
+            return stored_execution_views(store, limit).await;
         }
         self.memory_execution_views(limit, None).await
     }
@@ -3643,9 +3799,11 @@ impl CampaignScheduler {
         self.manager.is_armed()
     }
 
-    /// Stop trigger production and cancel all active campaign tasks.
+    /// Stop trigger production, cancel all active campaign tasks, and give up
+    /// ownership of the schedules file so another scheduler may start on it.
     pub async fn stop(&self) {
         self.manager.stop().await;
+        self.schedules.release_owner();
     }
 }
 
@@ -7906,10 +8064,20 @@ mod tests {
     /// further was dispatched.
     const RESTART_DISPATCH_WINDOW: Duration = Duration::from_millis(250);
 
+    /// Two schedulers can no longer share one schedules file (each file has a
+    /// single owner), but they can still share one database: the occurrence
+    /// journal there is what keeps a one-time occurrence from running twice.
     #[tokio::test]
-    async fn two_service_schedulers_dispatch_one_time_at_most_once() {
+    async fn two_service_schedulers_sharing_a_database_dispatch_one_time_at_most_once() {
         let fixture = scheduler_fixture_with_store().await;
         fixture.write_due_one_time("raced-once");
+        let second_schedules_path = fixture
+            .directory
+            .path()
+            .join("second")
+            .join("schedules.json");
+        std::fs::create_dir_all(second_schedules_path.parent().unwrap()).unwrap();
+        std::fs::copy(&fixture.schedules_path, &second_schedules_path).unwrap();
         let database_path = fixture.directory.path().join("scheduler.db");
         let first_store = Arc::new(Store::connect(&database_path).await.unwrap());
         let second_store = Arc::new(Store::connect(&database_path).await.unwrap());
@@ -7919,7 +8087,7 @@ mod tests {
             .with_store(Arc::clone(&second_store));
         let (first, second) = tokio::join!(
             CampaignScheduler::try_start(first_container, fixture.schedules_path.clone(), None,),
-            CampaignScheduler::try_start(second_container, fixture.schedules_path.clone(), None,),
+            CampaignScheduler::try_start(second_container, second_schedules_path, None),
         );
         let first = first.unwrap();
         let second = second.unwrap();

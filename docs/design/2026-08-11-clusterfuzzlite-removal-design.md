@@ -176,10 +176,15 @@ set. Missing, attached, or contradictory authorities fail before scheduler
 registration or dispatch and do not mutate durable evidence. Receipt operation
 IDs and database proofs use canonical lowercase RFC 4122 version-4 UUIDs.
 
-All service instances that share `schedules.json` participate in the same
-advisory-lock protocol. Online edits by older binaries, editors, scripts, or
-other processes that ignore that lock are unsupported: stop every service
-instance, make the edit offline, and restart. Service writes verify the exact
+One process owns a `schedules.json` at a time: a long-lived scheduler
+(`oxfuzz serve`, the desktop app) holds an exclusive lock on the sibling
+`.schedules.json.owner.lock` until it stops, a second one refuses to start,
+and `oxfuzz schedule` edits refuse while an owner runs (reads take no lock and
+write nothing). Within that owner, and for an offline edit, every write
+participates in the same advisory-lock protocol. Online edits by older
+binaries, editors, scripts, or other processes that ignore these locks are
+unsupported: stop every service instance, make the edit offline, and
+restart. Service writes verify the exact
 bytes they intended before accepting a new generation, but the protocol does
 not claim atomic compare-and-swap against non-cooperating writers.
 
