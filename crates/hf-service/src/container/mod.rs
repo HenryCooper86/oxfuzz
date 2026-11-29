@@ -126,6 +126,7 @@ mod retained_inputs;
 pub use function_coverage::RunFunctionCoverage;
 #[cfg(feature = "run-closeout")]
 mod run_closeout;
+mod showmap_batch;
 mod staging;
 #[cfg(test)]
 mod stop_resume_tests;

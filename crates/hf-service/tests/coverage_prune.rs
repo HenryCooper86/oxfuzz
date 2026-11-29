@@ -85,22 +85,14 @@ impl hf_core::runtime::RuntimeAdapter for ShowmapRuntime {
         _limits: &hf_core::runtime::ResourceLimits,
     ) -> Result<hf_core::runtime::CommandResult, hf_core::error::ClassifiedError> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let is_showmap = cmd.first().is_some_and(|command| command == "afl-showmap");
+        let is_showmap = hf_test_utils::showmap::is_showmap_batch(cmd);
         if is_showmap && self.fail_showmap {
             return Err(hf_core::error::ClassifiedError::Sandbox(
                 "showmap unavailable".to_owned(),
             ));
         }
         hf_test_utils::function_coverage::satisfy_function_coverage(cmd, cwd, 64);
-        let input = cmd.last().cloned().unwrap_or_default();
-        let stdout = if !is_showmap {
-            "DONE exec/s: 64".to_owned()
-        } else if input.ends_with("/c") {
-            "1:1\n2:1\n3:1\n".to_owned()
-        } else {
-            // a and b share coverage.
-            "1:1\n2:1\n".to_owned()
-        };
+        let stdout = "DONE exec/s: 64".to_owned();
         Ok(hf_core::runtime::CommandResult {
             exit_code: 0,
             stdout,
@@ -118,12 +110,26 @@ impl hf_core::runtime::RuntimeAdapter for ShowmapRuntime {
         opts: &hf_core::runtime::SandboxOptions,
     ) -> Result<hf_core::runtime::CommandResult, hf_core::error::ClassifiedError> {
         hf_test_utils::function_coverage::satisfy_function_coverage(cmd, cwd, 64);
-        if cmd.first().is_some_and(|command| command == "afl-showmap") {
+        if hf_test_utils::showmap::is_showmap_batch(cmd) {
             self.saw_read_only.store(
                 opts.workspace_read_only,
                 std::sync::atomic::Ordering::Relaxed,
             );
             *self.showmap_limits.lock().unwrap() = Some(limits.clone());
+            if !self.fail_showmap {
+                hf_test_utils::showmap::answer_showmap_batch(cmd, opts, |input| {
+                    // a and b share coverage.
+                    let map = if input.ends_with("/c") {
+                        "1:1\n2:1\n3:1\n"
+                    } else {
+                        "1:1\n2:1\n"
+                    };
+                    (
+                        map.to_owned(),
+                        if input.ends_with("/crash") { 2 } else { 0 },
+                    )
+                });
+            }
         }
         self.run_command(cmd, cwd, limits).await
     }
@@ -191,6 +197,8 @@ async fn coverage_prune_collapses_same_coverage_inputs() {
     std::fs::write(corpus.join("a"), b"input-aaaa").unwrap();
     std::fs::write(corpus.join("b"), b"input-bbbb").unwrap();
     std::fs::write(corpus.join("c"), b"input-cccc").unwrap();
+    // Crashes the target after covering what `a` covers.
+    std::fs::write(corpus.join("crash"), b"input-dddd").unwrap();
     // The compiled harness must exist for coverage measurement to run.
     std::fs::write(workspace.join(format!("fuzz_{target}")), b"#!/bin/true").unwrap();
     container
@@ -268,18 +276,21 @@ async fn coverage_prune_collapses_same_coverage_inputs() {
         .await
         .expect("coverage prune should run");
 
-    assert_eq!(outcome.before, 3);
-    assert_eq!(outcome.before_bytes, 30);
-    // a and b collapse (same coverage); c survives. => 2.
-    assert_eq!(outcome.after, 2, "coverage-equal inputs should collapse");
-    assert_eq!(outcome.after_bytes, 20);
+    assert_eq!(outcome.before, 4);
+    assert_eq!(outcome.before_bytes, 40);
+    // a and b collapse (same coverage); c survives, and so does the crashing
+    // input, whose partial coverage says nothing about what it does. => 3.
+    assert_eq!(outcome.after, 3, "coverage-equal inputs should collapse");
+    assert_eq!(outcome.after_bytes, 30);
+    assert!(corpus.join("crash").exists());
     assert!(runtime
         .saw_read_only
         .load(std::sync::atomic::Ordering::Relaxed));
     let limits = runtime.showmap_limits.lock().unwrap().clone().unwrap();
     assert_eq!(limits.max_mem_mb, 3072);
     assert_eq!(limits.max_cpus, 3);
-    assert_eq!(limits.max_duration_secs, 10);
+    // The whole group runs in one container, within the operation budget.
+    assert!((590..=600).contains(&limits.max_duration_secs));
 }
 
 #[tokio::test]

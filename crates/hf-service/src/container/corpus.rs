@@ -13,11 +13,12 @@ use uuid::Uuid;
 
 use super::crash_inputs::{collect_crash_inputs, collect_legacy_crash_inputs, is_regular_file};
 use super::guards::StagingDirectoryGuard;
-use super::harness_workspace::{container_input_path, harness_binary_name};
+use super::harness_workspace::harness_binary_name;
 use super::output_budget::{monitor_run_output, run_artifacts_within_budget};
 use super::project_identity::{
     canonical_project_root, select_target_candidate, stored_project_matches,
 };
+use super::showmap_batch::{InputMap, ShowmapBatch};
 use super::staging::{
     cmin_sandbox_options, minimization_failure_with_rollback, minimization_sandbox_options,
     run_output_dir, stage_run_artifacts, verify_run_artifacts, verify_staged_qualification,
@@ -426,7 +427,8 @@ impl ServiceContainer {
     ///
     /// Inputs for which a successful `afl-showmap` command yields no coverage
     /// keep a `None` coverage hash and fall back to content-dedup, so this never
-    /// collapses two genuinely distinct inputs under an empty key. Qualification
+    /// collapses two genuinely distinct inputs under an empty key; so do inputs
+    /// that crash the target or run into its time limit. Qualification
     /// and sandbox failures abort without pruning.
     ///
     /// # Errors
@@ -490,51 +492,40 @@ impl ServiceContainer {
             )));
         }
         let binary_container = format!("/work/{bin}");
-        let limits = hf_core::runtime::ResourceLimits {
+        let image = self.configured_harness_image(project, &qualified).await?;
+        self.verify_harness_dispatch_image(project, &qualified, image.as_deref())
+            .await?;
+        let batch = ShowmapBatch {
+            workspace: &workspace,
+            binary: &binary_container,
+            image,
             max_mem_mb: resolved.max_mem_mb,
             max_cpus: resolved.max_cpus,
-            max_duration_secs: COVERAGE_PRUNE_COMMAND_SECS.min(resolved.duration_secs),
-            env: std::collections::HashMap::new(),
-            ptrace: false,
+            seconds_per_input: COVERAGE_PRUNE_COMMAND_SECS.min(resolved.duration_secs),
+            deadline: tokio::time::Instant::now()
+                + std::time::Duration::from_secs(resolved.duration_secs),
+            operation: "AFL++ coverage pruning",
         };
-        let sandbox = hf_core::runtime::SandboxOptions {
-            image: self.configured_harness_image(project, &qualified).await?,
-            workspace_read_only: true,
-            ..hf_core::runtime::SandboxOptions::default()
-        };
-        let deadline =
-            tokio::time::Instant::now() + std::time::Duration::from_secs(resolved.duration_secs);
-        for entry in &mut corpus.entries {
-            let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
-            else {
-                return Err(ClassifiedError::Sandbox(
-                    "coverage pruning exceeded its 10-minute operation budget".to_owned(),
-                ));
-            };
-            let input_container = container_input_path(&workspace, &entry.path);
-            let args = hf_engine::showmap::build_showmap_args(&binary_container, &input_container);
-            self.verify_harness_dispatch_image(project, &qualified, sandbox.image.as_deref())
-                .await?;
-            let result = tokio::time::timeout(
-                remaining,
-                self.runtime
-                    .run_command_opts(&args, &workspace, &limits, &sandbox),
-            )
-            .await
-            .map_err(|_| {
-                ClassifiedError::Sandbox(
-                    "coverage pruning exceeded its 10-minute operation budget".to_owned(),
-                )
-            })?;
-            let result = result?.require_completed("AFL++ coverage pruning")?;
-            if result.exit_code != 0 {
+        let inputs: Vec<_> = corpus
+            .entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        let replays = self.replay_showmaps(&batch, &inputs).await?;
+        for (entry, replay) in corpus.entries.iter_mut().zip(replays) {
+            if replay.target_failed() {
+                // What it covered up to the failure is no reason to drop it, or
+                // another input: it keeps no hash and is compared by content.
+                continue;
+            }
+            if replay.exit_code != 0 {
                 return Err(ClassifiedError::Sandbox(format!(
-                    "AFL++ coverage pruning exited with status {}: {}",
-                    result.exit_code,
-                    result.stderr.trim()
+                    "AFL++ coverage pruning exited with status {} on {}",
+                    replay.exit_code,
+                    entry.path.file_name().unwrap_or_default().to_string_lossy()
                 )));
             }
-            if let Some(hash) = hf_engine::showmap::coverage_hash(&result.stdout) {
+            if let Some(hash) = hf_engine::showmap::coverage_hash(&replay.map) {
                 entry.coverage_hash = Some(hash);
             }
         }
@@ -882,54 +873,45 @@ impl ServiceContainer {
             ));
         }
         let binary_container = format!("/work/{bin}");
-        let limits = hf_core::runtime::ResourceLimits {
-            max_mem_mb: resolved.max_mem_mb,
-            max_cpus: resolved.max_cpus,
-            max_duration_secs: SEED_SURVIVAL_COMMAND_SECS.min(resolved.duration_secs),
-            env: std::collections::HashMap::new(),
-            ptrace: false,
-        };
-        let sandbox = hf_core::runtime::SandboxOptions {
-            image: self.configured_harness_image(project, &qualified).await?,
-            workspace_read_only: true,
-            ..hf_core::runtime::SandboxOptions::default()
-        };
+        let image = self.configured_harness_image(project, &qualified).await?;
+        self.verify_harness_dispatch_image(project, &qualified, image.as_deref())
+            .await?;
         // The empty input is the baseline a seed must beat: a hidden file in
         // the workspace, never a corpus entry, removed after the measurement.
         let baseline_path = workspace.join(".seed-survival-baseline");
         std::fs::write(&baseline_path, b"").map_err(|error| {
             ClassifiedError::Internal(format!("cannot write the seed-survival baseline: {error}"))
         })?;
-        let baseline_args = hf_engine::showmap::build_showmap_args(
-            &binary_container,
-            &container_input_path(&workspace, &baseline_path),
-        );
-        self.verify_harness_dispatch_image(project, &qualified, sandbox.image.as_deref())
-            .await?;
-        let baseline = match self
-            .runtime
-            .run_command_opts(&baseline_args, &workspace, &limits, &sandbox)
-            .await
-        {
-            Ok(result) => {
-                let result = result.require_completed("AFL++ seed-survival baseline")?;
-                if result.exit_code == 0 {
-                    result.stdout
-                } else {
-                    // A baseline the binary refuses to run has no map, so
-                    // every covering seed counts as surviving; per-seed
-                    // verdicts state this honestly rather than guessing.
-                    String::new()
-                }
-            }
-            Err(error) => return Err(error),
+        let batch = ShowmapBatch {
+            workspace: &workspace,
+            binary: &binary_container,
+            image,
+            max_mem_mb: resolved.max_mem_mb,
+            max_cpus: resolved.max_cpus,
+            seconds_per_input: SEED_SURVIVAL_COMMAND_SECS.min(resolved.duration_secs),
+            deadline: tokio::time::Instant::now()
+                + std::time::Duration::from_secs(resolved.duration_secs),
+            operation: "AFL++ seed-survival measurement",
         };
+        let inputs: Vec<_> = std::iter::once(baseline_path.clone())
+            .chain(corpus.entries.iter().map(|entry| entry.path.clone()))
+            .collect();
+        let replays = self.replay_showmaps(&batch, &inputs).await;
         // Swallowed: the baseline file is bookkeeping inside oxfuzz's own
         // workspace; a failed cleanup cannot affect any verdict.
         let _ = std::fs::remove_file(&baseline_path);
-
-        let deadline =
-            tokio::time::Instant::now() + std::time::Duration::from_secs(resolved.duration_secs);
+        let mut replays = replays?.into_iter();
+        // An input the binary refuses to run has no map: as the baseline every
+        // covering seed then counts as surviving, and as a seed it is
+        // `not_measured`, never silently a survival or a death.
+        let measured = |replay: Option<InputMap>| match replay {
+            Some(replay) if replay.timed_out() => Err(ClassifiedError::Sandbox(
+                "AFL++ seed-survival measurement timed out on an input".to_owned(),
+            )),
+            Some(replay) if replay.exit_code == 0 => Ok(replay.map),
+            _ => Ok(String::new()),
+        };
+        let baseline = measured(replays.next())?;
         let mut report = SeedSurvivalReport {
             total,
             survives: 0,
@@ -939,35 +921,7 @@ impl ServiceContainer {
         };
         let mut verdicts = Vec::with_capacity(corpus.entries.len());
         for entry in &corpus.entries {
-            let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
-            else {
-                return Err(ClassifiedError::Sandbox(
-                    "seed survival measurement exceeded its 10-minute operation budget".to_owned(),
-                ));
-            };
-            let input_container = container_input_path(&workspace, &entry.path);
-            let args = hf_engine::showmap::build_showmap_args(&binary_container, &input_container);
-            self.verify_harness_dispatch_image(project, &qualified, sandbox.image.as_deref())
-                .await?;
-            let result = tokio::time::timeout(
-                remaining,
-                self.runtime
-                    .run_command_opts(&args, &workspace, &limits, &sandbox),
-            )
-            .await
-            .map_err(|_| {
-                ClassifiedError::Sandbox(
-                    "seed survival measurement exceeded its 10-minute operation budget".to_owned(),
-                )
-            })?;
-            let result = result?.require_completed("AFL++ seed-survival measurement")?;
-            // A seed the binary will not run gets no map; that is
-            // `not_measured`, never silently a survival or a death.
-            let measured_map = if result.exit_code == 0 {
-                result.stdout
-            } else {
-                String::new()
-            };
+            let measured_map = measured(replays.next())?;
             let verdict = hf_engine::showmap::classify_seed_survival(&measured_map, &baseline);
             match verdict {
                 hf_engine::showmap::SeedSurvival::Survives => report.survives += 1,

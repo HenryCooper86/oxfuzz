@@ -45,6 +45,36 @@ pub fn build_showmap_union_args(binary: &str, directory: &str) -> Vec<String> {
     .to_vec()
 }
 
+/// The shell loop behind [`build_showmap_batch_args`]. Everything it uses arrives
+/// as an argument, so no path is ever part of the script.
+const BATCH_SCRIPT: &str = "binary=$1; maps=$2; seconds=$3; shift 3; number=0; \
+     for input in \"$@\"; do \
+     timeout -k 1 \"$seconds\" afl-showmap -o \"$maps/$number\" -q -- \"$binary\" \"$input\" \
+     >/dev/null 2>&1; echo $? >\"$maps/$number.exit\"; number=$((number + 1)); done";
+
+/// Build the command that writes each input's coverage map to `maps/<index>` and
+/// the exit status of its replay to `maps/<index>.exit`, one process per input
+/// in one container. All paths are container-internal.
+#[must_use]
+pub fn build_showmap_batch_args(
+    binary: &str,
+    maps: &str,
+    seconds_per_input: u64,
+    inputs: &[String],
+) -> Vec<String> {
+    let mut args = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        BATCH_SCRIPT.to_owned(),
+        "showmap".to_owned(),
+        binary.to_owned(),
+        maps.to_owned(),
+        seconds_per_input.to_string(),
+    ];
+    args.extend_from_slice(inputs);
+    args
+}
+
 /// The parsed, sorted, de-duplicated `(edge_id, hit-count bucket)` tuples of
 /// one input's `afl-showmap` output. Empty when the binary ran no edge at all.
 #[must_use]
@@ -190,6 +220,56 @@ fn classify_count(count: u64) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_args_keep_every_path_out_of_the_script() {
+        let inputs = [
+            "/work/corpus/a;id".to_owned(),
+            "/work/corpus/$(b)".to_owned(),
+        ];
+        let args = build_showmap_batch_args("/work/fuzz", "/maps", 10, &inputs);
+        assert_eq!(args[2], BATCH_SCRIPT);
+        assert_eq!(args[4..7], ["/work/fuzz", "/maps", "10"]);
+        assert_eq!(args[7..], inputs);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_batch_script_records_every_status_and_survives_odd_names() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        // Stand-ins: the map names the input, and one input fails.
+        for (name, body) in [
+            ("timeout", "shift 3; exec \"$@\""),
+            (
+                "afl-showmap",
+                "echo \"$6\" >\"$2\"; case \"$6\" in *bad*) exit 2;; esac",
+            ),
+        ] {
+            let path = root.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let maps = root.path().join("maps");
+        std::fs::create_dir(&maps).unwrap();
+        let inputs = ["a b", "-bad", "$(touch planted)"].map(str::to_owned);
+        let args = build_showmap_batch_args("fuzz", maps.to_str().unwrap(), 10, &inputs);
+        let status = std::process::Command::new("/bin/sh")
+            .args(&args[1..])
+            .current_dir(root.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", root.path().display()))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        for (number, (input, exit)) in inputs.iter().zip(["0", "2", "0"]).enumerate() {
+            let read = |suffix: &str| {
+                std::fs::read_to_string(maps.join(format!("{number}{suffix}"))).unwrap()
+            };
+            assert_eq!(read("").trim(), input);
+            assert_eq!(read(".exit").trim(), exit);
+        }
+        assert!(!root.path().join("planted").exists());
+    }
 
     #[test]
     fn union_args_replay_a_directory_in_one_process() {
