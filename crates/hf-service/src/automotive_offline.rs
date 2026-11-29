@@ -103,6 +103,9 @@ pub struct CaptureImport {
     pub format: String,
     /// Total frames in the capture.
     pub frame_count: usize,
+    /// Recognized frames of a kind the importer does not support (Vector ASC
+    /// CAN FD), left out of everything below.
+    pub skipped_frames: usize,
     /// Whether `frames` was truncated to the presentation cap.
     pub truncated: bool,
     /// Number of DBC messages loaded (0 when no DBC supplied).
@@ -132,6 +135,8 @@ pub struct CaptureDiffView {
     pub only_in_second: Vec<FrameIdentityView>,
     /// Ids in both whose payload set differs.
     pub changed: Vec<FrameIdentityView>,
+    /// Unsupported frames left out of the comparison, over both captures.
+    pub skipped_frames: usize,
 }
 
 /// Stream identity for an offline UDS state observation.
@@ -251,8 +256,46 @@ fn read_text_input(path: &Path) -> Result<String, ClassifiedError> {
             "input changed while it was read".to_owned(),
         ));
     }
-    String::from_utf8(bytes)
-        .map_err(|_| ClassifiedError::Validation("input is not valid UTF-8 text".to_owned()))
+    decode_text(bytes)
+}
+
+/// Decode UTF-8, or the single-byte Western encoding Windows CAN tools write
+/// (a `degC` unit is one 0xB0 byte there). Bytes that are neither are binary.
+fn decode_text(bytes: Vec<u8>) -> Result<String, ClassifiedError> {
+    if bytes.contains(&0) {
+        return Err(ClassifiedError::Validation(
+            "input is a binary file, not text".to_owned(),
+        ));
+    }
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|error| error.into_bytes().into_iter().map(char::from).collect());
+    Ok(text
+        .strip_prefix('\u{feff}')
+        .map(ToOwned::to_owned)
+        .unwrap_or(text))
+}
+
+/// Parse a capture, refusing text that holds no frame of `format`: an empty
+/// result would read as a quiet bus, and a comparison as "no differences".
+fn parse_frames(
+    format: &str,
+    text: &str,
+) -> Result<(Vec<capture::FrameRecord>, usize), ClassifiedError> {
+    let fmt = parse_format(format)?;
+    let frames = capture::parse(fmt, text)
+        .map_err(|error| ClassifiedError::Validation(error.to_string()))?;
+    let skipped = capture::skipped_frames(fmt, text);
+    if frames.is_empty() && !text.trim().is_empty() {
+        return Err(ClassifiedError::Validation(if skipped == 0 {
+            format!("no CAN frames found reading the capture as {format}; check the format")
+        } else {
+            format!(
+                "the capture holds only CAN FD frames ({skipped}), which the {format} importer \
+                 does not support"
+            )
+        }));
+    }
+    Ok((frames, skipped))
 }
 
 fn parse_format(name: &str) -> Result<capture::Format, ClassifiedError> {
@@ -273,9 +316,7 @@ fn analyze_capture_text(
     text: &str,
     dbc_text: Option<&str>,
 ) -> Result<CaptureImport, ClassifiedError> {
-    let fmt = parse_format(format)?;
-    let frames = capture::parse(fmt, text)
-        .map_err(|error| ClassifiedError::Validation(error.to_string()))?;
+    let (frames, skipped_frames) = parse_frames(format, text)?;
 
     let database = match dbc_text {
         Some(text) if !text.trim().is_empty() => Some(
@@ -301,6 +342,7 @@ fn analyze_capture_text(
     Ok(CaptureImport {
         format: format.to_owned(),
         frame_count,
+        skipped_frames,
         truncated,
         dbc_message_count,
         unique_ids: stats.unique_ids,
@@ -336,11 +378,8 @@ fn diff_capture_texts(
     first: &str,
     second: &str,
 ) -> Result<CaptureDiffView, ClassifiedError> {
-    let fmt = parse_format(format)?;
-    let a = capture::parse(fmt, first)
-        .map_err(|error| ClassifiedError::Validation(error.to_string()))?;
-    let b = capture::parse(fmt, second)
-        .map_err(|error| ClassifiedError::Validation(error.to_string()))?;
+    let (a, skipped_first) = parse_frames(format, first)?;
+    let (b, skipped_second) = parse_frames(format, second)?;
     let diff = analysis::diff(&a, &b);
     Ok(CaptureDiffView {
         only_in_first: diff
@@ -354,6 +393,7 @@ fn diff_capture_texts(
             .map(frame_identity_view)
             .collect(),
         changed: diff.changed.into_iter().map(frame_identity_view).collect(),
+        skipped_frames: skipped_first + skipped_second,
     })
 }
 
@@ -584,5 +624,48 @@ BO_ 256 EngineData: 8 ECU
     #[test]
     fn unknown_format_is_rejected() {
         assert!(analyze_capture_text("blf", CANDUMP, None).is_err());
+    }
+
+    #[test]
+    fn a_capture_read_in_the_wrong_format_is_refused_rather_than_empty() {
+        // Comparing two different captures this way reported no differences.
+        let error = analyze_capture_text("vector_asc", CANDUMP, None).unwrap_err();
+        assert!(error.to_string().contains("no CAN frames"), "{error}");
+        assert!(diff_capture_texts("vector_asc", CANDUMP, "(1.0) can0 1FF#00\n").is_err());
+        assert!(analyze_capture_text("candump", "\n", None).is_ok());
+    }
+
+    #[test]
+    fn skipped_can_fd_frames_are_reported() {
+        let fd = "0.2 CANFD 1 Rx 1A0 1 0 8 8 11 22 33 44 55 66 77 88\n";
+        let mixed = format!("base hex timestamps absolute\n0.1 1 200 Rx d 1 AA\n{fd}");
+        let import = analyze_capture_text("vector_asc", &mixed, None).unwrap();
+        assert_eq!((import.frame_count, import.skipped_frames), (1, 1));
+        let diff = diff_capture_texts("vector_asc", &mixed, &mixed).unwrap();
+        assert_eq!(diff.skipped_frames, 2);
+        let error = analyze_capture_text("vector_asc", fd, None).unwrap_err();
+        assert!(error.to_string().contains("CAN FD"), "{error}");
+    }
+
+    #[test]
+    fn error_frames_are_listed_but_are_not_arbitration_ids() {
+        let text = "(1.0) can0 123#00\n(1.1) can0 20000080#0000000000000000\n";
+        let import = analyze_capture_text("candump", text, None).unwrap();
+        assert_eq!((import.frame_count, import.unique_ids), (2, 1));
+        assert_eq!(import.change_maps.len(), 1);
+        let diff = diff_capture_texts("candump", text, "(1.0) can0 123#00\n").unwrap();
+        assert!(diff.only_in_first.is_empty());
+    }
+
+    #[test]
+    fn a_windows_1252_database_is_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("latin.dbc");
+        std::fs::write(&path, b"unit \"\xb0C\"\n").unwrap();
+        assert_eq!(read_text_input(&path).unwrap(), "unit \"\u{b0}C\"\n");
+        std::fs::write(&path, b"\xef\xbb\xbfVERSION").unwrap();
+        assert_eq!(read_text_input(&path).unwrap(), "VERSION");
+        std::fs::write(&path, b"LOBJ\x00\xff").unwrap();
+        assert!(read_text_input(&path).is_err());
     }
 }

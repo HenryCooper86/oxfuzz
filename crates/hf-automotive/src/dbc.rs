@@ -1,8 +1,9 @@
 //! Pure-Rust DBC (CAN database) parsing and deterministic signal decoding.
 //!
 //! This module loads the common subset of the DBC interchange format -- messages
-//! (`BO_`), signals (`SG_`), and value tables (`VAL_`), including simple
-//! multiplexing (`M` / `m<N>`) -- and decodes raw CAN frame payloads into named,
+//! (`BO_`), signals (`SG_`), value tables (`VAL_`), float types
+//! (`SIG_VALTYPE_`), and multiplexing (`M` / `m<N>` / `m<N>M` with
+//! `SG_MUL_VAL_` ranges) -- and decodes raw CAN frame payloads into named,
 //! scaled signal values. It never opens an interface, spawns a process, or reads
 //! a file path: callers pass DBC text and frame bytes. Decoding is total and
 //! deterministic; malformed databases fail closed and out-of-range signals are
@@ -35,6 +36,10 @@ pub enum ValueType {
     Unsigned,
     /// `-` signed (two's complement).
     Signed,
+    /// `SIG_VALTYPE_` 1: IEEE 754 single precision in 32 bits.
+    Float,
+    /// `SIG_VALTYPE_` 2: IEEE 754 double precision in 64 bits.
+    Double,
 }
 
 /// Multiplexing role of a signal within its message.
@@ -47,7 +52,25 @@ pub enum Multiplex {
     Multiplexor,
     /// Present only when the switch equals this value (`m<N>`).
     Multiplexed(u64),
+    /// Present when its switch equals this value, and itself a switch for
+    /// signals a `SG_MUL_VAL_` line ties to it (`m<N>M`).
+    MultiplexedSwitch(u64),
 }
+
+/// The switch and raw-value ranges a `SG_MUL_VAL_` line gives a signal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MuxSelector {
+    /// Name of the switch signal.
+    pub switch: String,
+    /// Inclusive raw-value ranges that select the signal.
+    pub ranges: Vec<(u64, u64)>,
+}
+
+/// Nesting limit for multiplexing; also ends a cyclic definition.
+const MAX_MUX_DEPTH: usize = 16;
+
+/// The `BO_` id Vector tools park unassigned signals under. Not a frame.
+const INDEPENDENT_SIGNALS_ID: u32 = 0xC000_0000;
 
 /// One signal definition inside a [`Message`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -74,6 +97,8 @@ pub struct Signal {
     pub unit: String,
     /// Multiplexing role.
     pub multiplex: Multiplex,
+    /// Explicit switch and ranges, which replace the `m<N>` selector.
+    pub selector: Option<MuxSelector>,
     /// Optional raw-value to label map from a `VAL_` table.
     pub value_table: BTreeMap<i64, String>,
 }
@@ -154,25 +179,51 @@ pub enum DbcError {
         /// 1-based source line number.
         line: usize,
     },
+    /// A quoted string was never closed, which would hide the rest of the file.
+    #[error("the quoted string opened on line {line} is never closed")]
+    UnterminatedString {
+        /// 1-based source line number.
+        line: usize,
+    },
 }
 
 impl Database {
     /// Parse a DBC document into a database.
     ///
-    /// Unknown line kinds (comments, attributes, node lists) are skipped; only
-    /// `BO_`, `SG_`, and `VAL_` are interpreted. Malformed lines of those kinds
-    /// fail closed.
+    /// Unknown line kinds (comments, attributes, node lists) and the text of
+    /// multi-line strings are skipped; `BO_`, `SG_`, `VAL_`, `SIG_VALTYPE_`, and
+    /// `SG_MUL_VAL_` are interpreted. Malformed lines of those kinds fail closed.
+    ///
+    /// # Errors
+    /// Returns [`DbcError`] for a malformed statement, a signal outside a
+    /// message, or a string that is never closed.
     pub fn parse(text: &str) -> Result<Self, DbcError> {
         let mut messages: Vec<Message> = Vec::new();
         let mut value_tables: Vec<ValueTableDef> = Vec::new();
+        let mut refinements: Vec<Refinement> = Vec::new();
+        let mut open_string: Option<usize> = None;
+        let mut skip_signals = false;
 
         for (index, raw_line) in text.lines().enumerate() {
             let line = raw_line.trim();
             let line_no = index + 1;
+            let inside_string = open_string.is_some();
+            if quotes(line) % 2 == 1 {
+                open_string = if inside_string { None } else { Some(line_no) };
+            }
+            if inside_string {
+                continue;
+            }
             let mut tokens = line.split_whitespace();
-            match tokens.next() {
+            let keyword = tokens.next();
+            if tokens.next().is_none() {
+                continue; // a bare keyword is an `NS_` section entry
+            }
+            match keyword {
                 Some("BO_") => {
                     let message = parse_message(line, line_no)?;
+                    skip_signals = message.is_none();
+                    let Some(message) = message else { continue };
                     if messages.iter().any(|existing| {
                         existing.id == message.id && existing.extended == message.extended
                     }) {
@@ -185,6 +236,9 @@ impl Database {
                     messages.push(message);
                 }
                 Some("SG_") => {
+                    if skip_signals {
+                        continue;
+                    }
                     let message = messages
                         .last_mut()
                         .ok_or(DbcError::OrphanSignal { line: line_no })?;
@@ -202,9 +256,14 @@ impl Database {
                     }
                     message.signals.push(signal);
                 }
-                Some("VAL_") => value_tables.push(parse_value_table(line, line_no)?),
+                Some("VAL_") => value_tables.extend(parse_value_table(line, line_no)?),
+                Some("SIG_VALTYPE_") => refinements.extend(parse_value_type(line, line_no)?),
+                Some("SG_MUL_VAL_") => refinements.push(parse_mux_selector(line, line_no)?),
                 _ => {}
             }
+        }
+        if let Some(line) = open_string {
+            return Err(DbcError::UnterminatedString { line });
         }
 
         let mut database = Self {
@@ -222,7 +281,37 @@ impl Database {
                 }
             }
         }
+        for refinement in refinements {
+            database.refine(refinement)?;
+        }
         Ok(database)
+    }
+
+    /// Apply one `SIG_VALTYPE_` or `SG_MUL_VAL_` line; one naming an unknown
+    /// message or signal has nothing to refine.
+    fn refine(&mut self, refinement: Refinement) -> Result<(), DbcError> {
+        let key = (refinement.id, refinement.extended);
+        let Some(signal) = self
+            .messages
+            .get_mut(&key)
+            .and_then(|m| m.signals.iter_mut().find(|s| s.name == refinement.signal))
+        else {
+            return Ok(());
+        };
+        match refinement.change {
+            Change::ValueType(value_type, width) => {
+                if signal.length != width {
+                    return Err(DbcError::Malformed {
+                        kind: "SIG_VALTYPE_",
+                        line: refinement.line,
+                        reason: format!("a float of this type is {width} bits wide"),
+                    });
+                }
+                signal.value_type = value_type;
+            }
+            Change::Selector(selector) => signal.selector = Some(selector),
+        }
+        Ok(())
     }
 
     /// Look up a message by arbitration id and extended flag.
@@ -246,23 +335,15 @@ impl Database {
     /// Decode a frame payload into named signals.
     ///
     /// Returns `None` when no message matches `(id, extended)`. Signals whose bits
-    /// fall outside `data` are skipped; multiplexed signals are included only when
-    /// the message's multiplexor switch selects them.
+    /// fall outside `data`, and floats that are not finite, are skipped;
+    /// multiplexed signals are included only when their switch selects them.
     #[must_use]
     pub fn decode(&self, id: u32, extended: bool, data: &[u8]) -> Option<DecodedFrame> {
         let message = self.messages.get(&(id, extended))?;
-        let switch = message
-            .signals
-            .iter()
-            .find(|s| s.multiplex == Multiplex::Multiplexor)
-            .and_then(|s| extract_raw(data, s.start_bit, s.length, s.byte_order));
-
         let mut signals = Vec::new();
         for signal in &message.signals {
-            if let Multiplex::Multiplexed(selector) = signal.multiplex {
-                if switch != Some(selector) {
-                    continue;
-                }
+            if !message.selects(signal, data, MAX_MUX_DEPTH) {
+                continue;
             }
             let Some(raw_bits) =
                 extract_raw(data, signal.start_bit, signal.length, signal.byte_order)
@@ -273,7 +354,14 @@ impl Database {
             let base = match signal.value_type {
                 ValueType::Unsigned => raw_bits as f64,
                 ValueType::Signed => raw as f64,
+                ValueType::Float => {
+                    u32::try_from(raw_bits).map_or(f64::NAN, |bits| f64::from(f32::from_bits(bits)))
+                }
+                ValueType::Double => f64::from_bits(raw_bits),
             };
+            if !base.is_finite() {
+                continue;
+            }
             let label = signal.value_table.get(&raw).cloned();
             signals.push(DecodedSignal {
                 name: signal.name.clone(),
@@ -288,6 +376,157 @@ impl Database {
             signals,
         })
     }
+}
+
+impl Message {
+    /// Whether `signal` is present in a frame with this payload. `depth` bounds
+    /// the chain of switches followed.
+    fn selects(&self, signal: &Signal, data: &[u8], depth: usize) -> bool {
+        let number = match signal.multiplex {
+            Multiplex::Plain | Multiplex::Multiplexor => return true,
+            Multiplex::Multiplexed(number) | Multiplex::MultiplexedSwitch(number) => number,
+        };
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        let switch = match &signal.selector {
+            Some(selector) => self.signals.iter().find(|s| s.name == selector.switch),
+            None => self
+                .signals
+                .iter()
+                .find(|s| s.multiplex == Multiplex::Multiplexor),
+        };
+        let Some(switch) = switch.filter(|switch| self.selects(switch, data, depth)) else {
+            return false;
+        };
+        let Some(value) = extract_raw(data, switch.start_bit, switch.length, switch.byte_order)
+        else {
+            return false;
+        };
+        signal
+            .selector
+            .as_ref()
+            .map_or(value == number, |selector| {
+                selector
+                    .ranges
+                    .iter()
+                    .any(|(low, high)| (*low..=*high).contains(&value))
+            })
+    }
+}
+
+/// A `SIG_VALTYPE_` or `SG_MUL_VAL_` line, applied once every signal is known.
+struct Refinement {
+    line: usize,
+    id: u32,
+    extended: bool,
+    signal: String,
+    change: Change,
+}
+
+enum Change {
+    /// A float type and the signal width it requires.
+    ValueType(ValueType, u16),
+    Selector(MuxSelector),
+}
+
+/// Count the string delimiters in `line`, leaving out escaped quotes.
+fn quotes(line: &str) -> usize {
+    line.replace("\\\"", "").matches('"').count()
+}
+
+/// Split a statement body into its message id, extended flag, signal name and
+/// remaining text.
+fn statement_target<'a>(
+    line: &'a str,
+    keyword: &'static str,
+    line_no: usize,
+) -> Result<(u32, bool, String, &'a str), DbcError> {
+    let malformed = |reason: &str| DbcError::Malformed {
+        kind: keyword,
+        line: line_no,
+        reason: reason.to_owned(),
+    };
+    let body = line
+        .trim_start_matches(keyword)
+        .trim()
+        .trim_end_matches(';')
+        .trim_end();
+    let (id, rest) = body
+        .split_once(char::is_whitespace)
+        .ok_or_else(|| malformed("expected a message id and a signal name"))?;
+    let raw_id: u32 = id
+        .parse()
+        .map_err(|_| malformed("id is not an unsigned integer"))?;
+    let rest = rest.trim_start();
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == ':')
+        .unwrap_or(rest.len());
+    let (signal, remainder) = rest.split_at(end);
+    Ok((
+        raw_id & 0x1FFF_FFFF,
+        raw_id & 0x8000_0000 != 0,
+        signal.to_owned(),
+        remainder.trim(),
+    ))
+}
+
+/// Parse `SIG_VALTYPE_ <id> <signal> : <0|1|2>;`. Type 0 is the integer the
+/// `SG_` line already declares.
+fn parse_value_type(line: &str, line_no: usize) -> Result<Option<Refinement>, DbcError> {
+    let (id, extended, signal, rest) = statement_target(line, "SIG_VALTYPE_", line_no)?;
+    let change = match rest.trim_start_matches(':').trim() {
+        "0" => return Ok(None),
+        "1" => Change::ValueType(ValueType::Float, 32),
+        "2" => Change::ValueType(ValueType::Double, 64),
+        _ => {
+            return Err(DbcError::Malformed {
+                kind: "SIG_VALTYPE_",
+                line: line_no,
+                reason: "value type must be 0, 1 or 2".to_owned(),
+            })
+        }
+    };
+    Ok(Some(Refinement {
+        line: line_no,
+        id,
+        extended,
+        signal,
+        change,
+    }))
+}
+
+/// Parse `SG_MUL_VAL_ <id> <signal> <switch> <low>-<high>, ...;`.
+fn parse_mux_selector(line: &str, line_no: usize) -> Result<Refinement, DbcError> {
+    let malformed = |reason: &str| DbcError::Malformed {
+        kind: "SG_MUL_VAL_",
+        line: line_no,
+        reason: reason.to_owned(),
+    };
+    let (id, extended, signal, rest) = statement_target(line, "SG_MUL_VAL_", line_no)?;
+    let (switch, ranges) = rest
+        .split_once(char::is_whitespace)
+        .ok_or_else(|| malformed("expected a switch signal and value ranges"))?;
+    let ranges = ranges
+        .split(',')
+        .map(|range| {
+            let (low, high) = range.trim().split_once('-')?;
+            let low = low.trim().parse().ok()?;
+            let high = high.trim().parse().ok()?;
+            (low <= high).then_some((low, high))
+        })
+        .collect::<Option<Vec<(u64, u64)>>>()
+        .ok_or_else(|| malformed("invalid value range"))?;
+    Ok(Refinement {
+        line: line_no,
+        id,
+        extended,
+        signal,
+        change: Change::Selector(MuxSelector {
+            switch: switch.to_owned(),
+            ranges,
+        }),
+    })
 }
 
 /// Read the bit at absolute position `pos` (LSB-first within each byte).
@@ -343,8 +582,9 @@ fn signed_value(raw: u64, length: u16, value_type: ValueType) -> i64 {
     }
 }
 
-/// Parse a `BO_ <id> <name>: <dlc> <transmitter>` line.
-fn parse_message(line: &str, line_no: usize) -> Result<Message, DbcError> {
+/// Parse a `BO_ <id> <name>: <dlc> <transmitter>` line, or `None` for the
+/// pseudo message that holds unassigned signals.
+fn parse_message(line: &str, line_no: usize) -> Result<Option<Message>, DbcError> {
     let malformed = |reason: &str| DbcError::Malformed {
         kind: "BO_",
         line: line_no,
@@ -361,6 +601,9 @@ fn parse_message(line: &str, line_no: usize) -> Result<Message, DbcError> {
     let raw_id: u32 = head_tokens[1]
         .parse()
         .map_err(|_| malformed("id is not an unsigned integer"))?;
+    if raw_id == INDEPENDENT_SIGNALS_ID {
+        return Ok(None);
+    }
     let name = head_tokens[2].to_owned();
     if name.is_empty() {
         return Err(malformed("empty message name"));
@@ -374,13 +617,13 @@ fn parse_message(line: &str, line_no: usize) -> Result<Message, DbcError> {
     if dlc > 64 {
         return Err(malformed("DLC exceeds the CAN FD payload limit"));
     }
-    Ok(Message {
+    Ok(Some(Message {
         id: raw_id & 0x1FFF_FFFF,
         extended: raw_id & 0x8000_0000 != 0,
         name,
         dlc,
         signals: Vec::new(),
-    })
+    }))
 }
 
 /// Parse a `SG_ <name> [mux] : <start>|<len>@<order><type> (<f>,<o>) [<min>|<max>] "<unit>" <rx>` line.
@@ -403,17 +646,22 @@ fn parse_signal(line: &str, line_no: usize) -> Result<Signal, DbcError> {
         None => Multiplex::Plain,
         Some(&"M") => Multiplex::Multiplexor,
         Some(token) if token.starts_with('m') => {
-            let value = token[1..]
+            let number = token[1..].trim_end_matches('M');
+            let value = number
                 .parse::<u64>()
                 .map_err(|_| malformed("invalid multiplex selector"))?;
-            Multiplex::Multiplexed(value)
+            match token.len() - 1 - number.len() {
+                0 => Multiplex::Multiplexed(value),
+                1 => Multiplex::MultiplexedSwitch(value),
+                _ => return Err(malformed("invalid multiplex selector")),
+            }
         }
         Some(_) => return Err(malformed("unrecognized multiplex indicator")),
     };
 
     let tail = tail.trim();
     let bitspec_token = tail
-        .split_whitespace()
+        .split(|c: char| c.is_whitespace() || c == '(')
         .next()
         .ok_or_else(|| malformed("missing bit layout"))?;
     // "<start>|<len>@<order><type>"
@@ -468,6 +716,7 @@ fn parse_signal(line: &str, line_no: usize) -> Result<Signal, DbcError> {
         max,
         unit,
         multiplex,
+        selector: None,
         value_table: BTreeMap::new(),
     })
 }
@@ -497,8 +746,9 @@ fn parse_quoted(tail: &str) -> Option<String> {
     Some(tail[start + 1..end].to_owned())
 }
 
-/// Parse a `VAL_ <id> <signal> <value> "label" ... ;` line.
-fn parse_value_table(line: &str, line_no: usize) -> Result<ValueTableDef, DbcError> {
+/// Parse a `VAL_ <id> <signal> <value> "label" ... ;` line, or `None` for one
+/// that describes an environment variable (`VAL_ <name> <value> "label" ... ;`).
+fn parse_value_table(line: &str, line_no: usize) -> Result<Option<ValueTableDef>, DbcError> {
     let malformed = |reason: &str| DbcError::Malformed {
         kind: "VAL_",
         line: line_no,
@@ -508,6 +758,9 @@ fn parse_value_table(line: &str, line_no: usize) -> Result<ValueTableDef, DbcErr
     let tokens: Vec<&str> = body.split_whitespace().collect();
     if tokens.len() < 2 {
         return Err(malformed("expected `VAL_ <id> <signal> ...`"));
+    }
+    if tokens[0].starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        return Ok(None);
     }
     let raw_id: u32 = tokens[0]
         .parse()
@@ -537,12 +790,12 @@ fn parse_value_table(line: &str, line_no: usize) -> Result<ValueTableDef, DbcErr
         table.insert(value, after[..quote_end].to_owned());
         cursor = &after[quote_end + 1..];
     }
-    Ok(ValueTableDef {
+    Ok(Some(ValueTableDef {
         id: raw_id & 0x1FFF_FFFF,
         extended: raw_id & 0x8000_0000 != 0,
         signal: signal_name,
         table,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -719,5 +972,117 @@ BO_ 1 Message: 8 ECU
             Database::parse(bad),
             Err(DbcError::OrphanSignal { .. })
         ));
+    }
+
+    #[test]
+    fn keyword_list_of_the_new_symbols_section_is_not_a_statement() {
+        // Every Vector-written DBC starts with this section.
+        let text = "NS_ :\n\tCM_\n\tVAL_\n\tSIG_VALTYPE_\n\tSG_MUL_VAL_\n\nBS_:\n\n\
+BO_ 201 E: 8 ECU\n SG_ T : 0|8@1+ (1,0) [0|0] \"\" ECU\n";
+        assert_eq!(Database::parse(text).expect("valid dbc").len(), 1);
+    }
+
+    #[test]
+    fn statement_keywords_inside_a_multi_line_comment_are_text() {
+        let text = "BO_ 201 E: 8 ECU\n SG_ T : 0|8@1+ (1,0) [0|0] \"\" ECU\n\
+CM_ SG_ 201 T \"first\n SG_ prose : x\nBO_ prose \\\" quoted\nVAL_ prose\";\n\
+BO_ 202 F: 8 ECU\n SG_ U : 0|8@1+ (1,0) [0|0] \"\" ECU\n";
+        let db = Database::parse(text).expect("valid dbc");
+        assert_eq!(db.len(), 2);
+        assert_eq!(db.message(202, false).unwrap().signals.len(), 1);
+    }
+
+    #[test]
+    fn an_unterminated_string_fails_closed() {
+        let text = "BO_ 201 E: 8 ECU\nCM_ \"never closed\nBO_ 202 F: 8 ECU\n";
+        assert!(Database::parse(text).is_err());
+    }
+
+    #[test]
+    fn environment_variable_value_descriptions_are_ignored() {
+        let text = "BO_ 201 E: 8 ECU\n SG_ T : 0|8@1+ (1,0) [0|0] \"\" ECU\n\
+VAL_ EnvSwitch 0 \"Off\" 1 \"On\" ;\n";
+        assert_eq!(Database::parse(text).expect("valid dbc").len(), 1);
+        assert!(Database::parse("VAL_ 1x Sig 0 \"Off\" ;\n").is_err());
+    }
+
+    #[test]
+    fn scaling_may_follow_the_bit_layout_without_a_space() {
+        let text = "BO_ 201 E: 8 ECU\n SG_ T : 0|8@1+(2,1) [0|0] \"\" ECU\n";
+        let db = Database::parse(text).expect("valid dbc");
+        assert!(approx(
+            db.decode(201, false, &[3]).unwrap().signals[0].value,
+            7.0
+        ));
+    }
+
+    #[test]
+    fn the_independent_signal_pseudo_message_is_not_a_frame() {
+        let text = "BO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX\n \
+SG_ Orphan : 0|8@1+ (1,0) [0|0] \"\" Vector__XXX\n";
+        let db = Database::parse(text).expect("valid dbc");
+        assert!(db.is_empty());
+        assert!(db.decode(0, true, &[1]).is_none());
+    }
+
+    #[test]
+    fn float_signals_decode_as_ieee_754() {
+        let text = "BO_ 201 E: 8 ECU\n SG_ F : 32|32@1- (2,1) [0|0] \"\" ECU\n\
+BO_ 202 G: 8 ECU\n SG_ D : 0|64@1- (1,0) [0|0] \"\" ECU\n\
+SIG_VALTYPE_ 201 F : 1;\nSIG_VALTYPE_ 202 D : 2;\n";
+        let db = Database::parse(text).expect("valid dbc");
+        let mut data = [0_u8; 8];
+        data[4..].copy_from_slice(&1.5_f32.to_le_bytes());
+        assert!(approx(
+            db.decode(201, false, &data).unwrap().signals[0].value,
+            4.0
+        ));
+        let double = db.decode(202, false, &(-0.25_f64).to_le_bytes()).unwrap();
+        assert!(approx(double.signals[0].value, -0.25));
+        // A NaN has no JSON number; it is left out like an out-of-range signal.
+        data[4..].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(db.decode(201, false, &data).unwrap().signals.is_empty());
+    }
+
+    #[test]
+    fn a_float_type_on_the_wrong_width_fails_closed() {
+        let text = "BO_ 201 E: 8 ECU\n SG_ F : 0|16@1- (1,0) [0|0] \"\" ECU\n\
+SIG_VALTYPE_ 201 F : 1;\n";
+        assert!(Database::parse(text).is_err());
+    }
+
+    #[test]
+    fn extended_multiplexing_follows_each_signals_own_switch() {
+        let text = "BO_ 201 E: 8 ECU\n\
+ SG_ Root M : 0|8@1+ (1,0) [0|0] \"\" ECU\n\
+ SG_ Nested m1M : 8|8@1+ (1,0) [0|0] \"\" ECU\n\
+ SG_ Leaf m2 : 16|8@1+ (1,0) [0|0] \"\" ECU\n\
+SG_MUL_VAL_ 201 Nested Root 1-1;\n\
+SG_MUL_VAL_ 201 Leaf Nested 2-3, 5-5;\n";
+        let db = Database::parse(text).expect("valid dbc");
+        let names = |data: &[u8]| -> Vec<String> {
+            db.decode(201, false, data)
+                .unwrap()
+                .signals
+                .into_iter()
+                .map(|signal| signal.name)
+                .collect()
+        };
+        assert_eq!(names(&[1, 2, 9]), ["Root", "Nested", "Leaf"]);
+        assert_eq!(names(&[1, 3, 9]), ["Root", "Nested", "Leaf"]);
+        assert_eq!(names(&[1, 4, 9]), ["Root", "Nested"]);
+        assert_eq!(names(&[1, 5, 9]), ["Root", "Nested", "Leaf"]);
+        // Nested is absent, so nothing it selects is present either.
+        assert_eq!(names(&[0, 2, 9]), ["Root"]);
+    }
+
+    #[test]
+    fn a_multiplexing_cycle_selects_nothing() {
+        let text = "BO_ 201 E: 8 ECU\n\
+ SG_ A m1M : 0|8@1+ (1,0) [0|0] \"\" ECU\n\
+ SG_ B m1M : 8|8@1+ (1,0) [0|0] \"\" ECU\n\
+SG_MUL_VAL_ 201 A B 1-1;\nSG_MUL_VAL_ 201 B A 1-1;\n";
+        let db = Database::parse(text).expect("valid dbc");
+        assert!(db.decode(201, false, &[1, 1]).unwrap().signals.is_empty());
     }
 }

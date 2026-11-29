@@ -479,6 +479,8 @@ export interface ProtocolStateView {
 export interface CaptureImport {
   format: string;
   frame_count: number;
+  /** Frames of a kind the importer does not support (Vector ASC CAN FD). */
+  skipped_frames: number;
   truncated: boolean;
   dbc_message_count: number;
   unique_ids: number;
@@ -494,6 +496,7 @@ export interface CaptureDiffView {
   only_in_first: OfflineFrameIdentity[];
   only_in_second: OfflineFrameIdentity[];
   changed: OfflineFrameIdentity[];
+  skipped_frames: number;
 }
 
 export interface ImportAutomotiveCaptureInput {

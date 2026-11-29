@@ -244,6 +244,11 @@ export function AutomotiveOfflineWorkspace() {
               </div>
             ))}
           </div>
+          {result.skipped_frames > 0 && (
+            <div role="note" className="text-11px text-warning">
+              {t("automotive.offline.skipped", { count: result.skipped_frames })}
+            </div>
+          )}
           {result.dbc_message_count > 0 && (
             <Badge variant="accent">
               {t("automotive.offline.dbcLoaded", { count: result.dbc_message_count })}
@@ -303,7 +308,7 @@ export function AutomotiveOfflineWorkspace() {
           )}
 
           <h3 className="text-12px font-semibold">{t("automotive.offline.frameGrid")}</h3>
-          {result.truncated && (
+          {result.frame_count > FRAME_DISPLAY_CAP && (
             <div className="text-11px text-warning">
               {t("automotive.offline.truncated", {
                 shown: Math.min(result.frames.length, FRAME_DISPLAY_CAP),
@@ -361,6 +366,11 @@ export function AutomotiveOfflineWorkspace() {
             {t("automotive.offline.compare")}
           </Button>
         </div>
+        {diff && diff.skipped_frames > 0 && (
+          <div role="note" className="text-11px text-warning">
+            {t("automotive.offline.skipped", { count: diff.skipped_frames })}
+          </div>
+        )}
         {diff && (
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 text-11px">
             {([

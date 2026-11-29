@@ -393,6 +393,7 @@ export const [enExtra, zhExtra] = dictionaries({
   "automotive.offline.snifferHint": ["Highlighted byte positions vary across frames for that ID; static bytes are muted.","高亮的字节位置在该 ID 的各帧之间发生变化；静态字节以浅色显示。"],
   "automotive.offline.frameGrid": ["Frames","帧列表"],
   "automotive.offline.truncated": ["Showing {shown} of {total} frames.","显示 {total} 帧中的 {shown} 帧。"],
+  "automotive.offline.skipped": ["{count} CAN FD frames in this Vector ASC capture are not supported and are left out.","此 Vector ASC 捕获中的 {count} 个 CAN FD 帧不受支持，未纳入分析。"],
   "automotive.offline.decoded": ["Decoded","已解码"],
   "automotive.offline.diffTitle": ["Compare captures","比较捕获文件"],
   "automotive.offline.selectSecond": ["Select second capture","选择第二个捕获文件"],
