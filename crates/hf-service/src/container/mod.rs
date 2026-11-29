@@ -3192,7 +3192,18 @@ fn python_template_draft(
     }
     // The module's own exception classes are its deliberate rejections of an
     // input; an unreadable module leaves every exception a finding.
-    let module_source = target_source::target_file_text(candidate);
+    // The sibling modules it star-imports put their error classes in the
+    // target module's namespace (PyYAML's `from .error import *`).
+    let module_source = target_source::target_file_text(candidate).map(|text| {
+        let mut combined = text.clone();
+        for name in hf_harness::python_atheris::star_imported_modules(&text) {
+            if let Some(sibling) = target_source::sibling_module_text(candidate, &name) {
+                combined.push('\n');
+                combined.push_str(&sibling);
+            }
+        }
+        combined
+    });
     let source =
         hf_harness::python_atheris::template_with_module(candidate, module_source.as_deref())?;
     let build_cmd = hf_harness::build_command_for_source(

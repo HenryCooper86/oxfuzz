@@ -153,6 +153,16 @@ retain only the current release; older entries remain here as the record.
   path a drafted report quotes is reduced to the file name, and the body
   gains the drafted stack and a "Reproduce" command. `oxfuzz issue --draft`
   says when no repository is configured for a prefilled URL.
+- The Python template iterates a generator target (PyYAML's `yaml.parse`
+  ran none of its body and smoke found no coverage; it now reaches 820
+  edges in 30 seconds), and treats the error classes a module imports, by
+  name or through `from .x import *`, as its rejections (PyYAML's
+  `YAMLError`).
+- A Java, Go, JavaScript or Python project whose own sources do not build
+  offline is told to carry its dependencies (jars under lib/ or libs/,
+  `go mod vendor`/`tidy`, node_modules, vendor/python) instead of being
+  sent to Build Doctor for config.h; a Go module without go.sum entries is
+  reported as such instead of as a harness failure.
 
 ## 0.9.13 - 2026-11-27
 
