@@ -163,6 +163,8 @@ retain only the current release; older entries remain here as the record.
   `go mod vendor`/`tidy`, node_modules, vendor/python) instead of being
   sent to Build Doctor for config.h; a Go module without go.sum entries is
   reported as such instead of as a harness failure.
+- `corpus --op minimize` on an AFL++ harness points to `--op afl-cmin` (and
+  `cprune`) instead of telling the user to build a libFuzzer harness.
 
 ## 0.9.13 - 2026-11-27
 
