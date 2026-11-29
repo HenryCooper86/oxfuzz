@@ -79,15 +79,11 @@ impl RuntimeAdapter for Runtime {
             }
             std::fs::write(cwd.join("fuzz_parse_entry"), b"compiled binary").unwrap();
         }
-        let showmap = cmd.first().is_some_and(|arg| arg.contains("afl-showmap"));
+        let showmap = hf_test_utils::showmap::answer_showmap_batch(cmd, options, |_| {
+            ("000001:1\n".to_owned(), 0)
+        });
         let merge = cmd.iter().any(|arg| arg == "-merge=1");
-        if (merge
-            || (showmap
-                && !cmd
-                    .iter()
-                    .any(|arg| arg.contains(".seed-survival-baseline"))))
-            && self.pause_corpus.swap(0, Ordering::SeqCst) == 1
-        {
+        if (merge || showmap) && self.pause_corpus.swap(0, Ordering::SeqCst) == 1 {
             self.entered.notify_one();
             self.resume.notified().await;
         }
@@ -98,11 +94,7 @@ impl RuntimeAdapter for Runtime {
         }
         Ok(CommandResult {
             exit_code: 0,
-            stdout: if showmap {
-                "000001:1\n".into()
-            } else {
-                "DONE cov: 12 ft: 24 corp: 2/8b exec/s: 128".into()
-            },
+            stdout: "DONE cov: 12 ft: 24 corp: 2/8b exec/s: 128".into(),
             stderr: String::new(),
             workspace: cwd.to_path_buf(),
             termination: hf_core::runtime::CommandTermination::Completed,

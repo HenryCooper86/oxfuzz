@@ -512,6 +512,9 @@ impl ServiceContainer {
             .map(|entry| entry.path.clone())
             .collect();
         let replays = self.replay_showmaps(&batch, &inputs).await?;
+        // The replay is long: what it measured must still be what was checked.
+        self.verify_harness_dispatch_image(project, &qualified, batch.image.as_deref())
+            .await?;
         for (entry, replay) in corpus.entries.iter_mut().zip(replays) {
             if replay.target_failed() {
                 // What it covered up to the failure is no reason to drop it, or
@@ -901,6 +904,9 @@ impl ServiceContainer {
         // workspace; a failed cleanup cannot affect any verdict.
         let _ = std::fs::remove_file(&baseline_path);
         let mut replays = replays?.into_iter();
+        // The replay is long: what it measured must still be what was checked.
+        self.verify_harness_dispatch_image(project, &qualified, batch.image.as_deref())
+            .await?;
         // An input the binary refuses to run has no map: as the baseline every
         // covering seed then counts as surviving, and as a seed it is
         // `not_measured`, never silently a survival or a death.
