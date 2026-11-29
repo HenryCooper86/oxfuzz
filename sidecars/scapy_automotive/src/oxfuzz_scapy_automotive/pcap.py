@@ -12,6 +12,25 @@ from .errors import SidecarError, validation_error
 from .hashing import bounded_file_sha256, canonical_sha256
 
 
+# Scapy's CAN flag bits, in the order error, remote, extended.
+_CAN_ERROR = 0x1
+_CAN_REMOTE = 0x2
+_CAN_EXTENDED = 0x4
+_STANDARD_CAN_ID_MAX = 0x7FF
+
+# Protocols that exist on one kind of bus only; the rest run on either.
+_REQUIRED_BUS = {
+    "can": "can",
+    "can_fd": "can",
+    "iso_tp": "can",
+    "some_ip": "ip",
+    "some_ip_sd": "ip",
+    "do_ip": "ip",
+    "bmw_hsfz": "ip",
+}
+_BUS_NAMES = {"can": "CAN", "ip": "UDP or TCP"}
+
+
 class PcapDecoder(Protocol):
     def decode(self, path: Path, max_events: int) -> list[dict[str, Any]]: ...
 
@@ -37,6 +56,13 @@ class ScapyPcapDecoder:
     def decode(self, path: Path, max_events: int) -> list[dict[str, Any]]:
         try:
             from scapy.error import Scapy_Exception
+            from scapy.layers.can import CAN, CANFD
+
+            # Importing a layer registers its link type; without these every
+            # packet of every capture is undecoded bytes.
+            from scapy.layers.inet import TCP, UDP
+            from scapy.layers.inet6 import IPv6  # noqa: F401
+            from scapy.layers.l2 import Ether  # noqa: F401
             from scapy.utils import PcapReader
         except ImportError as error:
             raise SidecarError(
@@ -60,15 +86,31 @@ class ScapyPcapDecoder:
                         timestamp_ns = int(Decimal(str(packet.time)) * Decimal(1_000_000_000))
                     except (InvalidOperation, ValueError):
                         timestamp_ns = 0
-                    packets.append(
-                        {
-                            "sequence": sequence,
-                            "timestamp_ns": timestamp_ns,
-                            "layers": layer_names,
-                            "raw_hex": bytes(packet).hex(),
-                            "fields": layer_fields,
-                        }
-                    )
+                    record: dict[str, Any] = {
+                        "sequence": sequence,
+                        "timestamp_ns": timestamp_ns,
+                        "layers": layer_names,
+                        "raw_hex": bytes(packet).hex(),
+                        "fields": layer_fields,
+                    }
+                    if isinstance(packet, CAN | CANFD):
+                        flags = int(packet.flags)
+                        record["bus"] = "can"
+                        record["payload_hex"] = bytes(packet.data).hex()
+                        layer_fields["identifier"] = int(packet.identifier)
+                        layer_fields["extended"] = bool(flags & _CAN_EXTENDED)
+                        layer_fields["fd"] = isinstance(packet, CANFD)
+                        if flags & _CAN_ERROR:
+                            layer_fields["frame"] = "error"
+                        elif flags & _CAN_REMOTE:
+                            layer_fields["frame"] = "remote"
+                    else:
+                        for transport in (UDP, TCP):
+                            if packet.haslayer(transport):
+                                record["bus"] = "ip"
+                                record["payload_hex"] = bytes(packet[transport].payload).hex()
+                                break
+                    packets.append(record)
                     if len(packets) > max_events:
                         break
         except SidecarError:
@@ -142,3 +184,76 @@ def decode_pcap(
     }
     result["artifact_sha256"] = canonical_sha256(result)
     return result
+
+
+def capture_events(protocol: str, packets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Turn decoded packets into transcript events of `protocol`.
+
+    A capture without one packet of the bus `protocol` needs is refused: its
+    events would carry a protocol label that nothing in the capture supports.
+    """
+    required = _REQUIRED_BUS.get(protocol)
+    buses = {packet["bus"] for packet in packets if "bus" in packet}
+    if required is not None and buses and required not in buses:
+        raise SidecarError(
+            "pcap_decode_error",
+            f"the capture holds no {_BUS_NAMES[required]} traffic, which {protocol} needs",
+            field="payload.capture",
+        )
+    first_timestamp = packets[0].get("timestamp_ns", 0)
+    if isinstance(first_timestamp, bool) or not isinstance(first_timestamp, int):
+        first_timestamp = 0
+    events: list[dict[str, Any]] = []
+    for sequence, packet in enumerate(packets):
+        payload_hex = packet.get("payload_hex", packet.get("raw_hex"))
+        if not isinstance(payload_hex, str):
+            raise SidecarError(
+                "decoder_contract_error",
+                "decoded packet is missing a hexadecimal payload",
+                field=f"packets[{sequence}]",
+            )
+        try:
+            payload_hex = bytes.fromhex(payload_hex).hex()
+        except ValueError as error:
+            raise SidecarError(
+                "decoder_contract_error",
+                "decoded packet payload is not hexadecimal",
+                field=f"packets[{sequence}]",
+            ) from error
+        timestamp = packet.get("timestamp_ns", first_timestamp)
+        if isinstance(timestamp, bool) or not isinstance(timestamp, int):
+            timestamp = first_timestamp
+        events.append(
+            {
+                "sequence": sequence,
+                "protocol": protocol,
+                "direction": "receive",
+                "offset_micros": max(0, timestamp - first_timestamp) // 1_000,
+                "payload_hex": payload_hex,
+                "metadata": _event_metadata(packet),
+            }
+        )
+    return events
+
+
+def _event_metadata(packet: Mapping[str, Any]) -> dict[str, str]:
+    metadata: dict[str, str] = {}
+    layers = packet.get("layers", [])
+    if isinstance(layers, list) and layers:
+        metadata["layers"] = ",".join(str(layer) for layer in layers)
+    fields = packet.get("fields")
+    if not isinstance(fields, Mapping):
+        return metadata
+    frame = fields.get("frame")
+    if frame in {"error", "remote"}:
+        metadata["frame"] = str(frame)
+    identifier = fields.get("identifier")
+    # An error frame's identifier field holds error flags, not an id.
+    if frame != "error" and isinstance(identifier, int) and not isinstance(identifier, bool):
+        metadata["arbitration_id"] = str(identifier)
+        # Above 0x7FF the id itself is proof; below, only the flag is.
+        if fields.get("extended") is True and identifier <= _STANDARD_CAN_ID_MAX:
+            metadata["is_extended_id"] = "true"
+    if fields.get("fd") is True:
+        metadata["is_fd"] = "true"
+    return metadata
