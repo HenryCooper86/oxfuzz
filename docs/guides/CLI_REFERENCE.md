@@ -865,7 +865,7 @@ for each one's flags):
 | `monitor <project> --simulator <file> [--seconds <n>]` | Run a bounded, read-only live capture on an allowlisted virtual CAN interface and retain the evidence. Listens for 10 seconds by default. |
 | `scan <project> --simulator <file>` | Run a read-only UDS ECU/service discovery scan on a virtual CAN interface; only read-only discovery services are permitted. |
 | `mutate` | Generate a deterministic field-aware mutation artifact. |
-| `plan` | Build a typed replay plan without contacting an interface. |
+| `plan` | Build a typed replay plan from a transcript without contacting an interface. A virtual UDS plan sends the capture's requests and expects their responses; `omitted_events` counts the frames that belong to no exchange. Plans for other protocols transmit nothing. |
 | `replay <project> --plan <file> [--simulator <file>]` | Execute a typed replay plan, only on an allowlisted virtual CAN interface. A plan with a step that expects a frame needs a simulator. |
 | `operations` / `operation` | List a project's retained automotive evidence, or read one operation by its service-owned id. |
 | `promote-state` / `state-corpus` | Promote one verified operation artifact into the protocol-state corpus, or list the promoted entries. |

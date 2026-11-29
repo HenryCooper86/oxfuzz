@@ -290,22 +290,98 @@ def _validated_plan(plan_value: Any) -> dict[str, Any]:
     return normalized
 
 
-def _wire_uds_service(payload_hex: str) -> int | None:
-    """The service a transmitted frame puts on the wire, ISO-TP-framing aware.
+def _wire_uds_services(payload_hex: str) -> set[int]:
+    """Every service a transmitted frame may put on the wire.
 
     Byte 0 of an ISO-TP single frame is the PCI (0x0L, length 1..7); the service
-    follows it. For any other first byte the service is byte 0. Derived from the
-    wire bytes, never a metadata field, and independent of the protocol label, so
-    the allowlist/denylist cannot be evaded by mislabelling the protocol or by
-    hiding the service behind the PCI byte. Mirrors Rust `wire_uds_service`.
+    follows it. A first frame (0x1L) and a CAN FD single frame (0x00) carry it
+    after a longer header, but the same bytes may instead be an unframed request,
+    so both readings count and all of them must be allowed. Derived from the wire
+    bytes, never a metadata field, and independent of the protocol label, so the
+    allowlist/denylist cannot be evaded by mislabelling the protocol or by hiding
+    the service behind the framing. Mirrors Rust `wire_uds_services`.
     """
     data = bytes.fromhex(payload_hex)
     if not data:
-        return None
+        return set()
     first = data[0]
     if first & 0xF0 == 0x00 and 1 <= (first & 0x0F) <= 7:
-        return data[1] if len(data) > 1 else None
-    return first
+        return {data[1]} if len(data) > 1 else set()
+    services = {first}
+    if first == 0x00 or first & 0xF0 == 0x10:
+        positions = [2, 6] if data[:2] == b"\x10\x00" else [2]
+        services.update(data[position] for position in positions if len(data) > position)
+    return services
+
+
+def _uds_message_start(payload: bytes) -> bytes | None:
+    """The first bytes of the UDS message `payload` starts, or None when it
+    continues one or is not a message."""
+    if not payload:
+        return None
+    kind, low = payload[0] >> 4, payload[0] & 0x0F
+    if kind == 0x0:
+        start, length = (1, low) if low else (2, payload[1] if len(payload) > 8 else 0)
+        message = payload[start : start + length]
+        return message if length and len(message) == length else None
+    if kind == 0x1 and len(payload) >= 8:
+        return payload[2:] if low or payload[1] else payload[6:]
+    return None
+
+
+def infer_uds_directions(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Give captured UDS frames the direction they had on their bus.
+
+    A capture records every frame as received. An arbitration id is a tester only
+    if it carries a request that a later message on another id answers, by
+    service; the answering id is an ECU. Frames of any other id, and of an id seen
+    on both sides, are left out. Events that already record a transmission are
+    returned unchanged.
+    """
+    if any(event["direction"] == "transmit" for event in events):
+        return events
+
+    def node(event: dict[str, Any]) -> tuple[str, str] | None:
+        metadata = event["metadata"]
+        if "arbitration_id" not in metadata or "frame" in metadata:
+            return None
+        return str(metadata["arbitration_id"]), str(metadata.get("is_extended_id", ""))
+
+    requested: dict[tuple[str, str], int] = {}
+    testers: set[tuple[str, str]] = set()
+    ecus: set[tuple[str, str]] = set()
+    for event in events:
+        source = node(event)
+        message = _uds_message_start(bytes.fromhex(event["payload_hex"]))
+        if source is None or not message:
+            continue
+        service = message[0]
+        if service < 0x40:
+            requested[source] = service
+            continue
+        if service == 0x7F:
+            answered = message[1] if len(message) > 1 else None
+        else:
+            answered = service - 0x40
+        for tester, request in requested.items():
+            if tester != source and request == answered:
+                testers.add(tester)
+                ecus.add(source)
+    both = testers & ecus
+    testers -= both
+    ecus -= both
+
+    inferred: list[dict[str, Any]] = []
+    for event in events:
+        source = node(event)
+        if source in testers or source in ecus:
+            direction = "transmit" if source in testers else "receive"
+            inferred.append({**event, "direction": direction})
+    start = inferred[0]["offset_micros"] if inferred else 0
+    return [
+        {**event, "sequence": sequence, "offset_micros": event["offset_micros"] - start}
+        for sequence, event in enumerate(inferred)
+    ]
 
 
 def _validate_message_allowlists(
@@ -326,27 +402,28 @@ def _validate_message_allowlists(
     # transmitted frame regardless of protocol label (defense in depth alongside
     # the Rust preflight), using the framing-aware wire service.
     if validate_request_service:
-        service = _wire_uds_service(message["payload_hex"])
-        if service is None:
+        services = _wire_uds_services(message["payload_hex"])
+        if not services:
             raise SidecarError(
                 "service_not_allowed",
                 "transmitted frame has no decodable service byte",
                 field="plan.steps.message.payload_hex",
             )
-        if service not in config["service_allowlist"]:
-            raise SidecarError(
-                "service_not_allowed",
-                "transmit service is absent from the allowlist",
-                field="plan.steps.message.payload_hex",
-                details={"service": service},
-            )
-        if service in DANGEROUS_UDS_SERVICES and not config["allow_dangerous_services"]:
-            raise SidecarError(
-                "dangerous_service_denied",
-                "transmit service is denied by the dangerous-service policy",
-                field="plan.steps.message.payload_hex",
-                details={"service": service},
-            )
+        for service in sorted(services):
+            if service not in config["service_allowlist"]:
+                raise SidecarError(
+                    "service_not_allowed",
+                    "transmit service is absent from the allowlist",
+                    field="plan.steps.message.payload_hex",
+                    details={"service": service},
+                )
+            if service in DANGEROUS_UDS_SERVICES and not config["allow_dangerous_services"]:
+                raise SidecarError(
+                    "dangerous_service_denied",
+                    "transmit service is denied by the dangerous-service policy",
+                    field="plan.steps.message.payload_hex",
+                    details={"service": service},
+                )
 
 
 def execute_replay_plan(

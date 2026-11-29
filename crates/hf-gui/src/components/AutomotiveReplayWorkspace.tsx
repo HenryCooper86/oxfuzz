@@ -150,6 +150,8 @@ export function AutomotiveReplayWorkspace({
     }
   }
 
+  const sentSteps =
+    planOutcome?.result.data.steps.filter((step) => step.action === "send").length ?? 0;
   // A step that waits for a frame waits for the simulator.
   const simulatorMissing =
     !simulatorPath &&
@@ -161,7 +163,7 @@ export function AutomotiveReplayWorkspace({
     const approved = await confirm({
       title: t("automotive.replay.confirmTitle"),
       message: t("automotive.replay.confirmMessage", {
-        count: plan.steps.length,
+        count: sentSteps,
         interface: selectedInterface,
       }),
       confirmLabel: t("automotive.replay.execute"),
@@ -306,7 +308,9 @@ export function AutomotiveReplayWorkspace({
         {planOutcome && (
           <Badge variant="accent">
             {t("automotive.replay.planResult", {
-              count: planOutcome.result.data.steps.length,
+              sent: sentSteps,
+              expected: planOutcome.result.data.steps.length - sentSteps,
+              omitted: planOutcome.omitted_events ?? 0,
             })}
           </Badge>
         )}

@@ -216,6 +216,10 @@ pub struct AutomotiveOperationOutcome {
     /// How the operation's simulator ended, when it had one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulator: Option<AutomotiveSimulatorOutcome>,
+    /// Captured frames a replay plan leaves out because they belong to no UDS
+    /// exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_events: Option<usize>,
 }
 
 /// Public, redacted history item for one retained automotive operation.
@@ -1156,12 +1160,14 @@ impl ServiceContainer {
                 None,
             )
             .await?;
+        let omitted_events = omitted_events(&result, prepared.input.as_ref());
         Ok(AutomotiveOperationOutcome {
             operation_id,
             result,
             transcript_sha256,
             artifact_dir,
             simulator,
+            omitted_events,
         })
     }
 }
@@ -2305,6 +2311,22 @@ fn retain_request_evidence(directory: &Path, encoded: &[u8]) -> Result<(), Class
     Ok(())
 }
 
+/// How many events of a plan's source transcript are in none of its steps.
+fn omitted_events(result: &AutomotiveResult, source: Option<&PreparedInput>) -> Option<usize> {
+    let AutomotiveResult::ReplayPlan(plan) = result else {
+        return None;
+    };
+    let transcript: serde_json::Value = serde_json::from_slice(&source?.bytes).ok()?;
+    let events = transcript
+        .get(2)
+        .or_else(|| transcript.get("events"))?
+        .as_array()?;
+    events
+        .len()
+        .checked_sub(plan.steps.len())
+        .filter(|omitted| *omitted > 0)
+}
+
 fn runtime_limits(settings: &AutomotiveSettings, prepared: &PreparedOperation) -> ResourceLimits {
     let mut env = HashMap::from([
         (
@@ -2956,23 +2978,32 @@ fn payload_byte(payload_hex: &str, index: usize) -> Option<u8> {
         .and_then(|pair| u8::from_str_radix(pair, 16).ok())
 }
 
-/// The UDS service a physical send actually puts on the wire, derived from the
-/// payload bytes -- never the spoofable `service` metadata field -- and aware of
-/// ISO-TP single-frame framing, where byte 0 is the PCI (`0x0L`, length 1..=7)
-/// and the service is byte 1. For any other first byte the service is byte 0.
+/// Every UDS service a send may put on the wire, derived from the payload bytes
+/// -- never the spoofable `service` metadata field -- and aware of ISO-TP
+/// framing. A single frame (`0x0L`, length 1..=7) carries its service in byte 1.
+/// A first frame (`0x1L`) and a CAN FD single frame (`0x00`) carry it after a
+/// longer header, but the same bytes may instead be an unframed request, so both
+/// readings count and all of them must be allowed.
 ///
 /// This is deliberately protocol-label-independent: a dangerous UDS request must
-/// not evade the denylist by being labelled `can`/`iso_tp`/etc., and the service
-/// byte must not be confused with the ISO-TP PCI. Returns `None` only for an
-/// undecodable/too-short payload.
-fn wire_uds_service(payload_hex: &str) -> Option<u8> {
-    let first = payload_byte(payload_hex, 0)?;
+/// not evade the denylist by being labelled `can`/`iso_tp`/etc., or by hiding
+/// behind its framing. Empty only for an undecodable/too-short payload.
+fn wire_uds_services(payload_hex: &str) -> BTreeSet<u8> {
+    let Some(first) = payload_byte(payload_hex, 0) else {
+        return BTreeSet::new();
+    };
     if first & 0xf0 == 0x00 && (1..=7).contains(&(first & 0x0f)) {
-        // ISO-TP single frame: the service follows the PCI byte.
-        payload_byte(payload_hex, 1)
-    } else {
-        Some(first)
+        return payload_byte(payload_hex, 1).into_iter().collect();
     }
+    let mut services = BTreeSet::from([first]);
+    if first == 0x00 || first & 0xf0 == 0x10 {
+        services.extend(payload_byte(payload_hex, 2));
+        // A 32-bit first-frame length moves the message to byte 6.
+        if first == 0x10 && payload_byte(payload_hex, 1) == Some(0) {
+            services.extend(payload_byte(payload_hex, 6));
+        }
+    }
+    services
 }
 
 fn replay_allowlists(plan: &ReplayPlan) -> Result<(BTreeSet<u32>, BTreeSet<u8>), ClassifiedError> {
@@ -3002,12 +3033,13 @@ fn replay_allowlists(plan: &ReplayPlan) -> Result<(BTreeSet<u32>, BTreeSet<u8>),
         // label, from the wire bytes (framing-aware), so the service allowlist and
         // dangerous-service denylist cannot be evaded by relabelling the protocol
         // or by hiding the service behind the ISO-TP PCI byte.
-        let service = wire_uds_service(&step.message.payload_hex).ok_or_else(|| {
-            ClassifiedError::Validation(
+        let sent = wire_uds_services(&step.message.payload_hex);
+        if sent.is_empty() {
+            return Err(ClassifiedError::Validation(
                 "every transmitted automotive frame needs a decodable service byte".to_owned(),
-            )
-        })?;
-        services.insert(service);
+            ));
+        }
+        services.extend(sent);
     }
     Ok((arbitration_ids, services))
 }
@@ -3404,7 +3436,7 @@ fn verify_approval_scope_hmac(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 
@@ -3431,11 +3463,11 @@ mod tests {
 
     use super::{
         action_for, approval_mac_key_path, approval_scope_hash, approval_scope_hmac,
-        build_execution_config, command_limits, operation_limits, preflight, sha256_bytes,
-        validate_approval_freshness_at, validate_physical_policy, verify_result_artifacts,
-        wire_uds_service, AutomotiveApprovalEvidence, AutomotiveCommand,
+        build_execution_config, command_limits, omitted_events, operation_limits, preflight,
+        sha256_bytes, validate_approval_freshness_at, validate_physical_policy,
+        verify_result_artifacts, wire_uds_services, AutomotiveApprovalEvidence, AutomotiveCommand,
         AutomotiveOperationRequest, AutomotiveStateArtifactSource, AutomotiveStatePromotionRequest,
-        APPROVAL_MAX_AGE, DEFAULT_MONITOR_WINDOW_SECS, MONITOR_DEADLINE_MARGIN_SECS,
+        PreparedInput, APPROVAL_MAX_AGE, DEFAULT_MONITOR_WINDOW_SECS, MONITOR_DEADLINE_MARGIN_SECS,
         REQUEST_EVIDENCE_FILE,
     };
     use crate::automotive_report::AutomotiveReportAiStatus;
@@ -5251,12 +5283,62 @@ mod tests {
     fn wire_service_is_framing_aware_and_protocol_independent() {
         // ISO-TP single frame: byte 0 is the PCI (0x02 = length 2), the service is
         // byte 1 (0x11 = ECU reset), NOT the PCI byte.
-        assert_eq!(wire_uds_service("0211"), Some(0x11));
+        assert_eq!(wire_uds_services("0211"), BTreeSet::from([0x11]));
         // A non-single-frame first byte is itself the service.
-        assert_eq!(wire_uds_service("221234"), Some(0x22));
-        assert_eq!(wire_uds_service("11"), Some(0x11));
+        assert_eq!(wire_uds_services("221234"), BTreeSet::from([0x22]));
+        assert_eq!(wire_uds_services("11"), BTreeSet::from([0x11]));
         // Looks like a single-frame PCI but no service byte follows.
-        assert_eq!(wire_uds_service("03"), None);
+        assert_eq!(wire_uds_services("03"), BTreeSet::new());
+        // A segmented or CAN FD request cannot hide its service behind the header.
+        assert!(wire_uds_services("10142ef190574241").contains(&0x2e));
+        assert!(wire_uds_services("1000000010003601").contains(&0x36));
+        assert!(wire_uds_services("000927010000000000000000").contains(&0x27));
+    }
+
+    #[test]
+    fn a_dangerous_service_in_a_first_frame_is_denied_on_the_bench() {
+        let mut settings = enabled_settings();
+        enable_physical_bench(&mut settings);
+        // Both readings allowlisted: only the denylist is left to refuse it.
+        settings.physical_bench.uds_services = vec![0x10, 0x2e];
+        settings.physical_bench.allow_dangerous_services = false;
+        let mut plan = uds_replay_plan(AutomotiveMode::PhysicalBench);
+        plan.steps[0].message.payload_hex = "10142ef190574241".to_owned();
+        let limits = operation_limits(&settings).unwrap();
+        let error = validate_physical_policy(
+            "can0",
+            "id",
+            &plan,
+            None,
+            &settings.physical_bench,
+            &limits,
+            Some(IMMUTABLE_SIDECAR_SHA256),
+            Some(&TEST_MAC_KEY),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("dangerous"), "{error}");
+    }
+
+    #[test]
+    fn frames_a_plan_leaves_out_are_counted() {
+        let plan = AutomotiveResult::ReplayPlan(request_and_reply_plan());
+        let events = serde_json::json!([1, "automotive-transcript", [{}, {}, {}, {}, {}]]);
+        let source = |bytes: Vec<u8>| PreparedInput {
+            artifact: ArtifactRef {
+                artifact_id: "transcript.json".to_owned(),
+                sha256: sha256_bytes(&bytes),
+                media_type: "application/json".to_owned(),
+                size_bytes: 0,
+            },
+            bytes,
+        };
+        let transcript = source(serde_json::to_vec(&events).unwrap());
+        assert_eq!(omitted_events(&plan, Some(&transcript)), Some(3));
+        let whole = serde_json::json!([1, "automotive-transcript", [{}, {}]]);
+        let whole = source(serde_json::to_vec(&whole).unwrap());
+        assert_eq!(omitted_events(&plan, Some(&whole)), None);
+        assert_eq!(omitted_events(&plan, None), None);
     }
 
     #[test]

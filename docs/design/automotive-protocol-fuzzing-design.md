@@ -200,6 +200,19 @@ are still fixed by the plan and checked against the dangerous-service denylist.
 Physical-bench allowlists are unchanged, and no simulator can be attached to
 the bench.
 
+A virtual UDS plan built from a capture sends the capture's requests and
+expects its responses. A capture records every frame as received, so the sidecar
+infers the direction: an arbitration id is a tester only if it carries a request
+that a later message on another id answers, by service; the answering id is an
+ECU. Frames of any other id, and of an id seen on both sides, are left out, and
+the outcome counts them. A capture without an exchange is refused. Plans for the
+physical bench and for other protocols still transmit nothing a capture did not
+record as transmitted.
+
+Services are checked on every reading of a sent frame: a first frame and a CAN
+FD single frame carry the service after a longer header, which the denylist also
+reads.
+
 A live monitor listens for its requested window, 10 seconds by default, which
 must end at least 10 seconds before the sandbox deadline.
 

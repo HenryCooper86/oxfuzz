@@ -6,7 +6,7 @@ from test_validation import limits, virtual_config
 from oxfuzz_scapy_automotive.errors import SidecarError
 from oxfuzz_scapy_automotive.replay import (
     UnavailableTransport,
-    _wire_uds_service,
+    _wire_uds_services,
     build_replay_plan,
     execute_replay_plan,
 )
@@ -138,10 +138,10 @@ class ResponseStateReplayTests(unittest.TestCase):
         )
 
     def test_wire_service_is_iso_tp_framing_aware(self) -> None:
-        self.assertEqual(_wire_uds_service("0211"), 0x11)
-        self.assertEqual(_wire_uds_service("221234"), 0x22)
-        self.assertEqual(_wire_uds_service("11"), 0x11)
-        self.assertIsNone(_wire_uds_service("03"))
+        self.assertEqual(_wire_uds_services("0211"), {0x11})
+        self.assertEqual(_wire_uds_services("221234"), {0x22})
+        self.assertEqual(_wire_uds_services("11"), {0x11})
+        self.assertEqual(_wire_uds_services("03"), set())
 
     def test_single_frame_service_is_read_after_the_pci_byte(self) -> None:
         # PCI 0x02 + service 0x10 (allowlisted): the PCI byte must NOT be treated

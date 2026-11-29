@@ -456,7 +456,7 @@ export const [enExtra, zhExtra] = dictionaries({
   "automotive.replay.mutationsFailed": ["Mutation generation failed","变异生成失败"],
   "automotive.replay.planComplete": ["Replay plan built","重放计划已生成"],
   "automotive.replay.planFailed": ["Replay-plan generation failed","重放计划生成失败"],
-  "automotive.replay.planResult": ["{count}-step plan ready","{count} 步计划已就绪"],
+  "automotive.replay.planResult": ["Plan ready: {sent} to send, {expected} to expect, {omitted} left out","计划已就绪：发送 {sent}，等待 {expected}，排除 {omitted}"],
   "automotive.replay.replaceTranscript": ["Replace transcript","更换记录"],
   "automotive.replay.seed": ["Deterministic seed","确定性种子"],
   "automotive.replay.selectTranscript": ["Select transcript","选择记录"],
