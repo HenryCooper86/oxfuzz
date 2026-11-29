@@ -18,7 +18,7 @@ from .constants import MODES, PROTOCOLS, SCHEMA_VERSION
 from .errors import SidecarError, validation_error
 from .hashing import canonical_sha256, rust_transcript_bytes, rust_transcript_sha256
 from .mutation import generate_mutation_plan
-from .pcap import PcapDecoder, decode_pcap
+from .pcap import PcapDecoder, capture_events, decode_pcap
 from .replay import (
     Transport,
     UnavailableTransport,
@@ -26,6 +26,7 @@ from .replay import (
     execute_replay_plan,
     physical_replay_scope_sha256,
 )
+from .state import uds_state_signatures
 from .validation import validate_operation_config
 
 _ENVELOPE_KEYS = frozenset({"schema_version", "request_id", "operation", "payload"})
@@ -300,50 +301,7 @@ def _analyze_capture(
         raise SidecarError(
             "pcap_decode_error", "capture contains no decodable events", field="payload.capture"
         )
-    first_timestamp = packets[0].get("timestamp_ns", 0)
-    if isinstance(first_timestamp, bool) or not isinstance(first_timestamp, int):
-        first_timestamp = 0
-    events: list[dict[str, Any]] = []
-    for sequence, packet_value in enumerate(packets):
-        packet = _mapping(packet_value, f"packets[{sequence}]")
-        payload_hex = packet.get("payload_hex", packet.get("raw_hex"))
-        if not isinstance(payload_hex, str):
-            raise SidecarError(
-                "decoder_contract_error",
-                "decoded packet is missing a hexadecimal payload",
-                field=f"packets[{sequence}]",
-            )
-        try:
-            payload_hex = bytes.fromhex(payload_hex).hex()
-        except ValueError as error:
-            raise SidecarError(
-                "decoder_contract_error",
-                "decoded packet payload is not hexadecimal",
-                field=f"packets[{sequence}]",
-            ) from error
-        timestamp = packet.get("timestamp_ns", first_timestamp)
-        if isinstance(timestamp, bool) or not isinstance(timestamp, int):
-            timestamp = first_timestamp
-        layers = packet.get("layers", [])
-        layer_text = ",".join(str(layer) for layer in layers) if isinstance(layers, list) else ""
-        metadata: dict[str, str] = {}
-        if layer_text:
-            metadata["layers"] = layer_text
-        fields = packet.get("fields")
-        if isinstance(fields, Mapping):
-            identifier = fields.get("identifier")
-            if isinstance(identifier, int) and not isinstance(identifier, bool):
-                metadata["arbitration_id"] = str(identifier)
-        events.append(
-            {
-                "sequence": sequence,
-                "protocol": protocol,
-                "direction": "receive",
-                "offset_micros": max(0, timestamp - first_timestamp) // 1_000,
-                "payload_hex": payload_hex,
-                "metadata": metadata,
-            }
-        )
+    events = capture_events(protocol, packets)
     transcript_bytes = rust_transcript_bytes(events)
     transcript_hash = rust_transcript_sha256(events)
     transcript = artifact_store.write_bytes(
@@ -364,7 +322,7 @@ def _analyze_capture(
             "event_count": len(events),
             "transcript": transcript,
             "transcript_hash": transcript_hash,
-            "state_signatures": [],
+            "state_signatures": uds_state_signatures(protocol, events),
         },
         transcript_hash,
     )
@@ -697,7 +655,7 @@ def _execute_replay(
             "planned_events": result["planned_events"],
             "executed_events": result["executed_events"],
             "transcript_hash": transcript_hash,
-            "state_signatures": [],
+            "state_signatures": uds_state_signatures(result["protocol"], result["events"]),
             "completed": result["completed"],
         },
         transcript_hash,
@@ -821,7 +779,7 @@ def _live_monitor(
             "event_count": len(events),
             "transcript": transcript,
             "transcript_hash": transcript_hash,
-            "state_signatures": [],
+            "state_signatures": uds_state_signatures(protocol, events),
         },
         transcript_hash,
     )
