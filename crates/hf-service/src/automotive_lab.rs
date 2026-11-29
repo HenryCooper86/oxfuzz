@@ -82,6 +82,20 @@ pub enum PlanRefusal {
     PhysicalBenchNotSequenceable,
     /// No operations were offered to sequence.
     NoOperations,
+    /// An offered operation does not exist or cannot run in the plan's mode.
+    OperationNotAvailable,
+}
+
+/// The operations a plan may name in `mode`, by their retained names.
+#[must_use]
+pub const fn sequenceable_operations(mode: AutomotiveMode) -> &'static [&'static str] {
+    match mode {
+        AutomotiveMode::OfflinePcap => {
+            &["analyze_capture", "generate_mutations", "build_replay_plan"]
+        }
+        AutomotiveMode::VirtualCan => &["live_monitor", "scan_uds", "execute_replay"],
+        AutomotiveMode::PhysicalBench => &[],
+    }
 }
 
 /// Request for an ordered, reviewable sequence plan.
@@ -196,6 +210,15 @@ pub fn plan_sequence(
     }
     if req.operations.is_empty() {
         return empty(PlanRefusal::NoOperations);
+    }
+    // A step naming an operation nobody can run is not a plan.
+    let available = sequenceable_operations(req.mode);
+    if req
+        .operations
+        .iter()
+        .any(|operation| !available.contains(&operation.as_str()))
+    {
+        return empty(PlanRefusal::OperationNotAvailable);
     }
 
     let coverage = protocol_state_coverage(req.protocol, observed, req.state_model.as_ref());
