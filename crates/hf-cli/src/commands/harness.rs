@@ -878,6 +878,17 @@ pub(crate) async fn cmd_unreached(project: PathBuf, lang: &str) -> anyhow::Resul
     let view = container.unreached_surface(&project, language).await?;
 
     match &view.measurement {
+        SurfaceMeasurement::Unavailable { reason }
+            if reason == hf_service::unreached_surface::LANGUAGE_NOT_MEASURED =>
+        {
+            eprintln!(
+                "Coverage is measured for C, C++ and Rust harnesses, so a {} project has no \
+                 coverage measurement to read; each run summary reports its engine's own \
+                 coverage counter as edges.",
+                language.as_str()
+            );
+            return Ok(());
+        }
         SurfaceMeasurement::Unavailable { reason } => {
             eprintln!(
                 "No coverage measurement is retained for this project ({reason}); \
@@ -915,6 +926,17 @@ pub(crate) async fn cmd_attribution(project: PathBuf, lang: &str) -> anyhow::Res
     let view = container.coverage_attribution(&project, language).await?;
 
     match &view.measurement {
+        SurfaceMeasurement::Unavailable { reason }
+            if reason == hf_service::unreached_surface::LANGUAGE_NOT_MEASURED =>
+        {
+            eprintln!(
+                "Coverage is measured for C, C++ and Rust harnesses, so a {} project has no \
+                 coverage measurement to read; each run summary reports its engine's own \
+                 coverage counter as edges.",
+                language.as_str()
+            );
+            return Ok(());
+        }
         SurfaceMeasurement::Unavailable { reason } => {
             eprintln!(
                 "No coverage measurement is retained for this project ({reason}); \

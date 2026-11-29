@@ -2045,7 +2045,7 @@ export const [enExtra, zhExtra] = dictionaries({
   "oneClick.progress": ["Preparation progress","准备进度"],
   "oneClick.step.discover": ["Find the most promising target","寻找最有价值的目标"],
   "oneClick.step.reuse": ["Use the approved harness for {target}","使用 {target} 已批准的测试桩"],
-  "oneClick.step.draft": ["Draft a harness for {target} with the model","使用模型为 {target} 起草测试桩"],
+  "oneClick.step.draft": ["Draft a harness for {target}","为 {target} 起草测试桩"],
   "oneClick.step.compile": ["Compile attempt {attempt}","第 {attempt} 次编译"],
   "oneClick.step.repair": ["Repair {repair} of {max} from the compiler output","根据编译输出进行第 {repair}/{max} 次修复"],
   "oneClick.step.smoke": ["Smoke-test the harness in the sandbox","在沙箱中对测试桩进行冒烟测试"],

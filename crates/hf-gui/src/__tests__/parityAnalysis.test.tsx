@@ -169,6 +169,16 @@ it("reports a missing measurement and tolerates a failing command", async () => 
   expect(host.querySelector('[role="alert"]')?.textContent).toContain("unknown command");
 });
 
+it("says a Go, Python, Java or JavaScript project is never measured", async () => {
+  // tomli in the browser: the panels said "nothing can be reported until
+  // something has been measured" for a Python project no coverage build
+  // measures.
+  mocks.invoke.mockImplementation(async () => ({ measurement: { state: "unavailable", reason: "coverage_not_measured_for_language" }, candidates: [] }));
+  await mount(<SurfacePanels project="/p" lang="python" />);
+  expect(host.textContent).toContain("Coverage is measured for C, C++ and Rust harnesses");
+  expect(host.textContent).not.toContain("until something has been measured");
+});
+
 it("shows the trust determination, each gate and the claims not licensed", async () => {
   mocks.invoke.mockResolvedValue({
     run_id: "r1", determination: "qualified", unlicensed_claims: ["findings_worth_reporting"],

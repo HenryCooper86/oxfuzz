@@ -86,6 +86,7 @@ fn discover_blocking(
         c.project_root.clone_from(&project_root);
         c.id = deterministic_target_id(c);
     }
+    deprioritize_secondary_surface(&mut candidates, &project_root);
     let candidates = one_candidate_per_identity(candidates);
     Ok((
         TargetInventory {
@@ -1689,6 +1690,109 @@ fn scan_c(root: &Path, lang: TargetLanguage) -> Result<ScanResult, ClassifiedErr
     Ok((candidates, call_graph, signals))
 }
 
+/// Score taken from a candidate outside the library proper: a test, example,
+/// demo, benchmark or support program. js-yaml 4.1.0's top candidate was
+/// `decode` in `support/demo_template/base64.js`, a browser demo that does
+/// not even load under Node.js, scored above the library's `load`.
+const AUXILIARY_PENALTY: f64 = 0.3;
+
+/// Score taken from a candidate whose input is a path or a file system, not
+/// data: fuzzing it feeds random path strings. BurntSushi/toml's
+/// `DecodeFile(path string, v any)` tied with `Decode(data string, v any)`
+/// and reached 7 edges in 30 seconds.
+const PATH_INPUT_PENALTY: f64 = 0.2;
+
+/// Directory names that hold a project's auxiliary programs, not its library.
+const AUXILIARY_DIRS: [&str; 17] = [
+    "test",
+    "tests",
+    "testing",
+    "example",
+    "examples",
+    "sample",
+    "samples",
+    "demo",
+    "demos",
+    "demo_template",
+    "bench",
+    "benches",
+    "benchmark",
+    "benchmarks",
+    "support",
+    "docs",
+    "doc",
+];
+
+/// Parameter names that mean "a path to read", not data.
+const PATH_PARAMETER_NAMES: [&str; 10] = [
+    "path",
+    "filename",
+    "file",
+    "fname",
+    "filepath",
+    "file_path",
+    "pathname",
+    "dir",
+    "dirname",
+    "directory",
+];
+
+/// Lower the score of candidates in auxiliary directories and of those whose
+/// first input is a path, after every bonus, so the library's own data
+/// entry points rank first whatever their language.
+fn deprioritize_secondary_surface(candidates: &mut [TargetCandidate], root: &Path) {
+    for candidate in candidates {
+        let relative = candidate
+            .location
+            .file
+            .strip_prefix(root)
+            .unwrap_or(&candidate.location.file);
+        let auxiliary = relative.parent().is_some_and(|parent| {
+            parent.components().any(|component| {
+                component.as_os_str().to_str().is_some_and(|name| {
+                    AUXILIARY_DIRS.contains(&name.to_ascii_lowercase().as_str())
+                })
+            })
+        });
+        let mut penalty = 0.0;
+        if auxiliary {
+            penalty += AUXILIARY_PENALTY;
+        }
+        if candidate
+            .signature
+            .as_deref()
+            .is_some_and(|signature| first_input_is_a_path(signature, &candidate.symbol))
+        {
+            penalty += PATH_INPUT_PENALTY;
+        }
+        if penalty > 0.0 {
+            candidate.fit_score = (candidate.fit_score - penalty).clamp(0.0, 1.0);
+        }
+    }
+}
+
+/// Whether the first parameter of `symbol` in `signature` names a path or a
+/// file system (`path string`, `const char *filename`, `fsys fs.FS`).
+fn first_input_is_a_path(signature: &str, symbol: &str) -> bool {
+    let name = symbol.rsplit('.').next().unwrap_or(symbol);
+    let Some(open) = signature
+        .find(&format!("{name}("))
+        .map(|at| at + name.len())
+        .or_else(|| signature.find('('))
+    else {
+        return false;
+    };
+    let rest = &signature[open + 1..];
+    let first = rest.split([',', ')']).next().unwrap_or_default().trim();
+    if first.contains("fs.FS") || first.contains("os.File") {
+        return true;
+    }
+    first
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| !word.is_empty())
+        .any(|word| PATH_PARAMETER_NAMES.contains(&word.to_ascii_lowercase().as_str()))
+}
+
 /// Score added to a function its project declares in a public header.
 const PUBLIC_ENTRY_BONUS: f64 = 0.08;
 
@@ -2447,6 +2551,92 @@ mod tests {
         let mut out = Vec::new();
         super::extract_java_methods(src, Path::new(file), &mut out);
         out
+    }
+
+    #[test]
+    fn auxiliary_programs_and_path_inputs_rank_below_the_library_data_entry() {
+        let root = Path::new("/project");
+        let candidate = |file: &str, symbol: &str, signature: &str, fit: f64| TargetCandidate {
+            id: uuid::Uuid::nil(),
+            project_root: root.to_path_buf(),
+            language: hf_core::target::TargetLanguage::JavaScript,
+            symbol: symbol.to_owned(),
+            kind: TargetKind::Parser,
+            location: hf_core::target::SourceLocation {
+                file: root.join(file),
+                line: 1,
+                col: 1,
+                end_line: None,
+                end_col: None,
+            },
+            signature: Some(signature.to_owned()),
+            input_surface: InputSurface::Bytes,
+            complexity: 1,
+            fit_score: fit,
+            sanitizers: Vec::new(),
+            rationale: String::new(),
+            reachable_functions: Vec::new(),
+            accumulated_complexity: 0,
+        };
+        let mut candidates = vec![
+            candidate(
+                "support/demo_template/base64.js",
+                "decode",
+                "function decode(data)",
+                0.456,
+            ),
+            candidate(
+                "lib/loader.js",
+                "load",
+                "function load(input, options)",
+                0.223,
+            ),
+            candidate(
+                "decode.go",
+                "DecodeFile",
+                "func DecodeFile(path string, v any) (MetaData, error)",
+                0.672,
+            ),
+            candidate(
+                "decode.go",
+                "DecodeFS",
+                "func DecodeFS(fsys fs.FS, path string, v any) (MetaData, error)",
+                0.672,
+            ),
+            candidate(
+                "decode.go",
+                "Decode",
+                "func Decode(data string, v any) (MetaData, error)",
+                0.671,
+            ),
+            candidate(
+                "src/tif_open.c",
+                "TIFFOpen",
+                "TIFF *TIFFOpen(const char *filename, const char *mode)",
+                0.6,
+            ),
+            candidate(
+                "src/parse.c",
+                "parse_file_header",
+                "int parse_file_header(const uint8_t *data, size_t len)",
+                0.6,
+            ),
+        ];
+        super::deprioritize_secondary_surface(&mut candidates, root);
+        let score = |symbol: &str| {
+            candidates
+                .iter()
+                .find(|c| c.symbol == symbol)
+                .unwrap()
+                .fit_score
+        };
+        assert!(score("load") > score("decode"), "{candidates:?}");
+        assert!(score("Decode") > score("DecodeFile"));
+        assert!(score("Decode") > score("DecodeFS"));
+        assert!(score("TIFFOpen") < 0.6);
+        // "file" in a function name, not a parameter, is no path input.
+        assert!((score("parse_file_header") - 0.6).abs() < f64::EPSILON);
+        assert!((score("load") - 0.223).abs() < f64::EPSILON);
     }
 
     #[test]

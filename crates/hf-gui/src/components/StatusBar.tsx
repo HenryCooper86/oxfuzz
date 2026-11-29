@@ -8,11 +8,15 @@ import { Container, Box, ShieldCheck } from "lucide-react";
 
 // Engine display order + how each maps to a SystemStatus flag and the engine id
 // the Run view reports while running (so we can highlight the active one).
-const ENGINES: { label: string; key: keyof SystemStatus; runId: EngineId }[] = [
+const ENGINES: { label: string; key: keyof SystemStatus; runId: EngineId | "go-native" | "atheris" | "jazzer" | "jazzer-js" }[] = [
   { label: "libFuzzer", key: "libfuzzer", runId: "libfuzzer" },
   { label: "AFL++", key: "aflplusplus", runId: "afl++" },
   { label: "honggfuzz", key: "honggfuzz", runId: "honggfuzz" },
   { label: "syzkaller", key: "syzkaller", runId: "syzkaller" },
+  { label: "Go", key: "go_native", runId: "go-native" },
+  { label: "Atheris", key: "atheris", runId: "atheris" },
+  { label: "Jazzer", key: "jazzer", runId: "jazzer" },
+  { label: "Jazzer.js", key: "jazzer_js", runId: "jazzer-js" },
 ];
 
 export function StatusBar() {

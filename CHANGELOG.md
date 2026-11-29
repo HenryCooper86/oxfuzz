@@ -104,6 +104,37 @@ retain only the current release; older entries remain here as the record.
     for a Go, Python, Java or JavaScript one, and `corpus --op minimize`
     says the engine has no merge pass and points to `--op prune`.
   - Every `--lang` help lists `java` and `javascript`.
+  - `oxfuzz doctor`, the Dashboard and the About tab report whether the
+    sandbox image can run Go native fuzzing, Atheris, Jazzer and
+    Jazzer.js, and one of those engines alone makes the setup ready.
+- `oxfuzz fuzz --ai off` no longer reports drafting "with the model" or an
+  auto-repair budget it cannot use.
+- In the desktop and browser app, a Go, Python, Java or JavaScript target
+  runs under its own engine in the Run step (it ran under the stored
+  libFuzzer selection and reported the harness binary missing); the setup
+  wizard and the status bar list those engines; the Discover panels say
+  coverage is measured for C, C++ and Rust only; and "Refine for coverage"
+  is unavailable for a fixed-template harness, which the service now also
+  refuses before calling a model.
+- "Fuzz this project" and `oxfuzz fuzz` pick the best target a fixed
+  template can build for Go, Python, Java or JavaScript (JSON-java's top
+  candidate `XML.stringToValue(String, XMLXsiTypeConverter<?>)` failed the
+  whole flow), the Java template also lets pass the exceptions a method's
+  Javadoc `@throws` documents (JSON-java's `Cookie.toJSONObject` and its
+  `JSONException`), and the drafting step no longer claims a model.
+- Discovery ranks a project's own data entry points first: candidates in
+  test, example, demo, benchmark or support directories, and functions
+  whose first input is a path or a file system, score lower. One-click
+  fuzzing now picks js-yaml's `loadAll` (930 edges) instead of a browser
+  demo's `decode`, and toml's `Unmarshal` (737 edges) instead of
+  `DecodeFile` (7 edges).
+- `oxfuzz arm` (and the desktop remote-arm panel) report a refused token
+  as such and name `HF_WEB_TOKEN`, instead of "internal: ... returned 401
+  Unauthorized".
+- The model-free C template gives a second output length (lz4's
+  `targetOutputSize, dstCapacity`) the output buffer's capacity instead of
+  the input size; `LZ4_decompress_safe_partial` reaches 1,140 edges in 30
+  seconds instead of 183.
 
 ## 0.9.13 - 2026-11-27
 

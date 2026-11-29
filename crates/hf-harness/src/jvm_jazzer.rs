@@ -424,7 +424,23 @@ pub fn target_of(
     } else {
         format!("{package}.{class}")
     };
-    let throws = declared_throws(signature, &package, target_source);
+    let documented = qualified_exceptions(
+        javadoc_throws(target_source, candidate.location.line).into_iter(),
+        &package,
+        target_source,
+    );
+    let throws = match declared_throws(signature, &package, target_source) {
+        Some(mut declared) => {
+            for name in documented {
+                if !declared.contains(&name) {
+                    declared.push(name);
+                }
+            }
+            Some(declared)
+        }
+        None if !documented.is_empty() => Some(documented),
+        None => None,
+    };
     Ok(JavaTarget {
         class,
         method: method.to_owned(),
@@ -467,12 +483,67 @@ fn declared_throws(signature: &str, package: &str, target_source: &str) -> Optio
         return None;
     }
     let clause = clause.split('{').next().unwrap_or_default();
-    let mut names = Vec::new();
-    for name in clause
-        .split(',')
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
+    Some(qualified_exceptions(
+        clause.split(',').map(str::trim),
+        package,
+        target_source,
+    ))
+}
+
+/// The exception types the Javadoc block directly above the method on
+/// 1-based `line` names in `@throws` or `@exception` tags: an unchecked
+/// exception a method documents but does not declare (JSON-java's
+/// `Cookie.toJSONObject` and its `JSONException`) is still its contract.
+fn javadoc_throws(target_source: &str, line: u32) -> Vec<&str> {
+    let lines: Vec<&str> = target_source.lines().collect();
+    let Some(mut index) = usize::try_from(line)
+        .ok()
+        .and_then(|line| line.checked_sub(2))
+    else {
+        return Vec::new();
+    };
+    // Skip annotations and blank lines between the comment and the method.
+    while index > 0 && {
+        let text = lines.get(index).map_or("", |text| text.trim());
+        text.is_empty() || text.starts_with('@')
+    } {
+        index -= 1;
+    }
+    if !lines
+        .get(index)
+        .is_some_and(|text| text.trim_end().ends_with("*/"))
     {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    loop {
+        let text = lines[index].trim().trim_start_matches('*').trim();
+        for tag in ["@throws ", "@exception "] {
+            if let Some(rest) = text.strip_prefix(tag) {
+                if let Some(name) = rest.split_whitespace().next() {
+                    names.push(name);
+                }
+            }
+        }
+        if lines[index].contains("/**") || index == 0 {
+            break;
+        }
+        index -= 1;
+    }
+    names.reverse();
+    names
+}
+
+/// Each exception name qualified as Java resolves it in `target_source`: as
+/// written when it has a package, through an `import`, as `java.lang`, or in
+/// the class's own `package`. Broad types are left out.
+fn qualified_exceptions<'a>(
+    raw: impl Iterator<Item = &'a str>,
+    package: &str,
+    target_source: &str,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    for name in raw.filter(|name| !name.is_empty()) {
         let simple = name.rsplit('.').next().unwrap_or(name);
         if BROAD_EXCEPTIONS.contains(&simple)
             && (name == simple || name == format!("java.lang.{simple}"))
@@ -501,7 +572,7 @@ fn declared_throws(signature: &str, package: &str, target_source: &str) -> Optio
             names.push(qualified);
         }
     }
-    Some(names)
+    names
 }
 
 /// Render the harness class of one target. The text is a pure function of
@@ -848,6 +919,48 @@ mod tests {
     }
 
     const FRAMES: &str = "// Frame reader.\npackage com.example;\n\nimport java.util.List;\n\npublic final class Frames {\n}\n";
+
+    #[test]
+    fn javadoc_throws_tags_are_rejections_too() {
+        // JSON-java: `Cookie.toJSONObject(String)` declares no `throws`, but
+        // its Javadoc says `@throws JSONException If there is an error
+        // parsing the Cookie String.`, and the first smoke input was a
+        // "crash": `JSONException: Cookies must have a 'name'`.
+        let source = "package org.json;\n\
+                      public class Cookie {\n\
+                      \x20   /**\n\
+                      \x20    * Convert a cookie.\n\
+                      \x20    * @param string The cookie specification string.\n\
+                      \x20    * @throws JSONException If there is an error parsing the Cookie String.\n\
+                      \x20    * @exception Throwable never a rejection\n\
+                      \x20    */\n\
+                      \x20   @Deprecated\n\
+                      \x20   public static JSONObject toJSONObject(String string) {\n";
+        let target = candidate(
+            "src/main/java/org/json/Cookie.java",
+            "Cookie.toJSONObject",
+            "public static JSONObject toJSONObject(String string)",
+        );
+        let mut target = target;
+        target.location.line = 10;
+        let rendered = template(&target, source).unwrap();
+        assert!(
+            rendered.contains(" string throws:org.json.JSONException\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("e instanceof org.json.JSONException"),
+            "{rendered}"
+        );
+        // A method with neither stays a bare call.
+        target.location.line = 2;
+        let plain = template(
+            &target,
+            "package org.json;\npublic static JSONObject toJSONObject(String string) {\n",
+        )
+        .unwrap();
+        assert!(!plain.contains("throws"), "{plain}");
+    }
 
     #[test]
     fn the_declared_exceptions_are_the_targets_rejections() {

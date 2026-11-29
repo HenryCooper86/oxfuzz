@@ -141,3 +141,22 @@ it("shows a kernel architecture select defaulting to the sandbox preference and 
   const call = invoke.mock.calls.find((c) => c[0] === "run_syzkaller");
   expect((call?.[1] as { opts: { arch: string } }).opts.arch).toBe("linux/arm64");
 });
+
+it("runs a Python target under Atheris even when the stored engine is libFuzzer", async () => {
+  // tomli in the browser: the Harness step showed the Atheris harness, but
+  // the Run step kept the stored libfuzzer engine and reported the harness
+  // binary missing.
+  localStorage.setItem("hf_target_selection_v1", JSON.stringify({ "/project": { target: "loads", engine: "libfuzzer", lang: "python", compiled: true } }));
+  const python = { ...PROMOTED, target_symbol: "loads", target_selector: "loads", engine: "atheris", language: "Python" };
+  const base = invoke.getMockImplementation()!;
+  invoke.mockImplementation(async (command: string, args?: unknown) => {
+    if (command === "get_fuzzing_settings") return { ...SETTINGS, enabled_engines: ["libfuzzer", "atheris"], default_engine: "libfuzzer" };
+    if (command === "harness_review_queue") return [python];
+    if (command === "harness_active_review") return python;
+    return base(command, args);
+  });
+  const host = await mount();
+  await act(async () => runButton(host).click());
+  await flush();
+  expect(runCall()?.[1]).toMatchObject({ project: "/project", target: "loads", engine: "atheris" });
+});

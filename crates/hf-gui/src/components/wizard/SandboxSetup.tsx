@@ -43,7 +43,7 @@ export function SandboxSetup({ onContinue, allowPrepareReady = false, onBusyChan
       <p className="m-0 font-medium">{t(readiness.runtime_ready ? "setup.runtimeReady" : "setup.runtimeNotReady")}</p>
       <p className="m-0 text-sm">{t("setup.docker")}: {t(readiness.status.docker ? "setup.available" : "setup.unavailable")}</p>
       <p className="m-0 text-sm">{t("setup.sandboxImage")}: {t(readiness.status.sandbox_image ? "setup.available" : "setup.unavailable")}</p>
-      <details><summary className="cursor-pointer text-sm">{t("setup.engineDetails")}</summary><ul className="text-sm pl-5">{([['libfuzzer', 'libFuzzer'], ['aflplusplus', 'AFL++'], ['honggfuzz', 'honggfuzz'], ['syzkaller', 'syzkaller']] as const).map(([key, label]) => <li key={key}>{label}: {t(readiness.status[key] ? "setup.available" : "setup.unavailable")}</li>)}</ul></details>
+      <details><summary className="cursor-pointer text-sm">{t("setup.engineDetails")}</summary><ul className="text-sm pl-5">{([['libfuzzer', 'libFuzzer'], ['aflplusplus', 'AFL++'], ['honggfuzz', 'honggfuzz'], ['syzkaller', 'syzkaller'], ['go_native', 'Go native fuzzing'], ['atheris', 'Atheris (Python)'], ['jazzer', 'Jazzer (Java)'], ['jazzer_js', 'Jazzer.js (JavaScript)']] as const).map(([key, label]) => <li key={key}>{label}: {t(readiness.status[key] ? "setup.available" : "setup.unavailable")}</li>)}</ul></details>
     </div>}
     {!readiness?.runtime_ready && <p className="m-0 text-sm text-text-secondary">{t(desktop ? "setup.prepareHint" : "setup.serverHint")}</p>}
     <div className="flex flex-wrap gap-2">
