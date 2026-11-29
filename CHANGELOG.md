@@ -47,6 +47,14 @@ retain only the current release; older entries remain here as the record.
   Windows text and `m<N>M` multiplexing were each refused, and float signals
   decoded as integers.
 - candump and CRTD imports refuse ids that do not fit their frame format.
+||||||| 5f7ade47
+- Automotive PCAP analysis decodes frames. Every packet was kept as undecoded
+  bytes with no arbitration id and labelled with the requested protocol, even
+  a capture of another bus, which is now refused. UDS captures yield protocol
+  states, so state promotion, the Stateful Lab and the report's state section
+  have evidence to work on; no operation had ever produced one. Rebuild the
+  sidecar image (`scripts/build-scapy-sidecar.sh`) to get this. Replaying a
+  plan built from a capture still does not transmit anything.
 - A running `oxfuzz serve` or desktop app now owns the schedules file. A
   second server or app on the same data refuses to start instead of sharing
   it. `oxfuzz schedule create`, `delete`, `enable`, `disable` and

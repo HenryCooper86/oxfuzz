@@ -72,6 +72,16 @@ SHA-256, returned `transcript.sha256`, typed `transcript_hash`, and response
 artifact directly after staged size and digest verification; the legacy
 `{"events": [...]}` test shape remains accepted for compatibility.
 
+A SocketCAN packet becomes an event of its data bytes with its arbitration id;
+a UDP or TCP packet becomes an event of its payload. A capture holding only
+other traffic than the requested protocol needs is refused. The decoder does
+not parse SOME/IP, DoIP or the other protocols beyond that payload.
+
+`state_signatures` lists the distinct UDS states of a capture, live monitor or
+replay: the request or response, its service and subfunction or response code,
+and the arbitration id, after normally addressed ISO-TP reassembly. Other
+protocols have no state model and return none.
+
 ## Safety policy
 
 The internal validator supports `offline_pcap`, `virtual_can`, and

@@ -474,5 +474,6 @@ def execute_replay_plan(
         "planned_events": len(plan["steps"]),
         "executed_events": len(transcript),
         "completed": True,
+        "events": transcript,
         "transcript_sha256": rust_transcript_sha256(transcript),
     }
