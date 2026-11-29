@@ -17,6 +17,7 @@ from oxfuzz_scapy_automotive.transport import (
     create_configured_transport,
     run_fixed_command,
 )
+from oxfuzz_scapy_automotive.validation import validate_operation_config
 
 
 class FakeCanMessage:
@@ -421,6 +422,44 @@ class TransportTests(unittest.TestCase):
             channel="vcan0",
         )
         self.assertEqual(transport.receive(expected), bytes.fromhex("621234"))
+
+
+class BusyBusTests(unittest.TestCase):
+    """A shared bus carries frames no replay step or monitor asked for."""
+
+    def transport(self, frames: list[FakeCanMessage | None]) -> PythonCanTransport:
+        bus = FakeBus()
+        queue = list(frames)
+        bus.recv = lambda timeout: queue.pop(0) if queue else None  # type: ignore[method-assign]
+        config = virtual_config()
+        config["limits"]["max_duration_ms"] = 300
+        return PythonCanTransport(
+            validate_operation_config(config),
+            can_loader=lambda: FakeCanModule(bus),
+            command_runner=lambda argv: 0,
+        )
+
+    def message(self, identifier: int) -> FakeCanMessage:
+        return FakeCanMessage(arbitration_id=identifier, data=b"\x01", is_extended_id=False)
+
+    def expected(self) -> dict[str, object]:
+        identifier = virtual_config()["arbitration_id_allowlist"][0]
+        return {
+            "protocol": virtual_config()["protocol"],
+            "payload_hex": "01",
+            "metadata": {"arbitration_id": identifier},
+        }
+
+    def test_a_reply_is_found_behind_unrelated_frames(self) -> None:
+        expected = self.expected()
+        identifier = expected["metadata"]["arbitration_id"]  # type: ignore[index]
+        transport = self.transport([self.message(0x123), self.message(identifier)])
+        self.assertEqual(transport.receive(expected), b"\x01")
+
+    def test_a_monitor_keeps_listening_through_a_quiet_spell(self) -> None:
+        transport = self.transport([self.message(0x123), None, None, self.message(0x124)])
+        identifiers = [frame["arbitration_id"] for frame in transport.sniff(2)]
+        self.assertEqual(identifiers, [0x123, 0x124])
 
 
 if __name__ == "__main__":

@@ -102,6 +102,13 @@ harness directories are committed. The C and C++ READMEs show how to generate
 `rust_varint/Cargo.toml` has an empty `[workspace]` table, so the crate is
 not part of the oxfuzz Cargo workspace.
 
+## CAN simulator
+
+[`can_simulator/uds_ecu.py`](can_simulator/uds_ecu.py) is not a fuzz target but a
+small UDS ECU that answers virtual CAN operations (`oxfuzz automotive scan`,
+`monitor` and `replay` with `--simulator`). See
+[CAN simulators](../docs/guides/CLI_REFERENCE.md#can-simulators).
+
 ## Running an example
 
 ```bash

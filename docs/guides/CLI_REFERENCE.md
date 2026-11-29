@@ -860,16 +860,38 @@ for each one's flags):
 | `enable` / `disable` | Enable the runtime automotive policy without changing its limits, or disable it. |
 | `capabilities` | Inspect the capabilities of the configured pinned sidecar. |
 | `analyze <project> --protocol <p> --capture <pcap>` | Analyze an immutable PCAP capture offline. |
-| `import` | Import and analyze a CAN log offline (`candump`, `vector_asc`, `crtd`, `gvret_csv`), optionally decoding signals with a DBC database; prints JSON. |
-| `diff` | Compare two CAN logs of the same format offline and report per-id differences; prints JSON. |
-| `monitor` | Run a bounded, read-only live capture on an allowlisted virtual CAN interface and retain the evidence. |
-| `scan` | Run a read-only UDS ECU/service discovery scan on a virtual CAN interface; only read-only discovery services are permitted. |
+| `import` | Import and analyze a CAN log offline (`candump`, `vector_asc`, `crtd`, `gvret_csv`), optionally decoding signals with a DBC database; prints JSON. CAN FD frames in a `vector_asc` trace are not supported: they are left out and counted in `skipped_frames`. A capture with no frame of the chosen format is refused. |
+| `diff` | Compare two CAN logs of the same format offline and report per-id differences (ids in only one log, and ids whose payloads differ; not timing); prints JSON. |
+| `monitor <project> --simulator <file> [--seconds <n>]` | Run a bounded, read-only live capture on an allowlisted virtual CAN interface and retain the evidence. Listens for 10 seconds by default. |
+| `scan <project> --simulator <file>` | Run a read-only UDS ECU/service discovery scan on a virtual CAN interface; only read-only discovery services are permitted. |
 | `mutate` | Generate a deterministic field-aware mutation artifact. |
 | `plan` | Build a typed replay plan without contacting an interface. |
-| `replay` | Execute a typed replay plan, only on an allowlisted virtual CAN interface. |
+| `replay <project> --plan <file> [--simulator <file>]` | Execute a typed replay plan, only on an allowlisted virtual CAN interface. A plan with a step that expects a frame needs a simulator. |
 | `operations` / `operation` | List a project's retained automotive evidence, or read one operation by its service-owned id. |
 | `promote-state` / `state-corpus` | Promote one verified operation artifact into the protocol-state corpus, or list the promoted entries. |
 | `report <project> [--format md\|html\|pdf\|docx] [--output <file>] [--report-lang en\|zh] [--ai]` | Compose an evidence-backed campaign report; Markdown to stdout without `--output`. |
+
+#### CAN simulators
+
+Every virtual CAN operation gets a bus of its own, which exists only for that
+operation and starts empty. `--simulator` names the program that answers on it:
+one file inside the project, either a `.py` file or a Linux executable for the
+sidecar image's platform. It receives the interface name as its first argument
+and must print `READY` on a line of its own once it is listening; the operation
+starts then. [`examples/can_simulator/uds_ecu.py`](../../examples/can_simulator/uds_ecu.py)
+is a small UDS ECU to start from:
+
+```bash
+cp examples/can_simulator/uds_ecu.py /path/to/project/
+oxfuzz automotive scan /path/to/project --simulator /path/to/project/uds_ecu.py
+oxfuzz automotive monitor /path/to/project --simulator /path/to/project/uds_ecu.py --seconds 5
+```
+
+The simulator is treated as untrusted code. It runs in the sidecar image as an
+unprivileged user with every capability dropped, no network but the bus, and
+only its own file visible. Python programs run isolated, with the standard
+library and the image's packages. The approval names the program's SHA-256, and
+the result says whether it ended early and with which exit code.
 
 The design is in
 [Automotive protocol fuzzing](../design/automotive-protocol-fuzzing-design.md).

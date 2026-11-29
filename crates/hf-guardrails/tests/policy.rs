@@ -109,6 +109,7 @@ fn risk_tiers_are_ordered() {
         Action::AutomotiveVirtualCan {
             protocol: "uds".to_owned(),
             duration_secs: 5,
+            simulator_sha256: None,
         }
         .risk(),
         RiskTier::High
@@ -144,6 +145,7 @@ fn automotive_labels_distinguish_offline_virtual_and_physical_access() {
     assert!(Action::AutomotiveVirtualCan {
         protocol: "uds".to_owned(),
         duration_secs: 5,
+        simulator_sha256: None,
     }
     .label()
     .contains("virtual CAN"));
@@ -189,6 +191,7 @@ fn action_kinds_are_stable_snake_case_audit_labels() {
         Action::AutomotiveVirtualCan {
             protocol: "uds".to_owned(),
             duration_secs: 5,
+            simulator_sha256: None,
         }
         .kind(),
         "automotive_virtual_can"

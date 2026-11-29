@@ -5,14 +5,17 @@ import {
   liveMonitorAutomotive,
   type AutomotiveProtocol,
   type AutomotiveSettings,
+  type AutomotiveSimulatorOutcome,
 } from "../lib/automotive";
 import { useToast } from "./ui/toastContext";
+import { AutomotiveSimulatorEnded } from "./AutomotiveSimulator";
 import { Badge, Button, Select } from "./ui";
 
 interface AutomotiveLiveMonitorProps {
   projectRoot: string;
   settings: AutomotiveSettings;
   protocol: AutomotiveProtocol;
+  simulatorPath: string;
   onOperation: () => void;
 }
 
@@ -25,6 +28,7 @@ export function AutomotiveLiveMonitor({
   projectRoot,
   settings,
   protocol,
+  simulatorPath,
   onOperation,
 }: AutomotiveLiveMonitorProps) {
   const { t } = useI18n();
@@ -34,15 +38,24 @@ export function AutomotiveLiveMonitor({
   const [busy, setBusy] = useState(false);
   // The interface whose last capture saw no traffic, shown beside the button.
   const [quietInterface, setQuietInterface] = useState<string | null>(null);
-  const ready =
+  const [ended, setEnded] = useState<AutomotiveSimulatorOutcome | null>(null);
+  const allowed =
     settings.enabled && settings.allowed_modes.includes("virtual_can") && interfaces.length > 0;
+  const ready = allowed && simulatorPath !== "";
 
   async function start() {
     if (!ready || busy) return;
     setBusy(true);
     setQuietInterface(null);
+    setEnded(null);
     try {
-      const outcome = await liveMonitorAutomotive({ projectRoot, interface: iface, protocol });
+      const outcome = await liveMonitorAutomotive({
+        projectRoot,
+        interface: iface,
+        protocol,
+        simulatorPath,
+      });
+      setEnded(outcome.simulator ?? null);
       toast({
         title: t("automotive.live.started"),
         description: t("automotive.evidenceRetained", { path: outcome.artifact_dir }),
@@ -97,10 +110,11 @@ export function AutomotiveLiveMonitor({
           {t("automotive.live.quiet", { interface: quietInterface })}. {t("automotive.live.quietHint")}
         </p>
       )}
+      <AutomotiveSimulatorEnded outcome={ended} />
       {!ready && (
         <div className="flex items-start gap-2 text-11px text-text-muted">
           <ShieldAlert size={14} className="shrink-0 text-warning" />
-          <span>{t("automotive.live.gated")}</span>
+          <span>{t(allowed ? "automotive.simulator.needed" : "automotive.live.gated")}</span>
         </div>
       )}
     </section>

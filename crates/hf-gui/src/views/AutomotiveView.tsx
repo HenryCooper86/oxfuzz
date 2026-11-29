@@ -32,6 +32,7 @@ import { useToast } from "../components/ui/toastContext";
 import { AutomotiveReplayWorkspace } from "../components/AutomotiveReplayWorkspace";
 import { AutomotiveOfflineWorkspace } from "../components/AutomotiveOfflineWorkspace";
 import { AutomotiveLiveMonitor } from "../components/AutomotiveLiveMonitor";
+import { AutomotiveSimulator } from "../components/AutomotiveSimulator";
 import { AutomotiveUdsScan } from "../components/AutomotiveUdsScan";
 import { AutomotiveFrameSender } from "../components/AutomotiveFrameSender";
 import { AutomotiveLabPanel } from "../components/AutomotiveLabPanel";
@@ -92,6 +93,7 @@ export function AutomotiveView() {
     AutomotiveOperationOutcome<AutomotiveCaptureAnalysisResult> | null
   >(null);
   const [capturePath, setCapturePath] = useState("");
+  const [simulatorPath, setSimulatorPath] = useState("");
   const [protocol, setProtocol] = useState<AutomotiveProtocol>("can");
   const [loadingSettings, setLoadingSettings] = useState(true);
   const [loadingOperations, setLoadingOperations] = useState(false);
@@ -619,12 +621,15 @@ export function AutomotiveView() {
         </section>
       </div>
 
+      {settings && <AutomotiveSimulator path={simulatorPath} onChange={setSimulatorPath} />}
+
       {settings && (
         <AutomotiveReplayWorkspace
           key={activeProject}
           projectRoot={activeProject}
           protocol={protocol}
           settings={settings}
+          simulatorPath={simulatorPath.trim()}
           onOperation={refreshOperations}
         />
       )}
@@ -633,6 +638,7 @@ export function AutomotiveView() {
         <AutomotiveLiveMonitor
           projectRoot={activeProject}
           settings={settings}
+          simulatorPath={simulatorPath.trim()}
           protocol={protocol}
           onOperation={refreshOperations}
         />
@@ -642,6 +648,7 @@ export function AutomotiveView() {
         <AutomotiveUdsScan
           projectRoot={activeProject}
           settings={settings}
+          simulatorPath={simulatorPath.trim()}
           onOperation={refreshOperations}
         />
       )}
@@ -650,6 +657,7 @@ export function AutomotiveView() {
         <AutomotiveFrameSender
           projectRoot={activeProject}
           settings={settings}
+          simulatorPath={simulatorPath.trim()}
           onOperation={refreshOperations}
         />
       )}

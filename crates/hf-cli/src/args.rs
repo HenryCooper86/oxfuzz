@@ -1293,15 +1293,29 @@ pub(crate) enum AutomotiveOp {
     },
     /// Run a bounded, read-only live capture ("monitor"/sniffer) on an
     /// allowlisted virtual CAN interface. Retains the captured evidence.
+    ///
+    /// The bus is private to the run and starts empty, so `--simulator` is
+    /// required.
     Monitor {
         project: PathBuf,
         #[arg(long, default_value = "vcan0")]
         interface: String,
         #[arg(long, default_value = "can")]
         protocol: String,
+        /// How long to listen, in seconds (10 by default).
+        #[arg(long)]
+        seconds: Option<u64>,
+        /// Program in the project that answers on the private virtual bus
+        /// (`.py`, or a Linux executable). It gets the interface as its first
+        /// argument and must print READY once it is listening.
+        #[arg(long, value_name = "FILE")]
+        simulator: Option<PathBuf>,
     },
     /// Run a read-only UDS ECU/service discovery scan on a virtual CAN
     /// interface. Only read-only discovery services are permitted. Prints JSON.
+    ///
+    /// The bus is private to the run and starts empty, so `--simulator` is
+    /// required.
     Scan {
         project: PathBuf,
         #[arg(long, default_value = "vcan0")]
@@ -1312,6 +1326,11 @@ pub(crate) enum AutomotiveOp {
         /// Comma-separated read-only service ids (hex `0x` accepted).
         #[arg(long, default_value = "0x3e,0x22")]
         services: String,
+        /// Program in the project that answers on the private virtual bus
+        /// (`.py`, or a Linux executable). It gets the interface as its first
+        /// argument and must print READY once it is listening.
+        #[arg(long, value_name = "FILE")]
+        simulator: Option<PathBuf>,
     },
     /// Generate a deterministic field-aware mutation artifact.
     Mutate {
@@ -1340,12 +1359,19 @@ pub(crate) enum AutomotiveOp {
         seed: u64,
     },
     /// Execute a typed replay plan only on an allowlisted virtual CAN interface.
+    ///
+    /// A plan with a step that expects a frame needs `--simulator`.
     Replay {
         project: PathBuf,
         #[arg(long)]
         plan: PathBuf,
         #[arg(long, default_value = "vcan0")]
         interface: String,
+        /// Program in the project that answers on the private virtual bus
+        /// (`.py`, or a Linux executable). It gets the interface as its first
+        /// argument and must print READY once it is listening.
+        #[arg(long, value_name = "FILE")]
+        simulator: Option<PathBuf>,
     },
     /// List retained automotive evidence for a project.
     Operations {

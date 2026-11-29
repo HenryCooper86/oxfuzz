@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
+use crate::automotive_simulator::{self, AutomotiveSimulatorOutcome, PreparedSimulator};
 use crate::config::{AutomotivePhysicalBenchSettings, AutomotiveSettings};
 use crate::container::{
     ensure_workspace_directory, initialize_workspace_root_at, project_workspace_dir_at,
@@ -40,6 +41,12 @@ const SIDECAR_OUTPUT_ROOT: &str = "/work/output";
 const REQUEST_EVIDENCE_FILE: &str = "request.jsonl";
 const MAX_REQUEST_EVIDENCE_BYTES: u64 = 1024 * 1024;
 const MAX_PROMOTION_ARTIFACT_BYTES: u64 = 1024 * 1024 * 1024;
+const SIDECAR_WORKSPACE: &str = "/work";
+/// Listening time of a live monitor that names none.
+const DEFAULT_MONITOR_WINDOW_SECS: u64 = 10;
+/// Time kept between the end of a monitor window and the sandbox deadline, so
+/// the capture is returned rather than killed with the container.
+const MONITOR_DEADLINE_MARGIN_SECS: u64 = 10;
 const APPROVAL_MAX_AGE: Duration = Duration::minutes(15);
 const DANGEROUS_UDS_SERVICES: &[u8] = &[
     0x11, 0x27, 0x28, 0x2e, 0x31, 0x34, 0x35, 0x36, 0x37, 0x3d, 0x85,
@@ -124,6 +131,9 @@ pub enum AutomotiveCommand {
         mode: ModeConfig,
         /// Protocol decoder for captured frames.
         protocol: AutomotiveProtocol,
+        /// How long to listen; absent selects the default window.
+        #[serde(default)]
+        window_secs: Option<u64>,
     },
     /// Perform a read-only UDS ECU/service discovery scan.
     ScanUds {
@@ -186,6 +196,10 @@ pub struct AutomotiveOperationRequest {
     pub command: AutomotiveCommand,
     /// Mandatory scoped evidence for physical-bench execution.
     pub approval: Option<AutomotiveApprovalEvidence>,
+    /// Program in the project that answers on the private virtual CAN bus. A
+    /// relative path is resolved against the project.
+    #[serde(default)]
+    pub simulator_path: Option<PathBuf>,
 }
 
 /// Successful retained automotive operation.
@@ -199,6 +213,9 @@ pub struct AutomotiveOperationOutcome {
     pub transcript_sha256: Option<String>,
     /// Workspace-relative retained evidence directory.
     pub artifact_dir: String,
+    /// How the operation's simulator ended, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulator: Option<AutomotiveSimulatorOutcome>,
 }
 
 /// Public, redacted history item for one retained automotive operation.
@@ -320,6 +337,7 @@ struct PreparedOperation {
     operation_name: &'static str,
     approval: Option<AutomotiveApprovalEvidence>,
     execution_config: Option<String>,
+    simulator: Option<PreparedSimulator>,
 }
 
 /// Operator request to mint keyed physical-bench approval evidence.
@@ -901,7 +919,7 @@ impl ServiceContainer {
             &prepared.command,
             prepared.approval.as_ref(),
             &settings,
-            &operation_limits(&settings)?,
+            &command_limits(&prepared.command, &settings)?,
             sidecar_image.sha256(),
         )?;
         self.authorize_recorded(
@@ -1027,10 +1045,35 @@ impl ServiceContainer {
             "-m".to_owned(),
             "oxfuzz_scapy_automotive".to_owned(),
         ];
-        let result = self
-            .runtime_adapter()
-            .run_command_opts(&command, &operation_dir, &limits, &options)
-            .await;
+        let mut simulator = None;
+        let result = match &prepared.simulator {
+            None => {
+                self.runtime_adapter()
+                    .run_command_opts(&command, &operation_dir, &limits, &options)
+                    .await
+            }
+            Some(program) => {
+                let outcome = async {
+                    let peer = program.stage(&operation_dir, &sidecar_image, SIDECAR_WORKSPACE)?;
+                    let (result, report) = self
+                        .runtime_adapter()
+                        .run_command_with_bus_peer(
+                            &command,
+                            &operation_dir,
+                            &limits,
+                            &options,
+                            &peer,
+                        )
+                        .await?;
+                    Ok((result, program.retain(&operation_dir, &report)?))
+                }
+                .await;
+                outcome.map(|(result, outcome)| {
+                    simulator = Some(outcome);
+                    result
+                })
+            }
+        };
         let response = match result {
             Ok(result) => match result.require_completed("automotive sidecar") {
                 Ok(result) if matches!(result.exit_code, 0 | 1) => {
@@ -1064,10 +1107,16 @@ impl ServiceContainer {
         let result = match response.result {
             Some(result) if response.ok => result,
             _ => {
-                let message = response.error.map_or_else(
+                let mut message = response.error.map_or_else(
                     || "automotive sidecar returned no result".to_owned(),
                     |error| format!("{}: {}", serde_json_string(&error.code), error.message),
                 );
+                if let Some(code) = simulator.as_ref().and_then(|ended| ended.exit_code) {
+                    // Often the whole reason: a peer that died cannot answer.
+                    message = format!(
+                        "{message}; the simulator ended during the operation with exit code {code}"
+                    );
+                }
                 let error = ClassifiedError::Validation(message);
                 persist_failure(&store, operation_id, &error).await;
                 return Err(error);
@@ -1112,6 +1161,7 @@ impl ServiceContainer {
             result,
             transcript_sha256,
             artifact_dir,
+            simulator,
         })
     }
 }
@@ -1988,7 +2038,7 @@ fn preflight(
     }
     let mode = request.command.execution_mode();
     require_mode(settings, mode)?;
-    let limits = operation_limits(settings)?;
+    let limits = command_limits(&request.command, settings)?;
     let operation_name = request.command.operation_name();
     let protocol = request.command.protocol();
     let mut input = None;
@@ -2073,7 +2123,7 @@ fn preflight(
                 limits,
             })
         }
-        AutomotiveCommand::LiveMonitor { mode, protocol } => {
+        AutomotiveCommand::LiveMonitor { mode, protocol, .. } => {
             validate_live_monitor_policy(mode, settings)?;
             AutomotiveRequest::LiveMonitor(LiveMonitorRequest {
                 protocol: *protocol,
@@ -2099,6 +2149,19 @@ fn preflight(
     domain_request
         .validate()
         .map_err(|error| ClassifiedError::Validation(error.to_string()))?;
+    automotive_simulator::require_usable(&request.command, request.simulator_path.is_some())?;
+    let simulator = request
+        .simulator_path
+        .as_deref()
+        .map(|path| {
+            PreparedSimulator::read(
+                &project_root,
+                path,
+                &request.command,
+                settings.limits.max_input_bytes,
+            )
+        })
+        .transpose()?;
     Ok(PreparedOperation {
         project_root,
         command: request.command,
@@ -2109,7 +2172,32 @@ fn preflight(
         operation_name,
         approval: request.approval,
         execution_config: None,
+        simulator,
     })
+}
+
+/// The limits of one command: the configured ones, with a live monitor's
+/// duration narrowed to its listening window.
+fn command_limits(
+    command: &AutomotiveCommand,
+    settings: &AutomotiveSettings,
+) -> Result<OperationLimits, ClassifiedError> {
+    let mut limits = operation_limits(settings)?;
+    if let AutomotiveCommand::LiveMonitor { window_secs, .. } = command {
+        let longest = settings
+            .limits
+            .max_duration_secs
+            .saturating_sub(MONITOR_DEADLINE_MARGIN_SECS)
+            .max(1);
+        let window = window_secs.unwrap_or(DEFAULT_MONITOR_WINDOW_SECS.min(longest));
+        if window == 0 || window > longest {
+            return Err(ClassifiedError::Validation(format!(
+                "a live monitor window must be between 1 and {longest} seconds"
+            )));
+        }
+        limits.max_duration_ms = window.saturating_mul(1000);
+    }
+    Ok(limits)
 }
 
 fn operation_limits(settings: &AutomotiveSettings) -> Result<OperationLimits, ClassifiedError> {
@@ -2281,7 +2369,7 @@ fn sandbox_options(
         ],
         image: Some(sidecar_image.reference().to_owned()),
         network_mode,
-        workdir: Some("/work".to_owned()),
+        workdir: Some(SIDECAR_WORKSPACE.to_owned()),
         relax_hardening: false,
         capabilities,
         stdin: Some(stdin),
@@ -2478,6 +2566,10 @@ fn action_for(
         AutomotiveMode::VirtualCan => Action::AutomotiveVirtualCan {
             protocol: prepared.protocol.map_or("unknown", protocol_id).to_owned(),
             duration_secs: settings.limits.max_duration_secs,
+            simulator_sha256: prepared
+                .simulator
+                .as_ref()
+                .map(|simulator| simulator.sha256().to_owned()),
         },
         AutomotiveMode::PhysicalBench => {
             let interface = match &prepared.domain_request {
@@ -2920,6 +3012,19 @@ fn replay_allowlists(plan: &ReplayPlan) -> Result<(BTreeSet<u32>, BTreeSet<u8>),
     Ok((arbitration_ids, services))
 }
 
+/// Arbitration ids a plan only listens for. They grant no transmission: what
+/// is sent is fixed by the plan, and its ids and services are checked by
+/// [`replay_allowlists`].
+fn expected_arbitration_ids(plan: &ReplayPlan) -> BTreeSet<u32> {
+    plan.steps
+        .iter()
+        .filter(|step| step.action == hf_automotive::ReplayAction::ExpectResponse)
+        .filter_map(|step| step.message.fields.get("arbitration_id"))
+        .filter_map(|value| parse_integer(value))
+        .filter(|id| *id <= 0x1fff_ffff)
+        .collect()
+}
+
 fn build_execution_config(
     command: &AutomotiveCommand,
     approval: Option<&AutomotiveApprovalEvidence>,
@@ -2930,7 +3035,7 @@ fn build_execution_config(
     let (mode, protocol, plan): (&ModeConfig, AutomotiveProtocol, Option<&ReplayPlan>) =
         match command {
             AutomotiveCommand::ExecuteReplay { mode, plan } => (mode, plan.protocol, Some(plan)),
-            AutomotiveCommand::LiveMonitor { mode, protocol }
+            AutomotiveCommand::LiveMonitor { mode, protocol, .. }
             | AutomotiveCommand::ScanUds { mode, protocol, .. } => (mode, *protocol, None),
             _ => return Ok(None),
         };
@@ -2988,7 +3093,15 @@ fn build_execution_config(
                     (arbitration, uds)
                 }
                 _ => (
-                    plan_arbitration_ids.iter().copied().collect(),
+                    // A virtual replay also receives: without the ids it only
+                    // listens for, no reply on another id could be accepted.
+                    plan_arbitration_ids
+                        .iter()
+                        .copied()
+                        .chain(plan.into_iter().flat_map(expected_arbitration_ids))
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect(),
                     plan_services.iter().copied().collect(),
                 ),
             }
@@ -3309,19 +3422,21 @@ mod tests {
         ProviderStatus, RouteRequest,
     };
     use hf_core::runtime::{
-        CommandResult, CommandTermination, ImmutableImageReference, ResourceLimits, RuntimeAdapter,
-        SandboxCapability, SandboxNetworkMode, SandboxOptions,
+        BusPeer, BusPeerReport, CommandResult, CommandTermination, ImmutableImageReference,
+        ResourceLimits, RuntimeAdapter, SandboxCapability, SandboxNetworkMode, SandboxOptions,
     };
     use hf_core::types::{ProviderId, TokenUsage};
     use hf_storage::Store;
     use uuid::Uuid;
 
     use super::{
-        approval_mac_key_path, approval_scope_hash, approval_scope_hmac, build_execution_config,
-        operation_limits, sha256_bytes, validate_approval_freshness_at, validate_physical_policy,
-        verify_result_artifacts, wire_uds_service, AutomotiveApprovalEvidence, AutomotiveCommand,
+        action_for, approval_mac_key_path, approval_scope_hash, approval_scope_hmac,
+        build_execution_config, command_limits, operation_limits, preflight, sha256_bytes,
+        validate_approval_freshness_at, validate_physical_policy, verify_result_artifacts,
+        wire_uds_service, AutomotiveApprovalEvidence, AutomotiveCommand,
         AutomotiveOperationRequest, AutomotiveStateArtifactSource, AutomotiveStatePromotionRequest,
-        APPROVAL_MAX_AGE, REQUEST_EVIDENCE_FILE,
+        APPROVAL_MAX_AGE, DEFAULT_MONITOR_WINDOW_SECS, MONITOR_DEADLINE_MARGIN_SECS,
+        REQUEST_EVIDENCE_FILE,
     };
     use crate::automotive_report::AutomotiveReportAiStatus;
     use crate::config::AutomotiveSettings;
@@ -3410,6 +3525,10 @@ mod tests {
         response: Mutex<Option<ResponseEnvelope>>,
         output_artifacts: Vec<(String, Vec<u8>)>,
         exit_code: i32,
+        /// Simulators the service asked the runtime to run beside a command.
+        peers: Mutex<Vec<BusPeer>>,
+        /// How those simulators ended.
+        peer_report: BusPeerReport,
         /// When set, `image_present` reports the sidecar image as absent, so the
         /// automotive guard fails fast before any sandbox run.
         image_missing: bool,
@@ -3603,6 +3722,20 @@ mod tests {
             })
         }
 
+        async fn run_command_with_bus_peer(
+            &self,
+            cmd: &[String],
+            cwd: &Path,
+            limits: &ResourceLimits,
+            options: &SandboxOptions,
+            peer: &BusPeer,
+        ) -> Result<(CommandResult, BusPeerReport), ClassifiedError> {
+            assert!(peer.directory.starts_with(cwd));
+            self.peers.lock().unwrap().push(peer.clone());
+            let result = self.run_command_opts(cmd, cwd, limits, options).await?;
+            Ok((result, self.peer_report.clone()))
+        }
+
         async fn write_file(&self, _path: &Path, _content: &str) -> Result<(), ClassifiedError> {
             panic!("service stages automotive evidence before sandbox launch")
         }
@@ -3628,7 +3761,217 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         let capture = project.join("diagnostic.pcap");
         std::fs::write(&capture, b"bounded synthetic pcap fixture").unwrap();
+        std::fs::write(project.join("ecu.py"), b"print('READY')").unwrap();
         (project, capture)
+    }
+
+    /// The simulator in [`project_fixture`], relative to the project.
+    fn simulator_fixture() -> std::path::PathBuf {
+        "ecu.py".into()
+    }
+
+    fn virtual_request(
+        project: std::path::PathBuf,
+        command: AutomotiveCommand,
+        simulator_path: Option<std::path::PathBuf>,
+    ) -> AutomotiveOperationRequest {
+        AutomotiveOperationRequest {
+            project_root: project,
+            command,
+            approval: None,
+            simulator_path,
+        }
+    }
+
+    fn vcan0() -> ModeConfig {
+        ModeConfig::VirtualCan {
+            interface: "vcan0".to_owned(),
+        }
+    }
+
+    fn enabled_settings() -> AutomotiveSettings {
+        AutomotiveSettings {
+            enabled: true,
+            ..AutomotiveSettings::default()
+        }
+    }
+
+    /// A plan that sends on 0x7e0 and expects a reply on 0x7e8.
+    fn request_and_reply_plan() -> ReplayPlan {
+        let mut plan = uds_replay_plan(AutomotiveMode::VirtualCan);
+        let mut reply = plan.steps[0].clone();
+        reply.sequence = 1;
+        reply.action = ReplayAction::ExpectResponse;
+        reply.message.payload_hex = "0462f190".to_owned();
+        reply.message.fields = BTreeMap::from([("arbitration_id".to_owned(), "0x7e8".to_owned())]);
+        plan.steps.push(reply);
+        plan
+    }
+
+    #[tokio::test]
+    async fn operations_on_an_empty_bus_are_refused_before_any_approval_or_container() {
+        let temp = tempfile::tempdir().unwrap();
+        let (project, _) = project_fixture(temp.path());
+        let runtime = Arc::new(RecordingRuntime::default());
+        let (service, _) = service(Arc::clone(&runtime), temp.path()).await;
+        for command in [
+            AutomotiveCommand::LiveMonitor {
+                mode: vcan0(),
+                protocol: AutomotiveProtocol::Can,
+                window_secs: None,
+            },
+            AutomotiveCommand::ScanUds {
+                mode: vcan0(),
+                protocol: AutomotiveProtocol::Uds,
+                request_ids: vec![0x7e0],
+                services: vec![0x3e],
+            },
+            AutomotiveCommand::ExecuteReplay {
+                mode: vcan0(),
+                plan: request_and_reply_plan(),
+            },
+        ] {
+            let error = service
+                .execute_automotive_with_context(
+                    virtual_request(project.clone(), command, None),
+                    enabled_settings(),
+                    &temp.path().join("workspace"),
+                    temp.path(),
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("starts empty"), "{error}");
+        }
+        assert!(runtime.calls().is_empty());
+    }
+
+    #[test]
+    fn the_approval_names_the_simulator_program() {
+        let temp = tempfile::tempdir().unwrap();
+        let (project, _) = project_fixture(temp.path());
+        let request = virtual_request(
+            project,
+            AutomotiveCommand::ExecuteReplay {
+                mode: vcan0(),
+                plan: request_and_reply_plan(),
+            },
+            Some(simulator_fixture()),
+        );
+        let prepared = preflight(request, &enabled_settings(), None).unwrap();
+        let label = action_for(&prepared, &enabled_settings(), "image").label();
+        let digest = sha256_bytes(b"print('READY')");
+        assert!(label.contains(&digest), "{label}");
+    }
+
+    #[test]
+    fn a_virtual_replay_may_receive_on_an_id_it_never_sends_on() {
+        let settings = enabled_settings();
+        let command = AutomotiveCommand::ExecuteReplay {
+            mode: vcan0(),
+            plan: request_and_reply_plan(),
+        };
+        let limits = command_limits(&command, &settings).unwrap();
+        let config: serde_json::Value = serde_json::from_str(
+            &build_execution_config(&command, None, &settings, &limits, "image")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            config["arbitration_id_allowlist"],
+            serde_json::json!([0x7e0, 0x7e8])
+        );
+        // Receiving adds no service: only what is sent is listed.
+        assert_eq!(config["service_allowlist"], serde_json::json!([0x22]));
+    }
+
+    #[test]
+    fn a_physical_replay_still_allows_only_the_approved_ids() {
+        let mut settings = enabled_settings();
+        enable_physical_bench(&mut settings);
+        let approved = settings.physical_bench.arbitration_ids.clone();
+        let mut plan = request_and_reply_plan();
+        plan.mode = AutomotiveMode::PhysicalBench;
+        let command = AutomotiveCommand::ExecuteReplay {
+            mode: ModeConfig::PhysicalBench {
+                interface: "can0".to_owned(),
+                approval_id: "a".to_owned(),
+            },
+            plan,
+        };
+        let limits = command_limits(&command, &settings).unwrap();
+        let config: serde_json::Value = serde_json::from_str(
+            &build_execution_config(&command, None, &settings, &limits, "image")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            config["arbitration_id_allowlist"],
+            serde_json::json!(approved)
+        );
+    }
+
+    #[test]
+    fn a_monitor_window_ends_before_the_sandbox_deadline() {
+        let settings = enabled_settings();
+        let monitor = |window_secs| AutomotiveCommand::LiveMonitor {
+            mode: vcan0(),
+            protocol: AutomotiveProtocol::Can,
+            window_secs,
+        };
+        let deadline = settings.limits.max_duration_secs;
+        let window = |secs| command_limits(&monitor(secs), &settings).map(|l| l.max_duration_ms);
+        assert_eq!(window(None).unwrap(), DEFAULT_MONITOR_WINDOW_SECS * 1000);
+        assert_eq!(window(Some(3)).unwrap(), 3000);
+        assert!(window(Some(deadline - MONITOR_DEADLINE_MARGIN_SECS)).is_ok());
+        assert!(window(Some(deadline)).is_err());
+        assert!(window(Some(0)).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_operation_says_that_its_simulator_ended() {
+        let temp = tempfile::tempdir().unwrap();
+        let (project, _) = project_fixture(temp.path());
+        let response = ResponseEnvelope::failure(
+            "request-placeholder",
+            hf_automotive::AutomotiveError {
+                code: hf_automotive::AutomotiveErrorCode::AdapterFailure,
+                message: "CAN frame receive deadline expired".to_owned(),
+                field: None,
+                retryable: true,
+                details: BTreeMap::new(),
+            },
+            None,
+        );
+        let runtime = Arc::new(RecordingRuntime {
+            peer_report: BusPeerReport {
+                exit_code: Some(139),
+                output: "READY".to_owned(),
+            },
+            ..RecordingRuntime::with_response_and_exit(&response, 1)
+        });
+        let (service, _) = service(Arc::clone(&runtime), temp.path()).await;
+        let error = service
+            .execute_automotive_with_context(
+                virtual_request(
+                    project,
+                    AutomotiveCommand::ExecuteReplay {
+                        mode: vcan0(),
+                        plan: request_and_reply_plan(),
+                    },
+                    Some(simulator_fixture()),
+                ),
+                enabled_settings(),
+                &temp.path().join("workspace"),
+                temp.path(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("deadline expired"), "{error}");
+        assert!(error.contains("exit code 139"), "{error}");
+        assert_eq!(runtime.peers.lock().unwrap().len(), 1);
     }
 
     fn transcript_fixture() -> (Sha256Digest, ArtifactRef, Vec<u8>) {
@@ -3687,6 +4030,7 @@ mod tests {
                         capture_path: capture,
                     },
                     approval: None,
+                    simulator_path: None,
                 },
                 AutomotiveSettings {
                     enabled: true,
@@ -4110,6 +4454,7 @@ mod tests {
                 capture_path: capture,
             },
             approval: None,
+            simulator_path: None,
         };
 
         // Exercise the disabled path explicitly: the master switch defaults to
@@ -4168,6 +4513,7 @@ mod tests {
                 capture_path: capture,
             },
             approval: None,
+            simulator_path: None,
         };
         let settings = AutomotiveSettings {
             enabled: true,
@@ -4240,6 +4586,7 @@ mod tests {
                     plan: plan.clone(),
                 },
                 approval: Some(approval),
+                simulator_path: None,
             }
         };
 
@@ -4317,6 +4664,7 @@ mod tests {
                 capture_path: capture.clone(),
             },
             approval: None,
+            simulator_path: None,
         };
         let settings = AutomotiveSettings {
             enabled: true,
@@ -4420,8 +4768,10 @@ mod tests {
                     interface: "vcan0".to_owned(),
                 },
                 protocol: AutomotiveProtocol::Can,
+                window_secs: None,
             },
             approval: None,
+            simulator_path: Some(simulator_fixture()),
         };
         let settings = AutomotiveSettings {
             enabled: true,
@@ -4481,8 +4831,10 @@ mod tests {
                     approval_id: "approval-1".to_owned(),
                 },
                 protocol: AutomotiveProtocol::Can,
+                window_secs: None,
             },
             approval: None,
+            simulator_path: None,
         };
         let settings = AutomotiveSettings {
             enabled: true,
@@ -4518,6 +4870,7 @@ mod tests {
                 services: vec![0x22, 0x27],
             },
             approval: None,
+            simulator_path: None,
         };
         let settings = AutomotiveSettings {
             enabled: true,
@@ -4573,6 +4926,7 @@ mod tests {
                 services: vec![0x3E, 0x22],
             },
             approval: None,
+            simulator_path: Some(simulator_fixture()),
         };
         let settings = AutomotiveSettings {
             enabled: true,
@@ -4621,6 +4975,7 @@ mod tests {
                 plan: uds_replay_plan(AutomotiveMode::PhysicalBench),
             },
             approval: None,
+            simulator_path: None,
         };
         let mut settings = AutomotiveSettings {
             enabled: true,
@@ -4668,6 +5023,7 @@ mod tests {
                 plan: uds_replay_plan(AutomotiveMode::VirtualCan),
             },
             approval: None,
+            simulator_path: None,
         };
         let settings = AutomotiveSettings {
             enabled: true,
@@ -4746,6 +5102,7 @@ mod tests {
                         plan: plan.clone(),
                     },
                     approval: Some(substituted_approval),
+                    simulator_path: None,
                 },
                 settings.clone(),
                 &workspace,
@@ -4779,6 +5136,7 @@ mod tests {
                 plan,
             },
             approval: Some(approval),
+            simulator_path: None,
         };
 
         service
@@ -4851,6 +5209,7 @@ mod tests {
                     plan: plan.clone(),
                 },
                 approval: Some(approval),
+                simulator_path: None,
             }
         };
 
@@ -5003,6 +5362,7 @@ mod tests {
                 capture_path: capture,
             },
             approval: None,
+            simulator_path: None,
         };
         let settings = AutomotiveSettings {
             enabled: true,
@@ -5065,6 +5425,7 @@ mod tests {
                 capture_path: capture,
             },
             approval: None,
+            simulator_path: None,
         };
         let settings = AutomotiveSettings {
             enabled: true,

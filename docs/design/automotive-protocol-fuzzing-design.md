@@ -168,6 +168,41 @@ Failures before step 4 create no workspace or run record. Presentation layers
 transport service-owned DTOs and never construct sidecar commands or
 reimplement physical-bench readiness.
 
+### Virtual CAN peers
+
+A virtual CAN operation's network namespace holds loopback and one `vcan`
+interface, so on its own nothing can answer it. A live monitor, a UDS scan, and
+a replay with an expected frame therefore require a simulator, and preflight
+refuses them without one, before any approval or container: an answer about an
+empty bus would read as "no traffic" or "no ECU".
+
+`RuntimeAdapter::run_command_with_bus_peer` runs three containers in one
+namespace that Docker creates with `--network=none`:
+
+| Container | Runs | Privilege |
+| --- | --- | --- |
+| Bus holder | `ip link add ... type vcan`, then sleeps | uid 0 with only `NET_ADMIN` |
+| Simulator | The operator's staged program | uid 65534, no capability, 64 processes, 256 MiB; sees only its own directory, read-only |
+| Sidecar | The operation | The unchanged virtual CAN profile |
+
+The holder runs no operator-supplied code, and the interface name is validated
+as `vcan<N>` before it reaches its command. The simulator starts once the
+interface is up, the sidecar once the simulator prints `READY`; each has 20
+seconds. All three are owned containers, so an error, a deadline, or a dropped
+operation removes them. An adapter without container isolation refuses the
+call. The simulator's SHA-256 is part of the guardrail action the operator
+approves, and `simulator.json` beside the operation's evidence records the
+digest, the exit code if it ended early, and its bounded output.
+
+A virtual replay may receive on the ids its plan expects as well as those it
+sends on. That adds no transmission: what is sent, its ids, and its services
+are still fixed by the plan and checked against the dangerous-service denylist.
+Physical-bench allowlists are unchanged, and no simulator can be attached to
+the bench.
+
+A live monitor listens for its requested window, 10 seconds by default, which
+must end at least 10 seconds before the sandbox deadline.
+
 ### UDS discovery scan budgets
 
 A UDS scan applies the injected operation limits inside the sidecar executor.

@@ -377,6 +377,12 @@ run history, policy audit, and evidence export provide the wider audit trail.
 
 ![Artifacts -- crashes and corpus](../screenshots/artifacts.png)
 
+**CAN simulator.** Virtual CAN operations each get a private, empty bus. The
+Automotive view's CAN simulator panel names the project file that answers on
+it; the live monitor and UDS scan need one, as does a replay that expects a
+frame. The [CLI reference](CLI_REFERENCE.md#can-simulators) describes what such
+a program must do.
+
 **Automotive state sequences.** For a protocol whose defects depend on the order
 of calls, the Automotive view's Stateful Lab shows which protocol states the
 retained evidence actually reached and proposes an ordered plan for reaching what

@@ -7,6 +7,7 @@
 //! (Fuzzing Safety First).
 
 pub mod adapter;
+pub mod bus_peer;
 pub mod config;
 pub mod docker;
 pub mod owned_containers;

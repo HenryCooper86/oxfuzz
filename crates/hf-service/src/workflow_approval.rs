@@ -183,6 +183,7 @@ mod tests {
                 Action::AutomotiveVirtualCan {
                     protocol: "uds".to_owned(),
                     duration_secs: 10,
+                    simulator_sha256: None,
                 },
             ),
         ];
@@ -270,6 +271,7 @@ mod tests {
             Action::AutomotiveVirtualCan {
                 protocol: "uds".to_owned(),
                 duration_secs: 10,
+                simulator_sha256: None,
             },
             Action::AutomotivePhysicalBench {
                 interface: "can0".to_owned(),

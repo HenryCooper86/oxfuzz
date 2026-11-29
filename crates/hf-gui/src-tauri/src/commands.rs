@@ -4232,6 +4232,7 @@ pub async fn automotive_capabilities(
                 project_root,
                 command: hf_service::automotive::AutomotiveCommand::Capabilities,
                 approval: None,
+                simulator_path: None,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -4265,6 +4266,7 @@ pub async fn automotive_analyze_capture(
                     capture_path,
                 },
                 approval: None,
+                simulator_path: None,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -4304,6 +4306,7 @@ pub async fn automotive_generate_mutations(
                     media_type,
                 },
                 approval: None,
+                simulator_path: None,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -4351,6 +4354,7 @@ pub async fn automotive_build_replay_plan(
                     deterministic_seed,
                 },
                 approval: None,
+                simulator_path: None,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -4378,6 +4382,7 @@ pub async fn automotive_execute_replay(
     mode: serde_json::Value,
     plan: serde_json::Value,
     approval: Option<serde_json::Value>,
+    simulator_path: Option<PathBuf>,
 ) -> Result<serde_json::Value, String> {
     #[cfg(feature = "automotive-scapy")]
     {
@@ -4396,6 +4401,7 @@ pub async fn automotive_execute_replay(
                 project_root,
                 command: hf_service::automotive::AutomotiveCommand::ExecuteReplay { mode, plan },
                 approval,
+                simulator_path,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -4403,7 +4409,7 @@ pub async fn automotive_execute_replay(
     }
     #[cfg(not(feature = "automotive-scapy"))]
     {
-        let _ = (state, project_root, mode, plan, approval);
+        let _ = (state, project_root, mode, plan, approval, simulator_path);
         Err(automotive_feature_unavailable())
     }
 }
@@ -4621,6 +4627,8 @@ pub async fn automotive_live_monitor(
     project_root: PathBuf,
     interface: String,
     protocol: String,
+    window_secs: Option<u64>,
+    simulator_path: Option<PathBuf>,
 ) -> Result<serde_json::Value, String> {
     #[cfg(feature = "automotive-scapy")]
     {
@@ -4632,8 +4640,10 @@ pub async fn automotive_live_monitor(
                 command: hf_service::automotive::AutomotiveCommand::LiveMonitor {
                     mode: hf_service::automotive::ModeConfig::VirtualCan { interface },
                     protocol,
+                    window_secs,
                 },
                 approval: None,
+                simulator_path,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -4641,7 +4651,14 @@ pub async fn automotive_live_monitor(
     }
     #[cfg(not(feature = "automotive-scapy"))]
     {
-        let _ = (state, project_root, interface, protocol);
+        let _ = (
+            state,
+            project_root,
+            interface,
+            protocol,
+            window_secs,
+            simulator_path,
+        );
         Err(automotive_feature_unavailable())
     }
 }
@@ -4656,6 +4673,7 @@ pub async fn automotive_scan_uds(
     interface: String,
     request_ids: Vec<u32>,
     services: Vec<u8>,
+    simulator_path: Option<PathBuf>,
 ) -> Result<serde_json::Value, String> {
     #[cfg(feature = "automotive-scapy")]
     {
@@ -4669,6 +4687,7 @@ pub async fn automotive_scan_uds(
                     services,
                 },
                 approval: None,
+                simulator_path,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -4676,7 +4695,14 @@ pub async fn automotive_scan_uds(
     }
     #[cfg(not(feature = "automotive-scapy"))]
     {
-        let _ = (state, project_root, interface, request_ids, services);
+        let _ = (
+            state,
+            project_root,
+            interface,
+            request_ids,
+            services,
+            simulator_path,
+        );
         Err(automotive_feature_unavailable())
     }
 }

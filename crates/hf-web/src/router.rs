@@ -5160,6 +5160,7 @@ async fn automotive_capabilities(
             project_root,
             command: hf_service::automotive::AutomotiveCommand::Capabilities,
             approval: None,
+            simulator_path: None,
         })
         .await
         .map(Json)
@@ -5192,6 +5193,7 @@ async fn automotive_analyze_capture(
                 capture_path,
             },
             approval: None,
+            simulator_path: None,
         })
         .await
         .map(Json)
@@ -5297,6 +5299,7 @@ async fn automotive_generate_mutations(
                 media_type: request.media_type,
             },
             approval: None,
+            simulator_path: None,
         })
         .await
         .map(Json)
@@ -5333,6 +5336,7 @@ async fn automotive_build_replay_plan(
                 deterministic_seed: request.deterministic_seed,
             },
             approval: None,
+            simulator_path: None,
         })
         .await
         .map(Json)
@@ -5346,6 +5350,9 @@ struct AutomotiveExecuteReplayRequest {
     mode: hf_service::automotive::ModeConfig,
     plan: hf_service::automotive::ReplayPlan,
     approval: Option<hf_service::automotive::AutomotiveApprovalEvidence>,
+    /// Program in the project that answers on a private virtual bus.
+    #[serde(default)]
+    simulator_path: Option<PathBuf>,
 }
 
 #[cfg(feature = "automotive-scapy")]
@@ -5363,6 +5370,7 @@ async fn automotive_execute_replay(
                 plan: request.plan,
             },
             approval: request.approval,
+            simulator_path: request.simulator_path,
         })
         .await
         .map(Json)

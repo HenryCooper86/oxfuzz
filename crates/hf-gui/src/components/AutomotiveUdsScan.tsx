@@ -5,14 +5,17 @@ import {
   READ_ONLY_UDS_SERVICES,
   scanUdsAutomotive,
   type AutomotiveSettings,
+  type AutomotiveSimulatorOutcome,
   type UdsEcuView,
 } from "../lib/automotive";
 import { useToast } from "./ui/toastContext";
+import { AutomotiveSimulatorEnded } from "./AutomotiveSimulator";
 import { Badge, Button, Input, Select } from "./ui";
 
 interface AutomotiveUdsScanProps {
   projectRoot: string;
   settings: AutomotiveSettings;
+  simulatorPath: string;
   onOperation: () => void;
 }
 
@@ -34,7 +37,12 @@ function parseRequestIds(text: string): number[] {
  * Only read-only discovery services are offered; the service rejects anything
  * else before dispatch. Physical bench is not offered here.
  */
-export function AutomotiveUdsScan({ projectRoot, settings, onOperation }: AutomotiveUdsScanProps) {
+export function AutomotiveUdsScan({
+  projectRoot,
+  settings,
+  simulatorPath,
+  onOperation,
+}: AutomotiveUdsScanProps) {
   const { t } = useI18n();
   const { toast } = useToast();
   const interfaces = settings.virtual_interfaces;
@@ -43,8 +51,10 @@ export function AutomotiveUdsScan({ projectRoot, settings, onOperation }: Automo
   const [services, setServices] = useState<number[]>([0x3e, 0x22]);
   const [busy, setBusy] = useState(false);
   const [ecus, setEcus] = useState<UdsEcuView[] | null>(null);
-  const ready =
+  const [ended, setEnded] = useState<AutomotiveSimulatorOutcome | null>(null);
+  const allowed =
     settings.enabled && settings.allowed_modes.includes("virtual_can") && interfaces.length > 0;
+  const ready = allowed && simulatorPath !== "";
 
   function toggleService(sid: number) {
     setServices((prev) => (prev.includes(sid) ? prev.filter((value) => value !== sid) : [...prev, sid]));
@@ -54,8 +64,17 @@ export function AutomotiveUdsScan({ projectRoot, settings, onOperation }: Automo
     const requestIds = parseRequestIds(requestIdsText);
     if (!ready || busy || services.length === 0 || requestIds.length === 0) return;
     setBusy(true);
+    setEnded(null);
+    setEcus(null);
     try {
-      const outcome = await scanUdsAutomotive({ projectRoot, interface: iface, requestIds, services });
+      const outcome = await scanUdsAutomotive({
+        projectRoot,
+        interface: iface,
+        requestIds,
+        services,
+        simulatorPath,
+      });
+      setEnded(outcome.simulator ?? null);
       setEcus(outcome.result.data.ecus);
       toast({
         title: t("automotive.uds.scanned", { count: outcome.result.data.ecus.length }),
@@ -138,10 +157,11 @@ export function AutomotiveUdsScan({ projectRoot, settings, onOperation }: Automo
         </Button>
       </div>
 
+      <AutomotiveSimulatorEnded outcome={ended} />
       {!ready && (
         <div className="flex items-start gap-2 text-11px text-text-muted">
           <ShieldAlert size={14} className="shrink-0 text-warning" />
-          <span>{t("automotive.uds.gated")}</span>
+          <span>{t(allowed ? "automotive.simulator.needed" : "automotive.uds.gated")}</span>
         </div>
       )}
 
