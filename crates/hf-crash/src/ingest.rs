@@ -473,7 +473,10 @@ fn is_regular_file(path: &Path) -> bool {
 /// What an artifact with no report beside it is, by the name the engine gave
 /// it. libFuzzer names an input that was running when its memory limit was
 /// hit `oom-<sha1>`; the limit is often reached across many inputs, so the
-/// input replays cleanly alone and leaves nothing better to go on.
+/// input replays cleanly alone and leaves nothing better to go on. AFL++ names
+/// an input after the signal that ended it (`sig:09`); signal 9 is the kernel
+/// killing a worker at the memory limit every worker of the run shares, so it
+/// says as little about the input alone.
 fn unreported_artifact(name: &str) -> (CrashKind, String, String) {
     if name.starts_with("oom-") {
         (
@@ -481,9 +484,34 @@ fn unreported_artifact(name: &str) -> (CrashKind, String, String) {
             crate::classify::OOM_KILL_SIGNATURE.to_owned(),
             "out of memory: libFuzzer reached its memory limit while running this input".to_owned(),
         )
+    } else if let Some(signal) = afl_signal(name) {
+        if signal == 9 {
+            (
+                CrashKind::Other,
+                crate::classify::OOM_KILL_SIGNATURE.to_owned(),
+                "out of memory: killed by signal 9 at the memory limit the run's workers share; \
+                 alone, this input may not reach it"
+                    .to_owned(),
+            )
+        } else {
+            (
+                CrashKind::Other,
+                String::new(),
+                format!(
+                    "AFL++ saw signal {signal} while running this input; no report describes it"
+                ),
+            )
+        }
     } else {
         (CrashKind::Other, String::new(), String::new())
     }
+}
+
+/// The signal in an AFL++ crash name (`id:000000,sig:09,...`).
+fn afl_signal(name: &str) -> Option<u8> {
+    name.split(',')
+        .find_map(|field| field.strip_prefix("sig:"))
+        .and_then(|signal| signal.parse().ok())
 }
 
 fn is_libfuzzer_crash(name: &str) -> bool {
@@ -831,6 +859,34 @@ mod tests {
             "{}",
             crash.summary
         );
+    }
+
+    #[test]
+    fn afl_memory_kills_are_one_finding_and_other_signals_keep_their_own() {
+        // LibTIFF: five inputs killed by signal 9 replayed cleanly, and each
+        // became a finding named after a warning libtiff happened to print.
+        let dir = tmp();
+        let crashes = dir.join("main").join("crashes");
+        std::fs::create_dir_all(&crashes).unwrap();
+        for name in [
+            "id:000000,sig:09,src:000000,op:havoc,rep:4",
+            "id:000001,sig:09,src:000001,op:splice,rep:2",
+            "id:000002,sig:11,src:000001,op:havoc,rep:2",
+        ] {
+            std::fs::write(crashes.join(name), name).unwrap();
+        }
+
+        let result =
+            ingest_for_engine(&dir, EngineKind::AflPlusPlus, Uuid::nil(), Uuid::nil()).unwrap();
+
+        assert_eq!(result.crashes.len(), 3);
+        for crash in &result.crashes[..2] {
+            assert_eq!(crash.stack_signature, "out-of-memory-kill");
+            assert!(crash.summary.contains("signal 9"), "{}", crash.summary);
+        }
+        assert_eq!(result.crashes[2].stack_signature, "");
+        assert!(result.crashes[2].summary.contains("signal 11"));
+        assert_eq!(crate::dedup(result.crashes).len(), 2);
     }
 
     #[test]

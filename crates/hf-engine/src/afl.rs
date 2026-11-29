@@ -426,6 +426,12 @@ pub fn parse_fuzzer_stats(contents: &[u8]) -> Result<AflFuzzerStats, AflStatsErr
             _ => {}
         }
     }
+    // An instance still calibrating divides its first execs by almost no time.
+    // Dropped here, where its own run time is known: merged with an instance
+    // that has started, the rate would look measured.
+    if stats.run_time_secs == Some(0) {
+        stats.execs_per_sec = None;
+    }
     Ok(stats)
 }
 
