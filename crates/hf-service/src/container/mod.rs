@@ -1460,6 +1460,24 @@ impl ServiceContainer {
         self.active_harness_locked(project, target, engine).await
     }
 
+    /// Check that `target` has an active harness `engine` can run, so a caller
+    /// can refuse before work that only such a run would use, such as drafting
+    /// seeds with a model. The run itself checks everything again.
+    ///
+    /// # Errors
+    /// Returns `ClassifiedError` when there is no active harness, or it is
+    /// built for another engine.
+    pub async fn check_run_harness(
+        &self,
+        project: &Path,
+        target: &str,
+        engine: EngineKind,
+    ) -> Result<(), ClassifiedError> {
+        self.active_harness(project, target, engine)
+            .await
+            .map(|_| ())
+    }
+
     /// Resolve the active harness while the caller retains the workspace
     /// operation lease for its complete qualification operation.
     async fn active_harness_locked(

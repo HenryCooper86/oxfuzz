@@ -73,12 +73,23 @@ impl hf_core::runtime::RuntimeAdapter for ShowmapRuntime {
                     "showmap unavailable".to_owned(),
                 ));
             }
-            let input = cmd.last().cloned().unwrap_or_default();
-            let name = Path::new(&input)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            stdout = self.maps.get(&name).cloned().unwrap_or_default();
+            // One call covers the directory named after `-i`.
+            let directory = cmd
+                .iter()
+                .position(|argument| argument == "-i")
+                .and_then(|flag| cmd.get(flag + 1))
+                .expect("capture replays a directory in one call");
+            let directory = cwd.join(directory.trim_start_matches("/work/"));
+            let mut names: Vec<String> = std::fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            stdout = names
+                .iter()
+                .filter_map(|name| self.maps.get(name))
+                .cloned()
+                .collect();
         }
         Ok(hf_core::runtime::CommandResult {
             exit_code: 0,
@@ -247,7 +258,7 @@ async fn capture_persists_a_run_edge_set_and_recapture_reuses_it() {
     assert_eq!(capture.inputs, 2);
     assert_eq!(capture.binary_sha256, run.binary_sha256);
     assert!(!capture.already_retained);
-    assert_eq!(runtime.showmap_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(runtime.showmap_calls.load(Ordering::SeqCst), 1);
 
     let retained = store.run_edge_set(run.run_id).await.unwrap().unwrap();
     assert_eq!(retained.edge_count, 3);
@@ -262,7 +273,7 @@ async fn capture_persists_a_run_edge_set_and_recapture_reuses_it() {
     let again = container.capture_run_edge_set(run.run_id).await.unwrap();
     assert!(again.already_retained);
     assert_eq!(again.edges, 3);
-    assert_eq!(runtime.showmap_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(runtime.showmap_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -504,7 +515,7 @@ async fn closeout_captures_the_edge_set_and_a_second_pass_reuses_it() {
         }
         other => panic!("edge-set capture should complete, got {other:?}"),
     }
-    assert_eq!(runtime.showmap_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(runtime.showmap_calls.load(Ordering::SeqCst), 1);
     assert!(store.run_edge_set(run.run_id).await.unwrap().is_some());
 
     let second = container.close_out_run(run.run_id).await.unwrap();
@@ -521,7 +532,7 @@ async fn closeout_captures_the_edge_set_and_a_second_pass_reuses_it() {
     }
     assert_eq!(
         runtime.showmap_calls.load(Ordering::SeqCst),
-        2,
+        1,
         "the second closeout pass must not re-measure"
     );
 }

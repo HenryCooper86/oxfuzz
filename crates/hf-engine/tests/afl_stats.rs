@@ -468,3 +468,27 @@ fn reader_rejects_symlinked_instance_directories() {
         Err(hf_engine::afl::AflStatsError::UnsafePath(_))
     ));
 }
+
+#[test]
+fn a_calibrating_worker_adds_no_rate_to_the_run() {
+    // Eight workers on LibTIFF: the ones still calibrating reported 21 million
+    // execs/s, and the run summary printed it as the peak.
+    let root = tempfile::tempdir().unwrap();
+    for (instance, stats) in [
+        (
+            "main",
+            "execs_per_sec : 21196000.00\nexecs_done : 21196\nrun_time : 0\n",
+        ),
+        (
+            "s1",
+            "execs_per_sec : 2000.00\nexecs_done : 16000\nrun_time : 8\n",
+        ),
+    ] {
+        let directory = root.path().join(instance);
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("fuzzer_stats"), stats).unwrap();
+    }
+    let run = read_fuzzer_stats(root.path()).unwrap().unwrap();
+    assert_eq!(run.execs_per_sec, Some(2000.0));
+    assert_eq!(run.execs_done, Some(37_196));
+}

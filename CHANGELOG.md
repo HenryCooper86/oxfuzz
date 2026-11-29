@@ -47,6 +47,15 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- The edge set of an AFL++ run is measured in one sandboxed call. It took one
+  container per corpus input, which held every AFL++ run open for up to ten
+  minutes after its end and then gave up on any corpus of about a thousand.
+- AFL++ inputs killed by signal 9 are one out-of-memory finding. Those that
+  replayed cleanly were each a finding named after a warning of the target.
+- The peak speed of a multi-worker AFL++ run no longer includes workers still
+  calibrating, which could report millions of executions per second.
+- `oxfuzz run` refuses a missing harness, or one built for another engine,
+  before it asks the model for seeds.
 - The dangerous-service check reads the service of a segmented or CAN FD UDS
   request; before, its length header was taken for the service, so a denied one
   could be replayed on the bench inside a first frame.

@@ -33,8 +33,6 @@ use super::{resolve_internal_run, ServiceContainer, EXACT_DOCKER_IMAGE_REV_PREFI
 const EDGE_SET_CAPTURE_MAX_INPUTS: usize = 10_000;
 /// Wall-clock budget for one edge-set capture operation.
 const EDGE_SET_CAPTURE_OPERATION_SECS: u64 = 600;
-/// Per-input `afl-showmap` budget.
-const EDGE_SET_CAPTURE_COMMAND_SECS: u64 = 10;
 /// How many ids of each exclusive side a diff report samples. Counts are
 /// exact regardless; the samples exist so a human can spot-check what moved.
 const EDGE_DIFF_SAMPLE_CAP: usize = 64;
@@ -246,15 +244,16 @@ impl ServiceContainer {
                 corpus.entries.len()
             )));
         }
-        let mut entries: Vec<_> = corpus.entries.iter().collect();
-        entries.sort_by(|left, right| left.path.cmp(&right.path));
+        let inputs = corpus.entries.len();
 
         let binary_container = format!("/work/runs/{}/input/harness", run.id);
         let limits = hf_core::runtime::ResourceLimits {
             max_mem_mb: resolved.max_mem_mb,
             max_cpus: resolved.max_cpus,
-            max_duration_secs: EDGE_SET_CAPTURE_COMMAND_SECS.min(resolved.duration_secs),
-            env: std::collections::HashMap::new(),
+            max_duration_secs: resolved.duration_secs,
+            // The workspace is read-only, and the replay writes each input to a
+            // temporary file.
+            env: std::collections::HashMap::from([("AFL_TMPDIR".to_owned(), "/tmp".to_owned())]),
             ptrace: false,
         };
         let sandbox = hf_core::runtime::SandboxOptions {
@@ -262,46 +261,34 @@ impl ServiceContainer {
             workspace_read_only: true,
             ..hf_core::runtime::SandboxOptions::default()
         };
-        let deadline =
-            tokio::time::Instant::now() + std::time::Duration::from_secs(resolved.duration_secs);
+        // One sandboxed process for the whole corpus: one container per input
+        // spent this budget starting containers and never finished.
+        let args = hf_engine::showmap::build_showmap_union_args(
+            &binary_container,
+            &container_input_path(&workspace, &corpus_dir),
+        );
+        let result = self
+            .runtime
+            .run_command_opts(&args, &workspace, &limits, &sandbox)
+            .await?
+            .require_completed("AFL++ edge-set capture")?;
         let mut set = EdgeSet::new();
-        let mut replayed = 0_u64;
-        for entry in entries {
-            let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
-            else {
-                return Err(ClassifiedError::Sandbox(
-                    "edge-set capture exceeded its 10-minute operation budget".to_owned(),
-                ));
-            };
-            let input_container = container_input_path(&workspace, &entry.path);
-            let args = hf_engine::showmap::build_showmap_args(&binary_container, &input_container);
-            let result = tokio::time::timeout(
-                remaining,
-                self.runtime
-                    .run_command_opts(&args, &workspace, &limits, &sandbox),
-            )
-            .await
-            .map_err(|_| {
-                ClassifiedError::Sandbox(
-                    "edge-set capture exceeded its 10-minute operation budget".to_owned(),
-                )
-            })?;
-            let result = result?.require_completed("AFL++ edge-set capture")?;
-            hf_engine::showmap::fold_showmap_into_edge_set(&mut set, &result.stdout)?;
-            replayed += 1;
-        }
+        hf_engine::showmap::fold_showmap_into_edge_set(&mut set, &result.stdout)?;
         if set.count() == 0 {
             return Err(ClassifiedError::Validation(format!(
                 "no replayed input of run '{}' produced a coverage edge; the run's binary is not \
-                 AFL-instrumented or cannot execute its retained inputs",
-                run.id
+                 AFL-instrumented or cannot execute its retained inputs (afl-showmap exited with \
+                 status {}: {})",
+                run.id,
+                result.exit_code,
+                result.stderr.trim()
             )));
         }
         Ok(RunEdgeSetRecord {
             run_id: run.id,
             binary_sha256,
             sandbox_rev,
-            inputs: replayed,
+            inputs: u64::try_from(inputs).unwrap_or(u64::MAX),
             edge_count: set.count(),
             edge_map: set.as_bytes().to_vec(),
             collected_at: chrono::Utc::now(),

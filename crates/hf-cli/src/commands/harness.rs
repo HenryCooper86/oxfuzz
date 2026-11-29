@@ -494,6 +494,12 @@ pub(crate) async fn cmd_run(
         if ai == AiOption::Off {
             println!("--ai off: no model is called at any step of this run.");
         }
+        println!("Checking the active harness of {target} for a {engine} run for {duration_secs}s");
+        // Before the seeds: a model draft for a harness this engine cannot run
+        // costs minutes and calls for nothing.
+        container
+            .check_run_harness(&project, target, engine_kind)
+            .await?;
         // Ensure a seed corpus exists before running: format-aware LLM seeds
         // when a provider is configured, the service's heuristic seeds
         // otherwise (the same seeding a campaign does). A failure here is not
