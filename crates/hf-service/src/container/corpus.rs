@@ -1349,6 +1349,14 @@ mod resource_exhaustion_tests {
 /// the harness binary it was started as: a Go test binary has no such pass,
 /// and the Atheris, Jazzer and Jazzer.js launchers are not that binary.
 fn minimize_unsupported(engine: EngineKind) -> Option<String> {
+    if engine == EngineKind::AflPlusPlus {
+        return Some(
+            "`--op minimize` is libFuzzer's merge pass; the active harness is built for afl++, \
+             whose corpus `--op afl-cmin` minimizes (or `--op cprune` for one input per \
+             coverage map)"
+                .to_owned(),
+        );
+    }
     matches!(
         engine,
         EngineKind::GoNative | EngineKind::Atheris | EngineKind::Jazzer | EngineKind::JazzerJs
@@ -1385,6 +1393,9 @@ mod minimize_unsupported_tests {
             assert!(super::minimize_unsupported(engine).is_some());
         }
         assert!(super::minimize_unsupported(EngineKind::LibFuzzer).is_none());
-        assert!(super::minimize_unsupported(EngineKind::AflPlusPlus).is_none());
+        // lz4 under AFL++: the refusal said to build a libFuzzer harness and
+        // never named `--op afl-cmin`, the AFL++ way to minimize.
+        let afl = super::minimize_unsupported(EngineKind::AflPlusPlus).unwrap();
+        assert!(afl.contains("--op afl-cmin"), "{afl}");
     }
 }
