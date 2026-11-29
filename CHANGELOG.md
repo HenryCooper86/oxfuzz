@@ -47,7 +47,6 @@ retain only the current release; older entries remain here as the record.
   Windows text and `m<N>M` multiplexing were each refused, and float signals
   decoded as integers.
 - candump and CRTD imports refuse ids that do not fit their frame format.
-||||||| 5f7ade47
 - Automotive PCAP analysis decodes frames. Every packet was kept as undecoded
   bytes with no arbitration id and labelled with the requested protocol, even
   a capture of another bus, which is now refused. UDS captures yield protocol
