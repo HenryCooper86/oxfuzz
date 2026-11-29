@@ -94,7 +94,11 @@ dependency-light and fully under test; the permissively licensed `can-dbc` crate
 variables) is later needed. Encoding rules that the parser applies: a `BO_` id
 carries the 29-bit extended-frame flag in bit 31 (`id & 0x1FFF_FFFF`,
 `extended = id & 0x8000_0000 != 0`); byte order `1` = little-endian (Intel),
-`0` = big-endian (Motorola); value type `+` = unsigned, `-` = signed.
+`0` = big-endian (Motorola); value type `+` = unsigned, `-` = signed, and
+`SIG_VALTYPE_` 1 and 2 make a 32- or 64-bit signal an IEEE 754 float. Bare
+keywords (the `NS_` section) and the text of multi-line strings are not
+statements, `VAL_` lines for environment variables are ignored, and the
+`VECTOR__INDEPENDENT_SIG_MSG` pseudo message is not a frame.
 
 ### 4.2 Deterministic decode
 
@@ -134,7 +138,10 @@ a typed error on malformed input.
 candump (SocketCAN `candump -l`), Vector ASC, CRTD (OVMS), GVRET native CSV.
 Field-level semantics are taken from each format's specification. Standard vs
 29-bit extended identification, remote/error frames, and the CAN-FD form are
-handled per format.
+handled per format. Error frames appear in the frame list but not in per-id
+results, since their id field holds error flags. CAN FD lines in Vector ASC are
+not imported yet; they are counted and reported. A capture with no frame of the
+chosen format is refused. Text inputs are UTF-8 or single-byte Western text.
 
 ### 5.3 BLF (deferred)
 
@@ -219,9 +226,9 @@ of the underlying series.
 
 ### 8.2 Capture diff (pure Rust, `hf-automotive::analysis`)
 
-Compare two transcripts and report added/removed ids, changed payloads per id,
-and timing deltas -- a direct RE aid and a complement to state-signature
-novelty. A `DiffCaptures` service operation runs it over two staged artifacts.
+Compare two transcripts and report added/removed ids and the ids whose payload
+set changed -- a direct RE aid and a complement to state-signature novelty.
+Timing deltas are not reported; per-id mean periods come from each import. A `DiffCaptures` service operation runs it over two staged artifacts.
 
 ### 8.3 Frame sender / periodic transmit
 

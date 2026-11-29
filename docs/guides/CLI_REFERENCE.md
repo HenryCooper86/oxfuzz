@@ -860,8 +860,8 @@ for each one's flags):
 | `enable` / `disable` | Enable the runtime automotive policy without changing its limits, or disable it. |
 | `capabilities` | Inspect the capabilities of the configured pinned sidecar. |
 | `analyze <project> --protocol <p> --capture <pcap>` | Analyze an immutable PCAP capture offline. |
-| `import` | Import and analyze a CAN log offline (`candump`, `vector_asc`, `crtd`, `gvret_csv`), optionally decoding signals with a DBC database; prints JSON. |
-| `diff` | Compare two CAN logs of the same format offline and report per-id differences; prints JSON. |
+| `import` | Import and analyze a CAN log offline (`candump`, `vector_asc`, `crtd`, `gvret_csv`), optionally decoding signals with a DBC database; prints JSON. CAN FD frames in a `vector_asc` trace are not supported: they are left out and counted in `skipped_frames`. A capture with no frame of the chosen format is refused. |
+| `diff` | Compare two CAN logs of the same format offline and report per-id differences (ids in only one log, and ids whose payloads differ; not timing); prints JSON. |
 | `monitor` | Run a bounded, read-only live capture on an allowlisted virtual CAN interface and retain the evidence. |
 | `scan` | Run a read-only UDS ECU/service discovery scan on a virtual CAN interface; only read-only discovery services are permitted. |
 | `mutate` | Generate a deterministic field-aware mutation artifact. |

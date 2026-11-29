@@ -198,6 +198,9 @@ pub fn bus_stats(frames: &[FrameRecord]) -> BusStats {
     for frame in frames {
         first = first.min(frame.timestamp_micros);
         last = last.max(frame.timestamp_micros);
+        if frame.kind == FrameKind::Error {
+            continue; // its id field holds error flags, not an arbitration id
+        }
         timestamps
             .entry(FrameIdentity::from(frame))
             .or_default()
@@ -248,7 +251,7 @@ fn average_period(sorted: &[u64]) -> Option<u64> {
 #[must_use]
 pub fn change_maps(frames: &[FrameRecord]) -> Vec<ChangeMap> {
     let mut payloads: BTreeMap<FrameIdentity, Vec<Vec<u8>>> = BTreeMap::new();
-    for frame in frames {
+    for frame in frames.iter().filter(|f| f.kind != FrameKind::Error) {
         payloads
             .entry(FrameIdentity::from(frame))
             .or_default()
@@ -288,7 +291,7 @@ pub fn change_maps(frames: &[FrameRecord]) -> Vec<ChangeMap> {
 pub fn diff(first: &[FrameRecord], second: &[FrameRecord]) -> CaptureDiff {
     let group = |frames: &[FrameRecord]| -> BTreeMap<FrameIdentity, BTreeSet<Vec<u8>>> {
         let mut map: BTreeMap<FrameIdentity, BTreeSet<Vec<u8>>> = BTreeMap::new();
-        for frame in frames {
+        for frame in frames.iter().filter(|f| f.kind != FrameKind::Error) {
             map.entry(FrameIdentity::from(frame))
                 .or_default()
                 .insert(frame.data.clone());

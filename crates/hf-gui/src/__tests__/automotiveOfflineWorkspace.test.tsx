@@ -20,7 +20,7 @@ const frame = (id: number, value: number, extra: Partial<OfflineFrameView> = {})
   signals: [{ name: "Speed", value, unit: "km/h", label: null }], ...extra,
 });
 const capture: CaptureImport = {
-  format: "candump", frame_count: 2, truncated: false, dbc_message_count: 1,
+  format: "candump", frame_count: 2, skipped_frames: 0, truncated: false, dbc_message_count: 1,
   unique_ids: 1, duration_micros: 1_000_000, frames_per_second: 2,
   frames: [frame(0x123, 10), frame(0x123, 20)], per_id: [], change_maps: [],
   protocol_states: { completed_pdus: 0, malformed_frames: 0, unique_states: [], transitions: [] },
@@ -150,4 +150,13 @@ it("renders constant signal values without duplicate React keys", async () => {
   } finally {
     errors.mockRestore();
   }
+});
+
+it("says when frames are left out or not all shown", async () => {
+  await mount();
+  io.invoke.mockResolvedValueOnce({ ...capture, frame_count: 600, skipped_frames: 3 });
+  await click("Analyze");
+  expect(host.textContent).toContain("3 CAN FD frames");
+  // Below the backend's cap but above the table's.
+  expect(host.textContent).toContain("of 600 frames");
 });

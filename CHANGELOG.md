@@ -37,6 +37,16 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- Automotive capture import: GVRET CSV with a `Dir` column kept no payload;
+  Vector ASC relative timestamps and remote frames without a length were
+  misread; a capture read in the wrong format returned nothing, so a
+  comparison of two such captures reported no differences. Each is fixed, and
+  CAN FD frames left out of a Vector ASC import are counted.
+- DBC databases written by Vector tools load. The standard `NS_` section,
+  multi-line comments, environment-variable value tables, `degree` units in
+  Windows text and `m<N>M` multiplexing were each refused, and float signals
+  decoded as integers.
+- candump and CRTD imports refuse ids that do not fit their frame format.
 - A running `oxfuzz serve` or desktop app now owns the schedules file. A
   second server or app on the same data refuses to start instead of sharing
   it. `oxfuzz schedule create`, `delete`, `enable`, `disable` and
