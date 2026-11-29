@@ -12,6 +12,9 @@ retain only the current release; older entries remain here as the record.
 
 ### Added
 
+- A virtual UDS replay plan built from a capture sends its requests and expects
+  their responses, instead of sending nothing. Frames that belong to no exchange
+  are left out and counted.
 - Virtual CAN operations can run against your own simulator
   (`oxfuzz automotive monitor|scan|replay --simulator`, and a panel in the
   Automotive view). Their bus is private and was always empty, so a monitor
@@ -44,6 +47,9 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- The dangerous-service check reads the service of a segmented or CAN FD UDS
+  request; before, its length header was taken for the service, so a denied one
+  could be replayed on the bench inside a first frame.
 - The Stateful Lab works in the browser interface, where every request failed.
   It no longer reports a reset verdict when no reset was made;
   you choose the operations before and after one. Its plans name operations
@@ -63,8 +69,7 @@ retain only the current release; older entries remain here as the record.
   a capture of another bus, which is now refused. UDS captures yield protocol
   states, so state promotion, the Stateful Lab and the report's state section
   have evidence to work on; no operation had ever produced one. Rebuild the
-  sidecar image (`scripts/build-scapy-sidecar.sh`) to get this. Replaying a
-  plan built from a capture still does not transmit anything.
+  sidecar image (`scripts/build-scapy-sidecar.sh`) to get this.
 - A running `oxfuzz serve` or desktop app now owns the schedules file. A
   second server or app on the same data refuses to start instead of sharing
   it. `oxfuzz schedule create`, `delete`, `enable`, `disable` and

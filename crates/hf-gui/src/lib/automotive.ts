@@ -182,6 +182,8 @@ export interface AutomotiveOperationOutcome<
   transcript_sha256: string | null;
   artifact_dir: string;
   simulator?: AutomotiveSimulatorOutcome;
+  /** Captured frames a replay plan leaves out: they belong to no UDS exchange. */
+  omitted_events?: number;
 }
 
 export type AutomotiveOperationStatus =

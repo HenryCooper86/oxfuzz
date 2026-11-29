@@ -72,6 +72,10 @@ SHA-256, returned `transcript.sha256`, typed `transcript_hash`, and response
 artifact directly after staged size and digest verification; the legacy
 `{"events": [...]}` test shape remains accepted for compatibility.
 
+A virtual UDS plan sends the requests of its transcript and expects their
+responses, inferred from which id answers which; other frames are left out. No
+other plan transmits what a capture recorded as received.
+
 A SocketCAN packet becomes an event of its data bytes with its arbitration id;
 a UDP or TCP packet becomes an event of its payload. A capture holding only
 other traffic than the requested protocol needs is refused. The decoder does

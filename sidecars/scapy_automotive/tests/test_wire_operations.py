@@ -120,7 +120,8 @@ class WireOperationTests(unittest.TestCase):
                     "payload": {
                         "protocol": "uds",
                         "source": transcript_ref,
-                        "target_mode": "virtual_can",
+                        # One frame is no UDS exchange for a virtual plan.
+                        "target_mode": "physical_bench",
                         "deterministic_seed": 3,
                         "limits": operation_limits(),
                     },

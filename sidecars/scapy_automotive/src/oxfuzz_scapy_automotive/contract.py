@@ -24,6 +24,7 @@ from .replay import (
     UnavailableTransport,
     build_replay_plan,
     execute_replay_plan,
+    infer_uds_directions,
     physical_replay_scope_sha256,
 )
 from .state import uds_state_signatures
@@ -441,6 +442,16 @@ def _build_replay_plan(
             "canonical transcript bytes do not match the semantic transcript digest",
             field="payload.source.sha256",
         )
+    # Only the isolated virtual bus: a capture never becomes a physical send.
+    if protocol == "uds" and target_mode == "virtual_can" and canonical_artifact:
+        events = infer_uds_directions(events)
+        if not events:
+            raise SidecarError(
+                "pcap_decode_error",
+                "the capture holds no UDS request with its response, so there is nothing to "
+                "replay",
+                field="payload.source",
+            )
     internal = build_replay_plan(
         {
             "protocol": protocol,
