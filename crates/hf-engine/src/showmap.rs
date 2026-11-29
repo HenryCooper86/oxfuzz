@@ -22,6 +22,29 @@ pub fn build_showmap_args(binary: &str, input: &str) -> Vec<String> {
     args
 }
 
+/// Build the `afl-showmap` command that prints the union of the coverage every
+/// file below `directory` exercises.
+///
+/// One process replays them all through the fork server, so it costs a fraction
+/// of one command per input. An input that crashes or times out contributes what
+/// it covered, as it does alone.
+#[must_use]
+pub fn build_showmap_union_args(binary: &str, directory: &str) -> Vec<String> {
+    [
+        "afl-showmap",
+        "-C",
+        "-i",
+        directory,
+        "-o",
+        "/dev/stdout",
+        "-q",
+        "--",
+        binary,
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
 /// The parsed, sorted, de-duplicated `(edge_id, hit-count bucket)` tuples of
 /// one input's `afl-showmap` output. Empty when the binary ran no edge at all.
 #[must_use]
@@ -167,6 +190,15 @@ fn classify_count(count: u64) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn union_args_replay_a_directory_in_one_process() {
+        let args = build_showmap_union_args("/work/fuzz", "/work/corpus");
+        assert_eq!(
+            args.join(" "),
+            "afl-showmap -C -i /work/corpus -o /dev/stdout -q -- /work/fuzz"
+        );
+    }
 
     #[test]
     fn showmap_args_target_stdout_and_input() {

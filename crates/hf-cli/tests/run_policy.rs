@@ -55,6 +55,8 @@ fn omitted_run_duration_uses_the_configured_default() {
     assert!(!output.status.success(), "fixture has no approved harness");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("for 23s"), "{stdout}");
+    // The missing harness is named before any seed is prepared.
+    assert!(!stdout.contains("Seeding the corpus"), "{stdout}");
 }
 
 #[test]
