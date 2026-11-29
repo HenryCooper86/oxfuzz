@@ -26,7 +26,7 @@ fn script() -> EcuScript {
         initial_state: "default".to_owned(),
         rules: vec![
             rule("default", "scan_uds", "positive", "extended"),
-            rule("extended", "replay", "positive", "extended"),
+            rule("extended", "execute_replay", "positive", "extended"),
         ],
     }
 }
@@ -35,7 +35,7 @@ fn plan_request() -> SequencePlanRequest {
     SequencePlanRequest {
         protocol: AutomotiveProtocol::Uds,
         mode: AutomotiveMode::VirtualCan,
-        operations: vec!["scan_uds".to_owned(), "replay".to_owned()],
+        operations: vec!["scan_uds".to_owned(), "execute_replay".to_owned()],
         state_model: None,
     }
 }
@@ -102,7 +102,7 @@ fn an_unreachable_step_is_reported_rather_than_failing_the_plan() {
         rules: vec![rule("default", "scan_uds", "positive", "extended")],
     };
     let mut request = plan_request();
-    request.operations = vec!["scan_uds".to_owned(), "replay".to_owned()];
+    request.operations = vec!["scan_uds".to_owned(), "execute_replay".to_owned()];
     let plan = plan_sequence(&request, &[]);
     let simulation = simulate_plan(&narrow, &plan).expect("simulates");
 

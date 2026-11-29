@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { Workflow } from "lucide-react";
-import { Badge, Button, Textarea } from "./ui";
+import { Badge, Button, Select, Textarea } from "./ui";
 import { getTransport } from "../lib";
 import { useI18n } from "../i18nContext";
+import { listAutomotiveOperations, type AutomotiveOperationSummary } from "../lib/automotive";
 import type {
   LabMode,
   PlanSimulation,
@@ -15,6 +16,14 @@ import type {
 /// each physical transmission needs its own fresh approval, so a sequence
 /// runner has no place there.
 const MODES: LabMode[] = ["virtual_can", "offline_pcap"];
+
+/// What a plan may name in each mode; the service refuses anything else.
+const OPERATIONS: Record<LabMode, string[]> = {
+  virtual_can: ["scan_uds", "execute_replay"],
+  offline_pcap: ["analyze_capture"],
+};
+
+const HISTORY = 100;
 
 export function AutomotiveLabPanel({
   project,
@@ -29,6 +38,10 @@ export function AutomotiveLabPanel({
   const [plan, setPlan] = useState<SequencePlan | null>(null);
   const [simulation, setSimulation] = useState<PlanSimulation | null>(null);
   const [reset, setReset] = useState<ResetEvidence | null>(null);
+  // Operations that observed a state, to compare one before a reset with one after.
+  const [observers, setObservers] = useState<AutomotiveOperationSummary[]>([]);
+  const [baselineId, setBaselineId] = useState("");
+  const [afterId, setAfterId] = useState("");
   const [scriptJson, setScriptJson] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -48,23 +61,55 @@ export function AutomotiveLabPanel({
           project,
           protocol,
           mode,
-          operations: ["scan_uds", "replay"],
+          operations: OPERATIONS[mode],
         },
       });
       setPlan(proposed);
-      // The reset claim is checked against whatever baseline the evidence
-      // recorded; a missing digest stays unconfirmed rather than assumed good.
-      const baseline = observed.observed[0]?.digest ?? null;
-      const latest = observed.observed[observed.observed.length - 1]?.digest ?? null;
-      setReset(
-        await transport.invoke<ResetEvidence>("automotive_lab_reset", {
-          request: { baseline_digest: baseline, observed_digest: latest },
-        }),
+      setReset(null);
+      setBaselineId("");
+      setAfterId("");
+      const history = await listAutomotiveOperations(project, HISTORY, transport);
+      setObservers(
+        history.filter((operation) =>
+          operation.state_signatures.some((signature) => signature.protocol === protocol),
+        ),
       );
     } catch (e) {
       setCoverage(null);
       setPlan(null);
       setSimulation(null);
+      setReset(null);
+      setObservers([]);
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /// The first state an operation observed, which is the one it started in.
+  function startingState(id: string): string | null {
+    const operation = observers.find((candidate) => candidate.id === id);
+    return (
+      operation?.state_signatures.find((signature) => signature.protocol === protocol)?.digest ??
+      null
+    );
+  }
+
+  // Only the operator knows which operation preceded a reset and which followed
+  // it, so nothing is compared until both are named.
+  async function checkReset() {
+    setBusy(true);
+    setError(null);
+    try {
+      setReset(
+        await getTransport().invoke<ResetEvidence>("automotive_lab_reset", {
+          request: {
+            baseline_digest: startingState(baselineId),
+            observed_digest: startingState(afterId),
+          },
+        }),
+      );
+    } catch (e) {
       setReset(null);
       setError(String(e));
     } finally {
@@ -88,7 +133,7 @@ export function AutomotiveLabPanel({
             script,
             protocol,
             mode,
-            operations: ["scan_uds", "replay"],
+            operations: OPERATIONS[mode],
           },
         },
       );
@@ -249,6 +294,48 @@ export function AutomotiveLabPanel({
               <span className="text-xs font-mono text-text-muted">{step.state_before}</span>
             </div>
           ))}
+        </div>
+      )}
+
+      {observers.length > 1 && (
+        <div className="flex flex-col gap-2 mt-3">
+          <span className="text-xs font-medium text-text-secondary">
+            {t("automotiveLab.resetTitle")}
+          </span>
+          <p className="text-xs text-text-muted">{t("automotiveLab.resetHelp")}</p>
+          <div className="flex flex-wrap items-center gap-2">
+            {(
+              [
+                ["automotiveLab.resetBefore", baselineId, setBaselineId],
+                ["automotiveLab.resetAfter", afterId, setAfterId],
+              ] as const
+            ).map(([label, value, choose]) => (
+              <Select
+                key={label}
+                value={value}
+                onChange={(next) => {
+                  choose(next);
+                  setReset(null);
+                }}
+                placeholder={t(label)}
+                ariaLabel={t(label)}
+                options={observers.map((operation) => ({
+                  value: operation.id,
+                  label: `${operation.operation} ${operation.started_at.slice(0, 19)} ${operation.id.slice(0, 8)}`,
+                }))}
+                className="min-w-56"
+              />
+            ))}
+            <Button
+              variant="outline"
+              size="sm"
+              loading={busy}
+              disabled={!baselineId || !afterId || baselineId === afterId}
+              onClick={() => void checkReset()}
+            >
+              {t("automotiveLab.resetCheck")}
+            </Button>
+          </div>
         </div>
       )}
 

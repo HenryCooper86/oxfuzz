@@ -881,7 +881,10 @@ export interface OracleViolation {
 /// sequenceable mode and does not appear here.
 export type LabMode = "offline_pcap" | "virtual_can";
 
-export type PlanRefusal = "physical_bench_not_sequenceable" | "no_operations";
+export type PlanRefusal =
+  | "physical_bench_not_sequenceable"
+  | "no_operations"
+  | "operation_not_available";
 
 export interface ObservedState {
   digest: string;
