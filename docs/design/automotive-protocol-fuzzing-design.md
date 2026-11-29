@@ -329,6 +329,10 @@ reason code for why it was chosen. Ordering is deterministic: unreached states
 from the supplied model first, then states observed least recently, then digest
 order for stability.
 
+A plan may name only operations that exist in its mode (`live_monitor`,
+`scan_uds` and `execute_replay` on virtual CAN; the capture operations offline);
+anything else is refused with `operation_not_available`.
+
 The plan is advisory. Running it uses the existing approved automotive execution
 path, with its existing per-mode rules. Planning itself executes nothing and
 opens no interface.
@@ -402,6 +406,10 @@ Three outcomes, and only three:
 - **`mismatched`** -- both digests are present and differ. The reset did not
   restore the baseline.
 - **`unconfirmed`** -- a digest is missing, so nothing was compared.
+
+Nothing in retained evidence says that a reset happened, so the operator names
+the operation before it and the one after it; the first state each observed is
+compared. No verdict is shown until both are chosen.
 
 An unconfirmed reset is never treated as a successful one. Findings produced
 after a reset that was not confirmed are marked as not attributable to the

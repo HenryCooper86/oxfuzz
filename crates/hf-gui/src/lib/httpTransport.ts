@@ -28,6 +28,15 @@ interface CommandEndpoint {
   emptyBody?: boolean;
 }
 
+/** Commands whose desktop form wraps the route's flat body in `request`. */
+const UNWRAPPED_REQUESTS = new Set([
+  "allocation_propose",
+  "automotive_lab_coverage",
+  "automotive_lab_plan",
+  "automotive_lab_reset",
+  "automotive_lab_simulate",
+]);
+
 const COMMAND_MAP: Record<string, CommandEndpoint> = {
   discover: { method: "POST", path: "/discover" },
   ranked_discovery_start: { method: "POST", path: "/discover/operations" },
@@ -748,7 +757,7 @@ export function createHttpTransport(options: HttpTransportOptions = {}): Transpo
       }
       const requestArgs = command === "patch_defectdojo_config" || command === "patch_issue_tracker_config"
         ? typedPatchBody(args)
-        : command === "allocation_propose"
+        : UNWRAPPED_REQUESTS.has(command)
           ? args?.request as Record<string, unknown> | undefined
           : args;
       return request<T>(endpoint, requestArgs, options);

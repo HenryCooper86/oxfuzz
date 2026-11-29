@@ -44,6 +44,10 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- The Stateful Lab works in the browser interface, where every request failed.
+  It no longer reports a reset verdict when no reset was made;
+  you choose the operations before and after one. Its plans name operations
+  that exist, and a plan naming any other is refused.
 - Automotive capture import: GVRET CSV with a `Dir` column kept no payload;
   Vector ASC relative timestamps and remote frames without a length were
   misread; a capture read in the wrong format returned nothing, so a

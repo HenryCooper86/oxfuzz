@@ -32,7 +32,7 @@ fn request(mode: AutomotiveMode) -> SequencePlanRequest {
     SequencePlanRequest {
         protocol: AutomotiveProtocol::Uds,
         mode,
-        operations: vec!["scan_uds".to_owned(), "replay".to_owned()],
+        operations: vec!["scan_uds".to_owned(), "execute_replay".to_owned()],
         state_model: None,
     }
 }
@@ -57,7 +57,12 @@ fn virtual_and_offline_modes_plan_normally() {
             state(AutomotiveProtocol::Uds, "session", "default"),
             10,
         )];
-        let plan = plan_sequence(&request(mode), &observed);
+        let mut request = request(mode);
+        request.operations = hf_service::automotive_lab::sequenceable_operations(mode)
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
+        let plan = plan_sequence(&request, &observed);
         assert_eq!(plan.refusal, None, "{mode:?} is sequenceable");
         assert!(!plan.steps.is_empty());
         assert_eq!(plan.mode, mode);
@@ -185,4 +190,35 @@ fn a_plan_with_no_operations_is_empty_rather_than_invented() {
     let plan = plan_sequence(&req, &[]);
     assert!(plan.steps.is_empty());
     assert_eq!(plan.refusal, Some(PlanRefusal::NoOperations));
+}
+
+#[test]
+fn a_plan_names_only_operations_that_exist_in_its_mode() {
+    use hf_service::automotive_lab::{plan_sequence, sequenceable_operations, PlanRefusal};
+    let planned = |mode, operations: &[&str]| {
+        plan_sequence(
+            &hf_service::automotive_lab::SequencePlanRequest {
+                protocol: hf_automotive::AutomotiveProtocol::Uds,
+                mode,
+                operations: operations.iter().map(|name| (*name).to_owned()).collect(),
+                state_model: None,
+            },
+            &[],
+        )
+    };
+    for mode in [
+        hf_automotive::AutomotiveMode::VirtualCan,
+        hf_automotive::AutomotiveMode::OfflinePcap,
+    ] {
+        let names = sequenceable_operations(mode);
+        assert_eq!(planned(mode, names).refusal, None);
+        // The name the panel used, a made-up one, and one of the other mode's.
+        for wrong in ["replay", "made_up"] {
+            let plan = planned(mode, &[names[0], wrong]);
+            assert_eq!(plan.refusal, Some(PlanRefusal::OperationNotAvailable));
+            assert!(plan.steps.is_empty());
+        }
+    }
+    let offline = planned(hf_automotive::AutomotiveMode::OfflinePcap, &["scan_uds"]);
+    assert_eq!(offline.refusal, Some(PlanRefusal::OperationNotAvailable));
 }
