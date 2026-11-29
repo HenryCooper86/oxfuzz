@@ -166,6 +166,14 @@ export type AutomotiveFrontendResult =
   | AutomotiveReplayPlanResult
   | AutomotiveReplayResult;
 
+/** How the program on the private virtual bus ended. */
+export interface AutomotiveSimulatorOutcome {
+  program_sha256: string;
+  /** Set when it ended during the operation; null when it ran to the end. */
+  exit_code: number | null;
+  output_tail: string;
+}
+
 export interface AutomotiveOperationOutcome<
   TResult extends AutomotiveFrontendResult = AutomotiveFrontendResult,
 > {
@@ -173,6 +181,7 @@ export interface AutomotiveOperationOutcome<
   result: TResult;
   transcript_sha256: string | null;
   artifact_dir: string;
+  simulator?: AutomotiveSimulatorOutcome;
 }
 
 export type AutomotiveOperationStatus =
@@ -253,6 +262,8 @@ export interface ExecuteAutomotiveReplayInput {
   projectRoot: string;
   mode: AutomotiveModeConfig;
   plan: AutomotiveReplayPlan;
+  /** Program in the project that answers on the private virtual bus. */
+  simulatorPath?: string | null;
 }
 
 export interface GenerateAutomotiveMutationsInput {
@@ -531,6 +542,8 @@ export interface LiveMonitorInput {
   /** Allowlisted virtual CAN interface, e.g. vcan0. */
   interface: string;
   protocol?: AutomotiveProtocol;
+  /** Program in the project that answers on the private virtual bus. */
+  simulatorPath: string;
 }
 
 /**
@@ -547,6 +560,7 @@ export function liveMonitorAutomotive(
       projectRoot: input.projectRoot,
       interface: input.interface,
       protocol: input.protocol ?? "can",
+      simulatorPath: input.simulatorPath,
     },
   );
 }
@@ -575,6 +589,7 @@ export interface AutomotiveUdsScanOutcome {
   result: { result: "uds_scan"; data: UdsScanData };
   transcript_sha256: string | null;
   artifact_dir: string;
+  simulator?: AutomotiveSimulatorOutcome;
 }
 
 export interface ScanUdsInput {
@@ -582,6 +597,8 @@ export interface ScanUdsInput {
   interface: string;
   requestIds: number[];
   services: number[];
+  /** Program in the project that answers on the private virtual bus. */
+  simulatorPath: string;
 }
 
 /**
@@ -597,6 +614,7 @@ export function scanUdsAutomotive(
     interface: input.interface,
     requestIds: input.requestIds,
     services: input.services,
+    simulatorPath: input.simulatorPath,
   });
 }
 

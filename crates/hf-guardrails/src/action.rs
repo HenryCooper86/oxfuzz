@@ -75,6 +75,8 @@ pub enum Action {
         protocol: String,
         /// Maximum session duration in seconds.
         duration_secs: u64,
+        /// Digest of the operator's simulator program run on the private bus.
+        simulator_sha256: Option<String>,
     },
     /// Exchange frames through an allowlisted physical bench CAN interface.
     AutomotivePhysicalBench {
@@ -180,7 +182,13 @@ impl Action {
             Action::AutomotiveVirtualCan {
                 protocol,
                 duration_secs,
-            } => format!("automotive virtual CAN {protocol} for {duration_secs}s"),
+                simulator_sha256,
+            } => match simulator_sha256 {
+                None => format!("automotive virtual CAN {protocol} for {duration_secs}s"),
+                Some(sha256) => format!(
+                    "automotive virtual CAN {protocol} for {duration_secs}s with simulator program sha256:{sha256}"
+                ),
+            },
             Action::AutomotivePhysicalBench {
                 interface,
                 protocol,

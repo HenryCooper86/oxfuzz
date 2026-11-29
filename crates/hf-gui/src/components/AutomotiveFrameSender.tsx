@@ -13,6 +13,7 @@ import { Badge, Button, Input, Select } from "./ui";
 interface AutomotiveFrameSenderProps {
   projectRoot: string;
   settings: AutomotiveSettings;
+  simulatorPath: string;
   onOperation: () => void;
 }
 
@@ -25,6 +26,7 @@ interface AutomotiveFrameSenderProps {
 export function AutomotiveFrameSender({
   projectRoot,
   settings,
+  simulatorPath,
   onOperation,
 }: AutomotiveFrameSenderProps) {
   const { t } = useI18n();
@@ -66,6 +68,7 @@ export function AutomotiveFrameSender({
         projectRoot,
         mode: { mode: "virtual_can", interface: iface },
         plan,
+        simulatorPath: simulatorPath || null,
       });
       toast({
         title: t("automotive.sender.sent"),

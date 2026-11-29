@@ -19,6 +19,8 @@ pub mod automotive_lab;
 pub mod automotive_offline;
 #[cfg(feature = "automotive-scapy")]
 pub mod automotive_report;
+#[cfg(feature = "automotive-scapy")]
+pub mod automotive_simulator;
 #[cfg(feature = "build-doctor")]
 pub mod build_doctor;
 pub mod build_profiles;

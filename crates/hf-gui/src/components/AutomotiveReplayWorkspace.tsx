@@ -15,12 +15,14 @@ import {
 } from "../lib/automotive";
 import { useConfirm } from "../providers/confirm";
 import { useToast } from "./ui/toastContext";
+import { AutomotiveSimulatorEnded } from "./AutomotiveSimulator";
 import { Badge, Button, Input, Select } from "./ui";
 
 interface AutomotiveReplayWorkspaceProps {
   projectRoot: string;
   protocol: AutomotiveProtocol;
   settings: AutomotiveSettings;
+  simulatorPath: string;
   onOperation: () => Promise<void>;
 }
 
@@ -39,6 +41,7 @@ export function AutomotiveReplayWorkspace({
   projectRoot,
   protocol,
   settings,
+  simulatorPath,
   onOperation,
 }: AutomotiveReplayWorkspaceProps) {
   const { t } = useI18n();
@@ -147,9 +150,14 @@ export function AutomotiveReplayWorkspace({
     }
   }
 
+  // A step that waits for a frame waits for the simulator.
+  const simulatorMissing =
+    !simulatorPath &&
+    (planOutcome?.result.data.steps.some((step) => step.action === "expect_response") ?? false);
+
   async function executeVirtualReplay() {
     const plan = planOutcome?.result.data;
-    if (!plan || !virtualReady || busy) return;
+    if (!plan || !virtualReady || simulatorMissing || busy) return;
     const approved = await confirm({
       title: t("automotive.replay.confirmTitle"),
       message: t("automotive.replay.confirmMessage", {
@@ -167,6 +175,7 @@ export function AutomotiveReplayWorkspace({
         projectRoot,
         mode: { mode: "virtual_can", interface: selectedInterface },
         plan,
+        simulatorPath: simulatorPath || null,
       });
       setReplayOutcome(outcome);
       toast({
@@ -271,7 +280,7 @@ export function AutomotiveReplayWorkspace({
         <Button
           variant="danger"
           loading={busy === "replay"}
-          disabled={!planOutcome || !virtualReady || busy !== null}
+          disabled={!planOutcome || !virtualReady || simulatorMissing || busy !== null}
           onClick={() => void executeVirtualReplay()}
         >
           <Play size={14} />
@@ -279,7 +288,12 @@ export function AutomotiveReplayWorkspace({
         </Button>
       </div>
 
+      {simulatorMissing && (
+        <div className="text-11px text-text-muted">{t("automotive.simulator.needed")}</div>
+      )}
+
       {error && <div role="alert" className="text-12px text-error">{error}</div>}
+      <AutomotiveSimulatorEnded outcome={replayOutcome?.simulator} />
 
       <div className="flex flex-wrap gap-2 text-11px text-text-secondary">
         {mutationOutcome && (

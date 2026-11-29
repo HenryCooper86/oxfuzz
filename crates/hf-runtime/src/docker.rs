@@ -564,6 +564,13 @@ fn build_exec_args_for_workspace(
     args
 }
 
+impl DockerRuntime {
+    /// The configured per-container process ceiling.
+    pub(crate) const fn max_pids(&self) -> u32 {
+        self.cfg.max_pids
+    }
+}
+
 /// A Docker-based sandbox runtime.
 ///
 /// Shells out to the `docker` CLI (see [`crate::docker_bin`]) to run each
@@ -621,7 +628,7 @@ impl DockerRuntime {
     }
 
     /// Prove that an existing host path resolves inside the approved workspace.
-    fn confined_existing_path(&self, path: &Path) -> Result<PathBuf, ClassifiedError> {
+    pub(crate) fn confined_existing_path(&self, path: &Path) -> Result<PathBuf, ClassifiedError> {
         let absolute = Self::absolute_path(path)?;
         let root = self.canonical_workspace_root()?;
         let resolved = std::fs::canonicalize(&absolute).map_err(|e| {
@@ -801,7 +808,7 @@ impl DockerRuntime {
     /// Build the final `docker run` args for a streaming run: mount the
     /// real `cwd` and give the container a unique name
     /// (so a deadline/cancel can remove it reliably). Returns the args and name.
-    fn prepare_stream_args(
+    pub(crate) fn prepare_stream_args(
         &self,
         cmd: &[String],
         cwd: &Path,
@@ -835,7 +842,7 @@ impl DockerRuntime {
     /// deadline or a cancel, stop/reap the client and then force-remove only
     /// the label-verified owned container, including one still being created.
     /// Shared by the plain and options-bearing streaming entry points.
-    async fn stream_docker_run(
+    pub(crate) async fn stream_docker_run(
         &self,
         args: &[String],
         container_name: &str,
@@ -1098,6 +1105,17 @@ impl RuntimeAdapter for DockerRuntime {
         let cancel = tokio_util::sync::CancellationToken::new();
         self.run_command_streaming_opts(cmd, cwd, limits, opts, &cancel, &|_| {})
             .await
+    }
+
+    async fn run_command_with_bus_peer(
+        &self,
+        cmd: &[String],
+        cwd: &Path,
+        limits: &ResourceLimits,
+        opts: &hf_core::runtime::SandboxOptions,
+        peer: &hf_core::runtime::BusPeer,
+    ) -> Result<(CommandResult, hf_core::runtime::BusPeerReport), ClassifiedError> {
+        Box::pin(self.run_on_private_bus(cmd, cwd, limits, opts, peer)).await
     }
 
     async fn run_command_streaming(

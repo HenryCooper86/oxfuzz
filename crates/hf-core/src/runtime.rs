@@ -419,6 +419,40 @@ pub struct SandboxOptions {
     pub max_pids: Option<u32>,
 }
 
+/// Line a [`BusPeer`] prints on stdout once it is listening.
+pub const BUS_PEER_READY: &str = "READY";
+
+/// An untrusted program that answers on a private virtual CAN bus while one
+/// sandboxed command runs.
+///
+/// The bus exists only for that command: no network device but the bus and
+/// loopback is reachable from it, and the program holds no capability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BusPeer {
+    /// Virtual CAN interface both sides use (`vcan<N>`).
+    pub interface: String,
+    /// Image the program runs in, and which creates the interface.
+    pub image: ImmutableImageReference,
+    /// Program and arguments, as seen inside the container. The program must
+    /// print [`BUS_PEER_READY`] on a line of its own once it is listening.
+    pub command: Vec<String>,
+    /// Host directory holding the program. It is the only host path the
+    /// program can see, read-only, at the container workspace.
+    pub directory: PathBuf,
+    /// Memory ceiling in MiB.
+    pub max_mem_mb: u64,
+}
+
+/// What a [`BusPeer`] did while the command ran.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BusPeerReport {
+    /// Exit code when the program ended before the command did; `None` when it
+    /// was still running and was stopped.
+    pub exit_code: Option<i32>,
+    /// Bounded stdout followed by stderr.
+    pub output: String,
+}
+
 /// A sandboxed runtime for building harnesses and running fuzzers.
 #[async_trait]
 pub trait RuntimeAdapter: Send + Sync {
@@ -467,6 +501,29 @@ pub trait RuntimeAdapter: Send + Sync {
         _opts: &SandboxOptions,
     ) -> Result<CommandResult, ClassifiedError> {
         self.run_command(cmd, cwd, limits).await
+    }
+
+    /// Run a command that shares a private virtual CAN bus with `peer`.
+    ///
+    /// The bus and the peer are started first and removed before this returns,
+    /// whatever the outcome. The default refuses: an adapter without container
+    /// isolation has no boundary to put the peer behind.
+    ///
+    /// # Errors
+    /// Returns `ClassifiedError` when the bus cannot be created, the peer ends
+    /// or stays silent before reporting ready, or the command cannot run.
+    async fn run_command_with_bus_peer(
+        &self,
+        _cmd: &[String],
+        _cwd: &std::path::Path,
+        _limits: &ResourceLimits,
+        _opts: &SandboxOptions,
+        _peer: &BusPeer,
+    ) -> Result<(CommandResult, BusPeerReport), ClassifiedError> {
+        Err(ClassifiedError::Sandbox(
+            "this runtime cannot isolate a CAN simulator; the Docker sandbox is required"
+                .to_owned(),
+        ))
     }
 
     /// Run a command, delivering each stdout/stderr line to `on_line` as it

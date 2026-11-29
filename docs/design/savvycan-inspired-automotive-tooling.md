@@ -194,7 +194,8 @@ that model and never escalates a session automatically.
 
 A new `LiveMonitor` operation performs a bounded live capture on an approved
 interface (virtual CAN now; physical bench gated) for a limited number of frames
-or wall-clock window. It returns the canonical transcript plus:
+or wall-clock window. On virtual CAN the traffic comes from the operator's
+simulator. It returns the canonical transcript plus:
 
 - a **per-byte change map** per arbitration id (which byte positions vary), the
   sniffer's core RE signal, computed in pure Rust from the transcript;

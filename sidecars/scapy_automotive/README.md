@@ -110,6 +110,8 @@ The SocketCAN boundary is intentionally narrow:
 - a physical policy never configures its interface;
 - the bus is opened lazily for the one validated interface, with loopback
   reception disabled;
+- a replay step that expects a frame passes over other arbitration ids until its
+  deadline, and a monitor listens for its whole window;
 - send and receive validate the interface, arbitration-ID allowlist,
   classic-CAN/CAN-FD payload size, frame flags, and a one-second I/O deadline;
 - replay sleeps occur only after the full plan budget is validated, each sleep

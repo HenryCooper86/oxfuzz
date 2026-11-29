@@ -772,6 +772,9 @@ struct UdsScanRequest {
     interface: String,
     request_ids: Vec<u32>,
     services: Vec<u8>,
+    /// Program in the project that answers on the private bus.
+    #[serde(default)]
+    simulator_path: Option<PathBuf>,
 }
 
 /// A read-only UDS discovery scan on an allowlisted virtual CAN interface;
@@ -794,6 +797,7 @@ async fn automotive_scan_uds(
                 services: req.services,
             },
             approval: None,
+            simulator_path: req.simulator_path,
         })
         .await
         .map_err(classified_api_error)?;
@@ -806,6 +810,11 @@ struct LiveMonitorRequest {
     project_root: PathBuf,
     interface: String,
     protocol: String,
+    #[serde(default)]
+    window_secs: Option<u64>,
+    /// Program in the project that answers on the private bus.
+    #[serde(default)]
+    simulator_path: Option<PathBuf>,
 }
 
 /// Observe traffic on an allowlisted virtual CAN interface.
@@ -825,8 +834,10 @@ async fn automotive_live_monitor(
                     interface: req.interface,
                 },
                 protocol,
+                window_secs: req.window_secs,
             },
             approval: None,
+            simulator_path: req.simulator_path,
         })
         .await
         .map_err(classified_api_error)?;

@@ -305,17 +305,41 @@ class PythonCanTransport:
 
     def receive(self, expected: dict[str, object]) -> bytes:
         frame = self._frame_spec(expected)
-        try:
-            received = self._open_bus().recv(timeout=self._io_timeout)
-        except SidecarError:
-            raise
-        except Exception as error:
+        # A bus carries more than the expected reply: other ids are passed over
+        # until the deadline rather than ending the replay.
+        deadline = time.monotonic() + self._io_timeout
+        other_id = False
+        remaining = self._io_timeout
+        while True:
+            try:
+                received = self._open_bus().recv(timeout=remaining)
+            except SidecarError:
+                raise
+            except Exception as error:
+                raise SidecarError(
+                    "transport_error",
+                    "CAN frame receive failed",
+                    retryable=False,
+                    details={"exception_type": type(error).__name__},
+                ) from error
+            if received is None:
+                break
+            channel = getattr(received, "channel", None)
+            if channel is not None and channel != self._interface:
+                break
+            if getattr(received, "arbitration_id", None) == frame.arbitration_id:
+                break
+            other_id = True
+            received = None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+        if received is None and other_id:
             raise SidecarError(
-                "transport_error",
-                "CAN frame receive failed",
-                retryable=False,
-                details={"exception_type": type(error).__name__},
-            ) from error
+                "arbitration_id_not_allowed",
+                "received CAN frame did not match the expected arbitration ID",
+                field="arbitration_id",
+            )
         if received is None:
             raise SidecarError(
                 "transport_error",
@@ -328,12 +352,6 @@ class PythonCanTransport:
                 "interface_not_allowed",
                 "received CAN frame came from a different interface",
                 field="interface",
-            )
-        if getattr(received, "arbitration_id", None) != frame.arbitration_id:
-            raise SidecarError(
-                "arbitration_id_not_allowed",
-                "received CAN frame did not match the expected arbitration ID",
-                field="arbitration_id",
             )
         if getattr(received, "is_remote_frame", False) or getattr(
             received, "is_error_frame", False
@@ -389,7 +407,9 @@ class PythonCanTransport:
         frames: list[dict[str, object]] = []
         while len(frames) < max_events and time.monotonic() < deadline:
             try:
-                received = bus.recv(timeout=self._io_timeout)
+                received = bus.recv(
+                    timeout=min(self._io_timeout, max(0.0, deadline - time.monotonic()))
+                )
             except Exception as error:
                 raise SidecarError(
                     "transport_error",
@@ -398,7 +418,7 @@ class PythonCanTransport:
                     details={"exception_type": type(error).__name__},
                 ) from error
             if received is None:
-                break
+                continue  # a quiet second is not the end of the window
             channel = getattr(received, "channel", None)
             if channel is not None and channel != self._interface:
                 raise SidecarError(

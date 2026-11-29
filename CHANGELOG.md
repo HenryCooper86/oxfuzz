@@ -12,6 +12,13 @@ retain only the current release; older entries remain here as the record.
 
 ### Added
 
+- Virtual CAN operations can run against your own simulator
+  (`oxfuzz automotive monitor|scan|replay --simulator`, and a panel in the
+  Automotive view). Their bus is private and was always empty, so a monitor
+  captured nothing and a scan found no ECU; both now refuse to run without a
+  simulator instead. It runs unprivileged in the sandbox with no network.
+  `examples/can_simulator` has one to start from.
+- `oxfuzz automotive monitor --seconds` sets how long to listen.
 - `oxfuzz binary --arg` (and an Arguments field in the desktop Binary view)
   passes command-line arguments to the binary under test; `@@` marks the
   input file. Session reports record them.

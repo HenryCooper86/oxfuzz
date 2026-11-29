@@ -492,6 +492,7 @@ async fn tournament_ipc_retains_smoke_evidence_without_promoting_the_winner() {
 #[cfg(feature = "automotive-scapy")]
 async fn assert_virtual_automotive_dispatch(command: &str, arguments: Value, operation: &str) {
     let fixture = DesktopApprovalFixture::new(false).await;
+    std::fs::write(fixture.project.join("ecu.py"), "print('READY')").unwrap();
     let mut body = arguments.as_object().unwrap().clone();
     body.insert("projectRoot".to_owned(), json!(fixture.project));
     let ipc = DesktopIpc::new(fixture.service.clone(), fixture.directory.path()).await;
@@ -537,7 +538,7 @@ async fn automotive_monitor_ipc_approves_virtual_can_and_retains_dispatch_failur
     }
     assert_virtual_automotive_dispatch(
         "automotive_live_monitor",
-        json!({"interface":"vcan0","protocol":"can"}),
+        json!({"interface":"vcan0","protocol":"can","simulatorPath":"ecu.py"}),
         "live_monitor",
     )
     .await;
@@ -551,7 +552,7 @@ async fn automotive_scan_ipc_approves_read_only_uds_and_retains_dispatch_failure
     }
     assert_virtual_automotive_dispatch(
         "automotive_scan_uds",
-        json!({"interface":"vcan0","requestIds":[0x7E0],"services":[0x3E,0x22]}),
+        json!({"interface":"vcan0","requestIds":[0x7E0],"services":[0x3E,0x22],"simulatorPath":"ecu.py"}),
         "scan_uds",
     )
     .await;

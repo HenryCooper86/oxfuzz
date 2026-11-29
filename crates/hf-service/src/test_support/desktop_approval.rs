@@ -100,6 +100,18 @@ impl RuntimeAdapter for InertRuntime {
         })
     }
 
+    async fn run_command_with_bus_peer(
+        &self,
+        command: &[String],
+        cwd: &Path,
+        limits: &ResourceLimits,
+        _: &hf_core::runtime::SandboxOptions,
+        _: &hf_core::runtime::BusPeer,
+    ) -> Result<(CommandResult, hf_core::runtime::BusPeerReport), ClassifiedError> {
+        let result = self.run_command(command, cwd, limits).await?;
+        Ok((result, hf_core::runtime::BusPeerReport::default()))
+    }
+
     async fn write_file(&self, path: &Path, content: &str) -> Result<(), ClassifiedError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)

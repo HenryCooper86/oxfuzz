@@ -99,6 +99,7 @@ pub(crate) async fn cmd_automotive(op: AutomotiveOp) -> anyhow::Result<()> {
                     project_root: project,
                     command: AutomotiveCommand::Capabilities,
                     approval: None,
+                    simulator_path: None,
                 })
                 .await?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
@@ -117,6 +118,7 @@ pub(crate) async fn cmd_automotive(op: AutomotiveOp) -> anyhow::Result<()> {
                         capture_path: capture,
                     },
                     approval: None,
+                    simulator_path: None,
                 })
                 .await?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
@@ -143,7 +145,10 @@ pub(crate) async fn cmd_automotive(op: AutomotiveOp) -> anyhow::Result<()> {
             project,
             interface,
             protocol,
+            seconds,
+            simulator,
         } => {
+            let simulator_path = simulator.map(resolve_simulator);
             let container = crate::approval::bootstrap().await;
             let outcome = container
                 .execute_automotive(AutomotiveOperationRequest {
@@ -151,8 +156,10 @@ pub(crate) async fn cmd_automotive(op: AutomotiveOp) -> anyhow::Result<()> {
                     command: AutomotiveCommand::LiveMonitor {
                         mode: hf_service::automotive::ModeConfig::VirtualCan { interface },
                         protocol: parse_automotive_protocol(&protocol)?,
+                        window_secs: seconds,
                     },
                     approval: None,
+                    simulator_path,
                 })
                 .await?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
@@ -162,6 +169,7 @@ pub(crate) async fn cmd_automotive(op: AutomotiveOp) -> anyhow::Result<()> {
             interface,
             request_ids,
             services,
+            simulator,
         } => {
             let request_ids = parse_u32_list(&request_ids)?;
             let services = parse_u32_list(&services)?
@@ -171,6 +179,7 @@ pub(crate) async fn cmd_automotive(op: AutomotiveOp) -> anyhow::Result<()> {
                         .map_err(|_| anyhow::anyhow!("service id out of range: {value}"))
                 })
                 .collect::<anyhow::Result<Vec<u8>>>()?;
+            let simulator_path = simulator.map(resolve_simulator);
             let container = crate::approval::bootstrap().await;
             let outcome = container
                 .execute_automotive(AutomotiveOperationRequest {
@@ -182,6 +191,7 @@ pub(crate) async fn cmd_automotive(op: AutomotiveOp) -> anyhow::Result<()> {
                         services,
                     },
                     approval: None,
+                    simulator_path,
                 })
                 .await?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
@@ -206,6 +216,7 @@ pub(crate) async fn cmd_automotive(op: AutomotiveOp) -> anyhow::Result<()> {
                         media_type,
                     },
                     approval: None,
+                    simulator_path: None,
                 })
                 .await?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
@@ -228,6 +239,7 @@ pub(crate) async fn cmd_automotive(op: AutomotiveOp) -> anyhow::Result<()> {
                         deterministic_seed: seed,
                     },
                     approval: None,
+                    simulator_path: None,
                 })
                 .await?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
@@ -236,11 +248,13 @@ pub(crate) async fn cmd_automotive(op: AutomotiveOp) -> anyhow::Result<()> {
             project,
             plan,
             interface,
+            simulator,
         } => {
             let encoded = std::fs::read_to_string(&plan).map_err(|error| {
                 anyhow::anyhow!("read automotive replay plan {}: {error}", plan.display())
             })?;
             let plan = parse_virtual_replay_plan(&encoded)?;
+            let simulator_path = simulator.map(resolve_simulator);
             let container = crate::approval::bootstrap().await;
             let outcome = container
                 .execute_automotive(AutomotiveOperationRequest {
@@ -250,6 +264,7 @@ pub(crate) async fn cmd_automotive(op: AutomotiveOp) -> anyhow::Result<()> {
                         plan,
                     },
                     approval: None,
+                    simulator_path,
                 })
                 .await?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
@@ -321,6 +336,16 @@ pub(crate) async fn cmd_automotive(op: AutomotiveOp) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// A simulator named from the current directory, or left for the service to
+/// find in the project.
+#[cfg(feature = "automotive-scapy")]
+fn resolve_simulator(path: std::path::PathBuf) -> std::path::PathBuf {
+    match std::path::absolute(&path) {
+        Ok(absolute) if absolute.is_file() => absolute,
+        _ => path,
+    }
 }
 
 /// The two service calls `oxfuzz automotive report` makes. Behind a trait so a
