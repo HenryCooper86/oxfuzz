@@ -81,32 +81,35 @@ impl hf_core::runtime::RuntimeAdapter for SurvivalRuntime {
         _limits: &hf_core::runtime::ResourceLimits,
     ) -> Result<hf_core::runtime::CommandResult, hf_core::error::ClassifiedError> {
         hf_test_utils::function_coverage::satisfy_function_coverage(cmd, cwd, 64);
-        let is_showmap = cmd.first().is_some_and(|command| command == "afl-showmap");
-        if !is_showmap {
-            return Ok(hf_core::runtime::CommandResult {
-                exit_code: 0,
-                stdout: "DONE exec/s: 64".to_owned(),
-                stderr: String::new(),
-                workspace: cwd.to_path_buf(),
-                termination: hf_core::runtime::CommandTermination::Completed,
-            });
-        }
-        let input = cmd.last().cloned().unwrap_or_default();
-        let (stdout, exit_code) = if input.ends_with("blind") {
-            (String::new(), 1)
-        } else if input.ends_with("deep") || input.contains("regen_") {
-            ("1:1\n2:1\n3:1\n".to_owned(), 0)
-        } else {
-            // The empty baseline and the shallow seed share the entry edges.
-            ("1:1\n2:1\n".to_owned(), 0)
-        };
         Ok(hf_core::runtime::CommandResult {
-            exit_code,
-            stdout,
+            exit_code: 0,
+            stdout: "DONE exec/s: 64".to_owned(),
             stderr: String::new(),
             workspace: cwd.to_path_buf(),
             termination: hf_core::runtime::CommandTermination::Completed,
         })
+    }
+
+    async fn run_command_opts(
+        &self,
+        cmd: &[String],
+        cwd: &std::path::Path,
+        limits: &hf_core::runtime::ResourceLimits,
+        opts: &hf_core::runtime::SandboxOptions,
+    ) -> Result<hf_core::runtime::CommandResult, hf_core::error::ClassifiedError> {
+        hf_test_utils::showmap::answer_showmap_batch(cmd, opts, |input| {
+            if input.ends_with("blind") {
+                return (String::new(), 1);
+            }
+            let map = if input.ends_with("deep") || input.contains("regen_") {
+                "1:1\n2:1\n3:1\n"
+            } else {
+                // The empty baseline and the shallow seed share the entry edges.
+                "1:1\n2:1\n"
+            };
+            (map.to_owned(), 0)
+        });
+        self.run_command(cmd, cwd, limits).await
     }
 
     async fn write_file(

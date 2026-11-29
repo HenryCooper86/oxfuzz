@@ -8,6 +8,7 @@ pub mod function_coverage;
 mod harness_review;
 pub mod mock_provider;
 pub mod mock_storage;
+pub mod showmap;
 
 pub use harness_review::{
     approving_harness_review_pool, approving_harness_review_response, is_harness_review_request,

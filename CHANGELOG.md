@@ -50,6 +50,9 @@ retain only the current release; older entries remain here as the record.
 - The edge set of an AFL++ run is measured in one sandboxed call. It took one
   container per corpus input, which held every AFL++ run open for up to ten
   minutes after its end and then gave up on any corpus of about a thousand.
+- `corpus --op cprune` and seed survival replay their inputs in groups per
+  container. One container per input ran out of the ten-minute budget on a
+  corpus of about a thousand.
 - AFL++ inputs killed by signal 9 are one out-of-memory finding. Those that
   replayed cleanly were each a finding named after a warning of the target.
 - The peak speed of a multi-worker AFL++ run no longer includes workers still

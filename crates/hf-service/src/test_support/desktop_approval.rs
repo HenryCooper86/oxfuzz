@@ -100,6 +100,18 @@ impl RuntimeAdapter for InertRuntime {
         })
     }
 
+    async fn run_command_opts(
+        &self,
+        command: &[String],
+        cwd: &Path,
+        limits: &ResourceLimits,
+        options: &hf_core::runtime::SandboxOptions,
+    ) -> Result<CommandResult, ClassifiedError> {
+        // The inert binary covers nothing.
+        hf_test_utils::showmap::answer_showmap_batch(command, options, |_| (String::new(), 0));
+        self.run_command(command, cwd, limits).await
+    }
+
     async fn run_command_with_bus_peer(
         &self,
         command: &[String],
