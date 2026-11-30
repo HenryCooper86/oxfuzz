@@ -349,6 +349,9 @@ impl ServiceContainer {
             }
         };
 
+        self.attribute_shipped_harness(target_id, &mut deduped)
+            .await?;
+
         // Give each crash a deterministic id so persisting is idempotent: a
         // second triage of the same run replaces these rows instead of adding
         // duplicates (the report lists every persisted crash for the run).
@@ -839,6 +842,31 @@ impl ServiceContainer {
         }
     }
 
+    /// A harness the project ships is project code, so a fault in it is the
+    /// project's: "harness defect" means a fault in code oxfuzz wrote, which
+    /// reports and exports leave out.
+    async fn attribute_shipped_harness(
+        &self,
+        target_id: Uuid,
+        crashes: &mut [hf_core::crash::Crash],
+    ) -> Result<(), ClassifiedError> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        let shipped = store
+            .list_all_targets()
+            .await
+            .map_err(|error| ClassifiedError::Storage(error.to_string()))?
+            .iter()
+            .any(|candidate| {
+                candidate.id == target_id && super::shipped_harness::is_native(candidate)
+            });
+        if shipped {
+            reattribute_to_target(crashes);
+        }
+        Ok(())
+    }
+
     /// The coverage build script of the workspace's active harness revision,
     /// when one is recorded and has an LLVM source-coverage build.
     async fn coverage_build_for_active_revision(&self, workspace: &Path) -> Option<String> {
@@ -861,6 +889,8 @@ impl ServiceContainer {
             return None;
         }
         let binary = container_input_path(workspace, binary_host);
+        let persistent = super::harness_workspace::read_current_harness_source(workspace)
+            .is_some_and(|source| hf_harness::persistent::is_persistent_source(&source));
         let go_replay = go_failing_input(workspace, input_host_path);
         let (cmd, workdir) = match go_replay {
             // A Go failing input is replayed by name from the directory that
@@ -870,10 +900,17 @@ impl ServiceContainer {
                 Some(replay.working_directory),
             ),
             None => (
-                libfuzzer_replay_command(
-                    &binary,
-                    &container_input_path(workspace, input_host_path),
-                ),
+                if persistent {
+                    persistent_replay_command(
+                        &binary,
+                        &container_input_path(workspace, input_host_path),
+                    )
+                } else {
+                    libfuzzer_replay_command(
+                        &binary,
+                        &container_input_path(workspace, input_host_path),
+                    )
+                },
                 None,
             ),
         };
@@ -881,7 +918,11 @@ impl ServiceContainer {
             max_mem_mb: 2048,
             max_cpus: 1,
             max_duration_secs: 30,
-            env: std::collections::HashMap::new(),
+            env: if persistent {
+                persistent_replay_env()
+            } else {
+                std::collections::HashMap::new()
+            },
             ptrace: false,
         };
         let sandbox = hf_core::runtime::SandboxOptions {
@@ -2240,6 +2281,37 @@ fn libfuzzer_replay_command(binary: &str, input: &str) -> Vec<String> {
     command
 }
 
+/// The replay command of a harness that owns its AFL++ loop. Outside AFL++ such
+/// a harness reads its input from standard input, or from the file it is given
+/// (oxfuzz's own template), so it gets both.
+fn persistent_replay_command(binary: &str, input: &str) -> Vec<String> {
+    vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        "exec \"$0\" \"$1\" < \"$1\"".to_owned(),
+        binary.to_owned(),
+        input.to_owned(),
+    ]
+}
+
+/// Without a libFuzzer driver nothing handles `SIGABRT`, so a target that calls
+/// `abort` would end without a stack to classify.
+fn persistent_replay_env() -> std::collections::HashMap<String, String> {
+    ["ASAN_OPTIONS", "UBSAN_OPTIONS", "MSAN_OPTIONS"]
+        .into_iter()
+        .map(|name| (name.to_owned(), "handle_abort=1".to_owned()))
+        .collect()
+}
+
+/// Move faults blamed on the harness to the code under test.
+fn reattribute_to_target(crashes: &mut [hf_core::crash::Crash]) {
+    for crash in crashes {
+        if crash.origin == hf_core::crash::CrashOrigin::Harness {
+            crash.origin = hf_core::crash::CrashOrigin::Target;
+        }
+    }
+}
+
 fn replay_reports_a_fault(log: &str, input: &Path) -> bool {
     match input.file_name().and_then(|name| name.to_str()) {
         Some(name) if !name.is_empty() => hf_crash::looks_like_crash(&log.replace(name, "")),
@@ -2362,6 +2434,59 @@ mod enrichment_window_tests {
 
 #[cfg(test)]
 mod replay_command_tests {
+    #[test]
+    fn a_persistent_harness_is_fed_on_standard_input_and_by_file() {
+        assert_eq!(
+            super::persistent_replay_command("/work/fuzz p", "/work/out/id:0,sig:06"),
+            [
+                "sh",
+                "-c",
+                "exec \"$0\" \"$1\" < \"$1\"",
+                "/work/fuzz p",
+                "/work/out/id:0,sig:06"
+            ]
+        );
+        assert_eq!(
+            super::persistent_replay_env()["ASAN_OPTIONS"],
+            "handle_abort=1"
+        );
+    }
+
+    #[test]
+    fn only_harness_faults_move_to_the_target() {
+        use hf_core::crash::CrashOrigin;
+        let base = |origin| hf_core::crash::Crash {
+            id: uuid::Uuid::nil(),
+            run_id: uuid::Uuid::nil(),
+            target_id: uuid::Uuid::nil(),
+            input_path: "out/crash-1".into(),
+            stack_signature: String::new(),
+            kind: hf_core::crash::CrashKind::Asan,
+            summary: String::new(),
+            minimized: false,
+            reproduction: None,
+            control_replay: None,
+            bug_report: None,
+            casr: None,
+            origin,
+        };
+        let mut crashes = vec![
+            base(CrashOrigin::Harness),
+            base(CrashOrigin::Runtime),
+            base(CrashOrigin::Unknown),
+        ];
+        super::reattribute_to_target(&mut crashes);
+        let origins: Vec<_> = crashes.iter().map(|crash| crash.origin).collect();
+        assert_eq!(
+            origins,
+            [
+                CrashOrigin::Target,
+                CrashOrigin::Runtime,
+                CrashOrigin::Unknown
+            ]
+        );
+    }
+
     #[test]
     fn an_out_of_memory_input_replays_under_a_per_allocation_limit() {
         // libpng 1.6.44: a `tEXt` chunk declaring 1.87 GB is allocated whole.

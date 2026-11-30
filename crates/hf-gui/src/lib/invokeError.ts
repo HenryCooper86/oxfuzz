@@ -15,6 +15,22 @@ export function formatInvokeError(error: unknown): string {
   return String(error);
 }
 
+/** The classification words the service puts before a reason, and the stage it names. */
+const ERROR_LEAD = /^(?:(?:Error|validation error|harness error|sandbox error|engine error|provider error|storage error|internal error): |fuzz (?:discover|harness|smoke|promote|campaign) failed: )/;
+
+/**
+ * The reason of a failure in plain words: without the stacked classification
+ * prefixes, and without the trailing remediation, which names command-line
+ * flags. The full text stays available from `formatInvokeError`.
+ */
+export function plainInvokeError(error: unknown): string {
+  let reason = formatInvokeError(error).split("; remediation: ")[0].trim();
+  while (ERROR_LEAD.test(reason)) reason = reason.replace(ERROR_LEAD, "");
+  if (!reason) return formatInvokeError(error);
+  // A reason may begin with a file or symbol name, which keeps its spelling.
+  return /^[a-z]+[\s:,]/.test(reason) ? reason[0].toUpperCase() + reason.slice(1) : reason;
+}
+
 export function formatRunHistoryError(error: unknown): string {
   return String(error);
 }

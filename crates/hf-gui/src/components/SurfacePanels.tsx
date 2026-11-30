@@ -48,7 +48,7 @@ function Panel<C>({ title, state, empty, measuring, row }: { title: string; stat
     {state.status === "loading" && <p role="status" className="text-xs text-text-muted m-0">{t("parity.analysis.surface.loading")}</p>}
     {state.status === "error" && <p role="alert" className="text-xs m-0" style={{ color: "var(--error)" }}>{t("parity.analysis.surface.failed", { error: state.error })}</p>}
     {state.status === "ready" && (state.value.measurement.state === "unavailable"
-      ? <p role="status" className="text-xs text-text-muted m-0">{state.value.measurement.reason === LANGUAGE_NOT_MEASURED ? t("parity.analysis.surface.languageNotMeasured") : t("parity.analysis.surface.noMeasurement", { reason: state.value.measurement.reason })}</p>
+      ? <p role="status" className="text-xs text-text-muted m-0">{state.value.measurement.reason === LANGUAGE_NOT_MEASURED ? t("parity.analysis.surface.languageNotMeasured") : t("parity.analysis.surface.noMeasurement")}</p>
       : <>
         <p className="text-xs m-0">{t(measuring, { n: state.value.measurement.measurements })}</p>
         {state.value.candidates.length === 0

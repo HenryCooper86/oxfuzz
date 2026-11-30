@@ -51,7 +51,7 @@ function Evidence(props: Props) {
     return () => { active = false; invalidate(); };
   }, [load, invalidate]);
   return <section className="mt-3 space-y-2" aria-label={t("harness.behavior.title")}>
-    {runId ? <><p className="font-mono text-xs break-all">{runId}</p><Button size="sm" variant="outline" disabled={busy} onClick={() => void load()}>{t("harness.behavior.refresh")}</Button></> : <p>{t("harness.behavior.noRun")}</p>}
+    {runId ? <><Button size="sm" variant="outline" title={runId} disabled={busy} onClick={() => void load()}>{t("harness.behavior.refresh")}</Button></> : <p>{t("harness.behavior.noRun")}</p>}
     {busy && <p role="status">{t("harness.behavior.loading")}</p>}
     {error && <p role="alert" className="text-error">{error}</p>}
     {report && <HarnessBehaviorEvidence report={report} />}

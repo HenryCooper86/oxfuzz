@@ -301,11 +301,6 @@ export interface CrashVerdict {
   reasons: string[];
 }
 
-export interface FuzzProgress {
-  type: string;
-  data: unknown;
-}
-
 export interface SystemStatus {
   docker: boolean;
   sandbox_image: boolean;
@@ -421,6 +416,10 @@ export interface HarnessReviewItem {
   needs_review: boolean;
   next_action: string;
   source_preview: string;
+  /** The complete source of the one revision up for approval; absent in lists. */
+  source?: string;
+  /** The project's own harness file that `source` starts, when it does. */
+  project_harness?: { file: string; source: string };
   /** Independent review bound to this exact source and binary; null = none
    * persisted, which the approval surface must state, not imply. */
   ai_review: HarnessAiReviewSummary | null;
@@ -868,13 +867,6 @@ export interface OracleScaffoldView {
   lint: string[];
   /** A scaffold the lint would refuse is not worth reviewing. */
   blocking_lint: boolean;
-}
-
-export interface OracleViolation {
-  oracle_id: string;
-  kind: OracleKind;
-  /** Evidence distinguishing this violation from another of the same kind. */
-  detail: string | null;
 }
 
 /// Stateful Automotive Lab, owned by hf-service. The physical bench is not a

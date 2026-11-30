@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use hf_core::error::ClassifiedError;
 use hf_core::harness::BuildCommand;
-use hf_core::target::TargetCandidate;
+use hf_core::target::{TargetCandidate, TargetKind};
 
 use crate::lint::{LintFinding, LintSeverity};
 
@@ -95,6 +95,9 @@ pub enum PythonInputKind {
     Float,
     /// One bit of the input.
     Bool,
+    /// Nothing: the function is the callback of a harness script the project
+    /// ships, and the script runs as it is. The only entry of its list.
+    Script,
 }
 
 impl PythonInputKind {
@@ -105,6 +108,7 @@ impl PythonInputKind {
             Self::Int => "int",
             Self::Float => "float",
             Self::Bool => "bool",
+            Self::Script => "script",
         }
     }
 
@@ -115,6 +119,7 @@ impl PythonInputKind {
             "int" => Some(Self::Int),
             "float" => Some(Self::Float),
             "bool" => Some(Self::Bool),
+            "script" => Some(Self::Script),
             _ => None,
         }
     }
@@ -133,6 +138,8 @@ impl PythonInputKind {
             Self::Int => "provider.ConsumeInt(8)".to_owned(),
             Self::Float => "provider.ConsumeFloat()".to_owned(),
             Self::Bool => "provider.ConsumeBool()".to_owned(),
+            // Rendered whole by `render_script`; no argument is decoded.
+            Self::Script => String::new(),
         }
     }
 }
@@ -356,11 +363,16 @@ pub fn target_of(candidate: &TargetCandidate) -> Result<PythonTarget, Classified
             "{symbol} has no recorded signature to read its input type from"
         ))
     })?;
+    let inputs = if candidate.kind == TargetKind::ShippedHarness {
+        vec![PythonInputKind::Script]
+    } else {
+        input_kinds(signature, symbol)?
+    };
     Ok(PythonTarget {
         root,
         module,
         function: symbol.to_owned(),
-        inputs: input_kinds(signature, symbol)?,
+        inputs,
         expected_errors: Vec::new(),
         consume: false,
     })
@@ -520,6 +532,9 @@ pub fn template_with_module(
     module_source: Option<&str>,
 ) -> Result<String, ClassifiedError> {
     let mut target = target_of(candidate)?;
+    if target.inputs == [PythonInputKind::Script] {
+        return Ok(render(&target));
+    }
     target.expected_errors = module_source.map(module_errors).unwrap_or_default();
     target.consume =
         module_source.is_some_and(|source| is_generator_function(source, &target.function));
@@ -530,6 +545,9 @@ pub fn template_with_module(
 /// the target, which is what lets [`lint`] hold a source to it exactly.
 #[must_use]
 pub fn render(target: &PythonTarget) -> String {
+    if target.inputs == [PythonInputKind::Script] {
+        return render_script(target);
+    }
     let root_mark = if target.root.is_empty() {
         PROJECT_ROOT_MARK
     } else {
@@ -648,6 +666,55 @@ pub fn render(target: &PythonTarget) -> String {
     )
 }
 
+/// The harness that runs a script the project ships. The script calls
+/// `atheris.Setup` and `atheris.Fuzz` itself with the engine's own arguments.
+fn render_script(target: &PythonTarget) -> String {
+    let root_mark = if target.root.is_empty() {
+        PROJECT_ROOT_MARK
+    } else {
+        target.root.as_str()
+    };
+    let path = target
+        .module_base()
+        .split('/')
+        .map(|part| format!("\"{part}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let import_root = if target.root.is_empty() {
+        "_base".to_owned()
+    } else {
+        format!("os.path.join(_base, \"{}\")", target.root)
+    };
+    let vendored = VENDORED_PACKAGES_DIR
+        .split('/')
+        .map(|part| format!("\"{part}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{interpreter}\n\
+         {directive}{root_mark} {module}:{function} {kind}\n\
+         import os\n\
+         import runpy\n\
+         import sys\n\
+         \n\
+         _here = os.path.dirname(os.path.abspath(__file__))\n\
+         _retained = os.path.join(_here, \"{retained}\")\n\
+         _base = _retained if os.path.isdir(_retained) else _here\n\
+         _script = os.path.join(_base, {path}) + \".py\"\n\
+         sys.path.insert(0, os.path.dirname(_script))\n\
+         sys.path.insert(1, {import_root})\n\
+         sys.path.insert(2, os.path.join(_base, {vendored}))\n\
+         \n\
+         runpy.run_path(_script, run_name=\"__main__\")\n",
+        interpreter = hf_engine::atheris::INTERPRETER_LINE,
+        directive = TARGET_DIRECTIVE,
+        module = target.module,
+        function = target.function,
+        kind = PythonInputKind::Script.as_str(),
+        retained = RETAINED_SOURCES_DIR,
+    )
+}
+
 /// The harness for a discovered candidate.
 ///
 /// # Errors
@@ -702,15 +769,21 @@ pub fn recorded_target(source: &str) -> Result<PythonTarget, ClassifiedError> {
     if !module.split('.').all(is_identifier) || !is_identifier(function) {
         return Err(malformed());
     }
+    let inputs = input
+        .split(',')
+        .map(PythonInputKind::parse)
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(malformed)?;
+    // A script runs whole: it is fed no argument and no exception of it is
+    // expected.
+    if inputs.contains(&PythonInputKind::Script) && (inputs.len() > 1 || !extra.is_empty()) {
+        return Err(malformed());
+    }
     Ok(PythonTarget {
         root,
         module: module.to_owned(),
         function: function.to_owned(),
-        inputs: input
-            .split(',')
-            .map(PythonInputKind::parse)
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(malformed)?,
+        inputs,
         expected_errors,
         consume,
     })
@@ -820,6 +893,35 @@ mod tests {
             rationale: String::new(),
             reachable_functions: Vec::new(),
             accumulated_complexity: 0,
+        }
+    }
+
+    #[test]
+    fn a_shipped_script_is_run_whole_and_held_to_its_template() {
+        let mut shipped = candidate(
+            "fuzz/fuzz_example.py",
+            "TestOneInput",
+            "def TestOneInput(data)",
+        );
+        shipped.kind = TargetKind::ShippedHarness;
+        let source =
+            template_with_module(&shipped, Some("class ParseError(ValueError): pass")).unwrap();
+        assert!(
+            source.contains("fuzz.fuzz_example:TestOneInput script\n"),
+            "{source}"
+        );
+        assert!(
+            source
+                .contains("_script = os.path.join(_base, \"fuzz\", \"fuzz_example\") + \".py\"\n"),
+            "{source}"
+        );
+        assert!(source.ends_with("runpy.run_path(_script, run_name=\"__main__\")\n"));
+        assert!(lint(&source, "TestOneInput").is_empty());
+        let edited = source.replace("runpy.run_path", "exec(open('/etc/passwd').read()) #");
+        assert!(!lint(&edited, "TestOneInput").is_empty());
+        for forged in ["script,bytes", "script ValueError"] {
+            let forged = source.replacen(" script\n", &format!(" {forged}\n"), 1);
+            assert!(recorded_target(&forged).is_err(), "{forged}");
         }
     }
 

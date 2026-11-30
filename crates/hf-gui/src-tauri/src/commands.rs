@@ -189,6 +189,21 @@ pub async fn discover(
     serde_json::to_value(&inv).map_err(|e| e.to_string())
 }
 
+/// The language a project is mainly written in, as the id the language
+/// choices use, or `None` when it holds no scanned source file.
+#[tauri::command]
+pub async fn project_language(
+    state: tauri::State<'_, crate::state::AppState>,
+    project: PathBuf,
+) -> Result<Option<String>, String> {
+    let language = state
+        .container
+        .project_language(&project)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(language.map(|language| language.as_str().to_owned()))
+}
+
 /// Report whether this application can run Semgrep enrichment: the feature
 /// must be compiled in and the platform must support the unix-only Semgrep
 /// journal (elsewhere every enrichment fails closed as Unsupported).
@@ -3943,7 +3958,7 @@ pub async fn fuzz_prepare<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: tauri::State<'_, crate::state::AppState>,
     project: String,
-    engine: String,
+    engine: Option<String>,
     target: Option<String>,
     lang: Option<String>,
     build: Option<HarnessBuildOptions>,
@@ -3951,7 +3966,7 @@ pub async fn fuzz_prepare<R: tauri::Runtime>(
     skip_model_review: Option<bool>,
 ) -> Result<hf_service::FuzzPrepared, String> {
     use tauri::Emitter;
-    let engine_kind = parse_engine(&engine)?;
+    let engine_kind = engine.as_deref().map(parse_engine).transpose()?;
     let lang = lang.as_deref().map(parse_lang).transpose()?;
     let build = build.unwrap_or_default();
     let sanitizer = build.sanitizer()?;

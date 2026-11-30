@@ -6,7 +6,7 @@ const source = readFileSync(new URL("../components/OneClickFuzz.tsx", import.met
 
 it("sends the fuzz command's build options only when the user set them", () => {
   expect(source).toContain("if (sanitizer) build.sanitizer = sanitizer;");
-  expect(source).toContain('if (cmplog && requestEngine === "afl++") build.cmplog = true;');
+  expect(source).toContain('if (cmplogUsable && cmplog) build.cmplog = true;');
   expect(source).toContain("if (Object.keys(build).length > 0) request.build = build;");
   expect(source).toContain("if (skipModelReview) request.skipModelReview = true;");
 });

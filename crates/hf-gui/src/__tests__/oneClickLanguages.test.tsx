@@ -43,7 +43,7 @@ it("sends fresh when the checkbox is ticked and omits lang on auto-detect", asyn
   const box = host.querySelector<HTMLInputElement>("input[type='checkbox']")!;
   await act(async () => box.click());
   await start();
-  expect(mocks.invoke).toHaveBeenCalledWith("fuzz_prepare", { project: "/proj", engine: "libfuzzer", fresh: true });
+  expect(mocks.invoke).toHaveBeenCalledWith("fuzz_prepare", { project: "/proj", fresh: true });
 });
 
 it("uses the language engine when the language is chosen", async () => {
@@ -56,4 +56,27 @@ it("uses the language engine when the language is chosen", async () => {
   });
   await start();
   expect(mocks.invoke).toHaveBeenCalledWith("fuzz_prepare", { project: "/proj", engine: "atheris", lang: "python" });
+});
+
+async function choose(label: string, value: string) {
+  const select = host.querySelector<HTMLSelectElement>(`select[aria-label='${label}']`)!;
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
+    setter.call(select, value);
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+const offersCmplog = () => host.textContent!.includes("CmpLog");
+
+it("offers CmpLog only for AFL++ and sends the chosen engine", async () => {
+  expect(offersCmplog()).toBe(false);
+  await choose("Engine", "afl++");
+  expect(offersCmplog()).toBe(true);
+  await start();
+  expect(mocks.invoke).toHaveBeenCalledWith("fuzz_prepare", { project: "/proj", engine: "afl++" });
+});
+
+it("hides the engine choice for a language with one engine", async () => {
+  await choose("Language", "python");
+  expect(host.querySelector("select[aria-label='Engine']")).toBeNull();
 });

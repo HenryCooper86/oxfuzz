@@ -10,6 +10,7 @@ import { onHarnessReplaced } from "../lib/events";
 // smoke-test consent, and a run starts only after that exact harness is approved.
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
+  project: "/proj",
   stage: undefined as undefined | ((payload: unknown) => void),
   log: undefined as undefined | ((payload: unknown) => void),
   runFuzzer: vi.fn(async () => 0),
@@ -28,7 +29,7 @@ vi.mock("../lib", () => ({
     },
   }),
 }));
-vi.mock("../providers/project", () => ({ useProject: () => ({ activeProject: "/proj" }) }));
+vi.mock("../providers/project", () => ({ useProject: () => ({ activeProject: mocks.project }) }));
 vi.mock("../providers/target", () => ({ useTarget: () => ({ setTarget: mocks.setTarget, setEngine: mocks.setEngine, setLang: mocks.setLang }) }));
 vi.mock("../providers/pipeline", () => ({ usePipeline: () => ({ markDone: mocks.markDone, markSkipped: mocks.markSkipped }) }));
 vi.mock("../providers/runOutput", () => ({ useRunOutput: () => ({ runFuzzer: mocks.runFuzzer }) }));
@@ -41,6 +42,7 @@ beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   for (const fn of [mocks.invoke, mocks.runFuzzer, mocks.setTarget, mocks.setEngine, mocks.setLang, mocks.markDone, mocks.markSkipped, open]) fn.mockClear();
   api = null;
+  mocks.project = "/proj";
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
   await act(async () => root.render(<I18nProvider><OneClickFuzz onOpen={open} apiRef={(value) => { api = value; }} /></I18nProvider>));
 });
@@ -53,8 +55,8 @@ it("prepares, stops at approval, and starts one run only after that harness is a
   mocks.invoke.mockImplementation((command: string) => command === "fuzz_prepare" ? new Promise(resolve => { finish = resolve; }) : Promise.resolve(null));
   expect(host.textContent).toContain("10 min");
   await act(async () => button("Fuzz this project")!.click());
-  expect(mocks.invoke).toHaveBeenCalledWith("fuzz_prepare", { project: "/proj", engine: "libfuzzer" });
-  await act(async () => mocks.stage!({ stage: "smoke", target: "parse_number", reused: false }));
+  expect(mocks.invoke).toHaveBeenCalledWith("fuzz_prepare", { project: "/proj" });
+  await act(async () => mocks.stage!({ stage: "smoke", target: "parse_number", engine: "libfuzzer", reused: false }));
   expect(host.textContent).toContain("Smoke-test the harness in the sandbox");
   await act(async () => finish({ target: "parse_number", lang: "C", engine: "libfuzzer", harness_reused: false, repairs_used: 0, smoke_repairs: 0 }));
   await flush();
@@ -123,7 +125,7 @@ it("shows the built revision for review when preparation fails after its smoke t
   const stopListening = onHarnessReplaced(scope => replaced.push(scope));
   mocks.invoke.mockImplementation((command: string) => command === "fuzz_prepare" ? new Promise((_resolve, reject) => { fail = reject; }) : Promise.resolve(null));
   await act(async () => button("Fuzz this project")!.click());
-  await act(async () => mocks.stage!({ stage: "smoke", target: "parse_number", reused: false }));
+  await act(async () => mocks.stage!({ stage: "smoke", target: "parse_number", engine: "libfuzzer", reused: false }));
   await act(async () => fail(new Error("fuzz smoke failed for 'parse_number': no fuzzer activity")));
   await flush();
   stopListening();
@@ -180,7 +182,7 @@ it("lists each preparation step with its time and streams the build log", async 
     "done: Repair 1 of 2 from the compiler output1m 00s",
     "running: Compile attempt 20s",
   ]);
-  const log = host.querySelector("details");
+  const log = host.querySelector("pre")?.closest("details");
   expect(log?.open).toBe(false);
   expect(log?.textContent).toContain("Build log (1 line)");
   expect(log?.textContent).toContain("unknown type name 'uint8_t'");
@@ -196,7 +198,35 @@ it("keeps the steps and opens the build log when preparation fails", async () =>
   await flush();
 
   expect(rows()).toEqual(["failed: Compile attempt 10s"]);
-  expect(host.querySelector("details")?.open).toBe(true);
+  expect(host.querySelector("pre")?.closest("details")?.open).toBe(true);
   expect(host.textContent).toContain("multiple definition of `main'");
   expect(host.textContent).toContain("failed to build");
+});
+
+const render = async () => act(async () => root.render(<I18nProvider><OneClickFuzz onOpen={open} apiRef={(value) => { api = value; }} /></I18nProvider>));
+
+it("starts fresh for another project instead of showing the last one's result", async () => {
+  mocks.invoke.mockResolvedValue({ target: "output", lang: "C", engine: "libfuzzer", harness_reused: false, repairs_used: 0, smoke_repairs: 0, smoke_crashes: 1 });
+  await act(async () => button("Fuzz this project")!.click());
+  await flush();
+  expect(host.textContent).toContain("already found 1 crash");
+  expect(button("Fuzz this project")).toBeUndefined();
+
+  mocks.project = "/other";
+  await render();
+  expect(host.textContent).not.toContain("already found 1 crash");
+  expect(button("Fuzz this project")).toBeTruthy();
+});
+
+it("leaves another project's selection alone when an earlier preparation finishes", async () => {
+  let finish!: (value: unknown) => void;
+  mocks.invoke.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  await act(async () => button("Fuzz this project")!.click());
+  mocks.project = "/other";
+  await render();
+  await act(async () => finish({ target: "output", lang: "C", engine: "libfuzzer", harness_reused: false, repairs_used: 0, smoke_repairs: 0 }));
+  await flush();
+  expect(mocks.setTarget).not.toHaveBeenCalled();
+  expect(mocks.markDone).not.toHaveBeenCalled();
+  expect(open).not.toHaveBeenCalled();
 });

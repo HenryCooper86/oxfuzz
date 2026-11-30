@@ -20,7 +20,7 @@ use std::path::PathBuf;
 
 use hf_core::error::ClassifiedError;
 use hf_core::harness::BuildCommand;
-use hf_core::target::TargetCandidate;
+use hf_core::target::{TargetCandidate, TargetKind};
 
 use crate::lint::{LintFinding, LintSeverity};
 
@@ -133,6 +133,10 @@ pub enum JsInputKind {
     Number,
     /// One bit of the input.
     Boolean,
+    /// The raw fuzz input, handed to a fuzz target the project ships. Such a
+    /// module loads the Jazzer.js API, which the harness resolves to the
+    /// image's own package. The only entry of its list.
+    Harness,
 }
 
 impl JsInputKind {
@@ -142,6 +146,7 @@ impl JsInputKind {
             Self::Text => "string",
             Self::Number => "number",
             Self::Boolean => "boolean",
+            Self::Harness => "harness",
         }
     }
 
@@ -151,6 +156,7 @@ impl JsInputKind {
             "string" => Some(Self::Text),
             "number" => Some(Self::Number),
             "boolean" => Some(Self::Boolean),
+            "harness" => Some(Self::Harness),
             _ => None,
         }
     }
@@ -178,6 +184,8 @@ impl JsInputKind {
             (Self::Text, false) => format!("provider.consumeString({length})"),
             (Self::Number, _) => "provider.consumeNumber()".to_owned(),
             (Self::Boolean, _) => "provider.consumeBoolean()".to_owned(),
+            // Handed the raw input; no argument is decoded.
+            (Self::Harness, _) => "data".to_owned(),
         }
     }
 }
@@ -492,6 +500,14 @@ pub fn target_of(
              each component, and end in .js, .mjs, or .cjs"
         )));
     }
+    if candidate.kind == TargetKind::ShippedHarness {
+        return Ok(JsTarget {
+            file,
+            export: symbol.to_owned(),
+            inputs: vec![JsInputKind::Harness],
+            expected_errors: Vec::new(),
+        });
+    }
     let signature = candidate.signature.as_deref().ok_or_else(|| {
         invalid(format!(
             "{symbol} has no recorded signature to read its parameters from"
@@ -599,6 +615,11 @@ pub fn render(target: &JsTarget) -> String {
     let kinds: Vec<&str> = target.inputs.iter().map(|kind| kind.as_str()).collect();
     let export = target.export.as_str();
     let (provider_import, provider, callback) = match target.inputs.as_slice() {
+        [JsInputKind::Harness] => (
+            "import { registerHooks } from 'node:module';\n",
+            String::new(),
+            guarded_call(&format!("target.{export}(data)"), target),
+        ),
         [JsInputKind::Bytes] => (
             "",
             String::new(),
@@ -635,6 +656,11 @@ pub fn render(target: &JsTarget) -> String {
             )
         }
     };
+    let engine_api = if target.inputs == [JsInputKind::Harness] {
+        engine_api_hook()
+    } else {
+        String::new()
+    };
     let expects = if target.expected_errors.is_empty() {
         String::new()
     } else {
@@ -670,6 +696,7 @@ pub fn render(target: &JsTarget) -> String {
          const here = process.env.{directory};\n\
          const retained = path.join(here, '{retained}');\n\
          const base = fs.existsSync(retained) ? retained : here;\n\
+         {engine_api}\
          const loaded = await import(pathToFileURL(path.join(base, '{file}')).href);\n\
          const target = typeof loaded.{export} === 'function' ? loaded : loaded.default;\n\
          if (!target || typeof target.{export} !== 'function') {{\n\
@@ -687,6 +714,61 @@ pub fn render(target: &JsTarget) -> String {
         inputs = kinds.join(","),
         directory = hf_engine::jazzerjs::HARNESS_DIR_ENV,
         retained = RETAINED_SOURCES_DIR,
+    )
+}
+
+/// The Jazzer.js options that change which findings a harness reports and that
+/// oxfuzz does not apply.
+const UNAPPLIED_OPTIONS: [&str; 5] = [
+    "-h",
+    "--customHooks",
+    "--custom_hooks",
+    "--disableBugDetectors",
+    "--disable_bug_detectors",
+];
+
+/// Refuse a shipped fuzz target that the project starts with options oxfuzz
+/// does not apply: without them it would report findings its author ruled out
+/// (a connection the harness itself makes, for one) and miss others.
+///
+/// # Errors
+/// Returns `ClassifiedError::Validation` naming the option.
+pub fn require_plain_start(manifest: &str) -> Result<(), ClassifiedError> {
+    // An unreadable manifest names no start command; the build reads it again.
+    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(manifest) else {
+        return Ok(());
+    };
+    let Some(command) = manifest["scripts"]["fuzz"].as_str() else {
+        return Ok(());
+    };
+    let option = command
+        .split_whitespace()
+        .skip_while(|word| !word.ends_with("jazzer"))
+        .take_while(|word| *word != "--")
+        .find(|word| {
+            let name = word.split('=').next().unwrap_or(word);
+            UNAPPLIED_OPTIONS.contains(&name)
+        });
+    match option {
+        None => Ok(()),
+        Some(option) => Err(invalid(format!(
+            "the project starts this fuzz target with the Jazzer.js option '{option}' (the \
+             'fuzz' script in {MANIFEST_FILE}), which oxfuzz does not apply; its findings would \
+             not be the ones the project's own command gives"
+        ))),
+    }
+}
+
+/// Resolves the Jazzer.js API a shipped fuzz target loads, by `import` or
+/// `require`, to the package that runs it. A project rarely carries that
+/// package, and a second copy would not share the running engine's state.
+fn engine_api_hook() -> String {
+    format!(
+        "registerHooks({{ resolve: (specifier, context, next) => specifier === '{name}'\n\
+         \x20 ? {{ url: pathToFileURL('{entry}').href, format: 'commonjs', shortCircuit: true }}\n\
+         \x20 : next(specifier, context) }});\n",
+        name = hf_engine::jazzerjs::API_PACKAGE,
+        entry = hf_engine::jazzerjs::API_ENTRY,
     )
 }
 
@@ -765,7 +847,10 @@ pub fn recorded_target(source: &str) -> Result<JsTarget, ClassifiedError> {
         .map(JsInputKind::parse)
         .collect::<Option<Vec<_>>>()
         .ok_or_else(malformed)?;
-    if inputs.len() > MAX_PARAMETERS {
+    let harness = inputs.contains(&JsInputKind::Harness);
+    if inputs.len() > MAX_PARAMETERS
+        || (harness && (inputs.len() > 1 || !expected_errors.is_empty()))
+    {
         return Err(malformed());
     }
     Ok(JsTarget {
@@ -912,6 +997,60 @@ mod tests {
                 optional: *optional,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_target_started_with_hooks_or_disabled_detectors_is_refused() {
+        let manifest =
+            |command: &str| serde_json::json!({ "scripts": { "fuzz": command } }).to_string();
+        // The fuzz scripts of Jazzer.js's own examples.
+        for (command, named) in [
+            (
+                "jazzer fuzz -h config.js --timeout=60000 -x Error -- -runs=1",
+                "'-h'",
+            ),
+            (
+                "npx jazzer fuzz --custom_hooks=hooks.js",
+                "--custom_hooks=hooks.js",
+            ),
+            (
+                "jazzer fuzz --disable_bug_detectors='.*' --sync",
+                "--disable_bug_detectors",
+            ),
+        ] {
+            let error = require_plain_start(&manifest(command))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(named), "{error}");
+        }
+        for plain in [
+            "jazzer fuzz --sync -- -use_value_profile=1",
+            "jazzer fuzz -i fuzz.js -- -h",
+            "tool -h; echo done",
+        ] {
+            assert!(require_plain_start(&manifest(plain)).is_ok(), "{plain}");
+        }
+        assert!(require_plain_start("{}").is_ok());
+    }
+
+    #[test]
+    fn a_shipped_fuzz_target_resolves_the_engine_api_and_gets_the_raw_input() {
+        let mut shipped = candidate("fuzz.js", "fuzz", 1, "function fuzz(data)");
+        shipped.kind = TargetKind::ShippedHarness;
+        // An error class it defines is its own finding, not a rejection.
+        let source = template(&shipped, "class TreasureError extends Error {}\n").unwrap();
+        assert!(
+            source.contains("// oxfuzz:js-target fuzz.js fuzz harness\n"),
+            "{source}"
+        );
+        assert!(source.contains("specifier === '@jazzer.js/core'"));
+        assert!(source.contains("  return target.fuzz(data);\n"));
+        assert!(!source.contains("rejection"));
+        assert!(lint(&source, "fuzz").is_empty());
+        for forged in ["harness,buffer", "harness expects:TreasureError"] {
+            let forged = source.replacen(" harness\n", &format!(" {forged}\n"), 1);
+            assert_eq!(lint(&forged, "fuzz")[0].rule, "js-target-directive");
+        }
     }
 
     #[test]

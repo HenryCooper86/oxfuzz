@@ -315,6 +315,24 @@ fn compiled_rules() -> &'static Vec<Regex> {
     })
 }
 
+/// Rules about how well a harness measures, as opposed to what it may touch.
+/// They block a generated harness, which can be written again; a harness the
+/// project ships is not ours to rewrite, and the exit or over-read they name is
+/// often the bug its author planted or is looking for.
+const MEASUREMENT_RULES: [&str; 3] = ["no-process-exit", "no-sleep", "no-unterminated-fuzz-string"];
+
+/// The findings of a harness the project ships, with the measurement rules
+/// advisory. Rules about processes and sockets keep blocking.
+#[must_use]
+pub fn shipped_harness_findings(mut findings: Vec<LintFinding>) -> Vec<LintFinding> {
+    for finding in &mut findings {
+        if MEASUREMENT_RULES.contains(&finding.rule.as_str()) {
+            finding.severity = LintSeverity::Warning;
+        }
+    }
+    findings
+}
+
 /// Whether a line carries nothing but a comment.
 ///
 /// `#` is a comment opener only for Python: in C it opens a preprocessor
@@ -859,6 +877,25 @@ mod tests {
     }
 
     // -- Fuzz input passed as a C string --------------------------------------
+
+    #[test]
+    fn a_shipped_harness_is_advised_about_measurement_and_still_blocked_on_access() {
+        let source = "int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {\n\
+                      if (n < 4) exit(1);\n\
+                      sleep(1);\n\
+                      return 0;\n}\n";
+        let findings = lint_harness_source(source, TargetLanguage::C);
+        assert!(has_blocking_finding(&findings), "a drafted one is blocked");
+        let shipped = shipped_harness_findings(findings.clone());
+        assert_eq!(shipped.len(), findings.len(), "nothing is hidden");
+        assert!(!has_blocking_finding(&shipped), "{shipped:?}");
+
+        for access in ["system(\"id\");", "socket(2, 1, 0);"] {
+            let source = format!("int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {{\n{access}\nreturn 0;\n}}\n");
+            let shipped = shipped_harness_findings(lint_harness_source(&source, TargetLanguage::C));
+            assert!(has_blocking_finding(&shipped), "{access}");
+        }
+    }
 
     const ENTRY: &str = "int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {\n";
 

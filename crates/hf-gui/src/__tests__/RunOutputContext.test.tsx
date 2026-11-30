@@ -627,6 +627,22 @@ describe("frontend correction acceptance", () => {
       edges: null,
     });
   });
+  it("asks for no campaign telemetry or health of a known smoke run", async () => {
+    invoke.mockImplementation((command: string, args?: Record<string, unknown>) =>
+      command === "run_owner"
+        ? Promise.resolve({ ...owner(String(args?.runId)), kind: "smoke" })
+        : standard(command, args),
+    );
+    await mount();
+    await emit("run:status", { run_id: A, status: "Running" });
+    await act(async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); });
+    expect(invoke.mock.calls.map(([command]) => command)).toContain("run_owner");
+    invoke.mockClear();
+    await emit("run:progress", { run_id: A, type: "ExecsPerSec", data: 10 });
+    const asked = invoke.mock.calls.map(([command]) => command);
+    expect(asked).not.toContain("campaign_telemetry");
+    expect(asked).not.toContain("campaign_health_events");
+  });
   it("coalesces telemetry callbacks and rejects an older follow-up snapshot", async () => {
     const first = deferred<unknown>();
     const second = deferred<unknown>();

@@ -242,11 +242,18 @@ impl ProjectLinkInputs {
                 UnitRole::FuzzEntry => inputs.fuzz_entries.push(path),
             }
         }
-        if !inputs.library.is_empty() || !inputs.entry_programs.is_empty() {
+        // A shipped harness is not linked as a unit, but when it is the harness
+        // being built its own includes call for the same libraries. A library
+        // the link does not use is dropped by `--as-needed`.
+        let has_source = !inputs.library.is_empty()
+            || !inputs.entry_programs.is_empty()
+            || !inputs.fuzz_entries.is_empty();
+        if has_source {
             let mut scanned: Vec<PathBuf> = inputs
                 .library
                 .iter()
                 .chain(&inputs.entry_programs)
+                .chain(&inputs.fuzz_entries)
                 .map(|path| workspace.join(path))
                 .collect();
             collect_headers(workspace, &mut scanned);
@@ -559,6 +566,21 @@ pub(crate) fn sh_quote(s: &str) -> String {
 mod tests {
     use super::write_link_units;
     use super::ProjectLinkInputs;
+
+    #[test]
+    fn a_shipped_harness_links_the_libraries_its_own_includes_call_for() {
+        // compiler-rt's CompressedTest: one harness, no library unit, zlib.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("CompressedTest.cpp"),
+            "#include <zlib.h>\nextern \"C\" int LLVMFuzzerTestOneInput(const unsigned char *d, \
+             unsigned long n) { return 0; }\n",
+        )
+        .unwrap();
+        let inputs = ProjectLinkInputs::collect(dir.path(), &["harness.cc"]);
+        assert_eq!(inputs.linked_units().count(), 0);
+        assert!(inputs.link_args("/work").contains("-lz"));
+    }
 
     #[test]
     fn libraries_the_project_includes_are_linked_last_and_as_needed() {

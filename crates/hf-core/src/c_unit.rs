@@ -12,8 +12,18 @@
 //!   is left out of the link: its entry points collide with the generated
 //!   harness and it calls engine-specific functions the build does not link.
 
-/// Identifiers whose use marks a honggfuzz or AFL++ persistent-mode harness.
-const PERSISTENT_LOOP_MARKERS: [&str; 3] = ["HF_ITER", "__AFL_LOOP", "__AFL_FUZZ_INIT"];
+use crate::engine::EngineKind;
+
+/// The entry point of a libFuzzer-style harness.
+pub const LIBFUZZER_ENTRY: &str = "LLVMFuzzerTestOneInput";
+
+/// Identifiers whose use marks a honggfuzz or AFL++ persistent-mode harness,
+/// with the engine that runs the loop.
+const PERSISTENT_LOOP_MARKERS: [(&str, EngineKind); 3] = [
+    ("HF_ITER", EngineKind::Honggfuzz),
+    ("__AFL_LOOP", EngineKind::AflPlusPlus),
+    ("__AFL_FUZZ_INIT", EngineKind::AflPlusPlus),
+];
 
 /// How one staged translation unit enters a harness link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,15 +36,33 @@ pub enum UnitRole {
     FuzzEntry,
 }
 
+/// The engine whose persistent loop this shipped harness owns: an AFL++
+/// (`__AFL_LOOP`, `__AFL_FUZZ_INIT`) or a honggfuzz (`HF_ITER`) `main`. Such a
+/// harness builds under that engine alone.
+///
+/// `None` for a `LLVMFuzzerTestOneInput` harness, which every C/C++ engine's
+/// driver runs, and for a unit that is no harness.
+#[must_use]
+pub fn persistent_engine(source: &str) -> Option<EngineKind> {
+    let code = strip_comments_and_literals(source);
+    if defines_function(&code, LIBFUZZER_ENTRY) {
+        return None;
+    }
+    PERSISTENT_LOOP_MARKERS
+        .iter()
+        .find(|(marker, _)| identifier_positions(&code, marker).next().is_some())
+        .map(|(_, engine)| *engine)
+}
+
 /// Classify one C/C++ translation unit from its source text. Comments and
 /// string or character literals are ignored.
 #[must_use]
 pub fn classify_unit(source: &str) -> UnitRole {
     let code = strip_comments_and_literals(source);
-    if defines_function(&code, "LLVMFuzzerTestOneInput")
+    if defines_function(&code, LIBFUZZER_ENTRY)
         || PERSISTENT_LOOP_MARKERS
             .iter()
-            .any(|marker| identifier_positions(&code, marker).next().is_some())
+            .any(|(marker, _)| identifier_positions(&code, marker).next().is_some())
     {
         return UnitRole::FuzzEntry;
     }
@@ -145,7 +173,34 @@ fn skip_whitespace(bytes: &[u8], mut i: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_unit, UnitRole};
+    use super::{classify_unit, persistent_engine, UnitRole};
+    use crate::engine::EngineKind;
+
+    #[test]
+    fn a_persistent_loop_names_the_one_engine_that_runs_it() {
+        assert_eq!(
+            persistent_engine("int main(void) { while (__AFL_LOOP(1000)) { run(); } }"),
+            Some(EngineKind::AflPlusPlus)
+        );
+        assert_eq!(
+            persistent_engine("__AFL_FUZZ_INIT();\nint main(void) { return 0; }"),
+            Some(EngineKind::AflPlusPlus)
+        );
+        assert_eq!(
+            persistent_engine("int main(void) { for (;;) { HF_ITER(&buf, &len); } }"),
+            Some(EngineKind::Honggfuzz)
+        );
+        // Every C/C++ engine's driver runs this entry point, even in a file
+        // that also has a loop for one engine.
+        for any_engine in [
+            "int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) { return 0; }",
+            "int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) { return 0; }\n\
+             int main(void) { while (__AFL_LOOP(1000)) { } }",
+            "// __AFL_LOOP(1)\nint parse(void) { return 0; }",
+        ] {
+            assert_eq!(persistent_engine(any_engine), None, "{any_engine}");
+        }
+    }
 
     #[test]
     fn a_main_definition_marks_an_entry_program() {

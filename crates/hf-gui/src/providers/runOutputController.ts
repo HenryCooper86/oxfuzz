@@ -360,10 +360,16 @@ export class RunOutputController {
       if (!run.owner) void this.ensureOwner(id);
     }
     const id = this.selectedId();
-    if (id) {
-      this.refreshTelemetry(id);
-      void this.healthPages.hydrate(id);
-    }
+    if (id) this.readCampaignEvidence(id);
+  }
+  /** A smoke run retains no campaign telemetry or health; asking is refused. */
+  private isSmoke(id: string) {
+    return this.state.runs[id]?.owner?.kind === "smoke";
+  }
+  private readCampaignEvidence(id: string) {
+    if (this.isSmoke(id)) return;
+    this.refreshTelemetry(id);
+    void this.healthPages.hydrate(id);
   }
   private syncSelection() {
     if (!this.mounted) return;
@@ -373,8 +379,7 @@ export class RunOutputController {
       ++this.scope;
       if (id) {
         this.healthPages.reset(id);
-        this.refreshTelemetry(id);
-        void this.healthPages.hydrate(id);
+        this.readCampaignEvidence(id);
       }
     }
     const activeId = id && activeStatus(this.state.runs[id].status) ? id : null;
@@ -402,7 +407,7 @@ export class RunOutputController {
     this.pollId = null;
   }
   private refreshTelemetry(id: string) {
-    if (!this.mounted || !this.state.runs[id]) return;
+    if (!this.mounted || !this.state.runs[id] || this.isSmoke(id)) return;
     const existing = this.telemetry.get(id);
     if (existing) {
       existing.dirty = true;

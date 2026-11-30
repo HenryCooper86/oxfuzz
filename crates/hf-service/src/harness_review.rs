@@ -43,6 +43,12 @@ pub(crate) struct HarnessAiReviewEvidence {
     pub schema_version: u32,
     pub prompt_version: u32,
     pub target: String,
+    /// What the prompt stated besides the source; absent when nothing was.
+    #[serde(
+        default,
+        skip_serializing_if = "hf_prompt::HarnessReviewFacts::is_empty"
+    )]
+    pub facts: hf_prompt::HarnessReviewFacts,
     pub opinion: HarnessPreExecutionOpinion,
     pub response: ChatResponse,
 }

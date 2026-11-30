@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { emitHarnessReplaced } from "../lib/events";
 import { Check, LoaderCircle, Rocket, X } from "lucide-react";
 import { getTransport } from "../lib";
+import { isTauriEnvironment } from "../lib/transport";
 import { useI18n } from "../i18nContext";
 import { useProject } from "../providers/project";
 import { useTarget } from "../providers/target";
@@ -9,8 +10,9 @@ import { usePipeline } from "../providers/pipeline";
 import { useRunOutput } from "../providers/runOutput";
 import { useFuzzingSettings } from "../hooks/useFuzzingSettings";
 import { formatDuration } from "../lib/duration";
+import { formatInvokeError, plainInvokeError } from "../lib/invokeError";
 import { canonicalHarnessEngine, engineDisplayName } from "../lib/harnessScope";
-import { engineForLanguage } from "../lib/fuzzingSettings";
+import { engineForLanguage, userspaceEnginesFor } from "../lib/fuzzingSettings";
 import { Button } from "./ui";
 
 /** The harness scope an approval or a run applies to. */
@@ -38,6 +40,8 @@ interface FuzzPrepared {
 interface StageEvent {
   stage: string;
   target: string | null;
+  /** Absent before a target is picked, and on older servers. */
+  engine?: string | null;
   reused: boolean;
   step?:
     | { kind: "drafting" }
@@ -95,12 +99,15 @@ type Phase =
   | { kind: "awaitingApproval"; scope: HarnessScope; smokeCrashes: number }
   | { kind: "ready"; scope: HarnessScope }
   | { kind: "started"; scope: HarnessScope }
-  | { kind: "error"; message: string };
+  | { kind: "error"; message: string; detail: string };
 
 const LANGS: Record<string, string> = { c: "c", cpp: "cpp", "c++": "cpp", rust: "rust", go: "go", python: "python", java: "java", javascript: "javascript", js: "javascript" };
 
-/** Languages the one-click flow can be pinned to; the rest auto-detect. */
+/** Languages the one-click flow can be pinned to. */
 const PINNABLE_LANGUAGES = [
+  { value: "c", label: "C" },
+  { value: "cpp", label: "C++" },
+  { value: "rust", label: "Rust" },
   { value: "go", label: "Go" },
   { value: "python", label: "Python" },
   { value: "java", label: "Java" },
@@ -113,7 +120,16 @@ const PINNABLE_LANGUAGES = [
  * consent; a run starts after the matching approval, or from an explicit
  * "Start run" when the target already had an approved harness.
  */
-export function OneClickFuzz({ onOpen, apiRef }: {
+export function OneClickFuzz(props: {
+  onOpen: (section: "harness" | "run") => void;
+  apiRef?: (api: OneClickApi | null) => void;
+}) {
+  // What one project prepared says nothing about the next one opened.
+  const { activeProject } = useProject();
+  return <OneClickSession key={activeProject ?? ""} {...props} />;
+}
+
+function OneClickSession({ onOpen, apiRef }: {
   onOpen: (section: "harness" | "run") => void;
   apiRef?: (api: OneClickApi | null) => void;
 }) {
@@ -130,10 +146,16 @@ export function OneClickFuzz({ onOpen, apiRef }: {
   const [language, setLanguage] = useState("");
   const [fresh, setFresh] = useState(false);
   const [sanitizer, setSanitizer] = useState("");
+  const [engineChoice, setEngineChoice] = useState("");
   const [cmplog, setCmplog] = useState(false);
   const [skipModelReview, setSkipModelReview] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const logRef = useRef<HTMLPreElement>(null);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const duration = settings?.default_duration_secs ?? 0;
   const durationText = formatDuration(duration);
 
@@ -147,7 +169,7 @@ export function OneClickFuzz({ onOpen, apiRef }: {
       markDone("run", scope.project);
       if (crashes === 0) markSkipped("triage", scope.project);
     } catch (error) {
-      setPhase({ kind: "error", message: String(error) });
+      setPhase({ kind: "error", message: plainInvokeError(error), detail: formatInvokeError(error) });
     }
   }, [markDone, markSkipped, onOpen, runFuzzer, settings]);
 
@@ -176,6 +198,11 @@ export function OneClickFuzz({ onOpen, apiRef }: {
     return () => clearInterval(timer);
   }, [busy]);
 
+  // A language with its own engine decides it; otherwise the person may.
+  const languageEngine = engineForLanguage(language);
+  const requestEngine = languageEngine ?? engineChoice;
+  const cmplogUsable = requestEngine === "afl++";
+
   // Keep the newest build output in view.
   useEffect(() => {
     const element = logRef.current;
@@ -185,7 +212,6 @@ export function OneClickFuzz({ onOpen, apiRef }: {
   async function prepare() {
     if (!activeProject || !settings) return;
     const project = activeProject;
-    const requestEngine = engineForLanguage(language) ?? settings.default_engine;
     setPhase({ kind: "preparing" });
     setSteps([]);
     setLog([]);
@@ -193,10 +219,11 @@ export function OneClickFuzz({ onOpen, apiRef }: {
     const unlisten: (() => void)[] = [];
     // The target whose compiled revision reached its smoke test. That revision
     // is retained whatever the smoke test finds.
-    let smokeTested: string | null = null;
+    let smokeTested: { target: string; engine: string } | null = null;
     try {
       unlisten.push(await getTransport().listen<StageEvent>("fuzz:stage", (event) => {
-        if (event.payload.stage === "smoke" && event.payload.target) smokeTested = event.payload.target;
+        const { stage, target, engine } = event.payload;
+        if (stage === "smoke" && target && engine) smokeTested = { target, engine };
         const at = Date.now();
         setSteps(rows => applyStage(rows, event.payload, at));
         setNow(at);
@@ -208,23 +235,23 @@ export function OneClickFuzz({ onOpen, apiRef }: {
       // Without events the panel shows a generic "Preparing" line.
     }
     try {
-      // Like `oxfuzz fuzz --lang`: a Go, Python, Java, or JavaScript choice
-      // runs under that language's engine; auto-detect keeps the default.
-      const request: Record<string, unknown> = {
-        project,
-        engine: requestEngine,
-      };
+      // Untouched choices send nothing: the service then picks the engine
+      // that drives the project's main language.
+      const request: Record<string, unknown> = { project };
+      if (requestEngine) request.engine = requestEngine;
       if (language) request.lang = language;
       if (fresh) request.fresh = true;
       // Like `oxfuzz fuzz --sanitizer/--cmplog/--no-llm-review`; untouched
       // controls send nothing, so the configured defaults apply.
       const build: Record<string, unknown> = {};
       if (sanitizer) build.sanitizer = sanitizer;
-      if (cmplog && requestEngine === "afl++") build.cmplog = true;
+      if (cmplogUsable && cmplog) build.cmplog = true;
       if (Object.keys(build).length > 0) request.build = build;
       if (skipModelReview) request.skipModelReview = true;
       const prepared = await getTransport().invoke<FuzzPrepared>("fuzz_prepare", request);
-      const engine = canonicalHarnessEngine(prepared.engine) || requestEngine;
+      // Another project was opened meanwhile; its selection is not ours to set.
+      if (!mounted.current) return;
+      const engine = canonicalHarnessEngine(prepared.engine) || prepared.engine;
       const scope = { project, target: prepared.target, engine };
       setTarget(prepared.target);
       setEngine(engine);
@@ -240,15 +267,17 @@ export function OneClickFuzz({ onOpen, apiRef }: {
         onOpen("harness");
       }
     } catch (error) {
+      if (!mounted.current) return;
       setSteps(rows => closeRunning(rows, "failed", Date.now()));
       setLogOpen(true);
-      setPhase({ kind: "error", message: String(error) });
+      setPhase({ kind: "error", message: plainInvokeError(error), detail: formatInvokeError(error) });
       if (smokeTested) {
         // A crash-bearing revision can still be approved with known findings;
         // put it in front of the person instead of an older local draft.
-        setTarget(smokeTested);
-        setEngine(requestEngine);
-        emitHarnessReplaced({ project, target: smokeTested, engine: requestEngine });
+        const { target, engine } = smokeTested;
+        setTarget(target);
+        setEngine(engine);
+        emitHarnessReplaced({ project, target, engine });
         onOpen("harness");
       }
     } finally {
@@ -268,7 +297,9 @@ export function OneClickFuzz({ onOpen, apiRef }: {
         )}
       </div>
       {phase.kind !== "awaitingApproval" && phase.kind !== "ready" && (
-        <div className="flex flex-wrap items-center gap-3 text-xs">
+        <details className="text-xs">
+        <summary className="cursor-pointer text-text-secondary">{t("parity.lang.options")}</summary>
+        <div className="flex flex-wrap items-center gap-3 mt-2">
           <label className="flex items-center gap-2">
             <span className="text-text-secondary">{t("parity.lang.language")}</span>
             <select
@@ -281,7 +312,7 @@ export function OneClickFuzz({ onOpen, apiRef }: {
               <option value="">{t("parity.lang.auto")}</option>
               {PINNABLE_LANGUAGES.map((option) => {
                 const engine = engineForLanguage(option.value);
-                const usable = engine !== null && (settings?.enabled_engines?.includes(engine) ?? false);
+                const usable = engine === null || (settings?.enabled_engines?.includes(engine) ?? false);
                 return (
                   <option key={option.value} value={option.value} disabled={!usable}>
                     {usable ? option.label : t("parity.lang.engineDisabled", { language: option.label, engine: engineDisplayName(engine ?? "") })}
@@ -290,6 +321,23 @@ export function OneClickFuzz({ onOpen, apiRef }: {
               })}
             </select>
           </label>
+          {languageEngine === null && (
+            <label className="flex items-center gap-2">
+              <span className="text-text-secondary">{t("parity.lang.engine")}</span>
+              <select
+                aria-label={t("parity.lang.engine")}
+                value={engineChoice}
+                disabled={busy}
+                onChange={(event) => setEngineChoice(event.target.value)}
+                className="rounded-md border border-border bg-transparent px-2 py-1 text-xs"
+              >
+                <option value="">{t("parity.lang.engineAuto")}</option>
+                {userspaceEnginesFor(language, settings?.enabled_engines ?? []).map((engine) => (
+                  <option key={engine} value={engine}>{engineDisplayName(engine)}</option>
+                ))}
+              </select>
+            </label>
+          )}
           <label className="flex items-center gap-2">
             <input type="checkbox" checked={fresh} disabled={busy} onChange={(event) => setFresh(event.target.checked)} />
             <span>{t("parity.lang.fresh")}</span>
@@ -307,15 +355,21 @@ export function OneClickFuzz({ onOpen, apiRef }: {
               {["address", "undefined", "thread", "memory"].map((name) => <option key={name} value={name}>{name}</option>)}
             </select>
           </label>
-          <label className="flex items-center gap-2">
-            <input type="checkbox" checked={cmplog} disabled={busy} onChange={(event) => setCmplog(event.target.checked)} />
-            <span>{t("parity.lang.cmplog")}</span>
-          </label>
-          <label className="flex items-center gap-2">
-            <input type="checkbox" checked={skipModelReview} disabled={busy} onChange={(event) => setSkipModelReview(event.target.checked)} />
-            <span>{t("parity.lang.skipModelReview")}</span>
-          </label>
+          {cmplogUsable && (
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={cmplog} disabled={busy} onChange={(event) => setCmplog(event.target.checked)} />
+              <span>{t("parity.lang.cmplog")}</span>
+            </label>
+          )}
+          {/* The server refuses the opt-out; it is granted only on the machine running oxfuzz. */}
+          {isTauriEnvironment() && (
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={skipModelReview} disabled={busy} onChange={(event) => setSkipModelReview(event.target.checked)} />
+              <span>{t("parity.lang.skipModelReview")}</span>
+            </label>
+          )}
         </div>
+        </details>
       )}
       {busy && steps.length === 0 && <p role="status" className="text-xs m-0">{t("oneClick.preparing")}</p>}
       {showSteps && (
@@ -350,7 +404,17 @@ export function OneClickFuzz({ onOpen, apiRef }: {
         </div>
       )}
       {phase.kind === "started" && <p role="status" className="text-xs m-0">{t("oneClick.started", { target: phase.scope.target, duration: durationText })}</p>}
-      {phase.kind === "error" && <p role="alert" className="text-xs m-0" style={{ color: "var(--error)" }}>{t("oneClick.failed", { error: phase.message })}</p>}
+      {phase.kind === "error" && (
+        <>
+          <p role="alert" className="text-xs m-0" style={{ color: "var(--error)" }}>{t("oneClick.failed", { error: phase.message })}</p>
+          {phase.detail !== phase.message && (
+            <details className="text-xs">
+              <summary className="cursor-pointer text-text-secondary">{t("parity.lang.errorDetails")}</summary>
+              <p className="m-0 mt-1 font-mono whitespace-pre-wrap break-words">{phase.detail}</p>
+            </details>
+          )}
+        </>
+      )}
     </section>
   );
 }

@@ -14,8 +14,8 @@ pub mod project_sources;
 pub mod python_atheris;
 
 pub use lint::{
-    harness_rules, has_blocking_finding, lint_harness_source, render_findings, HarnessRuleSummary,
-    LintFinding, LintSeverity,
+    harness_rules, has_blocking_finding, lint_harness_source, render_findings,
+    shipped_harness_findings, HarnessRuleSummary, LintFinding, LintSeverity,
 };
 
 pub use generator::{

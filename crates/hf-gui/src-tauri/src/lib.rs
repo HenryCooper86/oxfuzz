@@ -76,18 +76,19 @@ use commands::{
     list_skills, managed_mutator_status, model_budget_view, open_defectdojo, open_file_dialog,
     open_folder_dialog, open_url, oracle_scaffold, oracle_violation, patch_defectdojo_config,
     patch_issue_tracker_config, policy_decisions, project_auto_revert_override,
-    project_auto_revert_overrides, promote_automotive_state_artifact, provider_test,
-    push_report_to_defectdojo, push_to_defectdojo, read_config, read_skill, remediation_operation,
-    replay_review, replay_run, report_formats, reveal_path, revert_harness_from_run,
-    run_comparison, run_coverage_series, run_function_coverage, run_fuzzer, run_harness_behavior,
-    run_harness_source, run_history, run_owner, run_syzkaller, save_agent, save_report_draft,
-    save_skill, scan_crashes, schedule_arm, schedule_concurrency_limits, schedule_concurrency_set,
-    schedule_create, schedule_delete, schedule_disarm, schedule_history, schedule_history_clear,
-    schedule_list, schedule_recovery_acknowledge, schedule_recovery_list, schedule_runtime,
-    schedule_set_enabled, schedule_targets, seed_survival, semgrep_available,
-    set_automotive_settings, set_project_auto_revert_override, set_providers, setup_providers,
-    setup_readiness, start_remediation_verification, system_snapshot, system_status_cmd, triage,
-    verify_crash, workbench_dashboard, write_config,
+    project_auto_revert_overrides, project_language, promote_automotive_state_artifact,
+    provider_test, push_report_to_defectdojo, push_to_defectdojo, read_config, read_skill,
+    remediation_operation, replay_review, replay_run, report_formats, reveal_path,
+    revert_harness_from_run, run_comparison, run_coverage_series, run_function_coverage,
+    run_fuzzer, run_harness_behavior, run_harness_source, run_history, run_owner, run_syzkaller,
+    save_agent, save_report_draft, save_skill, scan_crashes, schedule_arm,
+    schedule_concurrency_limits, schedule_concurrency_set, schedule_create, schedule_delete,
+    schedule_disarm, schedule_history, schedule_history_clear, schedule_list,
+    schedule_recovery_acknowledge, schedule_recovery_list, schedule_runtime, schedule_set_enabled,
+    schedule_targets, seed_survival, semgrep_available, set_automotive_settings,
+    set_project_auto_revert_override, set_providers, setup_providers, setup_readiness,
+    start_remediation_verification, system_snapshot, system_status_cmd, triage, verify_crash,
+    workbench_dashboard, write_config,
 };
 use work_order_commands::{
     work_order_attempt, work_order_attempts, work_order_export, work_order_get, work_order_import,
@@ -184,6 +185,7 @@ macro_rules! webview_commands {
     () => {
         tauri::generate_handler![
             discover,
+            project_language,
             #[cfg(feature = "ai-target-ranking")]
             ranked_discovery_start,
             #[cfg(feature = "ai-target-ranking")]

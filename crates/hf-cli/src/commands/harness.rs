@@ -211,6 +211,9 @@ pub(crate) async fn cmd_harness(
     // template writes a signature-driven call and nothing else.
     match draft.generator {
         hf_service::DraftGenerator::Llm => println!("generator: llm"),
+        hf_service::DraftGenerator::Shipped => {
+            println!("generator: none (the project's own fuzz harness, unchanged)");
+        }
         hf_service::DraftGenerator::Heuristic if ai == AiOption::Off => {
             println!("generator: heuristic (--ai off)");
         }
@@ -714,7 +717,7 @@ pub(crate) async fn cmd_triage(project: PathBuf, target: &str, ai: AiOption) -> 
     let container = crate::approval::bootstrap().await;
     let crashes = container.triage(&project, target, ai.into()).await?;
     if crashes.is_empty() {
-        println!("No crash artifacts found.");
+        println!("No findings to triage.");
         return Ok(());
     }
     println!("{} unique crash(es) after dedup.", crashes.len());

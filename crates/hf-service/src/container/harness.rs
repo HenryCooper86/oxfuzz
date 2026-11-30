@@ -26,9 +26,7 @@ use super::harness_workspace::{
     copy_project_sources, generate_target_seeds, harness_binary_name, harness_entry_excerpt,
     read_current_harness_source, write_current_harness_id, write_current_harness_source,
 };
-use super::output_budget::{
-    output_budget_status, OutputBudget, MAX_RUN_OUTPUT_BYTES, MAX_RUN_OUTPUT_ENTRIES,
-};
+use super::output_budget::{run_artifacts_within_budget, MAX_RUN_OUTPUT_FILE_BYTES};
 use super::project_identity::{
     canonical_project_root, project_lookup_identity, select_target_candidate,
     stored_project_matches,
@@ -134,6 +132,52 @@ fn enforce_positive_harness_review(
         "LLM review refused harness execution: {}",
         opinion.reasons.join("; ")
     )))
+}
+
+/// What the service itself can establish about a harness before its review.
+///
+/// # Errors
+/// Returns `ClassifiedError` when the project cannot be scanned.
+async fn review_facts(
+    harness: &Harness,
+    target: &str,
+    project: Option<&Path>,
+) -> Result<hf_prompt::HarnessReviewFacts, ClassifiedError> {
+    let mut facts = hf_prompt::HarnessReviewFacts::default();
+    if harness.language == TargetLanguage::JavaScript {
+        let launcher = hf_engine::jazzerjs::launcher_lines();
+        if harness.source.starts_with(&launcher) {
+            facts.launcher_lines = u32::try_from(launcher.lines().count()).ok();
+        }
+    }
+    let Some(project) = project else {
+        return Ok(facts);
+    };
+    if harness.language == TargetLanguage::Rust || harness.language == TargetLanguage::Go {
+        return Ok(facts);
+    }
+    let inventory = hf_discovery::discover(project, harness.language).await?;
+    let Some(candidate) = select_target_candidate(&inventory.candidates, target)? else {
+        return Ok(facts);
+    };
+    if super::shipped_harness::is_unchanged(candidate, &harness.source) {
+        facts.shipped_file = Some(candidate.relative_file());
+    }
+    let template = harness_source_lint(&harness.source, harness.language, target);
+    if !hf_harness::has_blocking_finding(&template) {
+        facts.runs = super::shipped_harness::started_file(candidate);
+    }
+    if let Some(runs) = &facts.runs {
+        let shown = harness.source.len().saturating_add(runs.source.len());
+        if shown > MAX_HARNESS_REVIEW_SOURCE_BYTES {
+            return Err(ClassifiedError::Validation(format!(
+                "{} and the harness that starts it are {shown} bytes; the exact-source LLM \
+                 review limit is {MAX_HARNESS_REVIEW_SOURCE_BYTES} bytes",
+                runs.file
+            )));
+        }
+    }
+    Ok(facts)
 }
 
 /// Resolve whether this invocation may smoke-qualify without the independent
@@ -518,6 +562,27 @@ fn template_only(language: TargetLanguage, policy: AiPolicy) -> Result<bool, Cla
     Ok(true)
 }
 
+/// Whether a draft for `candidate` involves no model whatever the AI policy
+/// allows: a harness the project ships is used as it is, and the languages of
+/// [`template_only`] have one generated form.
+///
+/// # Errors
+/// Returns [`ClassifiedError::Validation`] when the caller required a model
+/// draft for such a target.
+fn model_free(candidate: &TargetCandidate, policy: AiPolicy) -> Result<bool, ClassifiedError> {
+    if !super::shipped_harness::is_native(candidate) {
+        return template_only(candidate.language, policy);
+    }
+    if policy == AiPolicy::Require {
+        return Err(ClassifiedError::Validation(format!(
+            "an AI-written harness was required, but {} is the project's own fuzz harness and \
+             is used unchanged; drop the requirement to fuzz it",
+            candidate.relative_file()
+        )));
+    }
+    Ok(true)
+}
+
 /// Lint harness source before a build. A Go harness is additionally held to
 /// the selected target: its one fuzz test must be `Fuzz<Symbol>` and call
 /// that function, so a source for another function cannot be built under
@@ -776,7 +841,9 @@ impl ServiceContainer {
                     .to_owned(),
             )
         })?;
-        let prompt = hf_prompt::render_harness_pre_execution_review_prompt(target, &harness.source);
+        let facts = review_facts(harness, target, project).await?;
+        let prompt =
+            hf_prompt::render_harness_pre_execution_review_prompt(target, &harness.source, &facts);
         let provider = LlmProviderBridge::new(pool).with_diagnostics(
             Arc::clone(&self.diagnostics),
             "harness_pre_execution_review",
@@ -809,6 +876,7 @@ impl ServiceContainer {
             schema_version: HARNESS_AI_REVIEW_SCHEMA_VERSION,
             prompt_version: HARNESS_AI_REVIEW_PROMPT_VERSION,
             target: target.to_owned(),
+            facts,
             opinion: opinion.clone(),
             response,
         };
@@ -940,7 +1008,7 @@ impl ServiceContainer {
         persistent: bool,
         policy: AiPolicy,
     ) -> Result<String, ClassifiedError> {
-        if policy == AiPolicy::Off || template_only(candidate.language, policy)? {
+        if policy == AiPolicy::Off || model_free(candidate, policy)? {
             return Ok(heuristic_draft(candidate, engine, sanitizer, persistent)?.source);
         }
         if let Some(pool) = self.provider_pool() {
@@ -1192,6 +1260,7 @@ impl ServiceContainer {
         self.compilation_store()?;
         self.admit_harness_build(&candidate.project_root, lang)
             .await?;
+        let max_repairs = super::shipped_harness::repair_budget(candidate, max_repairs);
         let mut source = initial_source;
         let mut repairs_used = 0usize;
         let mut last_diagnostics = String::new();
@@ -1199,7 +1268,10 @@ impl ServiceContainer {
         loop {
             let attempt = repairs_used + 1;
             (observer.on_step)(HarnessStep::Compiling { attempt });
-            let lint = harness_source_lint(&source, lang, target);
+            let mut lint = harness_source_lint(&source, lang, target);
+            if super::shipped_harness::is_unchanged(candidate, &source) {
+                lint = hf_harness::shipped_harness_findings(lint);
+            }
             if hf_harness::has_blocking_finding(&lint) {
                 // A lint error is a build failure the compiler would have
                 // accepted. Route it into the same repair path, skipping the
@@ -1386,6 +1458,14 @@ impl ServiceContainer {
         }
 
         let diag: String = last_diagnostics.chars().take(600).collect();
+        if super::shipped_harness::is_native(candidate) {
+            return Err(ClassifiedError::Harness(format!(
+                "{} is the project's own fuzz harness and is built unchanged, but it does not \
+                 build here. A harness that tests a library needs that library's source in the \
+                 same project folder. The compiler said: {diag}",
+                candidate.relative_file()
+            )));
+        }
         Err(ClassifiedError::Harness(format!(
             "harness for '{target}' failed to build after {repairs_used} repair attempt(s): {diag}"
         )))
@@ -1415,10 +1495,16 @@ impl ServiceContainer {
         let _workspace_operation = self.acquire_workspace_operation().await?;
         let _target_revision = self.acquire_target_revision(project, target).await?;
         let active = self.active_harness_locked(project, target, engine).await?;
+        let project_harness = review_facts(&active, target, Some(project)).await?.runs;
         self.harness_review_queue(Some(project), Some(target))
             .await?
             .into_iter()
             .find(|item| item.harness_id == active.id.to_string())
+            .map(|item| crate::HarnessReviewItem {
+                source: Some(active.source.clone()),
+                project_harness,
+                ..item
+            })
             .ok_or_else(|| {
                 ClassifiedError::Storage(format!(
                     "active harness {} has no retained review item",
@@ -1494,7 +1580,7 @@ impl ServiceContainer {
             .ok_or_else(|| ClassifiedError::Validation(format!("target '{target}' not found")))?
             .clone();
 
-        if policy == AiPolicy::Off || template_only(lang, policy)? {
+        if policy == AiPolicy::Off || model_free(&candidate, policy)? {
             return heuristic_draft(&candidate, engine, sanitizer, persistent);
         }
         let Some(pool) = self.provider_pool() else {
@@ -1601,7 +1687,17 @@ impl ServiceContainer {
             .map_err(|error| fuzzing_policy_error(&error))?;
         // Cheapest check first: a harness that terminates the process, spawns a
         // shell, or opens a socket is rejected before a container starts.
-        let lint = harness_source_lint(&source, lang, target);
+        let mut lint = harness_source_lint(&source, lang, target);
+        if hf_harness::has_blocking_finding(&lint) {
+            // Only the project's own bytes are exempt: an edited copy is linted
+            // like any other harness.
+            let inventory = hf_discovery::discover(project, lang).await?;
+            let shipped = select_target_candidate(&inventory.candidates, target)?
+                .is_some_and(|c| super::shipped_harness::is_unchanged(c, &source));
+            if shipped {
+                lint = hf_harness::shipped_harness_findings(lint);
+            }
+        }
         if hf_harness::has_blocking_finding(&lint) {
             return Err(ClassifiedError::Harness(format!(
                 "harness lint failed:\n{}",
@@ -2418,6 +2514,7 @@ impl ServiceContainer {
         // Persist the deterministic seed with the run config so the smoke run
         // is reproducible, exactly like a campaign run.
         smoke_config.seed = Some(hf_engine::seed::derive_run_seed(smoke_record.id));
+        smoke_config.input_timeout = shipped_smoke_timeout(&harness, target, project).await?;
         #[cfg(feature = "proof-carrying")]
         super::function_coverage::configure(&mut smoke_config, &harness, true);
         smoke_record.kind = RunKind::Smoke;
@@ -2603,19 +2700,7 @@ impl ServiceContainer {
         smoked.build_cmd = active.build_cmd;
         // Fail smoke only on a definite overflow; a transient scan race must not
         // fail a valid smoke run (mirrors the campaign monitor).
-        if output_budget_status(
-            &artifacts.output_host,
-            MAX_RUN_OUTPUT_BYTES,
-            MAX_RUN_OUTPUT_ENTRIES,
-            super::output_budget::MAX_RUN_OUTPUT_FILE_BYTES,
-        ) == OutputBudget::Exceeded
-            || output_budget_status(
-                &artifacts.corpus_host,
-                hf_corpus::DEFAULT_CORPUS_LIMITS.max_total_bytes,
-                hf_corpus::DEFAULT_CORPUS_LIMITS.max_entries,
-                hf_corpus::DEFAULT_CORPUS_LIMITS.max_input_bytes,
-            ) == OutputBudget::Exceeded
-        {
+        if !run_artifacts_within_budget(&artifacts, MAX_RUN_OUTPUT_FILE_BYTES).await {
             let _ = store
                 .set_run_status(smoke_record.id, RunStatus::Failed, Some(Utc::now()))
                 .await;
@@ -2903,6 +2988,15 @@ impl ServiceContainer {
         target: &str,
     ) -> Result<Vec<SeedEntry>, ClassifiedError> {
         let _workspace_operation = self.acquire_workspace_operation().await?;
+        self.generate_seeds_locked(project, target).await
+    }
+
+    /// [`Self::generate_seeds`] for a caller that holds the workspace operation.
+    pub(super) async fn generate_seeds_locked(
+        &self,
+        project: &Path,
+        target: &str,
+    ) -> Result<Vec<SeedEntry>, ClassifiedError> {
         let workspace = workspace_dir(project, target);
         let corpus_dir = workspace.join("corpus");
         // One digest is recorded once per target, as on the model-seed path:
@@ -3801,6 +3895,31 @@ pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(bytes))
 }
 
+/// Per-input limit of a shipped harness's smoke test: well under the smoke
+/// budget, and long enough for a slow first execution.
+const SHIPPED_SMOKE_INPUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The per-input limit a smoke test adds to the engine's own, if any.
+///
+/// A drafted harness that hangs is sent back for repair, so its smoke keeps the
+/// engine's limit. A shipped one is never repaired: an input that hangs it is a
+/// finding, which libFuzzer (1200 seconds by default) records only under a
+/// limit shorter than the smoke run.
+///
+/// # Errors
+/// See [`review_facts`].
+async fn shipped_smoke_timeout(
+    harness: &Harness,
+    target: &str,
+    project: &Path,
+) -> Result<Option<std::time::Duration>, ClassifiedError> {
+    if harness.engine != EngineKind::LibFuzzer {
+        return Ok(None);
+    }
+    let facts = review_facts(harness, target, Some(project)).await?;
+    Ok(facts.shipped_file.map(|_| SHIPPED_SMOKE_INPUT_TIMEOUT))
+}
+
 /// Build the run configuration for harness smoke qualification.
 ///
 /// Smoke is a bounded qualification probe over the exact reviewed source, not
@@ -4442,6 +4561,7 @@ mod exact_qualification_tests {
             schema_version: crate::harness_review::HARNESS_AI_REVIEW_SCHEMA_VERSION,
             prompt_version: crate::harness_review::HARNESS_AI_REVIEW_PROMPT_VERSION,
             target: TARGET.to_owned(),
+            facts: hf_prompt::HarnessReviewFacts::default(),
             opinion: crate::harness_review::HarnessPreExecutionOpinion {
                 exercises_target: true,
                 safe_to_execute: false,

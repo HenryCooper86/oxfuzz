@@ -635,7 +635,7 @@ function CrashDetail({ item, verdict, onVerify, onUsageReview, reviewingUsage, a
       <span className="text-text-secondary">{t(item.usage_review === "held" ? "triage.usageHeldDetail" : "triage.usageReleasedDetail")}</span>
       <div><Button size="sm" variant="outline" loading={reviewingUsage} disabled={actionBusy} onClick={() => onUsageReview(item.usage_review === "held")}>{t(item.usage_review === "held" ? "triage.acceptUsage" : "triage.holdUsage")}</Button></div>
     </div>}
-    <HarnessRepairPanel key={crash.id} item={item} disabled={actionBusy} />
+    <HarnessRepairPanel key={`repair:${crash.id}`} item={item} disabled={actionBusy} />
     {crash.casr && <div className="border-t border-border pt-3">
       <div className="flex flex-wrap items-center gap-2 mb-2">
         <SeverityBadge severity={crash.casr.severity} title={crash.casr.severity_short || crash.casr.severity} />
@@ -670,9 +670,9 @@ function CrashDetail({ item, verdict, onVerify, onUsageReview, reviewingUsage, a
       </div>
       {issueError && <p role="alert" className="text-xs m-0" style={{ color: "var(--error)" }}>{t("dashboard.gitlabExportFailed", { error: issueError })}</p>}
       {issue && <IssueDraft draft={issue} project={item.project_root} />}
-      {verifyingFix && <PatchToProofPanel key={crash.id} findingId={crash.id} runId={crash.run_id} suggestedFix={crash.bug_report?.suggested_fix ?? null} />}
+      {verifyingFix && <PatchToProofPanel key={`proof:${crash.id}`} findingId={crash.id} runId={crash.run_id} suggestedFix={crash.bug_report?.suggested_fix ?? null} />}
     </div>
-    <BisectPanel key={crash.id} project={item.project_root} target={item.target_symbol} crashId={crash.id} />
+    <BisectPanel key={`bisect:${crash.id}`} project={item.project_root} target={item.target_symbol} crashId={crash.id} />
     <details className="border-t border-border pt-3 text-xs">
       <summary className="cursor-pointer text-text-secondary">{t("triage.evidenceDetails")}</summary>
       <FindingProofCard proof={item.proof} />

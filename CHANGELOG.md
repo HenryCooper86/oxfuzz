@@ -12,6 +12,19 @@ retain only the current release; older entries remain here as the record.
 
 ### Added
 
+- **Fuzz this project** runs the fuzz harness a project already ships: a C/C++
+  `LLVMFuzzerTestOneInput` or AFL++/honggfuzz loop, an Atheris script, a Jazzer
+  `fuzzerTestOneInput` class or a Jazzer.js `fuzz` export. It is built and run
+  unchanged: no model writes or repairs it. Such projects, every engine's own
+  examples among them, were refused before. A fault in a C/C++ one is recorded
+  as the project's, not as a harness defect.
+- **Fuzz this project** picks the engine from the project's main language, and
+  **Options** can choose the engine, C, C++ or Rust. A Go, Python, Java or
+  JavaScript project was refused under the default engine.
+- The Harness step shows the complete source of a revision that waits for
+  approval, with the approval beside it. It showed ten lines, with the button
+  far below. For a managed engine it also shows the project file that is run.
+- Discover starts in the project's main language instead of always in C.
 - A virtual UDS replay plan built from a capture sends its requests and expects
   their responses, instead of sending nothing. Frames that belong to no exchange
   are left out and counted.
@@ -47,6 +60,21 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- An AFL++ run on a target with unstable behavior no longer fails with
+  "exceeded its retained-evidence budget" and loses its results: AFL++ marks
+  such inputs with a link, which is now accepted in that exact form and removed
+  when the run ends.
+- Kernel triage reads RCU stalls, soft and workqueue lockups, arm64 faults,
+  UBSAN, lockdep and memory-leak reports. They were left out as "no kernel
+  report".
+- AFL++ no longer aborts on the empty corpus of a first one-click run, and a
+  crash of an AFL++ harness that reads standard input is reproduced in triage.
+- The browser interface reads the language, sanitizer, CmpLog and "start fresh"
+  choices of **Fuzz this project**, which it dropped, and shows why a run failed.
+- One project's preparation result no longer stays on screen for the next one.
+- Jazzer custom hook classes in a project are loaded. A Jazzer.js target that its
+  project starts with hooks or disabled bug detectors is refused by name, because
+  its findings would not be the project's own.
 - The edge set of an AFL++ run is measured in one sandboxed call. It took one
   container per corpus input, which held every AFL++ run open for up to ten
   minutes after its end and then gave up on any corpus of about a thousand.

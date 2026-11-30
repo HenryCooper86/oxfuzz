@@ -1575,6 +1575,13 @@ pub async fn smoke_fuzz_in_paths_with_config_and_sandbox_image(
     if harness.engine == EngineKind::JazzerJs
         && hf_engine::jazzerjs::exited_outside_fuzzing(result.exit_code)
     {
+        if let Some(package) = missing_js_package(&combined) {
+            return Err(ClassifiedError::Harness(format!(
+                "smoke fuzz: the project does not carry the package '{package}' its code loads, \
+                 and nothing is downloaded for it; install the project's dependencies so that \
+                 its node_modules folder holds '{package}', then try again"
+            )));
+        }
         return Err(ClassifiedError::Harness(format!(
             "smoke fuzz: the JavaScript harness exited {} outside fuzzing (a module that \
              fails to load is not a finding); output: {}",
@@ -2266,6 +2273,18 @@ fn extract_code_block(s: &str) -> Option<String> {
     Some(after_lang[..end].to_owned())
 }
 
+/// The package Node.js reports missing (`Cannot find module 'jszip'`), when it
+/// is a package and not one of the project's own files.
+fn missing_js_package(output: &str) -> Option<&str> {
+    ["Cannot find module '", "Cannot find package '"]
+        .iter()
+        .find_map(|lead| {
+            let rest = &output[output.find(lead)? + lead.len()..];
+            rest.split('\'').next()
+        })
+        .filter(|name| !name.is_empty() && !name.starts_with(['.', '/']))
+}
+
 /// Execution rate of a finished smoke run.
 ///
 /// AFL++ records its measured rate in `fuzzer_stats`, which campaigns already
@@ -2684,6 +2703,25 @@ mod tests {
             &hf_core::runtime::SandboxOptions::default(),
         )
         .await
+    }
+
+    #[test]
+    fn a_missing_package_is_named_and_a_missing_file_is_not_one() {
+        assert_eq!(
+            super::missing_js_package("Error: Cannot find module 'jszip'\nRequire stack:"),
+            Some("jszip")
+        );
+        assert_eq!(
+            super::missing_js_package("Cannot find package '@a/b' imported from /work/x.js"),
+            Some("@a/b")
+        );
+        for own in [
+            "Cannot find module './lib'",
+            "Cannot find module '/work/x'",
+            "ok",
+        ] {
+            assert_eq!(super::missing_js_package(own), None, "{own}");
+        }
     }
 
     #[test]

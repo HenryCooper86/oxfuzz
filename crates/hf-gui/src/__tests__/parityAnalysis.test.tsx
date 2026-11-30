@@ -165,7 +165,7 @@ it("reports a missing measurement and tolerates a failing command", async () => 
     throw new Error("unknown command");
   });
   await mount(<SurfacePanels project="/p" lang="c" />);
-  expect(host.textContent).toContain("No coverage measurement is retained for this project (no_completed_coverage_measurement)");
+  expect(host.textContent).toContain("No coverage has been measured for this project yet");
   expect(host.querySelector('[role="alert"]')?.textContent).toContain("unknown command");
 });
 

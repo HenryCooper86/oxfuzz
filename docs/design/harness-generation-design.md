@@ -25,6 +25,58 @@ pub struct Harness {
 }
 ```
 
+## 2.1 A project's own fuzz harness
+
+A project may already ship a fuzz harness: a C/C++ unit that defines
+`LLVMFuzzerTestOneInput`, or one that owns an AFL++ (`__AFL_LOOP`,
+`__AFL_FUZZ_INIT`) or honggfuzz (`HF_ITER`) loop. `hf_core::c_unit` classifies
+such a unit as `FuzzEntry`. Discovery offers its entry point as a candidate of
+kind `TargetKind::ShippedHarness`; the unit's other functions stay out of the
+inventory because the unit is never linked next to a harness.
+
+- **Draft**: the draft is the file itself, byte for byte. No model writes or
+  repairs it, and neither a compile failure nor a smoke failure edits it
+  (the repair budgets are zero). Anything else would fuzz code the project
+  did not write.
+- **Engine**: a `LLVMFuzzerTestOneInput` harness builds under libFuzzer, AFL++
+  and honggfuzz. An AFL++ loop builds only under AFL++, and an `HF_ITER` loop
+  only under honggfuzz (`c_unit::persistent_engine`). Another engine is
+  refused by name.
+- **Lint**: rules about how well a harness measures (`no-process-exit`,
+  `no-sleep`, `no-unterminated-fuzz-string`) become warnings for the project's
+  exact bytes: an engine's example often calls `abort()` as its planted bug, and
+  the file is not ours to rewrite. Rules about processes and sockets still
+  block. An edited copy is linted like any drafted harness.
+- **Review**: the independent review keeps every safety criterion. For the
+  project's exact bytes only the demand that the harness call another function
+  is dropped, because the harness contains its own target. The service states
+  this from its own byte comparison, never from the source under review, and
+  the review record keeps what was stated (`HarnessReviewFacts`). A managed
+  engine starts the project's file from a fixed template, so the reviewer and
+  the person approving are shown that file in full beside the template.
+- **Attribution**: a fault in a shipped C or C++ harness is the project's, so
+  triage records it as a target fault. "Harness defect" means code oxfuzz
+  wrote.
+- **Unchanged**: the sandboxed build, the independent review, the smoke
+  test and human approval apply exactly as for a drafted harness.
+- **Selection**: the one-click pipeline prefers a library function over bytes
+  to a shipped harness, and a shipped harness to a function whose arguments a
+  harness would have to invent. `LLVMFuzzerTestOneInput` repeats across files, so the pipeline
+  selects an ambiguous symbol by `file::symbol`.
+
+Rejected alternative: refusing the project and telling the person to build the
+harness elsewhere (the earlier behavior). Every engine's own examples have this
+form, so the first thing a new user tried failed.
+
+## 2.2 Engine selection
+
+`fuzz_prepare` accepts an explicit engine or none. With none, the project's
+languages decide: the candidate group (by engine that drives it) with the most
+candidates wins, a tie goes to the configured default engine, and C, C++ and
+Rust use the configured default engine when it drives them. Only enabled
+engines are considered, and a project whose only candidates need a disabled
+engine is refused with the setting that enables it.
+
 ## 3. Pipeline
 
 0. **Build diagnosis and context** -- before draft authorization, discovery,

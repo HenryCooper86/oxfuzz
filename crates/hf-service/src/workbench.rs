@@ -116,6 +116,14 @@ pub struct HarnessReviewItem {
     pub needs_review: bool,
     pub next_action: String,
     pub source_preview: String,
+    /// The complete source, for the one revision a person is asked to approve;
+    /// absent in lists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The project's own harness file that `source` starts, when it does;
+    /// absent in lists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_harness: Option<hf_prompt::ProjectHarness>,
     /// The independent LLM review bound to this exact source and binary,
     /// when one is persisted. `None` states its absence; the approval
     /// surface must show that, not imply approval.
@@ -880,15 +888,32 @@ fn harness_review_items(
                     next_harness_action(h.status, smoke)
                 },
                 source_preview: source_preview(&h.source),
+                source: None,
+                project_harness: None,
                 ai_review: record.and_then(ai_review_summary),
                 source_sha256,
                 binary_sha256,
-                lint: hf_harness::lint_harness_source(&h.source, h.language),
+                lint: review_lint(&h, target),
             }
         })
         .collect();
     items.sort_by_key(|h| (!h.needs_review, h.target_symbol.clone()));
     items
+}
+
+/// The lint findings of a revision, by the rules its build was held to.
+fn review_lint(
+    harness: &Harness,
+    target: Option<&TargetCandidate>,
+) -> Vec<hf_harness::LintFinding> {
+    let findings = hf_harness::lint_harness_source(&harness.source, harness.language);
+    if hf_harness::has_blocking_finding(&findings)
+        && target
+            .is_some_and(|t| crate::container::is_unchanged_shipped_harness(t, &harness.source))
+    {
+        return hf_harness::shipped_harness_findings(findings);
+    }
+    findings
 }
 
 /// Parse a persisted review record for display. A `review_json` that matches

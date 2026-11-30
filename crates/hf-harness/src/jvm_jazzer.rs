@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use hf_core::error::ClassifiedError;
 use hf_core::harness::BuildCommand;
-use hf_core::target::TargetCandidate;
+use hf_core::target::{TargetCandidate, TargetKind};
 
 use crate::lint::{LintFinding, LintSeverity};
 
@@ -142,6 +142,9 @@ pub enum JavaInputKind {
     Float,
     /// A `double`.
     Double,
+    /// Jazzer's own data provider, handed through to a harness the project
+    /// ships. The only entry of its list.
+    Provider,
 }
 
 /// The longest `byte[]` or `String` a parameter other than the last is
@@ -149,7 +152,7 @@ pub enum JavaInputKind {
 const MAX_INNER_LENGTH: u32 = 4096;
 
 impl JavaInputKind {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Bytes,
         Self::Text,
         Self::Boolean,
@@ -160,6 +163,7 @@ impl JavaInputKind {
         Self::Char,
         Self::Float,
         Self::Double,
+        Self::Provider,
     ];
 
     /// The name the directive line records.
@@ -175,6 +179,7 @@ impl JavaInputKind {
             Self::Char => "char",
             Self::Float => "float",
             Self::Double => "double",
+            Self::Provider => "provider",
         }
     }
 
@@ -195,6 +200,7 @@ impl JavaInputKind {
             Self::Char => "char",
             Self::Float => "float",
             Self::Double => "double",
+            Self::Provider => DATA_PROVIDER,
         }
     }
 
@@ -218,6 +224,7 @@ impl JavaInputKind {
             (Self::Char, _) => "data.consumeChar()".to_owned(),
             (Self::Float, _) => "data.consumeFloat()".to_owned(),
             (Self::Double, _) => "data.consumeDouble()".to_owned(),
+            (Self::Provider, _) => "data".to_owned(),
         }
     }
 }
@@ -246,7 +253,13 @@ pub struct JavaTarget {
     /// hide every finding. Any clause makes the entry point `throws
     /// Throwable`, so a checked exception compiles.
     pub throws: Option<Vec<String>>,
+    /// Whether the class has a `fuzzerInitialize()` the harness calls once
+    /// before fuzzing. Set only for a harness the project ships.
+    pub initialize: bool,
 }
+
+/// The directive token that records [`JavaTarget::initialize`].
+const INITIALIZE_MARK: &str = "initialize";
 
 impl JavaTarget {
     /// The `Class.method` form discovery uses as the candidate symbol.
@@ -362,7 +375,12 @@ fn parameter_kind(parameter: &str, symbol: &str) -> Result<JavaInputKind, Classi
         ("String" | "java.lang.String", false) => Some(JavaInputKind::Text),
         (primitive, false) => JavaInputKind::ALL
             .into_iter()
-            .filter(|kind| !matches!(kind, JavaInputKind::Bytes | JavaInputKind::Text))
+            .filter(|kind| {
+                !matches!(
+                    kind,
+                    JavaInputKind::Bytes | JavaInputKind::Text | JavaInputKind::Provider
+                )
+            })
             .find(|kind| kind.java_type() == primitive),
         _ => None,
     };
@@ -415,7 +433,12 @@ pub fn target_of(
             "{symbol} has no recorded signature to read its input type from"
         ))
     })?;
-    let inputs = input_kinds(signature, symbol)?;
+    let shipped = candidate.kind == TargetKind::ShippedHarness;
+    let inputs = if shipped && signature.contains("FuzzedDataProvider") {
+        vec![JavaInputKind::Provider]
+    } else {
+        input_kinds(signature, symbol)?
+    };
     let class = if package.is_empty() {
         // A class in the default package cannot be named from another
         // compilation unit's qualified reference, but the harness is in the
@@ -424,6 +447,17 @@ pub fn target_of(
     } else {
         format!("{package}.{class}")
     };
+    if shipped {
+        // The harness decides what a finding is: nothing it declares is
+        // treated as a rejection, and a checked exception still compiles.
+        return Ok(JavaTarget {
+            class,
+            method: method.to_owned(),
+            inputs,
+            throws: signature.contains(" throws ").then(Vec::new),
+            initialize: declares_initialize(target_source),
+        });
+    }
     let documented = qualified_exceptions(
         javadoc_throws(target_source, candidate.location.line).into_iter(),
         &package,
@@ -446,6 +480,15 @@ pub fn target_of(
         method: method.to_owned(),
         inputs,
         throws,
+        initialize: false,
+    })
+}
+
+/// Whether a harness class has the argument-free `fuzzerInitialize`.
+fn declares_initialize(source: &str) -> bool {
+    source.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("public static void fuzzerInitialize()")
     })
 }
 
@@ -594,11 +637,26 @@ pub fn render(target: &JavaTarget) -> String {
         .as_ref()
         .map(|names| format!(" throws:{}", names.join(",")))
         .unwrap_or_default();
+    let (mark, initializer) = if target.initialize {
+        (
+            format!(" {INITIALIZE_MARK}"),
+            format!(
+                "\x20   public static void fuzzerInitialize() throws Throwable {{\n\
+                 \x20       {}.fuzzerInitialize();\n\
+                 \x20   }}\n\
+                 \n",
+                target.class
+            ),
+        )
+    } else {
+        (String::new(), String::new())
+    };
     let header = format!(
-        "{TARGET_DIRECTIVE}{class}#{method} {kinds}{throws}\n\
+        "{TARGET_DIRECTIVE}{class}#{method} {kinds}{throws}{mark}\n\
          public final class {harness} {{\n\
          \x20   private {harness}() {{}}\n\
-         \n",
+         \n\
+         {initializer}",
         class = target.class,
         method = target.method,
         harness = hf_engine::jazzer::TARGET_CLASS,
@@ -703,7 +761,11 @@ pub fn recorded_target(source: &str) -> Result<JavaTarget, ClassifiedError> {
         .find_map(|line| line.strip_prefix(TARGET_DIRECTIVE))
         .ok_or_else(malformed)?;
     let fields: Vec<&str> = line.split(' ').collect();
-    let (target, input, throws) = match fields.as_slice() {
+    let (fields, initialize) = match fields.as_slice() {
+        [head @ .., last] if *last == INITIALIZE_MARK => (head, true),
+        all => (all, false),
+    };
+    let (target, input, throws) = match fields {
         [target, input] => (*target, *input, None),
         [target, input, throws] => (*target, *input, Some(*throws)),
         _ => return Err(malformed()),
@@ -732,6 +794,7 @@ pub fn recorded_target(source: &str) -> Result<JavaTarget, ClassifiedError> {
         method: method.to_owned(),
         inputs: recorded_inputs(input).ok_or_else(malformed)?,
         throws,
+        initialize,
     })
 }
 
@@ -741,7 +804,8 @@ fn recorded_inputs(text: &str) -> Option<Vec<JavaInputKind>> {
         .split(',')
         .map(JavaInputKind::parse)
         .collect::<Option<_>>()?;
-    (kinds.len() <= MAX_PARAMETERS).then_some(kinds)
+    let provider_alone = !kinds.contains(&JavaInputKind::Provider) || kinds.len() == 1;
+    (kinds.len() <= MAX_PARAMETERS && provider_alone).then_some(kinds)
 }
 
 /// Hold a harness source to the generated template of the selected method.
@@ -840,6 +904,15 @@ pub fn build_command(source: &str, output_name: &str) -> Result<BuildCommand, Cl
 /// own classes are compiled last and so replace a vendored class of the same
 /// name.
 ///
+/// A class with a `@MethodHook` is one of Jazzer's custom hooks. It goes into a
+/// jar of its own inside the artifact, named in that jar's manifest, as the
+/// engine's own examples ship it.
+///
+/// A project often holds sources the selected method does not need and whose
+/// libraries it does not carry (Jazzer's own examples do). When compiling
+/// everything fails, only the harness and the classes it reaches are compiled,
+/// and that attempt's errors are the ones reported.
+///
 /// # Errors
 /// Returns `ClassifiedError::Validation` for an output that is not one plain
 /// path component (see [`build_command`]).
@@ -859,6 +932,8 @@ pub fn build_script(build: &BuildCommand) -> Result<String, ClassifiedError> {
     let mut stub_lines = stub.lines();
     let interpreter = stub_lines.next().unwrap_or_default();
     let launcher = stub_lines.next().unwrap_or_default();
+    let hook_stub = hf_engine::jazzer::launcher_stub_with_hooks();
+    let hook_launcher = hook_stub.lines().nth(1).unwrap_or_default();
     Ok(format!(
         "set -eu\n\
          mkdir -p {dir}/classes\n\
@@ -872,13 +947,51 @@ pub fn build_script(build: &BuildCommand) -> Result<String, ClassifiedError> {
          -not -path '*/test/*' -not -path '*/tests/*' -not -path '/work/runs/*' \
          -not -path '/work/out/*' -not -path '/work/corpus/*' \
          | LC_ALL=C sort | sed 's/.*/\"&\"/' > {dir}/sources\n\
-         javac {flags} -cp {dir}/classes:{api} -d {dir}/classes @{dir}/sources\n\
+         : > {dir}/hooks\n\
+         tr -d '\"' < {dir}/sources | while IFS= read -r f; do\n\
+         \x20 if grep -q '^[[:space:]]*@MethodHook' \"$f\"; then printf '%s\\n' \"$f\" \
+         >> {dir}/hooks; fi\n\
+         done\n\
+         if ! javac {flags} -cp {dir}/classes:{api} -d {dir}/classes @{dir}/sources \
+         2> {dir}/all.log; then\n\
+         \x20 tr -d '\"' < {dir}/sources | while IFS= read -r f; do\n\
+         \x20   p=$(sed -n 's/^[[:space:]]*package[[:space:]]\\{{1,\\}}\\([A-Za-z0-9_.]*\\).*/\\1/p' \"$f\" \
+         | head -n 1 | tr . /)\n\
+         \x20   r=$(dirname \"$f\"); echo \"${{r%/$p}}\"\n\
+         \x20 done | LC_ALL=C sort -u | paste -s -d : - > {dir}/roots\n\
+         \x20 javac {flags} -implicit:class -cp {dir}/classes:{api} \
+         -sourcepath \"$(cat {dir}/roots)\" -d {dir}/classes /work/{harness} $(cat {dir}/hooks)\n\
+         fi\n\
+         mkdir -p {dir}/hookclasses\n\
+         while IFS= read -r f; do\n\
+         \x20 p=$(sed -n 's/^[[:space:]]*package[[:space:]]\\{{1,\\}}\\([A-Za-z0-9_.]*\\).*/\\1/p' \"$f\" \
+         | head -n 1)\n\
+         \x20 c=$(basename \"$f\" .java); q=${{p:+$p.}}$c; r=$(echo \"$q\" | tr . /)\n\
+         \x20 [ -f \"{dir}/classes/$r.class\" ] || continue\n\
+         \x20 mkdir -p \"{dir}/hookclasses/$(dirname \"$r\")\"\n\
+         \x20 mv {dir}/classes/\"$r\".class {dir}/hookclasses/\"$(dirname \"$r\")\"/\n\
+         \x20 for inner in {dir}/classes/\"$r\"\\$*.class; do\n\
+         \x20   if [ -f \"$inner\" ]; then mv \"$inner\" {dir}/hookclasses/\"$(dirname \"$r\")\"/; fi\n\
+         \x20 done\n\
+         \x20 printf '%s\\n' \"$q\" >> {dir}/hooknames\n\
+         done < {dir}/hooks\n\
+         if [ -s {dir}/hooknames ]; then\n\
+         \x20 printf 'Jazzer-Hook-Classes: %s\\n' \"$(paste -s -d : {dir}/hooknames)\" \
+         > {dir}/hooks.mf\n\
+         \x20 jar --create --file {dir}/classes/{hooks_entry} --manifest {dir}/hooks.mf \
+         -C {dir}/hookclasses .\n\
+         \x20 launcher='{hook_launcher}'\n\
+         else\n\
+         \x20 launcher='{launcher}'\n\
+         fi\n\
          jar --create --file {dir}/harness.jar -C {dir}/classes .\n\
-         printf '%s\\n' '{interpreter}' '{launcher}' > /work/{output}\n\
+         printf '%s\\n' '{interpreter}' \"$launcher\" > /work/{output}\n\
          cat {dir}/harness.jar >> /work/{output}\n\
          chmod 0755 /work/{output}\n",
         dir = BUILD_DIR,
         api = JAZZER_API_JAR,
+        harness = HARNESS_FILE,
+        hooks_entry = hf_engine::jazzer::HOOKS_ENTRY,
         flags = build.args.join(" "),
         jars = LIBRARY_DIRS
             .iter()
@@ -1262,6 +1375,35 @@ mod tests {
     }
 
     #[test]
+    fn a_shipped_jazzer_harness_is_called_through_with_its_initializer() {
+        let mut shipped = candidate(
+            "src/com/example/ExampleFuzzer.java",
+            "ExampleFuzzer.fuzzerTestOneInput",
+            "public static void fuzzerTestOneInput(FuzzedDataProvider data) throws IOException",
+        );
+        shipped.kind = TargetKind::ShippedHarness;
+        let text = "package com.example;\n\
+                    public class ExampleFuzzer {\n\
+                    \x20 public static void fuzzerInitialize() {}\n}\n";
+        let source = template(&shipped, text).unwrap();
+        assert!(source.contains("com.example.ExampleFuzzer.fuzzerInitialize();\n"));
+        assert!(source.contains("com.example.ExampleFuzzer.fuzzerTestOneInput(a0);\n"));
+        // What the harness declares is not a rejection: only its own code
+        // decides what a finding is.
+        assert!(!source.contains("IOException") && !source.contains("catch"));
+        assert!(source.contains(" throws Throwable {"));
+        assert!(lint(&source, "ExampleFuzzer.fuzzerTestOneInput").is_empty());
+        let forged = source.replace(" provider throws:", " provider,int throws:");
+        assert_eq!(lint(&forged, "")[0].rule, "java-target-directive");
+
+        let without = template(
+            &shipped,
+            "package com.example;\npublic class ExampleFuzzer {}\n",
+        );
+        assert!(!without.unwrap().contains("fuzzerInitialize"));
+    }
+
+    #[test]
     fn the_build_compiles_staged_sources_and_writes_a_self_starting_jar() {
         let source = template(
             &candidate(
@@ -1282,8 +1424,16 @@ mod tests {
         assert!(script.contains(
             "javac -nowarn -encoding UTF-8 \
              -cp /tmp/oxfuzz-jvm/classes:/opt/jazzer/jazzer_standalone.jar \
-             -d /tmp/oxfuzz-jvm/classes @/tmp/oxfuzz-jvm/sources\n"
+             -d /tmp/oxfuzz-jvm/classes @/tmp/oxfuzz-jvm/sources \
+             2> /tmp/oxfuzz-jvm/all.log; then\n"
         ));
+        // Only what the harness reaches, when the whole project does not
+        // compile.
+        assert!(script.contains("-sourcepath \"$(cat /tmp/oxfuzz-jvm/roots)\""));
+        assert!(script.contains("/work/OxfuzzFuzzTarget.java $(cat"));
+        // Its custom hooks are loaded from a jar of their own.
+        assert!(script.contains("@MethodHook") && script.contains("Jazzer-Hook-Classes: "));
+        assert!(script.contains(hf_engine::jazzer::HOOKS_ENTRY));
         // The project's vendored jars are unpacked into the class directory
         // before the compile, so the project compiles against them and the
         // artifact stays one file that carries them.
@@ -1309,9 +1459,12 @@ mod tests {
             assert!(!is_vendored_library(Path::new(other)), "{other}");
         }
         assert!(script.contains(
-            "printf '%s\\n' '#!/bin/sh' 'exec jazzer --cp=\"$0\" --target_class=OxfuzzFuzzTarget \
-             --reproducer_path=/tmp \"$@\"' > /work/fuzz_Frames.parse\n"
+            "launcher='exec jazzer --cp=\"$0\" --target_class=OxfuzzFuzzTarget \
+             --reproducer_path=/tmp \"$@\"'\n"
         ));
+        assert!(
+            script.contains("printf '%s\\n' '#!/bin/sh' \"$launcher\" > /work/fuzz_Frames.parse\n")
+        );
         assert!(script.ends_with("chmod 0755 /work/fuzz_Frames.parse\n"));
 
         for refused in ["", "a b", "../x", "x;y", ".hidden", "a/b"] {
