@@ -250,7 +250,3 @@ export function reportPath(workspace: string): string {
   return `${workspace.replace(/[\\/]+$/, "")}/report.json`;
 }
 
-/** A finding must be named by at least 8 hex digits of its input sha256. */
-export function validFindingId(value: string): boolean {
-  return /^[0-9a-fA-F]{8,64}$/.test(value.trim());
-}

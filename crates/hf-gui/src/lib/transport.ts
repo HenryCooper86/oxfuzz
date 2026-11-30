@@ -68,23 +68,6 @@ export interface CoverageSample {
   execs: number;
 }
 
-export interface CampaignTelemetry {
-  schema_version: 2;
-  run_id: string;
-  observed_at: string;
-  last_progress_at: string | null;
-  coverage_series: CoverageSample[];
-  current_execs: number | null;
-  mean_execs: number | null;
-  peak_execs: number | null;
-  throughput_sample_count: number;
-  throughput_sample_sum: number;
-  edges: number | null;
-  managed_invocations_expected: number;
-  managed_invocations_alive: number;
-  free_disk_bytes: number | null;
-}
-
 export type HealthCondition =
   | "coverage_plateau"
   | "managed_invocation_missing"
@@ -128,25 +111,6 @@ export interface CampaignHealthEvent {
   detail: string;
   observed_at: string;
   evidence: CampaignHealthEvidence;
-}
-
-export interface CampaignHealthEventPage {
-  events: CampaignHealthEvent[];
-  next_cursor: string | null;
-}
-
-export interface CampaignHealthReport {
-  schema_version: 2;
-  run_id: string;
-  plateau_check:
-    | { state: "evaluated"; window: number }
-    | { state: "unavailable"; reason: string };
-  events: CampaignHealthEvent[];
-}
-
-export interface CampaignHealthDelivery {
-  owner: RunOwner;
-  event: CampaignHealthEvent;
 }
 
 export interface MorningHealthSummary {
