@@ -171,7 +171,7 @@ because a second identifier for the same meaning would be a second home for it
 | `ReachabilityUnproven` | `demonstrate_reachability` | Establish a path from an external input to the fault. |
 | `MinimizationPending` | `minimize_input` | Reduce the input before further analysis. |
 | `InputIndependentFault` | `review_harness_usage` | Check the harness call sequence against the API's preconditions. |
-| `SymbolizationPending` | `rebuild_with_symbols` | Rebuild the target with symbols and re-triage. |
+| `SymbolizationPending` | `rebuild_with_symbols` | Rebuild the target with symbols and re-triage. For a managed-runtime exception or panic the sentence says to read its stack trace instead: it already names its frames, and oxfuzz does not attribute them to a layer. |
 | `RuntimeArtifact` | `review_engine_configuration` | Inspect engine and sanitizer settings. |
 | `HarnessDefect` | `repair_harness` | Fix the generated harness and re-run. |
 

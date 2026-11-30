@@ -92,7 +92,7 @@ pub fn identity_keys(crash: &Crash) -> Vec<String> {
     if !crash.stack_signature.is_empty() {
         keys.push(format!(
             "sig:{}",
-            normalized_signature(&crash.stack_signature)
+            run_independent_signature(&crash.stack_signature)
         ));
     }
     if let Some(casr) = &crash.casr {
@@ -113,7 +113,9 @@ pub fn identity_keys(crash: &Crash) -> Vec<String> {
 }
 
 /// `<dir>/module+0xOFF` becomes `module+0xOFF`; any other signature is kept.
-fn normalized_signature(signature: &str) -> &str {
+/// The directory is the run's own, and a signature is compared across runs.
+#[must_use]
+pub fn run_independent_signature(signature: &str) -> &str {
     match signature.rsplit_once('/') {
         Some((_, tail)) if is_module_offset(tail) => tail,
         _ => signature,
@@ -278,5 +280,18 @@ mod tests {
         let mut raw = crash("", &[]);
         raw.casr = None;
         assert_eq!(dedup(vec![raw.clone(), raw]).len(), 2);
+    }
+
+    /// A signature is compared across runs (issue markers, SARIF, change
+    /// comparison), so it must not name the run it came from.
+    #[test]
+    fn a_module_offset_signature_names_no_run_directory() {
+        assert_eq!(
+            super::run_independent_signature("/work/runs/4ea202a7/input/harness+0x89318"),
+            "harness+0x89318"
+        );
+        for kept in ["/work/utf8.c:31:27", "out-of-memory-kill", "", "abc+0xzz"] {
+            assert_eq!(super::run_independent_signature(kept), kept);
+        }
     }
 }

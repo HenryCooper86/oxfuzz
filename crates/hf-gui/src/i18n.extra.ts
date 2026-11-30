@@ -2007,7 +2007,7 @@ export const [enExtra, zhExtra] = dictionaries({
   "oneClick.logMany": ["Build log ({count} lines)","构建日志（{count} 行）"],
   "oneClick.awaitingApproval": ["The harness for {target} is ready. Review it in step 2 and approve it to start a {duration} run.","{target} 的测试桩已就绪。请在第 2 步中审查并批准，以开始一次 {duration} 的运行。"],
   "oneClick.smokeFoundOne": ["The smoke test of {target} already found 1 crash, which is likely a real bug. Review the harness in step 2 and choose Approve with Known Findings to start a {duration} run; the crash is then waiting in Triage.","{target} 的冒烟测试已发现 1 个崩溃，这很可能是真实缺陷。请在第 2 步中审查测试桩，并选择“带已知问题批准”以开始一次 {duration} 的运行；该崩溃随后会出现在分诊中。"],
-  "oneClick.smokeFoundMany": ["The smoke test of {target} already found {count} crashes, which are likely real bugs. Review the harness in step 2 and choose Approve with Known Findings to start a {duration} run; the crashes are then waiting in Triage.","{target} 的冒烟测试已发现 {count} 个崩溃，这很可能是真实缺陷。请在第 2 步中审查测试桩，并选择“带已知问题批准”以开始一次 {duration} 的运行；这些崩溃随后会出现在分诊中。"],
+  "oneClick.smokeFoundMany": ["The smoke test of {target} already found {count} crashing inputs. Many can share one bug, which is likely real. Review the harness in step 2 and choose Approve with Known Findings to start a {duration} run; the crashes are then waiting in Triage.","{target} 的冒烟测试已发现 {count} 个会触发崩溃的输入。其中许多可能源于同一个缺陷，且很可能是真实缺陷。请在第 2 步中审查测试桩，并选择“带已知问题批准”以开始一次 {duration} 的运行；这些崩溃随后会出现在分诊中。"],
   "oneClick.reused": ["{target} already has an approved harness.","{target} 已有已批准的测试桩。"],
   "oneClick.startRun": ["Start a {duration} run","开始 {duration} 的运行"],
   "oneClick.started": ["Started a {duration} run of {target}.","已开始对 {target} 进行 {duration} 的运行。"],

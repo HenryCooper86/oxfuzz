@@ -1286,6 +1286,72 @@ async fn a_fallback_rescan_of_the_same_input_does_not_add_a_second_finding() {
     assert_eq!(retained[0].summary, classified.summary);
 }
 
+/// Docker went away between two passes: nothing can be replayed any more.
+struct LostSandboxRuntime;
+
+#[async_trait]
+impl RuntimeAdapter for LostSandboxRuntime {
+    async fn resolve_image_reference(
+        &self,
+        _image: &str,
+    ) -> Result<Option<hf_core::runtime::ImmutableImageReference>, ClassifiedError> {
+        Ok(Some(hf_test_utils::immutable_test_image()?))
+    }
+
+    async fn run_command(
+        &self,
+        _cmd: &[String],
+        _cwd: &Path,
+        _limits: &ResourceLimits,
+    ) -> Result<CommandResult, ClassifiedError> {
+        Err(ClassifiedError::Sandbox(
+            "failed to connect to the docker API".to_owned(),
+        ))
+    }
+
+    async fn write_file(&self, _path: &Path, _content: &str) -> Result<(), ClassifiedError> {
+        Ok(())
+    }
+
+    async fn read_file(&self, _path: &Path) -> Result<String, ClassifiedError> {
+        Ok(String::new())
+    }
+}
+
+#[tokio::test]
+async fn a_pass_that_could_not_replay_anything_keeps_the_earlier_classification() {
+    // The disk filled while the desktop walk triaged an AFL++ run, Docker went
+    // down, and the finding's sanitizer classification was replaced by "no
+    // report describes it".
+    let fixture = triage_fixture("sandbox-lost", &["crash-one".to_owned()]).await;
+    let triage = |runtime: Arc<dyn RuntimeAdapter>| {
+        let container = ServiceContainer::new(runtime, None).with_store(fixture.store.clone());
+        let (project, symbol, run_id) = (&fixture.project, &fixture.symbol, fixture.run_id);
+        async move {
+            container
+                .triage_run(project, symbol, run_id, hf_service::AiPolicy::Off)
+                .await
+                .unwrap()
+        }
+    };
+    let classified = triage(Arc::new(LegacyReplayRuntime::new(false))).await;
+    assert_eq!(classified.len(), 1);
+    assert!(!classified[0].stack_signature.is_empty());
+
+    triage(Arc::new(LostSandboxRuntime)).await;
+
+    let retained = fixture
+        .store
+        .list_crashes_by_run(fixture.run_id)
+        .await
+        .unwrap();
+    assert_eq!(retained.len(), 1, "{retained:#?}");
+    assert_eq!(retained[0].id, classified[0].id);
+    assert_eq!(retained[0].summary, classified[0].summary);
+    assert_eq!(retained[0].stack_signature, classified[0].stack_signature);
+    assert_eq!(retained[0].origin, classified[0].origin);
+}
+
 #[tokio::test]
 async fn rescanning_does_not_erase_a_retained_ai_report() {
     let fixture = triage_fixture("scan-preserve-report", &["crash-one".to_owned()]).await;

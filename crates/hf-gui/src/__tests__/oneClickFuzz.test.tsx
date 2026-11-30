@@ -108,7 +108,7 @@ it("presents a crash found by the smoke test as a finding to review, not as a fa
   // with known findings is the person's decision, so the review must show it.
   expect(replaced).toEqual([{ project: "/proj", target: "parse_number", engine: "libfuzzer" }]);
   expect(open).toHaveBeenCalledWith("harness");
-  expect(host.textContent).toContain("smoke test of parse_number already found 2 crashes");
+  expect(host.textContent).toContain("smoke test of parse_number already found 2 crashing inputs");
   expect(host.textContent).toContain("Approve with Known Findings");
   expect(host.textContent).not.toContain("Could not prepare the project");
   expect(host.querySelector('[data-step-status="failed"]')).toBeNull();

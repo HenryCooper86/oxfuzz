@@ -67,6 +67,26 @@ retain only the current release; older entries remain here as the record.
 - Kernel triage reads RCU stalls, soft and workqueue lockups, arm64 faults,
   UBSAN, lockdep and memory-leak reports. They were left out as "no kernel
   report".
+- A finding in a shipped Atheris script, and a Java or JavaScript one whose
+  exception message spans several lines, is signed by its stack frames. They had
+  no signature, so they could not be deduplicated or replay-confirmed.
+- A finding whose crash line has no source position no longer carries its run
+  directory in the signature, which made each run report it as new.
+- A signal fault reported by AddressSanitizer (SEGV, abort, FPE, illegal
+  instruction, bus) can be replay-confirmed when the scan classified it without
+  CASR, and its title leaves out the replay's registers.
+- A fault inside a C or C++ harness the project ships can be replay-confirmed
+  and minimized.
+- Crash confirmation, control replay and bisection feed an AFL++ harness that
+  reads standard input. They passed a file name only, so nothing reproduced and
+  bisection called every commit good.
+- An abort a generated harness calls itself is blamed on the harness; the libc
+  frames above it were taken for the project's.
+- A triage pass whose replays cannot run (Docker went away) keeps the earlier
+  classification instead of replacing it with "no report describes it".
+- The Run view asks for no harness before a target is chosen.
+- A Go, Python, Java or JavaScript finding no longer says to rebuild with
+  symbols; it says to read the stack trace.
 - AFL++ no longer aborts on the empty corpus of a first one-click run, and a
   crash of an AFL++ harness that reads standard input is reproduced in triage.
 - The browser interface reads the language, sanitizer, CmpLog and "start fresh"
