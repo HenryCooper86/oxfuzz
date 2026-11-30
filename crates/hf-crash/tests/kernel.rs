@@ -175,3 +175,88 @@ Call Trace:
         "the RIP symbol leads, then the bracketed trace"
     );
 }
+
+/// Headlines syzkaller's Linux reporter recognizes that were read as "no
+/// kernel report", which dropped the bug from triage.
+#[test]
+fn stalls_faults_and_lockdep_headlines_are_kernel_reports() {
+    let trace = "\nCall trace:\n collapse_huge_page+0x119c/0x2520\n khugepaged+0xc90/0x10b4\n";
+    let cases: [(&str, KernelBugClass); 13] = [
+        (
+            "rcu: INFO: rcu_preempt detected stalls on CPUs/tasks:",
+            KernelBugClass::Stall,
+        ),
+        (
+            "rcu: INFO: rcu_sched self-detected stall on CPU",
+            KernelBugClass::Stall,
+        ),
+        (
+            "watchdog: BUG: soft lockup - CPU#0 stuck for 26s! [syz:1]",
+            KernelBugClass::Stall,
+        ),
+        ("BUG: workqueue lockup - pool cpus=0", KernelBugClass::Stall),
+        (
+            "Unable to handle kernel NULL pointer dereference at virtual address 0",
+            KernelBugClass::NullDeref,
+        ),
+        (
+            "Unable to handle kernel paging request at virtual address dfff800000000003",
+            KernelBugClass::PageFault,
+        ),
+        (
+            "BUG: unable to handle page fault for address: ffffed1021a3c000",
+            KernelBugClass::PageFault,
+        ),
+        (
+            "Internal error: Oops: 0000000096000005 [#1] SMP",
+            KernelBugClass::PageFault,
+        ),
+        (
+            "UBSAN: array-index-out-of-bounds in fs/jfs/jfs_dmap.c:1",
+            KernelBugClass::Ubsan,
+        ),
+        (
+            "WARNING: possible circular locking dependency detected",
+            KernelBugClass::Locking,
+        ),
+        (
+            "BUG: sleeping function called from invalid context at mm/a.c:1",
+            KernelBugClass::Locking,
+        ),
+        (
+            "WARNING: fs/ext4/inode.c:12 at f+0x1/0x2",
+            KernelBugClass::Warning,
+        ),
+        ("BUG: memory leak", KernelBugClass::MemoryLeak),
+    ];
+    for (headline, class) in cases {
+        let report = parse_kernel_report(&format!("loop5: capacity change\n{headline}{trace}"))
+            .unwrap_or_else(|| panic!("not a report: {headline}"));
+        assert_eq!(report.class, class, "{headline}");
+        assert!(!report.signature.is_empty(), "{headline}");
+    }
+}
+
+#[test]
+fn a_stall_is_named_after_the_code_that_stalled_not_the_scheduler() {
+    let report = parse_kernel_report(
+        "rcu: INFO: rcu_preempt detected stalls on CPUs/tasks:\n\
+         Call trace:\n __switch_to+0x26c/0x3e8\n __schedule+0x8dc/0x1bac\n \
+         preempt_schedule+0xbc/0x174\n _raw_spin_unlock+0x58/0x70\n \
+         collapse_huge_page.isra.0+0x119c/0x2520\n",
+    )
+    .unwrap();
+    assert_eq!(report.frames[0], "collapse_huge_page");
+}
+
+#[test]
+fn boot_noise_is_still_not_a_kernel_report() {
+    for noise in [
+        "rcu: Hierarchical RCU implementation.",
+        "INFO: lockdep is turned off.",
+        "Warning: Permanently added '10.0.2.10' to the list of known hosts.",
+        "EXT4-fs (loop5): mounted filesystem without journal.",
+    ] {
+        assert!(parse_kernel_report(noise).is_none(), "{noise}");
+    }
+}
