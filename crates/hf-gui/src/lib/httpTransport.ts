@@ -39,6 +39,7 @@ const UNWRAPPED_REQUESTS = new Set([
 
 const COMMAND_MAP: Record<string, CommandEndpoint> = {
   discover: { method: "POST", path: "/discover" },
+  project_language: { method: "POST", path: "/discover/language" },
   ranked_discovery_start: { method: "POST", path: "/discover/operations" },
   ranked_discovery_status: { method: "GET", path: "/discover/operations/{operation_id}" },
   ranked_discovery_result: { method: "GET", path: "/discover/operations/{operation_id}/result" },
@@ -614,7 +615,7 @@ export function createHttpTransport(options: HttpTransportOptions = {}): Transpo
       options?.onRunStarted?.(runId);
       const status = await waitForTerminalStatus(runId);
       if (status === "failed") {
-        throw new Error(`Fuzz run ${runId} failed`);
+        throw new Error("The fuzz run failed. Engine output below gives the reason.");
       }
       const history = await request<RunHistorySnapshot[]>(COMMAND_MAP.run_history, {
         project: args?.project,

@@ -328,3 +328,19 @@ fn minimization_limit_does_not_deny_retained_casr_classification() {
         assert!(view.claim_limit.contains("do not describe"));
     }
 }
+
+/// Go, Python, JVM and JavaScript findings print named frames. Telling the
+/// operator to rebuild with symbols sends them to a step that changes nothing.
+#[test]
+fn a_managed_exception_is_not_sent_to_a_symbol_rebuild() {
+    let managed = Crash {
+        kind: CrashKind::Panic,
+        ..crash(CrashOrigin::Unknown, false)
+    };
+    let native = crash(CrashOrigin::Unknown, false);
+    let detail =
+        |crash: &Crash| triage_disposition(crash, &finding_proof_card(crash)).action_detail;
+    assert!(detail(&native).contains("Rebuild the target with symbols"));
+    assert!(detail(&managed).contains("stack trace"));
+    assert!(!detail(&managed).contains("Rebuild the target"));
+}

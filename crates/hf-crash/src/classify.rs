@@ -1,5 +1,7 @@
 //! Crash classification: parse sanitizer/engine logs into kind + signature.
 
+use std::path::Path;
+
 use hf_core::crash::CrashKind;
 use sha2::{Digest, Sha256};
 
@@ -303,9 +305,6 @@ fn extract_go_frames(log: &str, n: usize) -> Vec<String> {
     frames
 }
 
-/// Extract the deepest `n` Python traceback frames (`func (path:line)`). A
-/// traceback is most-recent-call-last, so the deepest frames sit closest to the
-/// raise site and best identify the bug; paths/lines are ASLR-independent.
 /// The directory a run's retained project sources are imported from, and the
 /// sandbox mount of the harness workspace. A frame's file is reported below
 /// one of them depending on whether the run or a later replay raised it.
@@ -341,6 +340,7 @@ fn extract_java_frames(log: &str, n: usize) -> Vec<String> {
     ];
     let mut frames = Vec::new();
     let mut in_report = false;
+    let mut in_frames = false;
     for line in log.lines() {
         if line.starts_with(JAVA_EXCEPTION_MARK) {
             in_report = true;
@@ -351,13 +351,17 @@ fn extract_java_frames(log: &str, n: usize) -> Vec<String> {
         }
         let trimmed = line.trim();
         let Some(frame) = trimmed.strip_prefix("at ") else {
+            // The exception's message may run over several lines before its
+            // first frame, up to the token Jazzer closes a report with.
+            let message = !in_frames && !line.starts_with("DEDUP_TOKEN:");
             // `Caused by:` and `... N more` lines continue a report; anything
             // else ends it.
-            if trimmed.starts_with("Caused by:") || trimmed.starts_with("...") {
+            if message || trimmed.starts_with("Caused by:") || trimmed.starts_with("...") {
                 continue;
             }
             break;
         };
+        in_frames = true;
         let name = frame.split('(').next().unwrap_or(frame);
         if MACHINERY.iter().any(|prefix| name.starts_with(prefix)) {
             continue;
@@ -382,6 +386,7 @@ fn extract_javascript_frames(log: &str, n: usize) -> Vec<String> {
     const MACHINERY: [&str; 3] = ["/tmp/oxfuzz-harness.", "/opt/jazzerjs/", "node:"];
     let mut frames = Vec::new();
     let mut in_report = false;
+    let mut in_frames = false;
     for line in log.lines() {
         if jazzer_js_report(line).is_some() {
             in_report = true;
@@ -392,12 +397,14 @@ fn extract_javascript_frames(log: &str, n: usize) -> Vec<String> {
         }
         let trimmed = line.trim();
         let Some(frame) = trimmed.strip_prefix("at ") else {
-            // A bug-detector report names the call on a line of its own.
-            if trimmed.starts_with("in ") {
+            // Before the first frame: the call a bug detector names, or the
+            // further lines of a message, up to libFuzzer's closing line.
+            if !in_frames && !line.starts_with("Executed ") {
                 continue;
             }
             break;
         };
+        in_frames = true;
         let frame = frame.strip_prefix("async ").unwrap_or(frame);
         let (name, location) = match frame.rsplit_once(" (") {
             Some((name, location)) => (name, location.trim_end_matches(')')),
@@ -421,15 +428,32 @@ fn extract_javascript_frames(log: &str, n: usize) -> Vec<String> {
     frames
 }
 
+/// Whether a traceback frame is the callback of a harness oxfuzz wrote. Such a
+/// script is installed as `harness.py`, or under the harness binary's
+/// extensionless name; a `TestOneInput` in any other module is a harness the
+/// project ships, and so the code under test.
+fn is_generated_python_callback(frame: &str) -> bool {
+    let Some(location) = frame.strip_suffix(", in TestOneInput") else {
+        return false;
+    };
+    let path = location.split('"').nth(1).unwrap_or(location);
+    let name = Path::new(path);
+    !path.contains(RETAINED_SOURCES_MARK)
+        && (name.extension().is_none() || name.file_name().is_some_and(|f| f == "harness.py"))
+}
+
+/// Extract the deepest `n` Python traceback frames (`func (path:line)`). A
+/// traceback is most-recent-call-last, so the deepest frames sit closest to the
+/// raise site and best identify the bug; paths/lines are ASLR-independent.
 fn extract_python_frames(log: &str, n: usize) -> Vec<String> {
     let mut frames: Vec<String> = Vec::new();
     for line in log.lines() {
         let trimmed = line.trim();
-        // `File "path", line N, in func`. The Atheris callback is the
-        // harness, not the code under test, and its file is named after the
-        // place the script was installed, so it is not part of the identity.
+        // `File "path", line N, in func`. The generated callback is not the
+        // code under test, and its file is named after the place the script
+        // was installed, so it is not part of the identity.
         if let Some(rest) = trimmed.strip_prefix("File ") {
-            if rest.ends_with(", in TestOneInput") {
+            if is_generated_python_callback(rest) {
                 continue;
             }
             frames.push(normalize_python_frame(rest));
@@ -600,10 +624,23 @@ fn extract_summary(log: &str, kind: CrashKind) -> String {
             || lower.contains("memorysanitizer")
             || lower.contains("threadsanitizer")
         {
-            return line.trim().to_owned();
+            return asan_headline(line.trim()).to_owned();
         }
     }
     format!("{kind:?} crash detected")
+}
+
+/// An `ASan` headline without the process id and the registers of the one
+/// replay that printed it: `==1==ERROR: AddressSanitizer: ABRT on unknown
+/// address 0x1 (pc 0x2 bp 0x3 sp 0x4 T0)`. Any other line is kept.
+fn asan_headline(line: &str) -> &str {
+    let Some(at) = line.find("ERROR: AddressSanitizer: ") else {
+        return line;
+    };
+    let headline = &line[at + "ERROR: ".len()..];
+    headline
+        .split_once(" (pc ")
+        .map_or(headline, |(before, _)| before)
 }
 
 #[cfg(test)]
@@ -1025,6 +1062,41 @@ FAIL
         );
     }
 
+    /// `TestOneInput` in a project's own script is the code under test; only
+    /// the callback of a harness oxfuzz wrote is not. Captured from Atheris'
+    /// `custom_mutator_example.py` in sandbox image 0.2.4.
+    #[test]
+    fn a_shipped_python_harness_signs_by_its_own_callback() {
+        let traceback = |file: &str, line: u32| {
+            format!(
+                " === Uncaught Python exception: ===\n\
+                 RuntimeError: Boom\n\
+                 Traceback (most recent call last):\n\
+                 \x20 File \"{file}\", line {line}, in TestOneInput\n\
+                 \x20   raise RuntimeError('Boom')\n\
+                 RuntimeError: Boom\n"
+            )
+        };
+        let run = "/work/runs/ed2d/input/source-context/custom_mutator_example.py";
+        let replay = "/work/custom_mutator_example.py";
+        assert_eq!(
+            super::extract_python_frames(&traceback(run, 62), 3),
+            ["custom_mutator_example.py, line 62, in TestOneInput"]
+        );
+        let signature = classify(&traceback(run, 62)).1;
+        assert!(!signature.is_empty());
+        assert_eq!(classify(&traceback(replay, 62)).1, signature);
+        assert_ne!(classify(&traceback(run, 70)).1, signature);
+        // The generated harness stays out, wherever the script is installed.
+        for harness in [
+            "/src/harness.py",
+            "/work/runs/7d0c/input/harness",
+            "/work/fuzz_parse",
+        ] {
+            assert!(super::extract_python_frames(&traceback(harness, 12), 3).is_empty());
+        }
+    }
+
     /// Captured from Jazzer 0.30.0 in sandbox image 0.2.3.
     const JAZZER_FINDING: &str = "INFO: Instrumented com.example.Frames (took 4 ms, size +64%)\n\
         \n\
@@ -1076,6 +1148,58 @@ Executed /work/out/crash-b084b39be118ed218c2cf935548563d2f01c05f6 in 5 ms\n";
             "INFO: Instrumented com.example.Frames (took 4 ms, size +64%)\n\
              jazzer: Running 1 inputs 1 time(s) each.\nExecuted /work/in in 2 ms\n"
         ));
+    }
+
+    /// Jazzer's own `MazeFuzzer` example raises an exception whose message is
+    /// the whole maze. A message line is neither a frame nor the report's end.
+    #[test]
+    fn a_message_of_several_lines_does_not_hide_the_frames() {
+        let java = "== Java Exception: com.example.MazeFuzzer$TreasureFoundException: \n\
+            . ###################\n\
+            ###################.#\n\
+            \n\
+            \tat com.example.MazeFuzzer.lambda$fuzzerTestOneInput$0(MazeFuzzer.java:64)\n\
+            \tat com.example.MazeFuzzer.executeCommands(MazeFuzzer.java:123)\n\
+            \tat OxfuzzFuzzTarget.fuzzerTestOneInput(OxfuzzFuzzTarget.java:6)\n\
+            DEDUP_TOKEN: 7304058fe7f522b1\n\
+            at noise.After.report(After.java:1)\n";
+        assert_eq!(
+            super::extract_frames(java, 5),
+            [
+                "com.example.MazeFuzzer.lambda$fuzzerTestOneInput$0",
+                "com.example.MazeFuzzer.executeCommands",
+            ]
+        );
+        assert!(!classify(java).1.is_empty());
+        let javascript = "==7== Uncaught Exception: Error: first line\n\
+            second line\n\
+            \x20   at decode (/work/src/frames.js:5:25)\n\
+            \x20   at fuzz (file:///tmp/oxfuzz-harness.mjs:27:17)\n\
+            Executed /work/out/crash-1 in 1 ms\n\
+            \x20   at noise (/work/src/after.js:1:1)\n";
+        assert_eq!(
+            super::extract_frames(javascript, 5),
+            ["decode (src/frames.js)"]
+        );
+    }
+
+    /// An `ASan` headline names the process and the registers of one replay.
+    /// A finding's title is what the runs of one bug have in common.
+    #[test]
+    fn an_asan_headline_is_titled_without_one_replays_registers() {
+        let log = |pid: u32, pc: &str| {
+            format!(
+                "=={pid}==ERROR: AddressSanitizer: ABRT on unknown address 0x000000000001 \
+                 (pc {pc} bp 0xffffc16bd240 sp 0xffffc16bd230 T0)\n    \
+                 #0 0x1 in main /work/harness.c:9:7\n"
+            )
+        };
+        let title = classify(&log(1, "0xffff88c274b8")).2;
+        assert_eq!(
+            title,
+            "AddressSanitizer: ABRT on unknown address 0x000000000001"
+        );
+        assert_eq!(classify(&log(4711, "0xffff77a1")).2, title);
     }
 
     /// Captured from Jazzer.js 4.0.0 on Node.js 24.22.3 in the sandbox.

@@ -17,7 +17,6 @@ export interface CoverageSummary {
 }
 export interface LineReportOutcome { path: string | null; lines_hit: number; lines_total: number; files: number; skipped_files: number }
 
-export type ConcolicAvailability = { state: "available" } | { state: "unavailable"; reason: string };
 export type ConcolicOutcome = {
   inputs_explored: number; inputs_skipped: number; inputs_solved: number; inputs_novel: number;
   stop_reason: string; corpus_size_before: number; corpus_size_after: number;
@@ -30,11 +29,8 @@ export interface SeedRegenerationOutcome {
 
 export type SurfaceMeasurement = { state: "unavailable"; reason: string } | { state: "retained"; measurements: number };
 export interface UnreachedCandidate { symbol: string; discovery_score: number; attempt: { state: string; attempts?: number } }
-export interface UnreachedSurfaceView { measurement: SurfaceMeasurement; candidates: UnreachedCandidate[] }
 export type AttributionTier = { tier: "untouched" } | { tier: "partial" | "saturated"; covered: number; total: number };
 export interface AttributionCandidate { symbol: string; discovery_score: number; tier: AttributionTier; covered_share: number }
-export interface CoverageAttributionView { measurement: SurfaceMeasurement; candidates: AttributionCandidate[] }
-
 export interface TrustGate { claim: string; verdict: "supported" | "refuted" | "unsupported" | "unavailable"; detail: string }
 export interface CampaignTrustReport { run_id: string; gates: TrustGate[]; determination: "untrustworthy" | "unqualified" | "qualified" | "trusted"; unlicensed_claims: string[] }
 

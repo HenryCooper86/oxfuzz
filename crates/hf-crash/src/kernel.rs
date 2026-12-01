@@ -47,6 +47,24 @@ const REPORTING_FRAMES: &[&str] = &[
     "asm_exc_general_protection",
     "fail_dump",
     "should_fail",
+    // Where a stalled or hung task was switched out, which is the same for
+    // every one of them.
+    "__switch_to",
+    "__schedule",
+    "preempt_schedule",
+    "_raw_spin_unlock",
+];
+
+/// How lockdep and the atomic-context checks begin their reports.
+const LOCKING_HEADLINES: &[&str] = &[
+    "warning: possible circular locking dependency",
+    "warning: possible recursive locking",
+    "warning: possible irq lock inversion dependency",
+    "warning: inconsistent lock state",
+    "warning: suspicious rcu usage",
+    "warning: bad unlock balance",
+    "bug: sleeping function called from invalid context",
+    "bug: scheduling while atomic",
 ];
 
 /// The class of kernel bug a report announces.
@@ -74,6 +92,16 @@ pub enum KernelBugClass {
     HungTask,
     /// `Kernel panic - not syncing: ...`.
     Panic,
+    /// An RCU stall or a soft, hard or workqueue lockup.
+    Stall,
+    /// An access to unmapped memory, as x86 and arm64 announce it.
+    PageFault,
+    /// `UBSAN: ...` -- undefined behavior.
+    Ubsan,
+    /// A lockdep report or a sleep in atomic context.
+    Locking,
+    /// `BUG: memory leak`.
+    MemoryLeak,
 }
 
 impl KernelBugClass {
@@ -90,6 +118,11 @@ impl KernelBugClass {
             Self::NullDeref => "NULL pointer dereference",
             Self::HungTask => "hung task",
             Self::Panic => "kernel panic",
+            Self::Stall => "stall",
+            Self::PageFault => "page fault",
+            Self::Ubsan => "UBSAN",
+            Self::Locking => "locking",
+            Self::MemoryLeak => "memory leak",
         }
     }
 }
@@ -138,6 +171,10 @@ fn detect_class(log: &str) -> Option<(KernelBugClass, &str)> {
     for raw in log.lines() {
         let line = raw.trim();
         let lower = line.to_ascii_lowercase();
+        let lower = ["rcu: ", "watchdog: "]
+            .iter()
+            .find_map(|subsystem| lower.strip_prefix(subsystem))
+            .unwrap_or(&lower);
         let class = if lower.starts_with("bug: kasan:") {
             KernelBugClass::Kasan
         } else if lower.starts_with("bug: kmsan:") {
@@ -146,13 +183,37 @@ fn detect_class(log: &str) -> Option<(KernelBugClass, &str)> {
             KernelBugClass::Kcsan
         } else if lower.starts_with("bug: kernel null pointer dereference")
             || lower.starts_with("kasan: null-ptr-deref")
+            || lower.starts_with("unable to handle kernel null pointer dereference")
+            || lower.starts_with("bug: unable to handle kernel null pointer dereference")
         {
             KernelBugClass::NullDeref
         } else if lower.starts_with("general protection fault") {
             KernelBugClass::GeneralProtectionFault
         } else if lower.starts_with("kernel bug at") {
             KernelBugClass::KernelBug
-        } else if lower.starts_with("warning: cpu:") {
+        } else if lower.starts_with("info: rcu") && lower.contains("stall")
+            || lower.starts_with("bug: soft lockup")
+            || lower.starts_with("bug: workqueue lockup")
+            || lower.starts_with("hard lockup")
+        {
+            KernelBugClass::Stall
+        } else if lower.starts_with("unable to handle kernel")
+            || lower.starts_with("bug: unable to handle")
+            || lower.starts_with("internal error: oops")
+        {
+            KernelBugClass::PageFault
+        } else if lower.starts_with("ubsan:") {
+            KernelBugClass::Ubsan
+        } else if LOCKING_HEADLINES
+            .iter()
+            .any(|headline| lower.starts_with(headline))
+        {
+            KernelBugClass::Locking
+        } else if lower.starts_with("bug: memory leak") {
+            KernelBugClass::MemoryLeak
+        } else if lower.starts_with("warning: cpu:")
+            || lower.starts_with("warning: ") && lower.contains(" at ") && lower.contains("+0x")
+        {
             KernelBugClass::Warning
         } else if lower.starts_with("kernel panic") {
             KernelBugClass::Panic

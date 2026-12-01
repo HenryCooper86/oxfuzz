@@ -93,12 +93,64 @@ pub(super) fn output_budget_status(
                 if total_bytes > max_bytes {
                     return OutputBudget::Exceeded;
                 }
-            } else {
+            } else if !is_afl_variable_link(&path) {
                 return OutputBudget::Exceeded;
             }
         }
     }
     OutputBudget::Within
+}
+
+/// The directory in which AFL++ marks inputs whose behavior varies.
+const AFL_VARIABLE_DIR: &str = "queue/.state/variable_behavior";
+
+/// Whether `path` is the marker AFL++ makes for an input that behaves
+/// differently from run to run: `queue/.state/variable_behavior/<name>`
+/// linking to `../../<name>`, the queue entry itself. Only that exact target
+/// is accepted, so the link cannot lead anywhere else, and it is never
+/// followed. Any other link stays a violation.
+fn is_afl_variable_link(path: &Path) -> bool {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    parent.ends_with(AFL_VARIABLE_DIR)
+        && std::fs::read_link(path).is_ok_and(|target| target == Path::new("../..").join(name))
+}
+
+/// Remove AFL++'s variable-input markers from a finished run's output tree, so
+/// that retained evidence holds regular files only. AFL++ makes them again
+/// when a session resumes.
+///
+/// # Errors
+/// Returns the I/O error of a marker that could not be removed.
+pub(super) fn drop_afl_variable_links(output: &Path) -> std::io::Result<()> {
+    let instances = match std::fs::read_dir(output) {
+        Ok(instances) => instances,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for instance in instances {
+        let instance = instance?;
+        // An entry type of its own: a link to an instance is not entered.
+        if !instance.file_type()?.is_dir() {
+            continue;
+        }
+        let mut directory = instance.path();
+        let real = Path::new(AFL_VARIABLE_DIR).components().all(|part| {
+            directory.push(part);
+            std::fs::symlink_metadata(&directory).is_ok_and(|meta| meta.file_type().is_dir())
+        });
+        if !real {
+            continue;
+        }
+        for marker in std::fs::read_dir(&directory)? {
+            let marker = marker?.path();
+            if is_afl_variable_link(&marker) {
+                std::fs::remove_file(&marker)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn monitor_run_output(
@@ -196,6 +248,50 @@ mod tests {
             OutputBudget::Indeterminate,
             "a transient read race must classify as indeterminate, not as within budget or as a violation"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn afl_variable_markers_are_tolerated_and_dropped_and_other_links_are_not() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = dir.path().join("default").join(AFL_VARIABLE_DIR);
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(dir.path().join("default/queue/id:0"), "a").unwrap();
+        let marker = state.join("id:0");
+        symlink("../../id:0", &marker).unwrap();
+        let status = || {
+            output_budget_status(
+                dir.path(),
+                MAX_RUN_OUTPUT_BYTES,
+                MAX_RUN_OUTPUT_ENTRIES,
+                MAX_RUN_OUTPUT_FILE_BYTES,
+            )
+        };
+        assert_eq!(status(), OutputBudget::Within);
+
+        drop_afl_variable_links(dir.path()).unwrap();
+        assert!(std::fs::symlink_metadata(&marker).is_err());
+        assert!(dir.path().join("default/queue/id:0").is_file());
+
+        // The same place, another target; and the same target, another place.
+        for (link, target) in [
+            (state.join("id:1"), "/etc/passwd"),
+            (state.join("id:2"), "../../id:0"),
+            (
+                dir.path().join("default/queue/id:0.link"),
+                "../../id:0.link",
+            ),
+        ] {
+            symlink(target, &link).unwrap();
+            assert_eq!(status(), OutputBudget::Exceeded, "{}", link.display());
+            drop_afl_variable_links(dir.path()).unwrap();
+            assert!(
+                std::fs::symlink_metadata(&link).is_ok(),
+                "not ours to remove"
+            );
+            std::fs::remove_file(&link).unwrap();
+        }
     }
 
     #[test]

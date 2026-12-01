@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useProject } from "./project";
+import { getTransport } from "../lib";
+import { engineForLanguage } from "../lib/fuzzingSettings";
 import { projectStorageKey } from "../lib/projectState";
 import {
   DEFAULT_TARGET_STATE,
@@ -11,6 +13,7 @@ import {
 } from "./target";
 import {
   isActiveEngineId,
+  isTargetLanguage,
   parsePersistedTargetSelections,
   prunePersistedTargetSelections,
   repairTargetSelectionEngine,
@@ -149,6 +152,25 @@ export function TargetProvider({ children }: { children: React.ReactNode }) {
     },
     [commit, key, recentProjects, replaceState],
   );
+
+  // A project opened for the first time starts in its own language; a choice
+  // made meanwhile stands.
+  const unopened = activeProject !== null && selections.entries[key] === undefined;
+  useEffect(() => {
+    if (!unopened || !activeProject) return;
+    let current = true;
+    Promise.resolve()
+      .then(() => getTransport().invoke<string | null>("project_language", { project: activeProject }))
+      .then((language) => {
+        if (!current || selectionsRef.current.entries[key] !== undefined) return;
+        if (!isTargetLanguage(language)) return;
+        patch({ lang: language, engine: engineForLanguage(language) ?? DEFAULT_TARGET_STATE.engine });
+      })
+      // Swallowed: the language choice stays on its default and the person can
+      // set it; a failing backend reports itself on the first real action.
+      .catch(() => undefined);
+    return () => { current = false; };
+  }, [activeProject, key, patch, unopened]);
 
   const setTarget = useCallback((target: string) => patch({ target }), [patch]);
   const setEngine = useCallback((engine: string) => {

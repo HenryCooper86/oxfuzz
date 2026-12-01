@@ -293,3 +293,42 @@ it("does not enable a campaign using approval of an older revision", async () =>
   const start = [...host.querySelectorAll("button")].find(item => item.textContent?.includes("Run Fuzzer"))!;
   expect(start.disabled).toBe(true);
 });
+
+it("asks for no harness before a target is chosen", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  seedStorage("/project", []);
+  localStorage.removeItem("hf_target_selection_v1");
+  mockTransport(Promise.resolve({}));
+
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  cleanup = async () => { await act(async () => root.unmount()); host.remove(); };
+  await act(async () => {
+    root.render(
+      <I18nProvider>
+        <ProjectProvider>
+          <TargetProvider>
+            <PipelineProvider>
+              <RunStatusProvider>
+                <ToastProvider>
+                  <RunOutputProvider>
+                    <RunView />
+                  </RunOutputProvider>
+                </ToastProvider>
+              </RunStatusProvider>
+            </PipelineProvider>
+          </TargetProvider>
+        </ProjectProvider>
+      </I18nProvider>,
+    );
+  });
+  await flush();
+
+  // The service has no target named "": it refuses the request, and the
+  // browser console fills with errors that mean nothing.
+  const asked = invoke.mock.calls.filter(([command, args]) =>
+    ["harness_active_review", "artifact_summary"].includes(command as string)
+    && !(args as { target?: string }).target);
+  expect(asked).toEqual([]);
+});

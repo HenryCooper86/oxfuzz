@@ -222,6 +222,8 @@ pub enum TargetKind {
     Parser,
     ApiEntry,
     Ffi,
+    /// The entry point of a fuzz harness the project ships, run as it is.
+    ShippedHarness,
 }
 
 /// The input surface of a target.

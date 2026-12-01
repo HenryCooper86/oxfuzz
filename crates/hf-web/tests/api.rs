@@ -1600,6 +1600,33 @@ async fn fuzz_prepare_rejects_an_unknown_engine_before_any_work() {
 }
 
 #[tokio::test]
+async fn fuzz_prepare_reads_every_choice_it_accepts() {
+    // Each of these was once accepted and silently dropped. A bad value is
+    // now refused, which shows the route reads it.
+    for (field, value) in [
+        ("lang", serde_json::json!("not-a-language")),
+        (
+            "build",
+            serde_json::json!({ "sanitizer": "not-a-sanitizer" }),
+        ),
+    ] {
+        let mut body = serde_json::json!({ "project": "/tmp" });
+        body[field] = value;
+        let (status, json) = post_json("/fuzz/prepare", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {json}");
+        assert!(json.to_string().contains("not-a-"), "{field}: {json}");
+    }
+}
+
+#[tokio::test]
+async fn fuzz_prepare_refuses_a_choice_it_does_not_read() {
+    // The model-review opt-out is granted only where oxfuzz runs.
+    let body = serde_json::json!({ "project": "/tmp", "skipModelReview": true });
+    let (status, _) = post_json("/fuzz/prepare", body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
 async fn campaign_advice_route_is_retired() {
     let (status, _) = post_json("/campaign/advice", serde_json::json!({})).await;
     assert_eq!(status, StatusCode::NOT_FOUND);

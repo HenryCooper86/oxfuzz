@@ -6,6 +6,11 @@ import { DEFAULT_TARGET_STATE, type TargetSelectionIssue, type TargetState } fro
 const ACTIVE_ENGINE_IDS = new Set<string>(FUZZING_ENGINE_OPTIONS.map((option) => option.value));
 const TARGET_LANGUAGES = new Set(["c", "cpp", "rust", "go", "python", "java", "javascript"]);
 
+/** Whether `value` is a language id the app offers. */
+export function isTargetLanguage(value: unknown): value is string {
+  return typeof value === "string" && TARGET_LANGUAGES.has(value);
+}
+
 export interface TargetSelectionEntry {
   state: TargetState;
   repair: TargetSelectionIssue | null;

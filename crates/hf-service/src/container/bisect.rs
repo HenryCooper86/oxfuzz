@@ -593,12 +593,13 @@ impl SandboxTester<'_> {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .ok_or_else(|| ClassifiedError::Internal("harness has no output name".to_owned()))?;
-        let command = vec![format!("/work/{binary}"), format!("/work/{INPUT_NAME}")];
+        let replay = super::triage::CrashReplay::of_source(Some(&compiled.source));
+        let command = replay.command(&format!("/work/{binary}"), &format!("/work/{INPUT_NAME}"));
         let limits = hf_core::runtime::ResourceLimits {
             max_mem_mb: 2048,
             max_cpus: 1,
             max_duration_secs: 30,
-            env: std::collections::HashMap::new(),
+            env: replay.env(),
             ptrace: false,
         };
         let sandbox = hf_core::runtime::SandboxOptions {

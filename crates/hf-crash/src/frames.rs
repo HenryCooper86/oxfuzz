@@ -117,13 +117,30 @@ fn frames_matching(pattern: &Regex, log: &str) -> Vec<StackFrame> {
     pattern
         .captures_iter(log)
         .filter(|captures| !captures[2].trim_start().starts_with("??"))
-        .map(|captures| StackFrame {
-            index: captures[1].parse().unwrap_or(0),
-            function: captures[2].trim().to_owned(),
-            file: captures.get(3).map(|file| file.as_str().to_owned()),
-            line: captures.get(4).and_then(|line| line.as_str().parse().ok()),
+        .map(|captures| {
+            let function = captures[2].trim();
+            let source = captures.get(3).map(|file| file.as_str());
+            StackFrame {
+                index: captures[1].parse().unwrap_or(0),
+                function: function.to_owned(),
+                file: source
+                    .or_else(|| system_module(function))
+                    .map(str::to_owned),
+                line: captures.get(4).and_then(|line| line.as_str().parse().ok()),
+            }
         })
         .collect()
+}
+
+/// The system library of a frame that names no source file: the module in
+/// `abort (/lib/aarch64-linux-gnu/libc.so.6+0x27dfc) (BuildId: 345a)`.
+fn system_module(function: &str) -> Option<&str> {
+    let (_, module) = function.split_once(" (")?;
+    let (path, _) = module.split_once("+0x")?;
+    RUNTIME_PATH_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+        .then_some(path)
 }
 
 /// Whether a function name is a harness entry point oxfuzz writes.
@@ -296,6 +313,37 @@ SUMMARY: ThreadSanitizer: data race /work/tsan.c:5:35 in w
         let harness = format!("{runtime}\n#2 0xbbbb in LLVMFuzzerTestOneInput (data=0xffff, size=4) at /work/harness.c:15");
         assert_eq!(crash_origin(&harness), CrashOrigin::Harness);
         assert_eq!(crash_origin("#0 0xffff in ?? ()"), CrashOrigin::Unknown);
+    }
+
+    /// libc frames come without a source path, only their module. They are the
+    /// runtime's: an `abort` a harness calls itself is the harness's fault.
+    #[test]
+    fn a_frame_in_a_system_module_is_runtime() {
+        let log = |caller: &str| {
+            format!(
+                "==1==ERROR: AddressSanitizer: ABRT on unknown address 0x1\n\
+                 \x20   #0 0xffff  (/lib/aarch64-linux-gnu/libc.so.6+0x874b8) (BuildId: 345a)\n\
+                 \x20   #1 0xffff in raise (/lib/aarch64-linux-gnu/libc.so.6+0x3cb38) (BuildId: 345a)\n\
+                 \x20   #2 0xffff in abort (/lib/aarch64-linux-gnu/libc.so.6+0x27dfc) (BuildId: 345a)\n\
+                 \x20   #3 0xaaaa in {caller}\n"
+            )
+        };
+        assert_eq!(
+            crash_origin(&log("LLVMFuzzerTestOneInput /work/harness.c:9:7")),
+            CrashOrigin::Harness
+        );
+        assert_eq!(
+            crash_origin(&log("check /work/src/parse.c:9:7")),
+            CrashOrigin::Target
+        );
+        // A module of the program itself says nothing about the layer.
+        assert_eq!(
+            parse_frames("#0 0xaa in decode (/work/runs/1/input/harness+0x89) (BuildId: 1)\n")
+                .iter()
+                .map(frame_origin)
+                .collect::<Vec<_>>(),
+            [FrameOrigin::Target]
+        );
     }
 
     #[test]

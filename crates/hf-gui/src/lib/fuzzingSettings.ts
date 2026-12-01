@@ -40,6 +40,14 @@ export function engineForLanguage(language: string | undefined): FuzzingEngineId
   return (language !== undefined && LANGUAGE_ENGINES[language]) || null;
 }
 
+/** Userspace engines that drive C and C++; Rust runs under libFuzzer alone. */
+const NATIVE_ENGINES: readonly FuzzingEngineId[] = ["libfuzzer", "afl++", "honggfuzz"];
+
+/** The enabled engines a person may choose for a C, C++, Rust or unpinned project. */
+export function userspaceEnginesFor(language: string, enabled: readonly FuzzingEngineId[]): FuzzingEngineId[] {
+  return NATIVE_ENGINES.filter(engine => enabled.includes(engine) && (language !== "rust" || engine === "libfuzzer"));
+}
+
 const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
   go: "Go",
   python: "Python",

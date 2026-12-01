@@ -68,7 +68,10 @@ separate action after assessment finishes.
 action finds the most promising target, builds and smoke-tests a harness in the
 sandbox, and stops at step 2 for you to review and approve it. Approving starts
 one run with the default duration. An already-approved harness gets a **Start
-run** button instead. If the smoke test already finds a crash, which happens
+run** button instead. The engine follows the project's main language; **Options**
+can pin the language, the engine (libFuzzer, AFL++ or honggfuzz for C and C++)
+and the sanitizer. A project that already ships a fuzz harness is fuzzed with
+that harness, unchanged: step 2 shows its complete source before you approve. If the smoke test already finds a crash, which happens
 when the bug is shallow, the action says so and step 2 offers **Approve with
 Known Findings**; the crash is then waiting in Triage. The steps below are
 what it automates.

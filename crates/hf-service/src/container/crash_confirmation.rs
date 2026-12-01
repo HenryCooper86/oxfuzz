@@ -27,11 +27,18 @@ fn semantic_class(kind: CrashKind, log: &str) -> Option<String> {
     let lower = log.to_ascii_lowercase();
     match kind {
         CrashKind::Asan => {
-            let detail = lower.lines().find_map(|line| {
-                line.split_once("addresssanitizer:")
-                    .map(|(_, detail)| detail)
-            })?;
-            let class = detail.split_whitespace().next()?;
+            // A signal is announced by a bare `DEADLYSIGNAL` banner before the
+            // line that names it, which is the only one a finding's title has.
+            let mut classes = lower.lines().filter_map(|line| {
+                let (_, detail) = line.split_once("addresssanitizer:")?;
+                detail.split_whitespace().next()
+            });
+            let first = classes.next()?;
+            let class = if first == "deadlysignal" {
+                classes.next().unwrap_or(first)
+            } else {
+                first
+            };
             [
                 "heap-buffer-overflow",
                 "stack-buffer-overflow",
@@ -46,6 +53,10 @@ fn semantic_class(kind: CrashKind, log: &str) -> Option<String> {
                 "container-overflow",
                 "stack-overflow",
                 "segv",
+                "abrt",
+                "bus",
+                "fpe",
+                "ill",
                 "deadlysignal",
                 "negative-size-param",
                 "memcpy-param-overlap",
@@ -138,6 +149,15 @@ fn describes_casr_classification(
         && casr.severity_short.split('(').next() == Some(identity.class.as_str())
 }
 
+/// Whether the layer a log blames is the one a finding is stored under. A fault
+/// in a harness the project ships is stored as the target's, though its log
+/// places it in the harness file.
+fn origin_agrees(stored: CrashOrigin, logged: CrashOrigin) -> bool {
+    stored == CrashOrigin::Unknown
+        || stored == logged
+        || (stored == CrashOrigin::Target && logged == CrashOrigin::Harness)
+}
+
 /// The failure a finding's replays must reproduce: the identity of its
 /// retained classification log, provided that log agrees with the persisted
 /// classification. A CASR finding is classified by CASR's own description
@@ -155,7 +175,7 @@ fn reference_identity(crash: &Crash, evidence: &CrashReproduction) -> Option<Fai
     };
     if !classified_alike
         || identity.kind != crash.kind
-        || (crash.origin != CrashOrigin::Unknown && identity.origin != crash.origin)
+        || !origin_agrees(crash.origin, identity.origin)
     {
         return None;
     }
@@ -480,12 +500,15 @@ fn bounded_log(stdout: &str, stderr: &str) -> String {
     log
 }
 
-fn replay_limits(policy: &crate::config::TriageSettings) -> ResourceLimits {
+fn replay_limits(
+    policy: &crate::config::TriageSettings,
+    replay: super::triage::CrashReplay,
+) -> ResourceLimits {
     ResourceLimits {
         max_mem_mb: 2048,
         max_cpus: 1,
         max_duration_secs: policy.replay_timeout_secs,
-        env: std::collections::HashMap::new(),
+        env: replay.env(),
         ptrace: false,
     }
 }
@@ -610,13 +633,14 @@ impl ServiceContainer {
     ) -> Result<hf_core::crash::CrashControlReplay, ClassifiedError> {
         let input = read_bounded_input(&crash.input_path)?;
         let input_sha256 = format!("{:x}", Sha256::digest(&input));
-        let limits = replay_limits(policy);
+        let feed = super::triage::CrashReplay::of_workspace(workspace);
+        let limits = replay_limits(policy, feed);
         let sandbox = replay_sandbox(image);
         let binary_path = container_input_path(workspace, binary);
-        let command = vec![
-            binary_path.clone(),
-            container_input_path(workspace, &crash.input_path),
-        ];
+        let command = feed.command(
+            &binary_path,
+            &container_input_path(workspace, &crash.input_path),
+        );
         let mut baseline = Vec::with_capacity(CONTROL_BASELINE_RUNS);
         for _ in 0..CONTROL_BASELINE_RUNS {
             baseline.push(
@@ -652,7 +676,7 @@ impl ServiceContainer {
         let staged =
             crate::crash_minimization::stage_controls(workspace, run.id, crash.id, input.len())?;
         for control in staged.inputs() {
-            let command = vec![binary_path.clone(), control.container_path.clone()];
+            let command = feed.command(&binary_path, &control.container_path);
             let mut observation = self
                 .replay_observation(&command, workspace, &limits, &sandbox)
                 .await;
@@ -705,16 +729,17 @@ impl ServiceContainer {
             candidate: Vec::new(),
             confirmed: false,
         };
-        let limits = replay_limits(policy);
+        let replay = super::triage::CrashReplay::of_workspace(workspace);
+        let limits = replay_limits(policy, replay);
         let sandbox = replay_sandbox(image);
         for (input, observations) in [
             (inputs.0, &mut evidence.original),
             (inputs.1, &mut evidence.candidate),
         ] {
-            let command = vec![
-                container_input_path(workspace, binary),
-                container_input_path(workspace, input),
-            ];
+            let command = replay.command(
+                &container_input_path(workspace, binary),
+                &container_input_path(workspace, input),
+            );
             for _ in 0..policy.confirmation_runs {
                 observations.push(
                     self.replay_observation(&command, workspace, &limits, &sandbox)
@@ -752,6 +777,28 @@ impl ServiceContainer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AFL++'s own `persistent_demo_new.c` ends in `abort()`. Under `ASan` that
+    /// is reported as its own class, and the replays of one such input agree.
+    #[test]
+    fn a_signal_class_under_asan_establishes_failure_identity() {
+        for class in ["ABRT", "FPE", "ILL", "BUS", "SEGV"] {
+            let log = format!(
+                "AddressSanitizer:DEADLYSIGNAL\n\
+                 =================================================================\n\
+                 ==1==ERROR: AddressSanitizer: {class} on unknown address 0x1 (pc 0x2 T0)\n\
+                     #0 0x2 in parse /work/parse.c:9:7\n"
+            );
+            let identity = log_identity(&log).expect(class);
+            assert_eq!(identity.class, class.to_ascii_lowercase());
+            let (_, _, summary) = hf_crash::classify(&log);
+            assert_eq!(
+                semantic_class(CrashKind::Asan, &summary),
+                Some(class.to_ascii_lowercase()),
+                "the title a finding keeps names the same class"
+            );
+        }
+    }
 
     #[test]
     fn unknown_categories_cannot_establish_failure_identity() {
@@ -835,6 +882,26 @@ mod tests {
         let assessment = assessed(&casr_finding(Some(CASR_LOG), &replay));
         assert!(assessment.confirmed, "{}", assessment.reason);
         assert_eq!(assessment.candidate_matches, 2);
+    }
+
+    /// A harness the project ships is the code under test: its fault is stored
+    /// as the target's, while the log places it in `harness.cc`. libFuzzer's
+    /// own `fuzz_me.cc` reproduced every time and was never confirmed.
+    #[test]
+    fn a_fault_in_a_shipped_harness_is_confirmed_by_its_replays() {
+        let log = CASR_LOG.replace("/work/utf8.c", "/work/harness.cc");
+        assert_eq!(hf_crash::crash_origin(&log), CrashOrigin::Harness);
+        let mut crash = casr_finding(Some(&log), &log);
+        let casr = crash.casr.as_mut().unwrap();
+        casr.crashline = "/work/harness.cc:31:27".to_owned();
+        let assessment = assessed(&crash);
+        assert!(assessment.confirmed, "{}", assessment.reason);
+        // Any other disagreement still contradicts the stored finding.
+        crash.origin = CrashOrigin::Runtime;
+        assert!(!assessed(&crash).confirmed);
+        let mut target = casr_finding(Some(CASR_LOG), CASR_LOG);
+        target.origin = CrashOrigin::Harness;
+        assert!(!assessed(&target).confirmed);
     }
 
     #[test]

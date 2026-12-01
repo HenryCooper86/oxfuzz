@@ -19,7 +19,7 @@ pub use casr::{
     severity_from_str,
 };
 pub use classify::{classify, looks_like_crash, OOM_KILL_MARKER};
-pub use dedup::{bug_keys, dedup, identity_keys};
+pub use dedup::{bug_keys, dedup, identity_keys, run_independent_signature};
 pub use frames::is_harness_function;
 pub use frames::{
     crash_origin, fault_location, frame_origin, parse_frames, root_target_frame, FrameOrigin,

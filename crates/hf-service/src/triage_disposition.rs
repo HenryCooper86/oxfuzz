@@ -14,7 +14,7 @@
 //! tier, the action, and the ceiling, and a consumer wanting the reasoning
 //! reads the card it came from (Engineering Protocol 2.18).
 
-use hf_core::crash::{Crash, CrashOrigin};
+use hf_core::crash::{Crash, CrashKind, CrashOrigin};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -168,7 +168,7 @@ pub fn triage_disposition(crash: &Crash, card: &FindingProofCard) -> TriageDispo
         schema_version: TRIAGE_DISPOSITION_SCHEMA_VERSION,
         disposition,
         action: action_for(disposition),
-        action_detail: action_detail(disposition).to_owned(),
+        action_detail: action_detail(disposition, crash.kind).to_owned(),
         claim_ceiling,
         claim_limit: claim_limit(claim_ceiling).to_owned(),
         evidence: evidence_for(disposition, claim_ceiling, card),
@@ -249,7 +249,7 @@ fn action_for(disposition: Disposition) -> DispositionAction {
     }
 }
 
-fn action_detail(disposition: Disposition) -> &'static str {
+fn action_detail(disposition: Disposition, kind: CrashKind) -> &'static str {
     match disposition {
         Disposition::Resolved => "A patch was verified against this input; no triage work remains.",
         Disposition::ReportReady => {
@@ -269,6 +269,13 @@ fn action_detail(disposition: Disposition) -> &'static str {
             "Check the harness call sequence against the API's preconditions. Repair the harness \
              if it misuses the API; if the usage is valid, this is a target bug that nearly any \
              input triggers."
+        }
+        // A managed runtime prints its own named frames; there are no symbols
+        // to add.
+        Disposition::SymbolizationPending if kind == CrashKind::Panic => {
+            "Read the stack trace to decide whether the project raised this exception or \
+             panic by mistake; oxfuzz does not attribute a managed-runtime trace to a layer, \
+             and a rebuild does not change that."
         }
         Disposition::SymbolizationPending => {
             "Rebuild the target with symbols and re-triage; the fault cannot be attributed \

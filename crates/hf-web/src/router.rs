@@ -497,6 +497,7 @@ pub fn build_with_state_and_security(mut state: AppState, security: WebSecurityC
     Router::new()
         .route("/health", get(health))
         .route("/discover", post(discover))
+        .route("/discover/language", post(project_language))
         .merge(ranked_discovery_routes())
         .route("/semgrep/available", get(semgrep_available))
         .route("/harness/draft", post(harness_draft))
@@ -2407,18 +2408,77 @@ struct HarnessQualificationRequest {
 /// One-click project fuzzing, first half (the GUI's "Fuzz this project"):
 /// discover and pick a target, then reuse its approved harness or build and
 /// smoke-test one. Never approves the harness or starts a campaign.
+///
+/// Unknown fields are refused: a choice the server does not read must not look
+/// accepted. The model-review opt-out is one of them, because it is granted
+/// only at the machine that runs oxfuzz.
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct FuzzPrepareBody {
     project: PathBuf,
-    engine: String,
+    /// Absent: the enabled engine that drives the project's main language.
+    engine: Option<String>,
     target: Option<String>,
+    lang: Option<String>,
+    #[serde(default)]
+    fresh: bool,
+    #[serde(default)]
+    build: FuzzPrepareBuild,
+}
+
+/// Build choices of a freshly drafted harness; absent fields keep the
+/// configured defaults.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct FuzzPrepareBuild {
+    sanitizer: Option<String>,
+    cmplog: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectLanguageBody {
+    project: PathBuf,
+}
+
+/// The language a project is mainly written in, or `null`.
+async fn project_language(
+    State(state): State<AppState>,
+    Json(req): Json<ProjectLanguageBody>,
+) -> ApiResult<Option<&'static str>> {
+    let project = approved_project(&state, &req.project)?;
+    let language = state
+        .container
+        .project_language(&project)
+        .await
+        .map_err(classified_api_error)?;
+    Ok(Json(language.map(TargetLanguage::as_str)))
 }
 
 async fn fuzz_prepare(
     State(state): State<AppState>,
     Json(req): Json<FuzzPrepareBody>,
 ) -> ApiResult<hf_service::FuzzPrepared> {
-    let engine = parse_engine(&req.engine).map_err(map_err(StatusCode::BAD_REQUEST))?;
+    let bad_request = map_err(StatusCode::BAD_REQUEST);
+    let engine = req
+        .engine
+        .as_deref()
+        .map(parse_engine)
+        .transpose()
+        .map_err(&bad_request)?;
+    let lang = req
+        .lang
+        .as_deref()
+        .map(parse_lang)
+        .transpose()
+        .map_err(&bad_request)?;
+    let sanitizer = req
+        .build
+        .sanitizer
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .map_err(&bad_request)?;
     let project = approved_project(&state, &req.project)?;
     let prepared = workflow_container(&state, ExplicitAction::RunHarness)
         .fuzz_prepare(
@@ -2426,11 +2486,11 @@ async fn fuzz_prepare(
                 project: &project,
                 target: req.target.as_deref(),
                 engine,
-                lang: None,
+                lang,
                 review_bypass: hf_service::HarnessReviewBypass::NotRequested,
-                fresh: false,
-                sanitizer: None,
-                cmplog: false,
+                fresh: req.fresh,
+                sanitizer,
+                cmplog: req.build.cmplog,
             },
             &|stage| {
                 // Swallowed: a stage event over the size limit is dropped; the
@@ -2800,7 +2860,13 @@ async fn launch_campaign(
     launch: CampaignLaunch,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let progress_state = state.clone();
+    let log_budget = crate::log_budget::LogBudget::starting_at(std::time::Instant::now());
     let on_progress = std::sync::Arc::new(move |run_id: uuid::Uuid, progress: FuzzProgress| {
+        if matches!(progress, FuzzProgress::LogLine(_))
+            && !log_budget.admit(std::time::Instant::now())
+        {
+            return;
+        }
         let (kind, data) = match progress {
             FuzzProgress::EdgesCovered(value) => ("EdgesCovered", serde_json::json!(value)),
             FuzzProgress::ExecsPerSec(value) => ("ExecsPerSec", serde_json::json!(value)),

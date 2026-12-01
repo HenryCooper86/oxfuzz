@@ -50,6 +50,22 @@ impl ServiceContainer {
         Ok(inv)
     }
 
+    /// The language a project is mainly written in, from its file names alone.
+    ///
+    /// # Errors
+    /// Returns `ClassifiedError` when reading the project is denied.
+    pub async fn project_language(
+        &self,
+        project: &Path,
+    ) -> Result<Option<TargetLanguage>, ClassifiedError> {
+        self.authorize_recorded(Action::Discover, "project_language", Some(project))
+            .await?;
+        let root = project.to_path_buf();
+        tokio::task::spawn_blocking(move || hf_discovery::main_language(&root))
+            .await
+            .map_err(|error| ClassifiedError::Internal(format!("language scan: {error}")))
+    }
+
     /// Discover targets and the native static-analysis overlay together.
     ///
     /// The signals come from the trees the scan already built, so this costs a

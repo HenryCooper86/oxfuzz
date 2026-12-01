@@ -119,7 +119,7 @@ pub struct HarnessDraft {
     pub generator: DraftGenerator,
 }
 
-/// Which generator wrote a harness draft.
+/// Where a harness draft came from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DraftGenerator {
@@ -128,6 +128,8 @@ pub enum DraftGenerator {
     /// The built-in template wrote it: signature-driven, no model involved.
     #[default]
     Heuristic,
+    /// Nothing wrote it: it is a fuzz harness the project ships, unchanged.
+    Shipped,
 }
 
 #[cfg(test)]

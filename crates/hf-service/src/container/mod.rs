@@ -126,6 +126,8 @@ mod retained_inputs;
 pub use function_coverage::RunFunctionCoverage;
 #[cfg(feature = "run-closeout")]
 mod run_closeout;
+mod shipped_harness;
+pub(crate) use shipped_harness::is_unchanged as is_unchanged_shipped_harness;
 mod showmap_batch;
 mod staging;
 #[cfg(test)]
@@ -3051,6 +3053,9 @@ fn heuristic_draft(
     sanitizer: hf_core::target::Sanitizer,
     persistent: bool,
 ) -> Result<HarnessDraft, ClassifiedError> {
+    if shipped_harness::is_native(candidate) {
+        return shipped_harness::draft(candidate, engine, sanitizer);
+    }
     if candidate.language == TargetLanguage::Go {
         return go_template_draft(candidate, engine, sanitizer, persistent);
     }
@@ -3268,6 +3273,13 @@ fn javascript_template_draft(
             candidate.relative_file()
         ))
     })?;
+    if shipped_harness::is_shipped(candidate) {
+        let text =
+            std::fs::read_to_string(candidate.project_root.join(manifest)).map_err(|error| {
+                ClassifiedError::Validation(format!("could not read {manifest}: {error}"))
+            })?;
+        hf_harness::js_jazzer::require_plain_start(&text)?;
+    }
     let source = hf_harness::js_jazzer::template(candidate, &target_source)?;
     let build_cmd = hf_harness::build_command_for_source(
         engine,

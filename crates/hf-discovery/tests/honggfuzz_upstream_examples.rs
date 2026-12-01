@@ -51,13 +51,13 @@ async fn discovery_finds_each_upstream_entry_point() {
 }
 
 #[tokio::test]
-async fn nothing_defined_in_a_reference_harness_is_offered_as_a_target() {
+async fn a_reference_harness_is_offered_whole_and_its_helpers_are_not() {
     // The reference harnesses are the upstream human-written baselines; each
     // defines `LLVMFuzzerTestOneInput`. The harness build leaves shipped
     // harness files out of the link, so neither their callbacks nor the
     // helpers they define (`psk_callback` in upstream `openssl/client.c`) have
     // a linked definition a generated harness could call. Discovery therefore
-    // offers nothing from them.
+    // offers each harness itself, to run as upstream wrote it, and no helper.
     let root = upstream_root().join("reference_harnesses");
     let harnesses = count_harness_sources(&root);
     assert!(
@@ -68,15 +68,18 @@ async fn nothing_defined_in_a_reference_harness_is_offered_as_a_target() {
     let inv = hf_discovery::discover(&root, TargetLanguage::C)
         .await
         .expect("discover should succeed over the reference harnesses");
-    let offered: Vec<String> = inv
-        .candidates
-        .iter()
-        .map(|c| format!("{}::{}", c.relative_file(), c.symbol))
-        .collect();
-    assert!(
-        offered.is_empty(),
-        "shipped harness code is not a target: {offered:?}"
-    );
+    assert_eq!(inv.candidates.len(), harnesses, "one target per harness");
+    for candidate in &inv.candidates {
+        assert_eq!(
+            (candidate.symbol.as_str(), candidate.kind),
+            (
+                "LLVMFuzzerTestOneInput",
+                hf_core::target::TargetKind::ShippedHarness
+            ),
+            "{}",
+            candidate.relative_file()
+        );
+    }
 }
 
 /// C sources under `dir` (recursively) that define a libFuzzer entry point.

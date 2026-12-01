@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use hf_core::c_unit::{classify_unit, UnitRole};
+use hf_core::c_unit::{classify_unit, persistent_engine, UnitRole, LIBFUZZER_ENTRY};
 use hf_core::error::ClassifiedError;
 use hf_core::target::{
     InputSurface, Sanitizer, SourceLocation, TargetCandidate, TargetInventory, TargetKind,
@@ -338,9 +338,50 @@ fn scan_lexical(
         let Some(src) = read_source_lossy(&path) else {
             continue;
         };
+        let first = candidates.len();
         extract(&src, &path, &mut candidates);
+        keep_only_shipped_harness(&mut candidates, first);
     }
     Ok((candidates, std::collections::HashMap::new(), Vec::new()))
+}
+
+/// A file that is a fuzz harness offers its entry point and nothing else: its
+/// other functions are parts of that harness (as with a C unit).
+fn keep_only_shipped_harness(candidates: &mut Vec<TargetCandidate>, first: usize) {
+    let is_harness = candidates[first..]
+        .iter()
+        .any(|candidate| candidate.kind == TargetKind::ShippedHarness);
+    if !is_harness {
+        return;
+    }
+    let mut index = 0;
+    candidates.retain(|candidate| {
+        let keep = index < first || candidate.kind == TargetKind::ShippedHarness;
+        index += 1;
+        keep
+    });
+}
+
+/// Mark `candidate` as the entry point of a harness the project ships.
+fn mark_shipped_harness(candidate: &mut TargetCandidate) {
+    candidate.kind = TargetKind::ShippedHarness;
+    candidate.fit_score = SHIPPED_HARNESS_FIT;
+    "the project's own fuzz harness".clone_into(&mut candidate.rationale);
+}
+
+/// The callback an Atheris script registers: the second argument of
+/// `atheris.Setup` in a file that also starts `atheris.Fuzz`.
+fn atheris_callback(src: &str) -> Option<String> {
+    let mut code = src
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'));
+    if !code.any(|line| line.contains("atheris.Fuzz(")) {
+        return None;
+    }
+    let setup = src.find("atheris.Setup(")?;
+    let arguments = extract_paren_group(&src[setup..])?;
+    let callback = split_top_level(&arguments).get(1)?.trim().to_owned();
+    (!callback.is_empty() && callback == read_ident(&callback)).then_some(callback)
 }
 
 /// Read a source file for scanning.
@@ -653,6 +694,12 @@ fn extract_java_methods(src: &str, path: &Path, out: &mut Vec<TargetCandidate>) 
             // An array or string carries its own length.
             input_surface == InputSurface::Bytes,
         );
+        // Jazzer's entry point, with either parameter type it accepts.
+        let is_harness = name == "fuzzerTestOneInput"
+            && param_count == 1
+            && ["byte[]", "FuzzedDataProvider"]
+                .iter()
+                .any(|kind| params.contains(kind));
         seen.push(name.clone());
         out.push(TargetCandidate {
             id: Uuid::new_v4(),
@@ -676,6 +723,9 @@ fn extract_java_methods(src: &str, path: &Path, out: &mut Vec<TargetCandidate>) 
             reachable_functions: Vec::new(),
             accumulated_complexity: 0,
         });
+        if let Some(candidate) = out.last_mut().filter(|_| is_harness) {
+            mark_shipped_harness(candidate);
+        }
     }
 }
 
@@ -963,6 +1013,10 @@ fn javascript_documents_bytes(lines: &[&str], idx: usize) -> bool {
 /// JavaScript source. The recorded signature is the declaration normalized
 /// to `[async ]function name(parameters)`, whatever form declared it.
 fn extract_javascript_functions(src: &str, path: &Path, out: &mut Vec<TargetCandidate>) {
+    if let Some(candidate) = javascript_shipped_harness(src, path) {
+        out.push(candidate);
+        return;
+    }
     let exported = javascript_exported_names(src);
     let lines: Vec<&str> = src.lines().collect();
     let mut seen: Vec<String> = Vec::new();
@@ -1039,6 +1093,70 @@ fn extract_javascript_functions(src: &str, path: &Path, out: &mut Vec<TargetCand
             accumulated_complexity: 0,
         });
     }
+}
+
+/// The ways a module exports a Jazzer.js fuzz target, at column zero.
+const JAZZER_JS_ENTRIES: [&str; 6] = [
+    "module.exports.fuzz",
+    "exports.fuzz",
+    "export function fuzz",
+    "export async function fuzz",
+    "export const fuzz",
+    "export let fuzz",
+];
+
+/// Whether the package a module sits in starts Jazzer.js or depends on it.
+fn package_uses_jazzer(path: &Path) -> bool {
+    const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+    let Some(manifest) = path.parent().map(|dir| dir.join("package.json")) else {
+        return false;
+    };
+    // A link or an outsized file is not a manifest to read here.
+    std::fs::symlink_metadata(&manifest)
+        .is_ok_and(|meta| meta.file_type().is_file() && meta.len() <= MAX_MANIFEST_BYTES)
+        && read_source_lossy(&manifest).is_some_and(|text| {
+            text.contains("\"@jazzer.js/core\"") || text.contains("jazzer fuzz")
+        })
+}
+
+/// The harness of a module that exports `fuzz` and belongs to Jazzer.js: it
+/// names the API, or its package does. An export called `fuzz` alone is not
+/// enough: libraries use that name too.
+fn javascript_shipped_harness(src: &str, path: &Path) -> Option<TargetCandidate> {
+    if !src.contains("@jazzer.js/core") && !package_uses_jazzer(path) {
+        return None;
+    }
+    let line = src.lines().position(|line| {
+        JAZZER_JS_ENTRIES.iter().any(|entry| {
+            line.strip_prefix(entry).is_some_and(|rest| {
+                !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+            })
+        })
+    })?;
+    let mut candidate = TargetCandidate {
+        id: Uuid::new_v4(),
+        project_root: PathBuf::new(),
+        language: TargetLanguage::JavaScript,
+        symbol: "fuzz".to_owned(),
+        kind: TargetKind::Function,
+        location: SourceLocation {
+            file: path.to_path_buf(),
+            line: u32::try_from(line + 1).unwrap_or(u32::MAX),
+            col: 1,
+            end_line: None,
+            end_col: None,
+        },
+        signature: Some("function fuzz(data)".to_owned()),
+        input_surface: InputSurface::Bytes,
+        complexity: 1,
+        fit_score: 0.0,
+        sanitizers: vec![Sanitizer::Address],
+        rationale: String::new(),
+        reachable_functions: Vec::new(),
+        accumulated_complexity: 0,
+    };
+    mark_shipped_harness(&mut candidate);
+    Some(candidate)
 }
 
 /// Extract public, parameter-bearing function definitions from Rust source.
@@ -1273,6 +1391,7 @@ fn extract_python_functions(src: &str, path: &Path, out: &mut Vec<TargetCandidat
     // A def is a candidate at module level (empty stack) or directly inside
     // a class; defs push a scope so deeper-nested defs stay non-candidates.
     let mut scopes: Vec<(usize, Option<String>)> = Vec::new();
+    let harness_callback = atheris_callback(src);
     let mut byte_off = 0usize;
     for (idx, raw) in src.split_inclusive('\n').enumerate() {
         let line_start = byte_off;
@@ -1386,6 +1505,12 @@ fn extract_python_functions(src: &str, path: &Path, out: &mut Vec<TargetCandidat
             reachable_functions: Vec::new(),
             accumulated_complexity: 0,
         });
+        if let Some(candidate) = out
+            .last_mut()
+            .filter(|c| Some(&c.symbol) == harness_callback.as_ref())
+        {
+            mark_shipped_harness(candidate);
+        }
     }
 }
 
@@ -1935,6 +2060,7 @@ fn extract_functions(
     // (`hf_core::c_unit`), so nothing it defines can be called from a
     // generated harness. Its functions still feed the call graph.
     let shipped_harness = classify_unit(src) == UnitRole::FuzzEntry;
+    let owns_loop = shipped_harness && persistent_engine(src).is_some();
 
     let mut f = |node: tree_sitter::Node| {
         if node.kind() != "function_definition" {
@@ -1972,6 +2098,21 @@ fn extract_functions(
         edges.extend(extract_calls(node, src));
         edges.sort();
         edges.dedup();
+
+        // The harness itself is a target, run as the project wrote it.
+        if shipped_harness {
+            if symbol == LIBFUZZER_ENTRY || (owns_loop && symbol == "main") {
+                out.push(shipped_harness_candidate(
+                    symbol,
+                    path,
+                    lang,
+                    &node,
+                    declarator.end_byte(),
+                    src,
+                ));
+            }
+            return;
+        }
 
         // Static functions have internal linkage and cannot be called from a
         // separately-compiled harness translation unit. Projects often spell
@@ -2013,9 +2154,9 @@ fn extract_functions(
         );
         let parameter_text = parameter_text.as_str();
         // `main` is the program entry point: a harness cannot call it and the
-        // engine driver defines its own. `LLVMFuzzer*` functions are the
-        // callbacks of a fuzz harness the project already ships.
-        if shipped_harness || symbol == "main" || symbol.starts_with("LLVMFuzzer") {
+        // engine driver defines its own. `LLVMFuzzer*` callbacks outside a
+        // shipped harness unit are its companions, not code under test.
+        if symbol == "main" || symbol.starts_with("LLVMFuzzer") {
             return;
         }
 
@@ -2028,27 +2169,9 @@ fn extract_functions(
             params,
             has_buffer_and_length(parameter_text),
         );
-        // Capture the prototype -- the return type and qualifiers before the
-        // declarator, and the declarator -- but not the body: a signature
-        // spanning the body leaks code into every consumer. The declarator
-        // alone read `*ares_inet_ntop(...)`, without its return type.
-        let signature = Some(
-            src.get(node.start_byte()..declarator.end_byte())
-                .or_else(|| declarator.utf8_text(src.as_bytes()).ok())
-                .unwrap_or("")
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" "),
-        );
-        let start = node.start_position();
-        let end = node.end_position();
-        let location = SourceLocation {
-            file: path.to_path_buf(),
-            line: u32::try_from(start.row + 1).unwrap_or(u32::MAX),
-            col: u32::try_from(start.column + 1).unwrap_or(u32::MAX),
-            end_line: Some(u32::try_from(end.row + 1).unwrap_or(u32::MAX)),
-            end_col: Some(u32::try_from(end.column + 1).unwrap_or(u32::MAX)),
-        };
+        let signature = prototype_text(&node, declarator.end_byte(), src)
+            .or_else(|| declarator.utf8_text(src.as_bytes()).ok().map(str::to_owned));
+        let location = node_location(&node, path);
         out.push(TargetCandidate {
             id: Uuid::new_v4(),
             project_root: PathBuf::new(),
@@ -2067,6 +2190,60 @@ fn extract_functions(
         });
     };
     walk_nodes(root, &mut f);
+}
+
+/// Heuristic score of a shipped harness: above a function that only has
+/// parameters, below one with the shape of a parser. The pipeline prefers
+/// library targets over it whatever the scores.
+const SHIPPED_HARNESS_FIT: f64 = 0.4;
+
+/// The candidate of a fuzz harness the project ships.
+fn shipped_harness_candidate(
+    symbol: String,
+    path: &Path,
+    lang: TargetLanguage,
+    node: &tree_sitter::Node,
+    declarator_end: usize,
+    src: &str,
+) -> TargetCandidate {
+    TargetCandidate {
+        id: Uuid::new_v4(),
+        project_root: PathBuf::new(),
+        language: lang,
+        symbol,
+        kind: TargetKind::ShippedHarness,
+        location: node_location(node, path),
+        signature: prototype_text(node, declarator_end, src),
+        input_surface: InputSurface::Bytes,
+        complexity: compute_complexity(*node),
+        fit_score: SHIPPED_HARNESS_FIT,
+        sanitizers: vec![Sanitizer::Address],
+        rationale: "the project's own fuzz harness".to_owned(),
+        reachable_functions: Vec::new(),
+        accumulated_complexity: 0,
+    }
+}
+
+/// The prototype of a function definition: the return type and qualifiers
+/// before the declarator, and the declarator, but not the body. A signature
+/// spanning the body leaks code into every consumer; the declarator alone
+/// read `*ares_inet_ntop(...)`, without its return type.
+fn prototype_text(node: &tree_sitter::Node, declarator_end: usize, src: &str) -> Option<String> {
+    let text = src.get(node.start_byte()..declarator_end)?;
+    Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// Where `node` sits in `path`, one-based.
+fn node_location(node: &tree_sitter::Node, path: &Path) -> SourceLocation {
+    let start = node.start_position();
+    let end = node.end_position();
+    SourceLocation {
+        file: path.to_path_buf(),
+        line: u32::try_from(start.row + 1).unwrap_or(u32::MAX),
+        col: u32::try_from(start.column + 1).unwrap_or(u32::MAX),
+        end_line: Some(u32::try_from(end.row + 1).unwrap_or(u32::MAX)),
+        end_col: Some(u32::try_from(end.column + 1).unwrap_or(u32::MAX)),
+    }
 }
 
 /// Check whether a function definition has a `storage_class_specifier`
@@ -2922,7 +3099,7 @@ mod tests {
     }
 
     #[test]
-    fn functions_of_a_shipped_fuzz_harness_are_not_candidates() {
+    fn a_shipped_fuzz_harness_is_itself_the_only_candidate_of_its_unit() {
         // A unit that is itself a fuzz harness is left out of the harness
         // link, so a helper it defines has no linked definition: offering it
         // ends in "undefined reference". Its call edges still count.
@@ -2930,12 +3107,31 @@ mod tests {
                          int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return psk_callback(0, (const char *)d); }\n";
         let persistent = "int parse_record(const char *data, int n) { return data[0] + n; }\n\
                           int run(int argc, char **argv) { while (HF_ITER(0, 0)) { parse_record(argv[0], argc); } return 0; }\n";
-        for (unit, caller, callee) in [
-            (libfuzzer, "LLVMFuzzerTestOneInput", "psk_callback"),
-            (persistent, "run", "parse_record"),
+        let afl = "__AFL_FUZZ_INIT();\n\
+                   int helper(const char *data, int n) { return data[0] + n; }\n\
+                   int main(void) { while (__AFL_LOOP(1000)) { helper(0, 1); } return 0; }\n";
+        for (unit, entry, caller, callee) in [
+            (
+                libfuzzer,
+                Some("LLVMFuzzerTestOneInput"),
+                "LLVMFuzzerTestOneInput",
+                "psk_callback",
+            ),
+            // The loop is not in `main`: nothing here can be built alone.
+            (persistent, None, "run", "parse_record"),
+            (afl, Some("main"), "main", "helper"),
         ] {
-            assert!(c_candidates(unit).is_empty(), "{unit}");
-            assert!(cpp_candidates(unit).is_empty(), "{unit}");
+            for candidates in [c_candidates(unit), cpp_candidates(unit)] {
+                let found: Vec<_> = candidates
+                    .iter()
+                    .map(|c| (c.symbol.as_str(), c.kind))
+                    .collect();
+                let expected: Vec<_> = entry
+                    .map(|symbol| (symbol, TargetKind::ShippedHarness))
+                    .into_iter()
+                    .collect();
+                assert_eq!(found, expected, "{unit}");
+            }
 
             let mut parser = TsParser::new();
             parser
@@ -2971,6 +3167,92 @@ mod tests {
     }
 
     #[test]
+    fn a_managed_fuzz_harness_is_the_only_candidate_of_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [
+            (
+                "fuzz_custom.py",
+                "import atheris\n\
+                 def CustomMutator(data, max_size, seed):\n    return data\n\
+                 def TestOneInput(data):\n    pass\n\
+                 atheris.Setup(sys.argv, TestOneInput, custom_mutator=CustomMutator)\n\
+                 atheris.Fuzz()\n",
+            ),
+            ("lib.py", "def decode(data):\n    return data\n"),
+            (
+                "ExampleFuzzer.java",
+                "public class ExampleFuzzer {\n\
+                 \x20 public static void fuzzerTestOneInput(FuzzedDataProvider data) {\n  }\n\
+                 \x20 public static int helper(byte[] data) {\n    return 1;\n  }\n}\n",
+            ),
+            (
+                "maze.js",
+                "import { jazzer } from \"@jazzer.js/core\";\n\
+                 export function fuzz(commands) {}\n\
+                 export function helper(data) {}\n",
+            ),
+            (
+                "provider.cjs",
+                "const { FuzzedDataProvider } = require('@jazzer.js/core');\n\
+                 module.exports.fuzz = function (data) {};\n",
+            ),
+            ("plain.js", "export function fuzz(data) {}\n"),
+            // Jazzer.js's SSRF example names the engine only in its manifest.
+            (
+                "ssrf/package.json",
+                "{\"scripts\": {\"fuzz\": \"jazzer fuzz -h config.js\"}}",
+            ),
+            (
+                "ssrf/fuzz.js",
+                "module.exports.fuzz = async function (data) {};\n",
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let found = |lang| -> Vec<(String, String, bool)> {
+            let (inventory, _) = super::discover_blocking(dir.path(), lang).unwrap();
+            inventory
+                .candidates
+                .iter()
+                .map(|c| {
+                    (
+                        c.relative_file(),
+                        c.symbol.clone(),
+                        c.kind == TargetKind::ShippedHarness,
+                    )
+                })
+                .collect()
+        };
+        let row = |file: &str, symbol: &str, shipped| (file.to_owned(), symbol.to_owned(), shipped);
+        assert_eq!(
+            found(TargetLanguage::Python),
+            vec![
+                row("fuzz_custom.py", "TestOneInput", true),
+                row("lib.py", "decode", false)
+            ]
+        );
+        assert_eq!(
+            found(TargetLanguage::Java),
+            vec![row(
+                "ExampleFuzzer.java",
+                "ExampleFuzzer.fuzzerTestOneInput",
+                true
+            )]
+        );
+        assert_eq!(
+            found(TargetLanguage::JavaScript),
+            vec![
+                row("maze.js", "fuzz", true),
+                row("plain.js", "fuzz", false),
+                row("provider.cjs", "fuzz", true),
+                row("ssrf/fuzz.js", "fuzz", true)
+            ]
+        );
+    }
+
+    #[test]
     fn c_and_cpp_main_is_not_a_candidate() {
         // `main` is the program entry point: a harness cannot call it, and the
         // engine driver defines its own. It still feeds the call graph.
@@ -2990,11 +3272,15 @@ mod tests {
             assert_eq!(symbols, vec!["parse_input".to_owned()]);
         }
 
-        // A project's own fuzz harness defines the libFuzzer callbacks; they
-        // are entry points of that harness, not code under test.
+        // A project's own fuzz harness is offered by its entry point only; its
+        // other callbacks are not code under test.
         let harness = "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return parse_input((const char *)d, n); }\n\
                        int LLVMFuzzerInitialize(int *argc, char ***argv) { return 0; }\n";
-        assert!(c_candidates(harness).is_empty());
+        let symbols: Vec<String> = c_candidates(harness)
+            .into_iter()
+            .map(|c| c.symbol)
+            .collect();
+        assert_eq!(symbols, vec!["LLVMFuzzerTestOneInput".to_owned()]);
 
         let mut parser = TsParser::new();
         parser

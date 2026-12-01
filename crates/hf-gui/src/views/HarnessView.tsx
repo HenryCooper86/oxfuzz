@@ -37,7 +37,7 @@ import { harnessReviewMatchesScope, candidateTargetSelector, matchesTargetSelect
 
 /** Which generator wrote a draft. Under `auto` a provider outage substitutes
  *  the template, and the two harnesses are materially different. */
-type DraftGenerator = "llm" | "heuristic";
+type DraftGenerator = "llm" | "heuristic" | "shipped";
 
 /** Which generator the backend may use. Mirrors `hf_service::AiPolicy`. */
 type AiPolicy = "auto" | "require" | "off";
@@ -565,6 +565,63 @@ export function HarnessView({
   const smokeCrashed = smokeCrashes > 0;
   const cleanApprovable = Boolean(smokeResult?.passed || (!smokeResult && canUseExisting && existing?.smoke_passed));
 
+  // A qualified revision waits for exactly one decision, so it is shown with
+  // the source it decides about instead of below the build controls.
+  const awaitsApproval = Boolean(existing && canUseExisting)
+    && promotionStatus !== "done" && (cleanApprovable || smokeCrashed);
+
+  /* Step 5: Human approval, the last step and the only one a person must decide. When smoke surfaced a crash the clean
+     "Approve for Campaigns" path is gated -- but the actionable path is
+     to approve WITH the known finding. Make that the primary (enabled)
+     button so the step doesn't read as "stuck" behind a disabled one. */
+  const approvalStep = (
+          <Step
+            number={5}
+            prefix={stepPrefix}
+            title={t("harness.stepApproveTitle")}
+            icon={<CheckCircle2 size={16} />}
+            status={promotionStatus}
+            primary={awaitsApproval}
+            actionLabel={smokeCrashed ? t("harness.approveWithFindings") : t("harness.approveForCampaigns")}
+            actionClick={smokeCrashed ? promoteWithFindings : promoteHarness}
+            disabled={
+              selectionBlocked ||
+              !fuzzingSettings ||
+              qualificationBusy ||
+              !existing ||
+              promotionStatus === "done" ||
+              (smokeCrashed ? false : !cleanApprovable)
+            }
+          >
+            <p className="mt-2 text-xs text-text-secondary">
+              {t("harness.approvalBinds")}
+            </p>
+            {/* Everything the approval decision attests to, in one glance:
+                review verdict, digest binding, lint findings, smoke stats. */}
+            {existing && promotionStatus !== "done" && (
+              <div className="mt-2">
+                <HarnessApprovalEvidence item={existing} />
+              </div>
+            )}
+            {smokeCrashed && promotionStatus !== "done" && (
+              <p className="mt-1 text-xs" style={{ color: "var(--warning)" }}>
+                {t("harness.approveFindingsNotice", { n: smokeCrashes })}
+              </p>
+            )}
+            {promotionResult && (
+              <div className="mt-2 flex items-center gap-2 text-xs">
+                {promotionResult.status === "Promoted" ? (
+                  <CheckCircle2 size={14} style={{ color: "var(--success)" }} />
+                ) : (
+                  <XCircle size={14} style={{ color: "var(--error)" }} />
+                )}
+                <span style={{ color: promotionResult.status === "Promoted" ? "var(--success)" : "var(--error)" }}>
+                  {promotionResult.message}
+                </span>
+              </div>
+            )}
+          </Step>
+  );
   return (
     <div className="flex flex-col gap-4" style={{ animation: "fadeIn 0.2s ease" }}>
       <SandboxBanner />
@@ -624,13 +681,28 @@ export function HarnessView({
               {engineDisplayName(existing.engine)} · {existingStatusKey ? t(existingStatusKey) : existing.status}
             </span>
           </div>
-          {existing.source_preview && (
+          {(existing.source ?? existing.source_preview) && (
             <pre
-              className="text-xs p-3 mt-2 rounded-md overflow-auto max-h-40"
+              aria-label={t("parityHarness.reviewSource")}
+              tabIndex={0}
+              className="text-xs p-3 mt-2 rounded-md overflow-auto max-h-80"
               style={{ background: "var(--surface-code)", border: "1px solid var(--border)", fontFamily: "var(--font-mono)", lineHeight: 1.5, color: "var(--text-secondary)" }}
             >
-              {existing.source_preview}
+              {existing.source ?? existing.source_preview}
             </pre>
+          )}
+          {existing.project_harness && (
+            <>
+              <p className="text-xs text-text-secondary mt-2 mb-1">{t("parityHarness.startsProjectHarness", { file: existing.project_harness.file })}</p>
+              <pre
+                aria-label={existing.project_harness.file}
+                tabIndex={0}
+                className="text-xs p-3 rounded-md overflow-auto max-h-80"
+                style={{ background: "var(--surface-code)", border: "1px solid var(--border)", fontFamily: "var(--font-mono)", lineHeight: 1.5, color: "var(--text-secondary)" }}
+              >
+                {existing.project_harness.source}
+              </pre>
+            </>
           )}
           {/* Before approval the Approve step shows this evidence; show it here only once approved. */}
           {promotionStatus === "done" && (
@@ -646,6 +718,7 @@ export function HarnessView({
             onImported={showRetainedRevision} />
         </div>
       )}
+      {awaitsApproval && approvalStep}
 
       <p className="text-sm text-text-secondary">{t("gui.harnessIntro")}</p>
       {buildBlocked && <p role="status" className="text-sm">{t("gui.buildBlocked")}</p>}
@@ -771,7 +844,9 @@ export function HarnessView({
                     not have to guess which one they are looking at. */}
                 {harness.generator && (
                   <div className="mb-1.5 text-11px text-text-muted">
-                    {harness.generator === "llm"
+                    {harness.generator === "shipped"
+                      ? t("parityHarness.shippedSource")
+                      : harness.generator === "llm"
                       ? t("harness.wroteByLlm")
                       : t("harness.wroteByHeuristic")}
                   </div>
@@ -924,55 +999,7 @@ export function HarnessView({
             )}
           </Step>
 
-          {/* Step 5: Human approval, the last step and the only one a person must decide. When smoke surfaced a crash the clean
-              "Approve for Campaigns" path is gated -- but the actionable path is
-              to approve WITH the known finding. Make that the primary (enabled)
-              button so the step doesn't read as "stuck" behind a disabled one. */}
-          <Step
-            number={5}
-            prefix={stepPrefix}
-            title={t("harness.stepApproveTitle")}
-            icon={<CheckCircle2 size={16} />}
-            status={promotionStatus}
-            actionLabel={smokeCrashed ? t("harness.approveWithFindings") : t("harness.approveForCampaigns")}
-            actionClick={smokeCrashed ? promoteWithFindings : promoteHarness}
-            disabled={
-              selectionBlocked ||
-              !fuzzingSettings ||
-              qualificationBusy ||
-              !existing ||
-              promotionStatus === "done" ||
-              (smokeCrashed ? false : !cleanApprovable)
-            }
-          >
-            <p className="mt-2 text-xs text-text-secondary">
-              {t("harness.approvalBinds")}
-            </p>
-            {/* Everything the approval decision attests to, in one glance:
-                review verdict, digest binding, lint findings, smoke stats. */}
-            {existing && promotionStatus !== "done" && (
-              <div className="mt-2">
-                <HarnessApprovalEvidence item={existing} />
-              </div>
-            )}
-            {smokeCrashed && promotionStatus !== "done" && (
-              <p className="mt-1 text-xs" style={{ color: "var(--warning)" }}>
-                {t("harness.approveFindingsNotice", { n: smokeCrashes })}
-              </p>
-            )}
-            {promotionResult && (
-              <div className="mt-2 flex items-center gap-2 text-xs">
-                {promotionResult.status === "Promoted" ? (
-                  <CheckCircle2 size={14} style={{ color: "var(--success)" }} />
-                ) : (
-                  <XCircle size={14} style={{ color: "var(--error)" }} />
-                )}
-                <span style={{ color: promotionResult.status === "Promoted" ? "var(--success)" : "var(--error)" }}>
-                  {promotionResult.message}
-                </span>
-              </div>
-            )}
-          </Step>
+          {!awaitsApproval && approvalStep}
 
           {/* Step 6: Ready to fuzz */}
           {promotionStatus === "done" && seedStatus === "done" && (
@@ -1049,9 +1076,9 @@ export function HarnessView({
 }
 
 function Step({
-  number, prefix, title, icon, status, actionLabel, actionClick, disabled, errorText, children,
+  number, prefix, title, icon, status, actionLabel, actionClick, disabled, errorText, primary, children,
 }: {
-  number: number; prefix?: string; title: string; icon: React.ReactNode; status: StepStatus;
+  number: number; prefix?: string; primary?: boolean; title: string; icon: React.ReactNode; status: StepStatus;
   actionLabel: string; actionClick: () => void; disabled?: boolean; errorText?: string | null; children?: React.ReactNode;
 }) {
   const colors: Record<StepStatus, string> = {
@@ -1086,7 +1113,7 @@ function Step({
           {title}
         </span>
         <Button
-          variant="outline"
+          variant={primary ? "primary" : "outline"}
           size="sm"
           onClick={actionClick}
           disabled={disabled}

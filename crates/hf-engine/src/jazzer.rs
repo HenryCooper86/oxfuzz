@@ -27,6 +27,23 @@ pub fn launcher_stub() -> String {
     )
 }
 
+/// The entry of the artifact that holds the project's own hook classes.
+pub const HOOKS_ENTRY: &str = "oxfuzz-hooks.jar";
+
+/// [`launcher_stub`] for an artifact that carries [`HOOKS_ENTRY`]. Jazzer adds
+/// the jar of a hook class to the bootstrap class path, where the fuzzed
+/// classes must not be, so the hooks travel in a jar of their own that is
+/// unpacked to scratch before the start.
+#[must_use]
+pub fn launcher_stub_with_hooks() -> String {
+    format!(
+        "#!/bin/sh\np=\"$(cd \"$(dirname \"$0\")\" && pwd)/$(basename \"$0\")\"; \
+         (cd {REPRODUCER_DIR} && jar xf \"$p\" {HOOKS_ENTRY}) && \
+         exec jazzer --cp=\"$p\":{REPRODUCER_DIR}/{HOOKS_ENTRY} \
+         --target_class={TARGET_CLASS} --reproducer_path={REPRODUCER_DIR} \"$@\"\n"
+    )
+}
+
 /// Construct the Jazzer argument list for a fuzz run. The run is one JVM
 /// whatever the CPU allocation.
 ///

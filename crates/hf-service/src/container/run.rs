@@ -459,6 +459,36 @@ impl CumulativeRate {
     }
 }
 
+/// Whether `corpus` holds one regular, non-empty file an engine can start from.
+fn holds_usable_seed(corpus: &Path) -> Result<bool, ClassifiedError> {
+    let entries = std::fs::read_dir(corpus)
+        .map_err(|error| ClassifiedError::Internal(format!("read corpus: {error}")))?;
+    for entry in entries {
+        let metadata = entry
+            .and_then(|entry| std::fs::symlink_metadata(entry.path()))
+            .map_err(|error| ClassifiedError::Internal(format!("read corpus: {error}")))?;
+        if metadata.is_file() && metadata.len() > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod usable_seed_tests {
+    #[test]
+    fn only_a_non_empty_regular_file_is_a_usable_seed() {
+        let corpus = tempfile::tempdir().unwrap();
+        let usable = || super::holds_usable_seed(corpus.path()).unwrap();
+        assert!(!usable(), "an empty corpus");
+        std::fs::write(corpus.path().join("empty"), "").unwrap();
+        std::fs::create_dir(corpus.path().join("directory")).unwrap();
+        assert!(!usable(), "AFL++ ignores empty files");
+        std::fs::write(corpus.path().join("seed"), "A").unwrap();
+        assert!(usable());
+    }
+}
+
 impl ServiceContainer {
     fn register_active_run(&self, run_id: Uuid) -> (CancellationToken, ActiveRunGuard) {
         let cancel = self.operation_cancel_token();
@@ -1509,6 +1539,11 @@ impl ServiceContainer {
 
         if !historical {
             userspace_harness_binary(&workspace, target)?;
+            if engine == EngineKind::AflPlusPlus && !holds_usable_seed(&corpus_dir)? {
+                // AFL++ aborts on a corpus without one non-empty file, and a
+                // target fuzzed for the first time has none.
+                self.generate_seeds_locked(project, target).await?;
+            }
         }
 
         let store = self.store.as_ref().ok_or_else(|| {
@@ -1633,6 +1668,11 @@ impl ServiceContainer {
         // Swallowed: the monitor's only output is the `output_budget_exceeded`
         // flag; its join result carries nothing the flag does not.
         let _ = output_monitor.await;
+        if let Err(error) = super::output_budget::drop_afl_variable_links(&artifacts.output_host) {
+            // The markers are tolerated where they are; only a later resume of
+            // this tree refuses them, and says so.
+            tracing::warn!(%run_id, %error, "AFL++ variable-input markers were not removed");
+        }
         if !run_artifacts_within_budget(&artifacts, super::output_budget::MAX_RUN_OUTPUT_FILE_BYTES)
             .await
         {
@@ -2351,6 +2391,10 @@ impl ServiceContainer {
                         let run_id = active_id.lock().ok().and_then(|id| *id);
                         if let Some(run_id) = run_id {
                             tracing::error!(%run_id, %error, "background fuzz run failed");
+                            // The status names no reason; the run's output does.
+                            for line in error.to_string().lines() {
+                                progress_sink(FuzzProgress::LogLine(line.to_owned()));
+                            }
                             notify_run_subscriber(|| on_status(run_id, RunLifecycleStatus::Failed));
                         } else if let Ok(mut sender) = started_tx.lock() {
                             if let Some(sender) = sender.take() {

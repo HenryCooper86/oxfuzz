@@ -28,6 +28,12 @@ pub const NODE: &str = "/opt/node/bin/node";
 /// workspace would otherwise find a copy the project carries.
 pub const API_MODULE: &str = "/opt/jazzerjs/node_modules/@jazzer.js/core";
 
+/// The name a module loads the Jazzer.js API by.
+pub const API_PACKAGE: &str = "@jazzer.js/core";
+
+/// The file [`API_PACKAGE`] resolves to inside the image.
+pub const API_ENTRY: &str = "/opt/jazzerjs/node_modules/@jazzer.js/core/dist/core.js";
+
 /// Where the artifact writes its module text before Jazzer.js loads it.
 pub const HARNESS_COPY: &str = "/tmp/oxfuzz-harness.mjs";
 

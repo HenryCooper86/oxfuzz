@@ -559,7 +559,7 @@ async fn fuzz_on_a_go_only_project_fails_at_discovery_naming_the_engine_that_run
     );
     assert!(
         message.contains(
-            "engine 'libfuzzer' cannot drive any of their languages (go targets run under \
+            "engine 'libfuzzer' cannot drive go targets (go targets run under \
              --engine go-native)"
         ),
         "the engine that does drive Go is named: {message}"
@@ -630,51 +630,155 @@ async fn fuzz_fails_loud_when_discovery_finds_no_candidates() {
     );
 }
 
-#[tokio::test]
-async fn fuzz_explains_a_project_that_is_itself_a_fuzz_harness() {
-    // The shape of honggfuzz's examples/glibc: one persistent-mode harness
-    // whose only externally visible function is `main`, plus static helpers.
-    let dir = tempfile::tempdir().unwrap();
-    let _workspace_root = common::install_managed_workspace("oxfuzz_fuzz_harness_only_it");
-    let project = dir.path().join("glibc");
-    std::fs::create_dir_all(&project).unwrap();
-    std::fs::write(
-        project.join("resolver.c"),
-        "#include <libhfuzz/libhfuzz.h>\n\
-         static void unsh(void) { linuxEnterNs(0); }\n\
-         int main(int argc, char *argv[]) {\n\
-           unsh();\n\
-           for (;;) { const char *buf; size_t len; HF_ITER((const uint8_t **)&buf, &len); }\n\
-         }\n",
-    )
-    .unwrap();
+/// A container, its project directory holding `files`, and the workspace root
+/// the caller must keep alive.
+async fn shipped_fixture(
+    dir: &tempfile::TempDir,
+    files: &[(&str, &str)],
+) -> (std::path::PathBuf, ServiceContainer) {
+    let project = dir.path().join("shipped");
+    for (name, text) in files {
+        let path = project.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
     let store = Arc::new(
         hf_storage::Store::connect(dir.path().join("fuzz.db"))
             .await
             .unwrap(),
     );
-    let container = pipeline_container(&store);
+    (project, pipeline_container(&store))
+}
+
+/// Every stage of one preparation. The stub runtime builds only the binary of
+/// `parse_entry`, so a preparation of another target ends at its smoke test.
+async fn prepare_stages_of(
+    container: &ServiceContainer,
+    request: hf_service::FuzzPrepareRequest<'_>,
+) -> Vec<FuzzStage> {
     let log = StageLog::default();
+    // Swallowed: the stages reached are what these tests read.
+    let _ = container
+        .fuzz_prepare(request, &log.sink(), &noop_progress())
+        .await;
+    log.stages()
+}
+
+/// The target and engine a preparation built a harness for.
+fn built_target(stages: &[FuzzStage]) -> Option<(String, EngineKind)> {
+    stages.iter().find_map(|stage| match stage {
+        FuzzStage::Harness { target, engine, .. } => Some((target.clone(), *engine)),
+        _ => None,
+    })
+}
+
+/// The libFuzzer tutorial's harness shape.
+const FUZZ_ME: &str = "#include <stdint.h>\n#include <stddef.h>\n\
+    int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {\n\
+    \x20 return size > 2 && data[0] == 'F' ? 0 : 0;\n}\n";
+
+#[tokio::test]
+async fn fuzz_prepare_builds_a_shipped_harness_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let _workspace_root = common::install_managed_workspace("oxfuzz_fuzz_shipped_it");
+    let (project, container) = shipped_fixture(&dir, &[("fuzz_me.c", FUZZ_ME)]).await;
+
+    let stages = prepare_stages_of(&container, prepare_request(&project)).await;
+
+    let (target, engine) = built_target(&stages).expect("the project's own harness is built");
+    assert_eq!(target, "LLVMFuzzerTestOneInput");
+    assert_eq!(engine, EngineKind::LibFuzzer);
+    let built =
+        std::fs::read_to_string(hf_service::workspace_dir(&project, &target).join("harness.c"))
+            .unwrap();
+    assert_eq!(built, FUZZ_ME, "byte for byte, no model draft");
+}
+
+#[tokio::test]
+async fn a_library_target_is_preferred_over_a_shipped_harness() {
+    let dir = tempfile::tempdir().unwrap();
+    let _workspace_root = common::install_managed_workspace("oxfuzz_fuzz_shipped_second_it");
+    let (project, container) = shipped_fixture(
+        &dir,
+        &[
+            ("fuzz/fuzz_me.c", FUZZ_ME),
+            (
+                "lib.c",
+                "#include <stddef.h>\n#include <stdint.h>\n\
+                 int touch(const uint8_t *data, size_t size){ return size>0 && data[0]=='A'; }\n",
+            ),
+        ],
+    )
+    .await;
+
+    let stages = prepare_stages_of(&container, prepare_request(&project)).await;
+    assert_eq!(built_target(&stages).expect("built").0, "touch");
+}
+
+#[tokio::test]
+async fn shipped_harnesses_sharing_an_entry_point_are_selected_by_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let _workspace_root = common::install_managed_workspace("oxfuzz_fuzz_shipped_many_it");
+    let (project, container) = shipped_fixture(&dir, &[("a.c", FUZZ_ME), ("b.c", FUZZ_ME)]).await;
+
+    let stages = prepare_stages_of(&container, prepare_request(&project)).await;
+    let (target, _) = built_target(&stages).expect("built");
+    assert!(
+        ["a.c::LLVMFuzzerTestOneInput", "b.c::LLVMFuzzerTestOneInput"].contains(&target.as_str()),
+        "{target}"
+    );
+}
+
+#[tokio::test]
+async fn a_shipped_persistent_loop_picks_the_engine_that_runs_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let _workspace_root = common::install_managed_workspace("oxfuzz_fuzz_shipped_loop_it");
+    // The shape of AFL++'s utils/persistent_mode/persistent_demo_new.c.
+    let (project, container) = shipped_fixture(
+        &dir,
+        &[(
+            "persistent_demo_new.c",
+            "__AFL_FUZZ_INIT();\n\
+             int main(int argc, char **argv) {\n\
+             \x20 __AFL_INIT();\n\
+             \x20 while (__AFL_LOOP(1000)) { (void)__AFL_FUZZ_TESTCASE_LEN; }\n\
+             \x20 return 0;\n}\n",
+        )],
+    )
+    .await;
+
+    let mut request = prepare_request(&project);
+    request.engine = None;
+    let stages = prepare_stages_of(&container, request).await;
+    assert_eq!(
+        built_target(&stages),
+        Some(("main".to_owned(), EngineKind::AflPlusPlus))
+    );
 
     let error = container
-        .fuzz_prepare(prepare_request(&project), &log.sink(), &noop_progress())
+        .fuzz_prepare(prepare_request(&project), &noop_stage(), &noop_progress())
         .await
-        .expect_err("a project that is only a fuzz harness has no target to draft for");
+        .expect_err("libFuzzer cannot run an AFL++ loop")
+        .to_string();
+    assert!(
+        error.contains("persistent_demo_new.c") && error.contains("only afl++ can run it"),
+        "{error}"
+    );
+}
 
-    let message = error.to_string();
-    assert!(
-        message.contains("no fuzzable targets"),
-        "the cause is named: {message}"
-    );
-    assert!(
-        message.contains("resolver.c") && message.contains("already a fuzz harness"),
-        "the shipped harness is named: {message}"
-    );
-    assert_eq!(
-        log.stages(),
-        vec![FuzzStage::Discover { lang: None }],
-        "no harness was drafted for `main`"
-    );
+#[tokio::test]
+async fn a_cmplog_request_for_another_engine_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let _workspace_root = common::install_managed_workspace("oxfuzz_fuzz_cmplog_it");
+    let (project, container) = shipped_fixture(&dir, &[("fuzz_me.c", FUZZ_ME)]).await;
+    let mut request = prepare_request(&project);
+    request.cmplog = true;
+    let error = container
+        .fuzz_prepare(request, &noop_stage(), &noop_progress())
+        .await
+        .expect_err("CmpLog belongs to AFL++")
+        .to_string();
+    assert!(error.contains("only to AFL++"), "{error}");
 }
 
 #[tokio::test]
@@ -1417,7 +1521,7 @@ fn prepare_request(project: &std::path::Path) -> hf_service::FuzzPrepareRequest<
     hf_service::FuzzPrepareRequest {
         project,
         target: None,
-        engine: EngineKind::LibFuzzer,
+        engine: Some(EngineKind::LibFuzzer),
         lang: None,
         review_bypass: hf_service::HarnessReviewBypass::NotRequested,
         fresh: false,

@@ -22,7 +22,7 @@ use std::path::Path;
 use hf_core::engine::{EngineKind, FuzzProgress};
 use hf_core::error::ClassifiedError;
 use hf_core::harness::{Harness, HarnessStatus};
-use hf_core::target::{TargetCandidate, TargetLanguage};
+use hf_core::target::{TargetCandidate, TargetKind, TargetLanguage};
 use uuid::Uuid;
 
 use super::harness::{HarnessBuildObserver, HarnessStep};
@@ -99,8 +99,9 @@ pub struct FuzzPrepareRequest<'a> {
     pub project: &'a Path,
     /// Target symbol (or `file::symbol`); `None` auto-picks by fit score.
     pub target: Option<&'a str>,
-    /// Fuzzing engine the harness is built for.
-    pub engine: EngineKind,
+    /// Fuzzing engine the harness is built for; `None` takes the enabled engine
+    /// that drives the project's main language.
+    pub engine: Option<EngineKind>,
     /// Target language; `None` auto-detects from discovery.
     pub lang: Option<TargetLanguage>,
     /// Opt-out of the independent LLM pre-execution review.
@@ -185,7 +186,7 @@ struct StageInputs<'a> {
     prepared_harness: Option<&'a PreparedHarnessSource>,
     project: &'a Path,
     target: Option<&'a str>,
-    engine: EngineKind,
+    engine: Option<EngineKind>,
     lang: Option<TargetLanguage>,
     review_bypass: HarnessReviewBypass,
     fresh: bool,
@@ -210,7 +211,18 @@ enum StagedHarness {
 struct PreparedStages {
     target: String,
     lang: TargetLanguage,
+    engine: EngineKind,
     harness: StagedHarness,
+}
+
+/// The target [`ServiceContainer::fuzz_pick_target`] settled on.
+struct PickedTarget {
+    /// The symbol, or `file::symbol` when the symbol alone is ambiguous.
+    selector: String,
+    lang: TargetLanguage,
+    engine: EngineKind,
+    /// A harness the project ships, which no repair may rewrite.
+    shipped: bool,
 }
 
 /// A stage boundary of the onboarding pipeline, reported through the stage
@@ -287,6 +299,9 @@ pub struct FuzzStageView {
     pub stage: &'static str,
     /// The selected target, once one is picked.
     pub target: Option<String>,
+    /// The engine of the stage, once one is picked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<EngineKind>,
     /// `true` when an approved harness was reused.
     pub reused: bool,
     /// The step inside the harness stage, when this event reports one.
@@ -307,9 +322,18 @@ impl From<&FuzzStage> for FuzzStageView {
             FuzzStage::Promote { target, .. } => ("approve", Some(target), false, None),
             FuzzStage::Campaign { target, .. } => ("campaign", Some(target), false, None),
         };
+        let engine = match stage {
+            FuzzStage::PreparedHarness { engine, .. }
+            | FuzzStage::Harness { engine, .. }
+            | FuzzStage::Smoke { engine, .. }
+            | FuzzStage::Promote { engine, .. }
+            | FuzzStage::Campaign { engine, .. } => Some(*engine),
+            FuzzStage::Discover { .. } | FuzzStage::HarnessStep { .. } => None,
+        };
         Self {
             stage: name,
             target: target.cloned(),
+            engine,
             reused,
             step,
         }
@@ -368,7 +392,7 @@ fn no_targets_message(project: &Path) -> String {
     };
     format!(
         "no fuzzable targets discovered in the project: it is already a fuzz harness ({named}) \
-         rather than library code. Build that harness with its own instructions, or open the \
+         whose entry point the scanner cannot read, and it has no library code. Open the \
          library it tests as the project"
     )
 }
@@ -446,13 +470,14 @@ impl ServiceContainer {
             target,
             lang,
             harness: staged,
+            ..
         } = self
             .prepare_stages(
                 StageInputs {
                     prepared_harness: request.prepared_harness.as_ref(),
                     project,
                     target: request.target,
-                    engine,
+                    engine: Some(engine),
                     lang: request.lang,
                     review_bypass: request.review_bypass,
                     fresh: request.fresh,
@@ -578,10 +603,10 @@ impl ServiceContainer {
         on_stage: &(dyn Fn(FuzzStage) + Send + Sync),
         on_progress: &(dyn Fn(FuzzProgress) + Send + Sync),
     ) -> Result<FuzzPrepared, ClassifiedError> {
-        let engine = request.engine;
         let PreparedStages {
             target,
             lang,
+            engine,
             harness,
         } = self
             .prepare_stages(
@@ -589,7 +614,7 @@ impl ServiceContainer {
                     prepared_harness: None,
                     project: request.project,
                     target: request.target,
-                    engine,
+                    engine: request.engine,
                     lang: request.lang,
                     review_bypass: request.review_bypass,
                     fresh: request.fresh,
@@ -630,20 +655,34 @@ impl ServiceContainer {
         on_progress: &(dyn Fn(FuzzProgress) + Send + Sync),
     ) -> Result<PreparedStages, ClassifiedError> {
         let project = inputs.project;
-        let engine = inputs.engine;
         // Stage 1: discover targets and pick one (explicit or top-ranked).
         on_stage(FuzzStage::Discover { lang: inputs.lang });
-        let (mut target, lang) = self
-            .fuzz_pick_target(project, inputs.target, inputs.lang, engine)
+        let picked = self
+            .fuzz_pick_target(project, inputs.target, inputs.lang, inputs.engine)
             .await
             .map_err(|error| {
                 stage_failure(
                     "discover",
                     &error,
-                    "pass --lang to force a language scan or --target to name a function; \
-                     `oxfuzz discover` lists what the scanners see",
+                    "choose the language to scan (--lang) or name a function to fuzz \
+                     (--target); the Discover step and `oxfuzz discover` list what the \
+                     scanners see",
                 )
             })?;
+        let PickedTarget {
+            selector: mut target,
+            lang,
+            engine,
+            shipped,
+        } = picked;
+        let smoke_repair_budget = if shipped { 0 } else { FUZZ_PIPELINE_REPAIRS };
+        if inputs.cmplog && engine != EngineKind::AflPlusPlus {
+            return Err(ClassifiedError::Validation(format!(
+                "a CmpLog companion applies only to AFL++, and this harness is built for {}; \
+                 choose AFL++ or leave CmpLog off",
+                engine.as_str()
+            )));
+        }
 
         if let (Some(_), Some(selector)) = (&inputs.prepared_harness, inputs.target) {
             target = selector.to_owned();
@@ -684,6 +723,7 @@ impl ServiceContainer {
             return Ok(PreparedStages {
                 target,
                 lang,
+                engine,
                 harness: StagedHarness::Reused(harness),
             });
         }
@@ -775,7 +815,7 @@ impl ServiceContainer {
                     engine,
                     lang,
                     inputs.review_bypass,
-                    FUZZ_PIPELINE_REPAIRS,
+                    smoke_repair_budget,
                     &report_repair,
                     AiPolicy::Auto,
                 )
@@ -799,6 +839,7 @@ impl ServiceContainer {
             return Ok(PreparedStages {
                 target,
                 lang,
+                engine,
                 harness: StagedHarness::Qualified {
                     exact_harness_id,
                     smoke,
@@ -823,6 +864,7 @@ impl ServiceContainer {
         Ok(PreparedStages {
             target,
             lang,
+            engine,
             harness: StagedHarness::Qualified {
                 exact_harness_id,
                 smoke,
@@ -832,24 +874,29 @@ impl ServiceContainer {
         })
     }
 
-    /// Discover candidates and pick the pipeline's target.
+    /// Discover candidates and pick the pipeline's target and engine.
     ///
     /// With `lang` set, one scan runs; with `lang: None` every supported
     /// language is scanned and the merged candidates compete. An explicit
     /// `target` is resolved against the discovered candidates (with the
-    /// `file::symbol` ambiguity rules of the other commands); otherwise the
-    /// highest-fit candidate the engine can drive wins.
+    /// `file::symbol` ambiguity rules of the other commands). Otherwise the
+    /// project's main engine group and then the highest fit score decide, with
+    /// a library target ahead of a harness the project ships. An explicit
+    /// `engine` is never substituted.
     async fn fuzz_pick_target(
         &self,
         project: &Path,
         target: Option<&str>,
         lang: Option<TargetLanguage>,
-        engine: EngineKind,
-    ) -> Result<(String, TargetLanguage), ClassifiedError> {
+        engine: Option<EngineKind>,
+    ) -> Result<PickedTarget, ClassifiedError> {
         let candidates: Vec<TargetCandidate> = match lang {
             Some(lang) => self.discover(project, lang).await?.candidates,
             None => self.discover_every_language(project).await?,
         };
+        let policy = crate::config::effective_fuzzing_settings()
+            .map_err(|error| super::fuzzing_policy_error(&error))?;
+        let driver = |candidate: &TargetCandidate| engine_for(candidate, engine, &policy);
         if let Some(target) = target {
             let candidate = select_target_candidate(&candidates, target)?.ok_or_else(|| {
                 ClassifiedError::Validation(format!(
@@ -857,88 +904,54 @@ impl ServiceContainer {
                     candidates.len()
                 ))
             })?;
-            if !candidate.language.harnessable() {
-                return Err(ClassifiedError::Validation(format!(
-                    "harness generation is not yet available for {} targets; harnessable languages: {}",
-                    candidate.language.as_str(),
-                    TargetLanguage::harnessable_ids()
-                )));
-            }
-            if !engine.supports_language(candidate.language) {
-                return Err(ClassifiedError::Validation(format!(
-                    "engine '{}' cannot drive a {:?} harness for '{target}'; \
-                     choose an engine that supports {:?}",
-                    engine.as_str(),
-                    candidate.language,
-                    candidate.language
-                )));
-            }
-            return Ok((candidate.symbol.clone(), candidate.language));
+            return Ok(PickedTarget {
+                selector: target_selector(candidate, &candidates),
+                lang: candidate.language,
+                engine: driver(candidate).map_err(|error| match error {
+                    ClassifiedError::Validation(reason) => {
+                        ClassifiedError::Validation(format!("target '{target}': {reason}"))
+                    }
+                    other => other,
+                })?,
+                shipped: super::shipped_harness::is_shipped(candidate),
+            });
         }
         // Auto-pick is a deterministic fit-score sort over the candidates the
         // pipeline can actually fuzz: the language must have a working harness
         // build path (the single `TargetLanguage::harnessable` predicate --
-        // discovery scans more languages than it can harness) and the chosen
+        // discovery scans more languages than it can harness) and an enabled
         // engine must drive it (same rule as `run_campaign`).
-        let mut drivable: Vec<&TargetCandidate> = candidates
+        let mut drivable: Vec<(&TargetCandidate, EngineKind)> = candidates
             .iter()
-            .filter(|candidate| {
-                candidate.language.harnessable() && engine.supports_language(candidate.language)
-            })
+            .filter_map(|candidate| Some((candidate, driver(candidate).ok()?)))
             .collect();
-        drivable.sort_by(|a, b| {
-            b.fit_score
-                .partial_cmp(&a.fit_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+        if engine.is_none() {
+            if let Some(main) = main_engine(&drivable, policy.default_engine.parse().ok()) {
+                drivable.retain(|(_, engine)| *engine == main);
+            }
+        }
+        drivable.sort_by(|(a, _), (b, _)| {
+            pick_tier(a).cmp(&pick_tier(b)).then_with(|| {
+                b.fit_score
+                    .partial_cmp(&a.fit_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
         });
-        let Some(best) =
-            prefer_template_buildable(&drivable, |candidate| template_buildable(candidate, engine))
-        else {
-            if candidates.is_empty() {
-                return Err(ClassifiedError::Validation(no_targets_message(project)));
-            }
-            if !candidates
-                .iter()
-                .any(|candidate| candidate.language.harnessable())
-            {
-                let mut languages: Vec<&str> = candidates
-                    .iter()
-                    .map(|candidate| candidate.language.as_str())
-                    .collect();
-                languages.sort_unstable();
-                languages.dedup();
-                return Err(ClassifiedError::Validation(format!(
-                    "discovered {} candidate(s), but harness generation is not yet available for \
-                     their language(s) ({}); harnessable languages: {}",
-                    candidates.len(),
-                    languages.join(", "),
-                    TargetLanguage::harnessable_ids()
-                )));
-            }
-            // Name the engine that does drive what was found, so a Go
-            // project under the default engine is one flag from working.
-            let mut hints: Vec<String> = candidates
-                .iter()
-                .filter_map(|candidate| {
-                    let driver = candidate.language.default_engine()?;
-                    Some(format!(
-                        "{} targets run under --engine {}",
-                        candidate.language.as_str(),
-                        driver.as_str()
-                    ))
-                })
-                .collect();
-            hints.sort_unstable();
-            hints.dedup();
-            return Err(ClassifiedError::Validation(format!(
-                "discovered {} candidate(s), but engine '{}' cannot drive any of their languages \
-                 ({})",
-                candidates.len(),
-                engine.as_str(),
-                hints.join("; ")
+        let Some((best, engine)) = prefer_template_buildable(&drivable, |(candidate, engine)| {
+            template_buildable(candidate, *engine)
+        }) else {
+            return Err(ClassifiedError::Validation(no_drivable_target_message(
+                project,
+                &candidates,
+                |candidate| driver(candidate).err(),
             )));
         };
-        Ok((best.symbol.clone(), best.language))
+        Ok(PickedTarget {
+            selector: target_selector(best, &candidates),
+            lang: best.language,
+            engine,
+            shipped: super::shipped_harness::is_shipped(best),
+        })
     }
 
     /// Scan every supported language and merge the candidates. Languages whose
@@ -1008,15 +1021,137 @@ impl ServiceContainer {
 /// candidate `XML.stringToValue(String, XMLXsiTypeConverter<?>)` is outside
 /// it, and picking it failed the whole one-click flow while
 /// `XML.toJSONObject(String)` was right there.
-fn prefer_template_buildable<'a>(
-    drivable: &[&'a TargetCandidate],
-    buildable: impl Fn(&TargetCandidate) -> bool,
-) -> Option<&'a TargetCandidate> {
+fn prefer_template_buildable<T: Copy>(drivable: &[T], buildable: impl Fn(&T) -> bool) -> Option<T> {
     drivable
         .iter()
-        .copied()
         .find(|candidate| buildable(candidate))
-        .or_else(|| drivable.first().copied())
+        .or_else(|| drivable.first())
+        .copied()
+}
+
+/// The engine that builds and runs a harness for `candidate`: the requested
+/// one, or without a request the one loop a shipped harness owns, or the
+/// enabled engine configured for the candidate's language.
+///
+/// # Errors
+/// Returns [`ClassifiedError::Validation`] when the language has no harness
+/// build path, when the requested engine cannot drive the candidate, or when
+/// the engine it needs is not enabled.
+fn engine_for(
+    candidate: &TargetCandidate,
+    requested: Option<EngineKind>,
+    policy: &crate::config::FuzzingSettings,
+) -> Result<EngineKind, ClassifiedError> {
+    let language = candidate.language;
+    if !language.harnessable() {
+        return Err(ClassifiedError::Validation(format!(
+            "harness generation is not yet available for {} targets; harnessable languages: {}",
+            language.as_str(),
+            TargetLanguage::harnessable_ids()
+        )));
+    }
+    let required = super::shipped_harness::required_engine(candidate)?;
+    if let Some(engine) = requested {
+        if !engine.supports_language(language) {
+            let language = language.as_str();
+            let hint = candidate.language.default_engine().map_or_else(
+                || format!("no engine drives {language} targets"),
+                |engine| format!("{language} targets run under --engine {}", engine.as_str()),
+            );
+            return Err(ClassifiedError::Validation(format!(
+                "engine '{}' cannot drive {language} targets ({hint})",
+                engine.as_str()
+            )));
+        }
+        if let Some(required) = required.filter(|required| *required != engine) {
+            return Err(ClassifiedError::Validation(format!(
+                "{} is a fuzz harness with its own {} loop, so only {} can run it",
+                candidate.relative_file(),
+                required.as_str(),
+                required.as_str()
+            )));
+        }
+        return Ok(engine);
+    }
+    policy
+        .resolve_harness_engine(required, language)
+        .map_err(|_| {
+            // The policy itself was validated when it was read, so the only
+            // failure left is an engine that is not enabled.
+            let needed = required.or_else(|| language.default_engine());
+            ClassifiedError::Validation(format!(
+                "no enabled engine runs these {} targets; enable {} in Settings > Fuzzing",
+                language.as_str(),
+                needed.map_or("one that does", EngineKind::as_str)
+            ))
+        })
+}
+
+/// How directly the fuzz input reaches a candidate, best first: a library
+/// function over bytes, then a harness the project ships (its author decided
+/// how), then a function whose arguments a harness would have to invent.
+fn pick_tier(candidate: &TargetCandidate) -> u8 {
+    if candidate.kind == TargetKind::ShippedHarness {
+        1
+    } else if candidate.input_surface == hf_core::target::InputSurface::Bytes {
+        0
+    } else {
+        2
+    }
+}
+
+/// The engine that drives the most candidates; a tie goes to the configured
+/// default, then to the engine id so the choice is deterministic.
+fn main_engine(
+    drivable: &[(&TargetCandidate, EngineKind)],
+    default: Option<EngineKind>,
+) -> Option<EngineKind> {
+    let count = |engine: EngineKind| drivable.iter().filter(|(_, e)| *e == engine).count();
+    drivable.iter().map(|(_, engine)| *engine).max_by(|a, b| {
+        count(*a)
+            .cmp(&count(*b))
+            .then_with(|| (Some(*a) == default).cmp(&(Some(*b) == default)))
+            .then_with(|| b.as_str().cmp(a.as_str()))
+    })
+}
+
+/// The selector that names `candidate` alone among `candidates`.
+fn target_selector(candidate: &TargetCandidate, candidates: &[TargetCandidate]) -> String {
+    let same_symbol = candidates
+        .iter()
+        .filter(|other| other.symbol == candidate.symbol)
+        .count();
+    if same_symbol > 1 {
+        super::project_identity::qualified_target_selector(candidate)
+    } else {
+        candidate.symbol.clone()
+    }
+}
+
+/// Why none of the discovered candidates can be fuzzed: each distinct reason
+/// once, or the bare absence of candidates.
+fn no_drivable_target_message(
+    project: &Path,
+    candidates: &[TargetCandidate],
+    reason: impl Fn(&TargetCandidate) -> Option<ClassifiedError>,
+) -> String {
+    if candidates.is_empty() {
+        return no_targets_message(project);
+    }
+    let mut reasons: Vec<String> = candidates
+        .iter()
+        .filter_map(|candidate| match reason(candidate)? {
+            ClassifiedError::Validation(message) => Some(message),
+            other => Some(other.to_string()),
+        })
+        .collect();
+    reasons.sort_unstable();
+    reasons.dedup();
+    format!(
+        "discovered {} candidate(s), but none can be fuzzed: {}",
+        candidates.len(),
+        reasons.join("; ")
+    )
 }
 
 /// Whether a harness for `candidate` can be drafted without a model: always
@@ -1028,14 +1163,74 @@ fn template_buildable(candidate: &TargetCandidate, engine: EngineKind) -> bool {
         TargetLanguage::Go
         | TargetLanguage::Python
         | TargetLanguage::Java
-        | TargetLanguage::JavaScript => super::heuristic_draft(
-            candidate,
-            engine,
-            hf_core::target::Sanitizer::Address,
-            false,
-        )
-        .is_ok(),
+        | TargetLanguage::JavaScript => {
+            super::heuristic_draft(
+                candidate,
+                engine,
+                hf_core::target::Sanitizer::Address,
+                false,
+            )
+            .is_ok()
+                && java_imports_present(candidate)
+        }
     }
+}
+
+/// Package prefixes the JDK and the Jazzer API provide to every Java build.
+const PROVIDED_JAVA_PACKAGES: [&str; 5] = [
+    "java.",
+    "javax.",
+    "org.w3c.dom",
+    "org.xml.sax",
+    "com.code_intelligence.jazzer.",
+];
+
+/// Whether the classes a Java candidate's file imports can be there for an
+/// offline build: provided, in the project, or possibly in a jar the project
+/// carries. `true` for every other language.
+fn java_imports_present(candidate: &TargetCandidate) -> bool {
+    if candidate.language != TargetLanguage::Java {
+        return true;
+    }
+    let root = &candidate.project_root;
+    let carries_jars = hf_harness::jvm_jazzer::LIBRARY_DIRS
+        .iter()
+        .any(|directory| root.join(directory).is_dir());
+    if carries_jars {
+        return true;
+    }
+    let Some(source) = super::target_source::target_file_text(candidate) else {
+        return false;
+    };
+    let package = hf_harness::jvm_jazzer::package_name(&source).unwrap_or_default();
+    // `src/main/java/com/example/A.java` in `com.example` has the source root
+    // `src/main/java`.
+    let depth = 1 + package.split('.').filter(|part| !part.is_empty()).count();
+    let file = root.join(candidate.relative_file());
+    let Some(source_root) = file.ancestors().nth(depth) else {
+        return false;
+    };
+    source
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("import "))
+        .map(|import| {
+            let import = import.trim_start_matches("static ").trim_end_matches(';');
+            import.trim().trim_end_matches(".*")
+        })
+        .filter(|import| {
+            !PROVIDED_JAVA_PACKAGES
+                .iter()
+                .any(|provided| import.starts_with(provided))
+        })
+        .all(|import| {
+            // A class, a package, or a member of a class.
+            let path = source_root.join(import.replace('.', "/"));
+            path.is_dir()
+                || path.with_extension("java").is_file()
+                || path
+                    .parent()
+                    .is_some_and(|class| class.with_extension("java").is_file())
+        })
 }
 
 #[cfg(test)]
@@ -1060,14 +1255,18 @@ mod tests {
                 engine: EngineKind::LibFuzzer,
                 reused: true,
             }),
-            serde_json::json!({ "stage": "harness", "target": "parse", "reused": true })
+            serde_json::json!({
+                "stage": "harness", "target": "parse", "engine": "libfuzzer", "reused": true
+            })
         );
         assert_eq!(
             view(&FuzzStage::Smoke {
                 target: "parse".to_owned(),
                 engine: EngineKind::LibFuzzer,
             }),
-            serde_json::json!({ "stage": "smoke", "target": "parse", "reused": false })
+            serde_json::json!({
+                "stage": "smoke", "target": "parse", "engine": "libfuzzer", "reused": false
+            })
         );
     }
 
@@ -1097,6 +1296,7 @@ mod tests {
 
 #[cfg(test)]
 mod template_pick_tests {
+    use hf_core::engine::EngineKind;
     use hf_core::target::{
         InputSurface, Sanitizer, SourceLocation, TargetCandidate, TargetKind, TargetLanguage,
     };
@@ -1139,6 +1339,105 @@ mod template_pick_tests {
         // names the reason.
         let picked = super::prefer_template_buildable(&drivable, |_| false);
         assert_eq!(picked.unwrap().symbol, "XML.stringToValue");
-        assert!(super::prefer_template_buildable(&[], |_| true).is_none());
+        assert!(super::prefer_template_buildable::<&TargetCandidate>(&[], |_| true).is_none());
+    }
+
+    fn in_language(language: TargetLanguage) -> TargetCandidate {
+        TargetCandidate {
+            language,
+            ..candidate("parse", 0.5)
+        }
+    }
+
+    #[test]
+    fn without_a_request_the_configured_engine_of_the_language_is_used() {
+        let policy = crate::config::FuzzingSettings {
+            enabled_engines: vec!["afl++".into(), "atheris".into()],
+            default_engine: "afl++".into(),
+            ..Default::default()
+        };
+        let driver = |language| super::engine_for(&in_language(language), None, &policy);
+        assert_eq!(
+            driver(TargetLanguage::C).unwrap(),
+            EngineKind::AflPlusPlus,
+            "the configured default drives C"
+        );
+        assert_eq!(driver(TargetLanguage::Python).unwrap(), EngineKind::Atheris);
+        let error = driver(TargetLanguage::Go).unwrap_err().to_string();
+        assert!(
+            error.contains("enable go-native in Settings > Fuzzing"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_engine_with_the_most_candidates_wins_and_a_tie_keeps_the_default() {
+        let (c, python) = (
+            in_language(TargetLanguage::C),
+            in_language(TargetLanguage::Python),
+        );
+        let native = (&c, EngineKind::LibFuzzer);
+        let managed = (&python, EngineKind::Atheris);
+        let default = Some(EngineKind::LibFuzzer);
+        assert_eq!(
+            super::main_engine(&[native, managed, managed], default),
+            Some(EngineKind::Atheris)
+        );
+        assert_eq!(
+            super::main_engine(&[native, managed], default),
+            Some(EngineKind::LibFuzzer)
+        );
+        assert_eq!(super::main_engine(&[], default), None);
+    }
+
+    #[test]
+    fn a_java_harness_whose_libraries_are_absent_is_not_preferred() {
+        let project = tempfile::tempdir().unwrap();
+        let package = project.path().join("src/com/example");
+        std::fs::create_dir_all(&package).unwrap();
+        let write = |name: &str, imports: &str| {
+            let text = format!("package com.example;\n{imports}\npublic class {name} {{}}\n");
+            std::fs::write(package.join(format!("{name}.java")), text).unwrap();
+        };
+        write("Batik", "import org.apache.batik.transcoder.Transcoder;");
+        write(
+            "Maze",
+            "import com.code_intelligence.jazzer.api.Jazzer;\nimport java.util.*;\n\
+             import static com.example.Helper.run;\nimport com.example.Helper;",
+        );
+        write("Helper", "");
+        let of = |name: &str| TargetCandidate {
+            project_root: project.path().to_path_buf(),
+            location: SourceLocation {
+                file: package.join(format!("{name}.java")),
+                line: 1,
+                col: 1,
+                end_line: None,
+                end_col: None,
+            },
+            ..candidate(&format!("{name}.fuzzerTestOneInput"), 0.4)
+        };
+        assert!(super::java_imports_present(&of("Maze")));
+        assert!(!super::java_imports_present(&of("Batik")));
+        // A carried jar may hold the class; only the build can tell.
+        std::fs::create_dir(project.path().join("lib")).unwrap();
+        assert!(super::java_imports_present(&of("Batik")));
+    }
+
+    #[test]
+    fn a_shipped_harness_ranks_between_byte_and_invented_input() {
+        let bytes = candidate("parse", 0.5);
+        let structured = TargetCandidate {
+            input_surface: InputSurface::Structured,
+            ..candidate("code_being_fuzzed", 0.9)
+        };
+        let shipped = TargetCandidate {
+            kind: TargetKind::ShippedHarness,
+            ..candidate("TestOneInput", 0.4)
+        };
+        let mut order = [&structured, &shipped, &bytes];
+        order.sort_by_key(|c| super::pick_tier(c));
+        let symbols: Vec<&str> = order.iter().map(|c| c.symbol.as_str()).collect();
+        assert_eq!(symbols, ["parse", "TestOneInput", "code_being_fuzzed"]);
     }
 }

@@ -300,7 +300,7 @@ async fn fuzz_with_an_explicit_go_target_under_another_engine_names_the_engine()
 
     let message = error.to_string();
     assert!(
-        message.contains("engine 'libfuzzer' cannot drive a Go harness for 'ParsePacket'"),
+        message.contains("target 'ParsePacket': engine 'libfuzzer' cannot drive go targets"),
         "{message}"
     );
 }

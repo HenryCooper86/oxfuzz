@@ -148,10 +148,14 @@ export function RunView({
     // syzkaller has no harness binary; the badge is hidden for it anyway.
     if (selectionBlocked || isSyz) return;
     let cancelled = false;
-    Promise.all([
-      getTransport().invoke<{ harness_built: boolean | null }>("artifact_summary", { project: project ?? "", target: target ?? "" }),
-      getTransport().invoke<HarnessReviewItem>("harness_active_review", { project: project ?? "", target: target ?? "", engine }),
-    ])
+    // Without a target there is no harness to ask the service about.
+    const harnessState = target
+      ? Promise.all([
+        getTransport().invoke<{ harness_built: boolean | null }>("artifact_summary", { project: project ?? "", target }),
+        getTransport().invoke<HarnessReviewItem>("harness_active_review", { project: project ?? "", target, engine }),
+      ])
+      : Promise.reject(new Error("no target"));
+    harnessState
       .then(([artifacts, item]) => {
         if (!cancelled) {
           setHarnessBuilt(Boolean(artifacts.harness_built));
