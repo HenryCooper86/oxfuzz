@@ -17,9 +17,9 @@ stages:
 
 variables:
   # Incremental data saves little in CI (dependencies are never compiled
-  # incrementally) but was about 40% of each cached target/ (36 of 94 GB on
-  # the OrbStack runner) and helped fill the runner's disk. GitHub's
-  # rust-cache action sets the same.
+  # incrementally) but was about 40% of each target/ (36 of 94 GB on the
+  # OrbStack runner), which stays in the job's build volume until the next job
+  # cleans it. GitHub's rust-cache action sets the same.
   CARGO_INCREMENTAL: "0"
 
 default:
@@ -34,13 +34,15 @@ rust:
     # Keep the cargo registry inside the project so it can be cached; GitLab only
     # caches paths under the build directory.
     CARGO_HOME: $CI_PROJECT_DIR/.cargo
+  # target/ is left out on purpose. Packing and unpacking it took as long as
+  # building it, and the archives filled the runner's disk: every Cargo.lock
+  # starts a new one and nothing expires the old.
   cache:
     key:
       files:
         - Cargo.lock
     paths:
       - .cargo/registry
-      - target/
   before_script:
     # crates/hf-gui/src-tauri is a workspace member with no default-members to
     # exclude it, so every --workspace cargo command below builds it, which on
@@ -137,7 +139,6 @@ coverage:
     paths:
       - .cargo/bin
       - .cargo/registry
-      - target/
   before_script:
     - export PATH="$CARGO_HOME/bin:$PATH"
     - scripts/ci/install-linux-deps.sh

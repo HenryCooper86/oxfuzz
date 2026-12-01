@@ -225,20 +225,26 @@ The Docker executor keeps each project's build directory and cache in volumes
 named `runner-<id>-cache-<hash>` and never prunes them. This workspace adds
 tens of gigabytes to them per pipeline, so the runner host's disk eventually
 fills and jobs fail with `No space left on device`. The pipeline sets
-`CARGO_INCREMENTAL=0`, which keeps the cached `target/` about 40% smaller, but
-the volumes still grow.
+`CARGO_INCREMENTAL=0`, which keeps `target/` about 40% smaller, and caches the
+Cargo registry but not `target/`: unpacking and packing it took as long as
+building it. A job's build volume still holds its last `target/` until the next
+job cleans it, so the volumes still grow.
 
 `scripts/ci/runner-cache-gc.sh` removes the runner cache volumes that no
 container is using, and only when the root filesystem is at least 70% full
-(`RUNNER_CACHE_GC_THRESHOLD` changes that). The next pipeline rebuilds what was
-removed, more slowly. Run it on the host whose Docker daemon runs the job
-containers, daily from a systemd timer:
+(`RUNNER_CACHE_GC_THRESHOLD` changes that). A job that ends abnormally can leave
+stopped containers that still hold their volumes, so the script first removes
+the runner's own stopped containers created over 6 hours ago.
+`RUNNER_CACHE_GC_CONTAINER_AGE` changes that age; keep it above the longest job
+timeout, because a running job has stopped containers between its steps. The
+next pipeline rebuilds what was removed, more slowly. Run it on the host whose
+Docker daemon runs the job containers, hourly from a systemd timer:
 
 ```bash
 sudo install -m 0755 scripts/ci/runner-cache-gc.sh /usr/local/sbin/runner-cache-gc
 sudo tee /etc/systemd/system/runner-cache-gc.service >/dev/null <<'EOF'
 [Unit]
-Description=Remove idle GitLab runner cache volumes when the disk is full
+Description=Remove leftover GitLab job containers and idle cache volumes when the disk is full
 Requires=docker.service
 After=docker.service
 
@@ -248,10 +254,10 @@ ExecStart=/usr/local/sbin/runner-cache-gc
 EOF
 sudo tee /etc/systemd/system/runner-cache-gc.timer >/dev/null <<'EOF'
 [Unit]
-Description=Daily runner cache volume cleanup
+Description=Hourly runner cache volume cleanup
 
 [Timer]
-OnCalendar=daily
+OnCalendar=hourly
 Persistent=true
 
 [Install]
@@ -261,4 +267,5 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now runner-cache-gc.timer
 ```
 
-Check what it did with `journalctl -u runner-cache-gc`.
+A daily run is too slow: one pipeline can take the disk from nearly full to full
+in under half an hour. Check what it did with `journalctl -u runner-cache-gc`.
