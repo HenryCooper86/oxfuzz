@@ -22,7 +22,7 @@
 # Only volumes matching that exact name pattern are touched, and only when no
 # container references them (Docker's dangling filter), so a running job keeps
 # its volume. The next pipeline rebuilds what was removed, more slowly.
-# Install on the runner host with a daily systemd timer; see docs/guides/CI.md.
+# Install on the runner host with an hourly systemd timer; see docs/guides/CI.md.
 set -eu
 
 threshold="${RUNNER_CACHE_GC_THRESHOLD:-70}"

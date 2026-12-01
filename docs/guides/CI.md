@@ -236,7 +236,7 @@ the runner's own stopped containers created over 6 hours ago.
 `RUNNER_CACHE_GC_CONTAINER_AGE` changes that age; keep it above the longest job
 timeout, because a running job has stopped containers between its steps. The
 next pipeline rebuilds what was removed, more slowly. Run it on the host whose
-Docker daemon runs the job containers, daily from a systemd timer:
+Docker daemon runs the job containers, hourly from a systemd timer:
 
 ```bash
 sudo install -m 0755 scripts/ci/runner-cache-gc.sh /usr/local/sbin/runner-cache-gc
@@ -252,10 +252,10 @@ ExecStart=/usr/local/sbin/runner-cache-gc
 EOF
 sudo tee /etc/systemd/system/runner-cache-gc.timer >/dev/null <<'EOF'
 [Unit]
-Description=Daily runner cache volume cleanup
+Description=Hourly runner cache volume cleanup
 
 [Timer]
-OnCalendar=daily
+OnCalendar=hourly
 Persistent=true
 
 [Install]
@@ -265,4 +265,5 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now runner-cache-gc.timer
 ```
 
-Check what it did with `journalctl -u runner-cache-gc`.
+A daily run is too slow: one pipeline can take the disk from nearly full to full
+in under half an hour. Check what it did with `journalctl -u runner-cache-gc`.
