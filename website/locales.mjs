@@ -28,7 +28,7 @@ export const locales = {
     hero_download: "Download v{{VERSION}}",
     hero_source: "View the source on GitHub",
     hero_facts:
-      "Free under the MIT license. macOS and Linux. You approve every step.",
+      "Free under the MIT license. macOS and Linux. You approve every run.",
 
     fuzz_aria: "A finding oxfuzz produced, replayed step by step",
     fuzz_running: "fuzzing",
@@ -72,7 +72,7 @@ export const locales = {
       "Every finding keeps its input, sanitizer report and stack trace, so anyone on your team can replay it. A bug hit in several runs stays one finding.",
     why_3_title: "Nothing runs unreviewed",
     why_3_text:
-      "Generated code is built and run in a container with no network, and only after you approve it.",
+      "Generated code is built in a container with no network, and runs there only after you approve it.",
 
     how_title: "From a source folder to a triaged crash in four steps",
     how_tabs_aria: "Choose a step",
@@ -279,7 +279,7 @@ export const locales = {
     hero_download: "下载 v{{VERSION}}",
     hero_source: "在 GitHub 查看源码",
     hero_facts:
-      "MIT 许可，免费使用。支持 macOS 和 Linux。每一步都由你批准。",
+      "MIT 许可，免费使用。支持 macOS 和 Linux。每次运行都由你批准。",
 
     fuzz_aria: "oxfuzz 产出的一个发现，逐步重放",
     fuzz_running: "测试中",
@@ -323,7 +323,7 @@ export const locales = {
       "每个发现都保留输入、sanitizer 报告和调用栈，团队里任何人都能重放。同一个缺陷在多次运行中出现，也只算一个发现。",
     why_3_title: "未经审查的代码不会运行",
     why_3_text:
-      "生成的代码只在没有网络的容器里编译和运行，而且要先经过你的批准。",
+      "生成的代码在没有网络的容器里编译，并且只有经过你的批准才会在其中运行。",
 
     how_title: "从源码目录到分类完毕的崩溃，只需四步",
     how_tabs_aria: "选择步骤",

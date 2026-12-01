@@ -22,7 +22,7 @@
 
 给 oxfuzz 一个源码目录，它会挑出最值得攻击的函数，写好测试桩，在沙箱里运行
 AFL++、libFuzzer、honggfuzz 或 syzkaller，并把每个崩溃连同可复现的输入和调用栈
-一起交给你。每一步都由你批准。桌面应用、命令行和 REST API 共用同一套服务核心。
+一起交给你。每次运行都由你批准。桌面应用、命令行和 REST API 共用同一套服务核心。
 
 <p align="center">
   <img src="website/src/screenshots/oxfuzz-at-work.gif" alt="录屏：oxfuzz 展示生成的测试桩，运行一分钟的 AFL++ 测试并实时显示覆盖率和速度，然后列出得到的发现" width="900">
@@ -69,7 +69,7 @@ oxfuzz 替你做完这些，把决定权留给你。
 
 **未经审查的代码不会运行**
 
-生成的代码只在没有网络的容器里编译和运行，而且要先经过你的批准。
+生成的代码在没有网络的容器里编译，并且只有经过你的批准才会在其中运行。
 
 </td>
 </tr>
@@ -208,8 +208,8 @@ oxfuzz fuzz <project> --lang c        # 发现 -> harness -> smoke -> 提升 -> 
 **[CLI 参考](docs/guides/CLI_REFERENCE.md)** 覆盖每一个子命令。
 
 Docker 必须已安装并正在运行。harness 起草与 AI 排序需要 LLM 提供方；没有提供方时，
-请使用下面的 work-order 流程并加上 `--ai off`。harness 编译与
-模糊测试启动属于需要审批的高风险操作：在终端中 CLI 会按操作逐项询问
+请使用下面的 work-order 流程并加上 `--ai off`。harness 在沙箱中编译，
+不会提示；运行 harness 与启动模糊测试属于需要审批的高风险操作：在终端中 CLI 会按操作逐项询问
 （`[y]es` 仅此一次、`[n]o` 拒绝、`[a]lways` 本次会话内允许该类操作）；
 管道或 CI 等非终端环境不会提示，而是从环境变量读取授权
 （`HF_AUTO_APPROVE=1`，可信本地循环可用 `HF_GUARDRAILS=permissive`），

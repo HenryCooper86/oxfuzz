@@ -60,6 +60,25 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- A model call that fails on one provider moves to the next one in the same
+  call, as the README says. It did so only on the following call, so a command
+  that makes one call failed when its first provider was down.
+- A crash on the empty input is replayed on the harmless inputs too. libFuzzer
+  runs the empty input first, so a harness that misuses its target was caught
+  there, never held, and exported to SARIF as a finding.
+- `oxfuzz coverage`, `attribution` and `unreached` measure C++ harnesses, which
+  they reported as having no measurement, and say that Rust has none.
+- Coverage attribution counts covered file-static and C++ functions. LLVM names
+  them with a file prefix or mangled, so they read as untouched.
+- A C++ harness drafted without `extern "C"` is repaired instead of being
+  reported as a project that does not link.
+- The README, website and guides say that a harness compiles in the sandbox
+  without a prompt and that running it needs approval. They said compiling
+  needed approval, which the policy has not required.
+- The Linux packages ask for OpenSSL 3. On Fedora 45, which ships OpenSSL 4,
+  the RPM installed and then failed to start.
+- In the browser, Artifacts and Policy Audit ask for a project instead of
+  showing a 400 error when none is open.
 - An AFL++ run on a target with unstable behavior no longer fails with
   "exceeded its retained-evidence budget" and loses its results: AFL++ marks
   such inputs with a link, which is now accepted in that exact form and removed
