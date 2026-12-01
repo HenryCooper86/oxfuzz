@@ -11,8 +11,8 @@ use hf_storage::RunRecord;
 use uuid::Uuid;
 
 use super::coverage_cache::{
-    coverage_signature, export_cache, parse_covered_functions, report_display_path,
-    staged_report_source,
+    coverage_signature, covered_function_count, export_cache, has_measurable_harness,
+    parse_covered_functions, report_display_path, staged_report_source,
 };
 use super::crash_inputs::{
     bucket_by_cluster, casrep_input_path, collect_casreps, collect_crash_inputs,
@@ -714,14 +714,14 @@ impl ServiceContainer {
     /// the corpus+harness signature. The covered-set, summary, and frontier
     /// accessors all parse from this one cached export, so the expensive (~180s)
     /// coverage pipeline runs at most once per signature rather than once per
-    /// accessor. `None` when no C harness was built or the pipeline did not
+    /// accessor. `None` when no C or C++ harness was built or the pipeline did not
     /// complete cleanly (a transient failure is not cached, so it retries).
     async fn coverage_export_json_cached(&self, project: &Path, target: &str) -> Option<String> {
         // A target without a harness has nothing to measure. Answer before
         // taking the target lease, which creates the workspace directory: a
         // view reading coverage for every discovered target otherwise leaves
         // one empty workspace per target. The locked path checks again.
-        if !workspace_dir(project, target).join("harness.c").exists() {
+        if !has_measurable_harness(&workspace_dir(project, target)) {
             return None;
         }
         let _workspace_operation = match self.acquire_workspace_operation().await {
@@ -750,7 +750,7 @@ impl ServiceContainer {
         target: &str,
     ) -> Option<String> {
         let workspace = workspace_dir(project, target);
-        if !workspace.join("harness.c").exists() {
+        if !has_measurable_harness(&workspace) {
             return None;
         }
         let cache_key = format!("{}::{target}", project.display());
@@ -1858,7 +1858,7 @@ impl ServiceContainer {
     /// The uncovered frontier for a target: the `file:line` locations the
     /// current corpus has not reached, extracted from the same `llvm-cov export`
     /// the covered-set overlay uses. Drives targeted harness refinement
-    /// ([`Self::harness_refine`]). Empty when no C harness was built or the
+    /// ([`Self::harness_refine`]). Empty when no C or C++ harness was built or the
     /// coverage tooling is unavailable. Cached per target by the corpus+harness
     /// signature, like [`Self::coverage_functions`].
     pub async fn coverage_uncovered(
@@ -1938,7 +1938,7 @@ impl ServiceContainer {
     ///
     /// # Errors
     /// Returns [`ClassifiedError::Validation`] when no measurement is
-    /// available (no C harness, no corpus, a refused approval, or missing
+    /// available (no C or C++ harness, no corpus, a refused approval, or missing
     /// coverage tooling) or the export holds no line data.
     pub async fn coverage_line_report(
         &self,
@@ -1953,7 +1953,7 @@ impl ServiceContainer {
             .await
             .ok_or_else(|| {
                 ClassifiedError::Validation(
-                    "no coverage measurement is available: compile a C harness and build a \
+                    "no coverage measurement is available: compile a C or C++ harness and build a \
                      corpus first, and approve the coverage run"
                         .to_owned(),
                 )
@@ -1992,7 +1992,7 @@ impl ServiceContainer {
         match self.coverage_export_json_cached(project, target).await {
             Some(json) => (
                 hf_coverage::parse_llvm_cov_summary(&json),
-                parse_covered_functions(&json).len(),
+                covered_function_count(&json),
             ),
             None => (None, 0),
         }
@@ -2607,10 +2607,11 @@ fn coverage_unmeasured(
         TargetLanguage::Python => "Python",
         TargetLanguage::Java => "Java",
         TargetLanguage::JavaScript => "JavaScript",
-        TargetLanguage::C | TargetLanguage::Cpp | TargetLanguage::Rust => return None,
+        TargetLanguage::Rust => "Rust",
+        TargetLanguage::C | TargetLanguage::Cpp => return None,
     };
     Some(format!(
-        "source coverage is measured for C, C++ and Rust harnesses, built with LLVM; this {name} \
+        "source coverage is measured for C and C++ harnesses, built with LLVM; this {name} \
          harness runs under {engine}, whose own coverage counter is the edge count in each run \
          summary",
         engine = engine.as_str()
@@ -2627,7 +2628,7 @@ mod coverage_unmeasured_tests {
         // BurntSushi/toml under go-native: `oxfuzz coverage` said to "ensure
         // the sandbox has clang/llvm-cov", which no Go harness can use.
         let reason = super::coverage_unmeasured(TargetLanguage::Go, EngineKind::GoNative).unwrap();
-        assert!(reason.contains("C, C++ and Rust"), "{reason}");
+        assert!(reason.contains("C and C++"), "{reason}");
         assert!(
             reason.contains("Go harness runs under go-native"),
             "{reason}"
@@ -2640,6 +2641,9 @@ mod coverage_unmeasured_tests {
             assert!(super::coverage_unmeasured(language, engine).is_some());
         }
         assert!(super::coverage_unmeasured(TargetLanguage::C, EngineKind::LibFuzzer).is_none());
-        assert!(super::coverage_unmeasured(TargetLanguage::Rust, EngineKind::LibFuzzer).is_none());
+        assert!(super::coverage_unmeasured(TargetLanguage::Cpp, EngineKind::LibFuzzer).is_none());
+        // No coverage build exists for a cargo-fuzz harness, so "compile a
+        // harness" was advice a Rust project could not follow.
+        assert!(super::coverage_unmeasured(TargetLanguage::Rust, EngineKind::LibFuzzer).is_some());
     }
 }

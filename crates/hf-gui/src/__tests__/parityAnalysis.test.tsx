@@ -175,7 +175,7 @@ it("says a Go, Python, Java or JavaScript project is never measured", async () =
   // measures.
   mocks.invoke.mockImplementation(async () => ({ measurement: { state: "unavailable", reason: "coverage_not_measured_for_language" }, candidates: [] }));
   await mount(<SurfacePanels project="/p" lang="python" />);
-  expect(host.textContent).toContain("Coverage is measured for C, C++ and Rust harnesses");
+  expect(host.textContent).toContain("Coverage is measured for C and C++ harnesses");
   expect(host.textContent).not.toContain("until something has been measured");
 });
 

@@ -177,7 +177,7 @@ impl ServiceContainer {
 }
 
 /// The reason a language has no coverage measurement to read: source
-/// coverage is an LLVM build of a C, C++ or Rust harness, so a Go, Python,
+/// coverage is an LLVM build of a C or C++ harness, so a Rust, Go, Python,
 /// Java or JavaScript project never gains one, and "nothing measured yet"
 /// would wrongly suggest that one will be.
 fn unmeasured_language(
@@ -185,7 +185,8 @@ fn unmeasured_language(
 ) -> Option<crate::unreached_surface::SurfaceMeasurement> {
     matches!(
         lang,
-        TargetLanguage::Go
+        TargetLanguage::Rust
+            | TargetLanguage::Go
             | TargetLanguage::Python
             | TargetLanguage::Java
             | TargetLanguage::JavaScript
@@ -207,6 +208,7 @@ mod unmeasured_language_tests {
         // be reported until something has been measured" for a Python project
         // that no coverage build can measure.
         for lang in [
+            TargetLanguage::Rust,
             TargetLanguage::Go,
             TargetLanguage::Python,
             TargetLanguage::Java,
@@ -219,7 +221,7 @@ mod unmeasured_language_tests {
             };
             assert_eq!(reason, crate::unreached_surface::LANGUAGE_NOT_MEASURED);
         }
-        for lang in [TargetLanguage::C, TargetLanguage::Cpp, TargetLanguage::Rust] {
+        for lang in [TargetLanguage::C, TargetLanguage::Cpp] {
             assert!(super::unmeasured_language(lang).is_none());
         }
     }

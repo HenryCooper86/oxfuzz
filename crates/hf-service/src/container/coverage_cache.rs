@@ -153,9 +153,106 @@ pub(super) fn staged_report_source(workspace: &Path, recorded: &str) -> Option<S
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Whether `workspace` holds a harness with an LLVM source-coverage build: a
+/// C or C++ one, under the file name its language is staged as.
+pub(super) fn has_measurable_harness(workspace: &Path) -> bool {
+    use hf_core::target::TargetLanguage;
+    [TargetLanguage::C, TargetLanguage::Cpp]
+        .into_iter()
+        .any(|language| workspace.join(language.harness_filename()).exists())
+}
+
 /// Parse `llvm-cov export` JSON, returning the names of functions with a
 /// non-zero execution count (the covered set).
+///
+/// Names are the source's: LLVM qualifies a file-static function with its file
+/// (`utf8.c:sequence_len`), and the call graph these are compared with does not.
 pub(super) fn parse_covered_functions(json: &str) -> Vec<String> {
+    let mut names: Vec<String> = exported_covered_names(json)
+        .iter()
+        .map(|name| source_function_name(name).to_owned())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// How many distinct functions `llvm-cov export` reports as executed. Counts
+/// LLVM's own names, so two static functions that share a name count twice.
+pub(super) fn covered_function_count(json: &str) -> usize {
+    exported_covered_names(json).len()
+}
+
+/// The function name as the source spells it, without LLVM's `file:` prefix
+/// for internal linkage and without C++ mangling. A Rust name keeps its `::`
+/// path because only a file prefix holds a `.`.
+fn source_function_name(name: &str) -> &str {
+    let name = match name.rsplit_once(':') {
+        Some((file, function)) if !file.ends_with(':') && file.contains('.') => function,
+        _ => name,
+    };
+    itanium_function_name(name).unwrap_or(name)
+}
+
+/// The unqualified function name inside an Itanium-mangled C++ symbol:
+/// `_ZN8cfgparse12parse_configEPKhm` names `parse_config`.
+///
+/// `None` when the symbol is not mangled, or when its name is a template, an
+/// operator or another form this does not decode: such a name is left as LLVM
+/// reported it rather than guessed.
+fn itanium_function_name(symbol: &str) -> Option<&str> {
+    let mut rest = symbol.strip_prefix("_Z")?;
+    let nested = match rest.strip_prefix('N') {
+        Some(qualified) => {
+            rest = qualified.trim_start_matches(['r', 'V', 'K', 'R', 'O']);
+            true
+        }
+        None => false,
+    };
+    let mut last = None;
+    loop {
+        let first = *rest.as_bytes().first()?;
+        match first {
+            b'0'..=b'9' => {
+                let (name, tail) = itanium_source_name(rest)?;
+                last = Some(name);
+                rest = tail;
+                if !nested {
+                    // A template argument list would change what is named.
+                    return (!rest.starts_with('I')).then_some(name);
+                }
+            }
+            // Internal linkage marker.
+            b'L' => rest = &rest[1..],
+            // ABI tag: `B` and the tag's own source name.
+            b'B' => rest = itanium_source_name(&rest[1..])?.1,
+            // `St`, `Sa`, ... abbreviate a namespace or class; `S_`, `S0_`
+            // repeat an earlier one.
+            b'S' => {
+                let tail = &rest[1..];
+                rest = if tail.starts_with(|c: char| c.is_ascii_lowercase()) {
+                    &tail[1..]
+                } else {
+                    tail.split_once('_')?.1
+                };
+            }
+            // Constructors and destructors are named after their class.
+            b'C' | b'D' if nested => rest = rest.get(2..)?,
+            b'E' if nested => return last,
+            _ => return None,
+        }
+    }
+}
+
+/// Split `12parse_config...` into the 12-character name and what follows.
+fn itanium_source_name(text: &str) -> Option<(&str, &str)> {
+    let digits = text.find(|c: char| !c.is_ascii_digit())?;
+    let length: usize = text[..digits].parse().ok()?;
+    let body = &text[digits..];
+    Some((body.get(..length)?, body.get(length..)?))
+}
+
+fn exported_covered_names(json: &str) -> Vec<String> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
         return Vec::new();
     };
@@ -182,7 +279,9 @@ pub(super) fn parse_covered_functions(json: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod coverage_tests {
-    use super::{parse_covered_functions, report_display_path, staged_report_source};
+    use super::{
+        covered_function_count, parse_covered_functions, report_display_path, staged_report_source,
+    };
 
     #[test]
     fn parses_covered_functions_from_llvm_cov_json() {
@@ -204,6 +303,82 @@ mod coverage_tests {
             {"functions":[{"name":"second","count":2},{"name":"first","count":3}]}
         ]}"#;
         assert_eq!(parse_covered_functions(json), vec!["first", "second"]);
+    }
+
+    #[test]
+    fn a_covered_static_function_is_named_as_the_source_names_it() {
+        // LLVM qualifies a file-static function with its file, which no call
+        // graph does: every static function read as uncovered.
+        let json = r#"{"data":[{"functions":[
+            {"name":"decode_utf8","count":8},
+            {"name":"utf8.c:sequence_len","count":7},
+            {"name":"src/other.c:unused","count":0}
+        ]}]}"#;
+        assert_eq!(
+            parse_covered_functions(json),
+            vec!["decode_utf8", "sequence_len"]
+        );
+        // Two static functions of one name stay two covered functions.
+        let twins = r#"{"data":[{"functions":[
+            {"name":"a.c:reset","count":1},{"name":"b.c:reset","count":1}
+        ]}]}"#;
+        assert_eq!(parse_covered_functions(twins), vec!["reset"]);
+        assert_eq!(covered_function_count(twins), 2);
+    }
+
+    #[test]
+    fn a_covered_cpp_function_is_named_as_the_source_names_it() {
+        // Names as llvm-cov 18 exported them for examples/cpp_config_parser:
+        // compared as they are, a covered `parse_config` read as untouched.
+        let json = r#"{"data":[{"functions":[
+            {"name":"_ZN8cfgparse12parse_configEPKhmRNS_6ConfigE","count":1},
+            {"name":"_ZNK8cfgparse6Config3getB5cxx11ESt17basic_string_viewIcSt11char_traitsIcEES4_","count":1},
+            {"name":"config_parser.cpp:_ZN8cfgparse12_GLOBAL__N_18is_spaceEc","count":1},
+            {"name":"config_parser.cpp:_ZN8cfgparse12_GLOBAL__N_110LineParserC2ERNS_6ConfigE","count":1},
+            {"name":"_Z11parse_entryPKhm","count":1},
+            {"name":"_ZL6helperv","count":1},
+            {"name":"main","count":1}
+        ]}]}"#;
+        assert_eq!(
+            parse_covered_functions(json),
+            vec![
+                "LineParser",
+                "get",
+                "helper",
+                "is_space",
+                "main",
+                "parse_config",
+                "parse_entry"
+            ]
+        );
+        // A template, an operator and a malformed length are not guessed at.
+        for name in [
+            "_ZN3foo3barIiEEvT_",
+            "_ZN3fooplEi",
+            "_Z99short",
+            "_Z",
+            "_ZN",
+        ] {
+            let json = format!(r#"{{"data":[{{"functions":[{{"name":"{name}","count":1}}]}}]}}"#);
+            assert_eq!(parse_covered_functions(&json), vec![name.to_owned()]);
+        }
+    }
+
+    #[test]
+    fn a_cpp_harness_is_measured_like_a_c_one() {
+        for (name, measured) in [
+            ("harness.c", true),
+            ("harness.cc", true),
+            ("harness.rs", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(name), "x").unwrap();
+            assert_eq!(
+                super::has_measurable_harness(dir.path()),
+                measured,
+                "{name}"
+            );
+        }
     }
 
     #[test]
