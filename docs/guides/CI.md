@@ -227,8 +227,9 @@ tens of gigabytes to them per pipeline, so the runner host's disk eventually
 fills and jobs fail with `No space left on device`. The pipeline sets
 `CARGO_INCREMENTAL=0`, which keeps `target/` about 40% smaller, and caches the
 Cargo registry but not `target/`: unpacking and packing it took as long as
-building it. A job's build volume still holds its last `target/` until the next
-job cleans it, so the volumes still grow.
+building it. The `rust` and `coverage` jobs delete `target/` when they end, apart
+from the coverage reports they upload. A job that is killed outright leaves its
+`target/` behind, and the disk must still hold it while a job runs.
 
 `scripts/ci/runner-cache-gc.sh` removes the runner cache volumes that no
 container is using, and only when the root filesystem is at least 70% full
