@@ -230,15 +230,19 @@ the volumes still grow.
 
 `scripts/ci/runner-cache-gc.sh` removes the runner cache volumes that no
 container is using, and only when the root filesystem is at least 70% full
-(`RUNNER_CACHE_GC_THRESHOLD` changes that). The next pipeline rebuilds what was
-removed, more slowly. Run it on the host whose Docker daemon runs the job
-containers, daily from a systemd timer:
+(`RUNNER_CACHE_GC_THRESHOLD` changes that). A job that ends abnormally can leave
+stopped containers that still hold their volumes, so the script first removes
+the runner's own stopped containers created over 6 hours ago.
+`RUNNER_CACHE_GC_CONTAINER_AGE` changes that age; keep it above the longest job
+timeout, because a running job has stopped containers between its steps. The
+next pipeline rebuilds what was removed, more slowly. Run it on the host whose
+Docker daemon runs the job containers, daily from a systemd timer:
 
 ```bash
 sudo install -m 0755 scripts/ci/runner-cache-gc.sh /usr/local/sbin/runner-cache-gc
 sudo tee /etc/systemd/system/runner-cache-gc.service >/dev/null <<'EOF'
 [Unit]
-Description=Remove idle GitLab runner cache volumes when the disk is full
+Description=Remove leftover GitLab job containers and idle cache volumes when the disk is full
 Requires=docker.service
 After=docker.service
 
