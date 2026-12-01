@@ -124,9 +124,11 @@ pub struct CrashReplayObservation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CrashControlKind {
-    /// The candidate's length, every byte `0x00`.
+    /// The candidate's length, every byte `0x00`; [`Self::EMPTY_CANDIDATE_LEN`]
+    /// bytes for an empty candidate.
     SameLengthZeros,
-    /// The candidate's length, every byte `0x41`.
+    /// The candidate's length, every byte `0x41`; [`Self::EMPTY_CANDIDATE_LEN`]
+    /// bytes for an empty candidate.
     SameLengthFill,
     /// One byte, `0x01`.
     SingleByte,
@@ -140,12 +142,20 @@ impl CrashControlKind {
         Self::SingleByte,
     ];
 
+    /// Length of the two fill controls for an empty candidate. A control of
+    /// the candidate's own length would be the crashing input itself.
+    pub const EMPTY_CANDIDATE_LEN: usize = 64;
+
     /// The exact control bytes for a candidate of `candidate_len` bytes.
     #[must_use]
     pub fn input(self, candidate_len: usize) -> Vec<u8> {
+        let fill_len = match candidate_len {
+            0 => Self::EMPTY_CANDIDATE_LEN,
+            len => len,
+        };
         match self {
-            Self::SameLengthZeros => vec![0x00; candidate_len],
-            Self::SameLengthFill => vec![0x41; candidate_len],
+            Self::SameLengthZeros => vec![0x00; fill_len],
+            Self::SameLengthFill => vec![0x41; fill_len],
             Self::SingleByte => vec![0x01],
         }
     }

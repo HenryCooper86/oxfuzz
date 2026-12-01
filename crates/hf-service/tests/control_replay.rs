@@ -403,6 +403,43 @@ async fn only_a_fault_surviving_every_control_changes_the_disposition() {
 }
 
 #[tokio::test]
+async fn an_empty_crashing_input_is_tested_with_controls() {
+    // libFuzzer runs the empty input first, so a harness that misuses the
+    // target's API crashes on it: refusing to replay it left the finding
+    // unheld and in SARIF.
+    for (controls, determination, disposition) in [
+        (
+            Controls::Reproduce,
+            InputDependenceDetermination::InputIndependent,
+            Disposition::InputIndependentFault,
+        ),
+        (
+            Controls::Clean,
+            InputDependenceDetermination::InputDependent,
+            Disposition::MinimizationPending,
+        ),
+    ] {
+        let fixture = fixture("control-empty-input").await;
+        std::fs::write(fixture.run_root().join("out/crash-original"), b"").unwrap();
+        let runtime = Arc::new(ControlRuntime::new(controls));
+
+        let crash = fixture.triage(runtime.clone()).await;
+
+        let observed = runtime.observed.lock().unwrap();
+        let inputs: Vec<&[u8]> = observed.iter().map(|(bytes, _)| bytes.as_slice()).collect();
+        assert_eq!(
+            inputs,
+            [&[0u8; 64][..], &[0x41u8; 64][..], &[1u8][..]],
+            "there is no same-length control for an empty input"
+        );
+        drop(observed);
+        let card = finding_proof_card(&crash);
+        assert_eq!(card.input_dependence.determination, determination);
+        assert_eq!(triage_disposition(&crash, &card).disposition, disposition);
+    }
+}
+
+#[tokio::test]
 async fn a_control_identical_to_the_candidate_proves_nothing() {
     let fixture = fixture("control-identical").await;
     let mut runtime = ControlRuntime::new(Controls::Reproduce);

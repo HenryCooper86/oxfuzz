@@ -100,7 +100,10 @@ failure identity, it replays each control once:
 
 Controls keep the candidate's length where a harness may have a minimum-size
 guard. There is no empty control because the AFL++ driver may not invoke the
-target for an empty file, which would make the result engine-dependent.
+target for an empty file, which would make the result engine-dependent. An empty
+crash input (libFuzzer runs the empty input first, so a harness that always
+faults is caught there) has no same-length control, so its two fill controls are
+64 bytes.
 
 Controls do not require successful minimization. An input-independent fault can
 minimize to an empty file, which the minimization path rejects, so requiring it
