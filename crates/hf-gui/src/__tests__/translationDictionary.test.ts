@@ -10,10 +10,10 @@ function dictionaryDigest(dictionary: Record<string, string>) {
 // Captured before deduplicating the shipped translation table. Changing user-facing
 // text intentionally requires reviewing and updating these characterization values.
 it("preserves every shipped English and Chinese key and value", () => {
-  expect(Object.keys(enExtra)).toHaveLength(2021);
-  expect(Object.keys(zhExtra)).toHaveLength(2019);
-  expect(dictionaryDigest(enExtra)).toBe("2e46e6f92c06386b1850e69093ad17d3b311b2be4e233f9b3ff9edc8ac94ffca");
-  expect(dictionaryDigest(zhExtra)).toBe("a9c3a9126a19ab5a77cd3b39346721aa67abce39c243d4465cf0214fc9a75e0d");
+  expect(Object.keys(enExtra)).toHaveLength(2022);
+  expect(Object.keys(zhExtra)).toHaveLength(2020);
+  expect(dictionaryDigest(enExtra)).toBe("eb879a554e3c29da674eb84ae546bdd3fca09fdc88ed9584e62a29888eca72e9");
+  expect(dictionaryDigest(zhExtra)).toBe("c975a039614a3c1049496d88e62695f17e8ef46e8e5af125b8833a67addbf9ea");
 });
 it("preserves deliberate missing Chinese entries and existing locale fallback", () => {
   expect(Object.keys(enExtra).filter(key => !(key in zhExtra)).sort()).toEqual(["triage.downloadRepro", "triage.reproSaved"]);

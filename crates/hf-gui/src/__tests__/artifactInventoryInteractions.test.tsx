@@ -46,8 +46,8 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function TestView() {
-  const [project, setProject] = useState(PROJECT_A);
+function TestView({ initial = PROJECT_A }: { initial?: string }) {
+  const [project, setProject] = useState(initial);
   return <I18nContext.Provider value={{ locale: "en", setLocale: () => {}, t: (key) => key }}>
     <ProjectContext.Provider value={{
       activeProject: project, recentProjects: [PROJECT_A, PROJECT_B], setActiveProject: setProject,
@@ -61,8 +61,8 @@ function TestView() {
   </I18nContext.Provider>;
 }
 
-async function mount() {
-  await act(async () => root.render(<TestView />));
+async function mount(initial?: string) {
+  await act(async () => root.render(<TestView initial={initial} />));
 }
 
 async function click(label: string) {
@@ -96,6 +96,15 @@ afterEach(async () => {
 });
 
 describe("ArtifactsView inventory ownership", () => {
+  it("asks the browser for a project instead of sending a request it cannot answer", async () => {
+    await mount("");
+    expect(transport.invoke).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("workflow.noProjectSelected");
+    expect(host.textContent).not.toContain("artifacts.loadFailed");
+    await click("switch project");
+    expect(host.textContent).toContain("crash-b");
+  });
+
   it.each(["success", "failure"])("ignores the previous project's delayed scan %s", async (outcome) => {
     const pending = deferred<Crash[]>();
     const baseline = transport.invoke.getMockImplementation()!;

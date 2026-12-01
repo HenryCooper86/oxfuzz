@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { getTransport, onDataChanged } from "../lib";
+import { getTransport, isTauriEnvironment, onDataChanged } from "../lib";
 import { useI18n } from "../i18nContext";
 import { useProject } from "../providers/project";
 import { ViewHeader, EmptyState, Button, Select } from "../components/ui";
@@ -33,7 +33,10 @@ function fmtTime(ts: string): string {
 export function AuditView() {
   const { t } = useI18n();
   const { activeProject } = useProject();
-  const [scope, setScope] = useState<"all" | "project">(activeProject ? "project" : "all");
+  // The server reads reverts for one named project; only the desktop app reads
+  // them across every project.
+  const desktop = isTauriEnvironment();
+  const [scope, setScope] = useState<"all" | "project">(activeProject || !desktop ? "project" : "all");
   const [events, setEvents] = useState<AutoRevertEvent[]>([]);
   const [decisions, setDecisions] = useState<PolicyDecision[]>([]);
   const [limit, setLimit] = useState(DEFAULT_AUDIT_LIMIT);
@@ -47,10 +50,12 @@ export function AuditView() {
     // (e.g. an older backend without /policy/decisions, or a transient error)
     // must not blank the other's already-working data.
     const [eventsResult, decisionsResult] = await Promise.allSettled([
-      getTransport().invoke<AutoRevertEvent[]>("auto_revert_events", {
-        project,
-        limit: 200,
-      }),
+      desktop || project
+        ? getTransport().invoke<AutoRevertEvent[]>("auto_revert_events", {
+            project,
+            limit: 200,
+          })
+        : Promise.resolve([]),
       // Decisions are not project-scoped in the service: the guardrail trail
       // records actions that have no project, so scoping would silently drop
       // them.
@@ -78,7 +83,7 @@ export function AuditView() {
     setError(failures.length > 0 ? failures.join(" ") : null);
 
     setLoading(false);
-  }, [scope, activeProject, limit, t]);
+  }, [scope, activeProject, desktop, limit, t]);
 
   useEffect(() => {
     queueMicrotask(() => void load());
@@ -130,7 +135,7 @@ export function AuditView() {
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h3 className="text-sm font-medium">{t("audit.revertsTitle")}</h3>
-        {activeProject && (
+        {desktop && activeProject && (
           <div className="flex items-center gap-1 text-xs">
             <Button variant={scope === "project" ? "primary" : "outline"} size="sm" onClick={() => setScope("project")}>
               {t("audit.thisProject")}
