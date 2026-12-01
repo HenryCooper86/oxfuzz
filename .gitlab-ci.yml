@@ -18,8 +18,8 @@ stages:
 variables:
   # Incremental data saves little in CI (dependencies are never compiled
   # incrementally) but was about 40% of each target/ (36 of 94 GB on the
-  # OrbStack runner), which stays in the job's build volume until the next job
-  # cleans it. GitHub's rust-cache action sets the same.
+  # OrbStack runner), which has to fit on the disk while the job runs. GitHub's
+  # rust-cache action sets the same.
   CARGO_INCREMENTAL: "0"
 
 default:
@@ -59,6 +59,10 @@ rust:
     - scripts/tests/gates.sh feature-behavior
     - scripts/tests/gates.sh doc
     - scripts/tests/gates.sh performance
+  # The build volume outlives the job, and the next one deletes target/ before
+  # it starts anyway.
+  after_script:
+    - rm -rf target
 
 frontend:
   stage: gate
@@ -146,6 +150,9 @@ coverage:
     - command -v cargo-llvm-cov || cargo install cargo-llvm-cov --version 0.9.1 --locked
   script:
     - scripts/tests/gates.sh coverage
+  # As in the rust job. The reports stay: artifacts are uploaded after this.
+  after_script:
+    - if [ -d target ]; then find target -mindepth 1 -maxdepth 1 ! -name coverage -exec rm -rf {} +; fi
   artifacts:
     when: always
     paths:
