@@ -1,0 +1,41 @@
+{
+ "schema_version": 3,
+ "claim": "installed_clients",
+ "candidate_commit": "6f2ed2db0bf4f0cde21689138948d4ec7ba21bf8",
+ "tag": "v0.9.14",
+ "local_build_commit": "711e74df98cfd4a36b9d4617d9ce73a5eb17c3dd",
+ "production_delta": "The local build was made with scripts/build-app.sh in a separate worktree at 711e74df; the tag commit differs only in a linter dependency that is not in the app. The final release installer below was built by the release workflow from the tag and is what was walked.",
+ "platform": "macOS arm64",
+ "version_observed": "0.9.14",
+ "local_executable_sha256": "b090486871187ee0a543e84091889704ecc764c6d405ddcad610d7e8c73be350",
+ "observed_on": "2026-12-02",
+ "observed": {
+  "local_build": "codesign --verify --deep --strict passed and the DMG passed hdiutil verify.",
+  "not_observed": [
+   "Any migration of earlier per-user data (the walk used a scratch database)",
+   "First-run setup wizard",
+   "A campaign, bisection or concolic enrichment completing from the desktop app",
+   "Draft issue and File issue for a binary finding",
+   "Go, Python, Java and JavaScript runs started from the desktop app",
+   "Physical-bench automotive operations",
+   "syzkaller campaigns from the desktop app"
+  ]
+ },
+ "final_release_installer": {
+  "workflow_run": 46815278530,
+  "candidate_commit": "6f2ed2db0bf4f0cde21689138948d4ec7ba21bf8",
+  "file": "oxfuzz_0.9.14_aarch64.dmg",
+  "sha256": "5be5b0c994c061ff186c5f9fa535bb56cb91734bd54c0506776706f91c205548",
+  "executable_sha256": "3d602281b0e1f0d57f12946d0eb43e1f08745efb2b84aca2c656b4f8ab07e2a1",
+  "observed_on": "2026-12-02",
+  "checks": [
+   "Downloaded asset SHA-256 matches GitHub metadata, as do the other four installers and the two .app.tar.gz archives",
+   "DMG verification and read-only mount succeeded; the Intel DMG also passed verification",
+   "Copied app passes codesign --verify --deep --strict (ad-hoc signature); bundle version 0.9.14; arm64 executable",
+   "Started from the copy against empty scratch data with a termination request at the end: it stayed up, opened one 1200x800 window and applied all 56 migrations, then exited on the request",
+   "The x86_64 RPM, installed with dnf on Fedora 45 under emulation, requires libssl.so.3, finds every library and kept running for 60 seconds under Xvfb with its database created; the 0.9.13 RPM failed to start there",
+   "Not installed to /Applications"
+  ],
+  "window": "Walked in front on the maintainer's screen with the maintainer's agreement, from the unmodified copy, with HOME, HF_APP_DIR and HF_CONFIG_DIR pointing at a scratch folder and a copy of the desktop app's provider configuration (DeepSeek), deleted afterwards. The app shares its web storage with the installed app, so it reopened the maintainer's last project, c-ares; 0.9.13 aborted with a stack overflow within 2 seconds in that state. 0.9.14 showed v0.9.14, and Discover on c-ares listed 98 candidates while the app kept running. A project folder holding the picinfo sample (an aarch64 file reader with a planted fault) was opened through the folder dialog. The Binary view read picinfo without running it (aarch64, 69.2 KiB) and suggested the file-argument mode. Draft seeds returned 8 model-proposed seeds in the PIC1 format and Refine with AI reduced the dictionary to PIC1. With CompCov on and persistent mode on main (target+0xb18), pressing Start session ran a one-minute session: 509,419 executions at 8,490 per second, 100% stability, one distinct finding, a SEGV at target+0xcbc confirmed by replay with an 8-byte input. The Triage view listed the binary session and its finding with four stack frames, and Explain with AI returned a note naming a null-pointer dereference through x22 at ldrb w2, [x22, x0], tying it to input bytes 7 and 4, with the disassembly sent shown beside it. Midway Google Chrome came to the front; the walk paused without clicking and resumed on the maintainer's word."
+ }
+}

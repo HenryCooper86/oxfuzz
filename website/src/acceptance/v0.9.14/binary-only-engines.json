@@ -1,0 +1,73 @@
+{
+ "schema_version": 3,
+ "claim": "binary_only_engines",
+ "release_gate": "Not one of the claims the release workflow checks. Published so that the binary-only features have a reviewable result.",
+ "candidate_commit": "6f2ed2db0bf4f0cde21689138948d4ec7ba21bf8",
+ "tag": "v0.9.14",
+ "observed_commit": "711e74df98cfd4a36b9d4617d9ce73a5eb17c3dd",
+ "candidate_delta": "The isolation, qualification and binary-only session tests ran in a separate worktree at 711e74df, the merge of the release commit, with no other changes in it (the qualification recorded an empty working-tree patch). The tag is on 6f2ed2db, one merge later, which changes only crates/hf-gui/package.json and package-lock.json: a newer minimatch, a development dependency of the linters that is not in the built app. The objdump and model-assist tests ran on the tag commit itself.",
+ "platform": "macOS 27.2 arm64 / Linux arm64 Docker",
+ "sandbox_image": {
+  "reference": "oxfuzz/fuzz-sandbox:0.2.4",
+  "id": "sha256:1c292dbbd5bb16f5489444942542c9c7a5969da7d4f0cf3fce284c38ce39c431",
+  "architecture": "linux/arm64",
+  "distribution": "The image published to GitHub Container Registry for 0.9.11 (ghcr.io/henrycooper86/oxfuzz-fuzz-sandbox@sha256:44b0b5f951634e368e5ed8acb25da84b3ab8a12913ac6fddddf6c23d3620677d), tagged with the local name. 0.9.12 to 0.9.14 use the same image. The 0.9.14 Dockerfile also installs autopoint and gettext; the published image predates that change and was not rebuilt for these runs."
+ },
+ "command": "cargo test --locked -p hf-service --lib -- --ignored --test-threads=1 --nocapture binary_only::live_tests (then the reruns below), and on the tag commit binary_disasm::tests::live_ and binary_assist::tests::live_ with a provider configured",
+ "started_utc": "2026-12-02T02:13:46Z",
+ "ended_utc": "2026-12-02T08:50:09Z",
+ "exit_code": 101,
+ "tests_passed": 7,
+ "tests_failed": 1,
+ "provider_and_approval": "The session tests compile C programs with planted defects without instrumentation in the sandbox; no model is asked and no approval requested. The model-assist test used the desktop app's configured provider (DeepSeek) through a copy of its configuration, deleted after the run. The tests call the service operations directly. The objdump and model-assist tests read the picinfo session that the 0.9.14 desktop installer recorded on 2026-12-02 (a one-minute persistent-mode session with one confirmed finding).",
+ "results": [
+  {
+   "test": "live_qemu_session_finds_and_confirms_a_planted_crash",
+   "result": "passed",
+   "observed": "File input: 112,620 executions at 2,815 per second; standard input: 264,465 at 6,611 per second. In both, the planted SEGV was found, confirmed by replay and minimized."
+  },
+  {
+   "test": "live_dictionary_reaches_afl_and_a_session_continues_from_its_queue",
+   "result": "passed",
+   "observed": "The memcmp token was reached through the dictionary (73,181 executions, one finding); the continued session carried 2 inputs from the first session's queue."
+  },
+  {
+   "test": "live_compcov_finds_a_magic_value_and_a_stopped_session_keeps_its_results",
+   "result": "passed",
+   "observed": "The session was stopped after 90 seconds and ended at 92.8 seconds with 215,010 executions, keeping its one finding: the 32-bit constant was reached and the crash confirmed. 0.9.13 stopped this test at 30 seconds and missed the constant in 2 of 6 runs; main now gives it 90 seconds."
+  },
+  {
+   "test": "live_persistent_session_loops_on_main_faster_and_stays_stable",
+   "result": "failed in the first run, passed in 3 of 3 reruns",
+   "observed": "Both sessions found and confirmed the crash at 100% stability with main as the loop entry (target+0x818). The first run measured 4,254 executions per second in persistent mode against 3,767 without it, 1.13 times, below the test's 1.5-times threshold; the host's load average was about 12 at the time. Run alone three times afterwards it passed at 7,593, 7,926 and 7,771 executions per second (load averages 9.2, 6.4 and 5.8). The persistent-mode code is unchanged in behaviour since 0.9.12."
+  },
+  {
+   "test": "live_socket_session_fuzzes_a_server_through_its_first_connection",
+   "result": "passed",
+   "observed": "12,297 executions at 307 per second, no hangs; the planted crash in the TCP server was found, confirmed and minimized."
+  },
+  {
+   "test": "live_socket_sessions_reach_datagram_servers_and_stateful_exchanges",
+   "result": "passed in 3 of 3 runs",
+   "observed": "In each run the planted crash was found, confirmed and grouped into one distinct finding for the UDP server (12,685 executions in the first run), the stateful UDP exchange and the stateful TCP exchange."
+  },
+  {
+   "test": "live_objdump_disassembles_a_findings_crash_site_in_the_sandbox",
+   "result": "passed",
+   "observed": "GNU objdump in the sandbox disassembled the faulting frame of the picinfo finding, marking ldrb w2, [x22, x0] at target+0xcbc with => and the caller's return address at target+0xa30 with ->."
+  },
+  {
+   "test": "live_binary_assists_round_trip_through_the_provider",
+   "result": "passed",
+   "observed": "Seed drafting returned six seeds in the PIC1 format; dictionary refinement reduced the candidate tokens to [\"PIC1\"]; the crash explanation was returned with the disassembly attached and read back from the store. Model output is not checked for correctness beyond these facts."
+  }
+ ],
+ "not_covered": [
+  "A session through `oxfuzz binary`; filing against a live tracker. The desktop app's binary flow is covered by the installed-client record.",
+  "x86-64 targets: the linux/amd64 image under emulation does not run binary-only sessions, and no native Linux x86_64 host was used."
+ ],
+ "limitations": [
+  "Rates are from 25- to 90-second runs on this machine and are not benchmarks.",
+  "The Docker socket was named with DOCKER_HOST (OrbStack's socket), because this host has no /var/run/docker.sock and the runs redirect HOME."
+ ]
+}

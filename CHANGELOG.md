@@ -72,6 +72,10 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- The desktop app no longer aborts with a stack overflow when it opens a project
+  with deeply nested code. Discovery walked each syntax tree recursively; on
+  0.9.13 reopening such a project (c-ares, for one) killed the app about two
+  seconds after it started.
 - A model call that fails on one provider moves to the next one in the same
   call, as the README says. It did so only on the following call, so a command
   that makes one call failed when its first provider was down.
