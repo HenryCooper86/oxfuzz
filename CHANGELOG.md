@@ -10,6 +10,8 @@ retain only the current release; older entries remain here as the record.
 
 ## Unreleased
 
+## 0.9.14 - 2026-12-02
+
 ### Added
 
 - Run History checks the health of a campaign on demand, including whether a
