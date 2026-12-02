@@ -1,0 +1,71 @@
+{
+ "schema_version": 3,
+ "claim": "userspace_engines",
+ "candidate_commit": "6f2ed2db0bf4f0cde21689138948d4ec7ba21bf8",
+ "tag": "v0.9.14",
+ "qualification_commit": "711e74df98cfd4a36b9d4617d9ce73a5eb17c3dd",
+ "qualification_patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+ "candidate_delta": "The isolation, qualification and binary-only session tests ran in a separate worktree at 711e74df, the merge of the release commit, with no other changes in it (the qualification recorded an empty working-tree patch). The tag is on 6f2ed2db, one merge later, which changes only crates/hf-gui/package.json and package-lock.json: a newer minimatch, a development dependency of the linters that is not in the built app. The objdump and model-assist tests ran on the tag commit itself.",
+ "source_sha256": "a21529ba223ec0a03b349e9f78b879eed69dc60d8d130dbac1b97fb7bf05a591",
+ "status": "passed",
+ "started_at": "2026-12-02T02:10:59.668964+00:00",
+ "ended_at": "2026-12-02T02:13:46.160762+00:00",
+ "platform": "macOS-27.2.1-arm64-arm-64bit",
+ "sandbox_image": {
+  "reference": "oxfuzz/fuzz-sandbox:0.2.4",
+  "id": "sha256:1c292dbbd5bb16f5489444942542c9c7a5969da7d4f0cf3fce284c38ce39c431",
+  "architecture": "linux/arm64",
+  "distribution": "The image published to GitHub Container Registry for 0.9.11 (ghcr.io/henrycooper86/oxfuzz-fuzz-sandbox@sha256:44b0b5f951634e368e5ed8acb25da84b3ab8a12913ac6fddddf6c23d3620677d), tagged with the local name. 0.9.12 to 0.9.14 use the same image. The 0.9.14 Dockerfile also installs autopoint and gettext; the published image predates that change and was not rebuilt for these runs."
+ },
+ "cycles": 1,
+ "cpu_cores": 1,
+ "memory_mib": 2048,
+ "smoke_and_replay_duration_secs": 10,
+ "review": "Provider review passed before execution for all three engines, using a local Ollama model (qwen3:8b), as for 0.9.11 to 0.9.13. Explicit human approval covers this exact source pair, unchanged since 0.9.10 (digest a21529ba...a591).",
+ "cleanup": "verified_by_fixture",
+ "engines": {
+  "libfuzzer": {
+   "smoke_passed": true,
+   "smoke_duration_secs": 10,
+   "smoke_execs_per_sec": 1099775.0,
+   "smoke_crashes": 0,
+   "stop_ms": 768,
+   "campaign_run_id": "c2b15ed8-6ab7-4ec9-8b4b-cc745c61aeab",
+   "replay_run_id": "58ebc364-b0b2-44e4-8000-2366503d9cfc",
+   "binary_sha256": "4bf4a4056cdb4b02400bd74b21261ce2f00b543fd47c1231d3ed8116858d63a2"
+  },
+  "afl++": {
+   "smoke_passed": true,
+   "smoke_duration_secs": 10,
+   "smoke_execs_per_sec": 207810.82,
+   "smoke_crashes": 0,
+   "stop_ms": 1055,
+   "campaign_run_id": "2511aa33-16a9-4664-998f-7db4c391d30e",
+   "replay_run_id": "846e998f-49ed-4ae9-8154-41dbeabd63f2",
+   "binary_sha256": "87bc80a92dc98d0a254692a4e3f796a8f483e425564ffd01cde09584cc6ffb04"
+  },
+  "honggfuzz": {
+   "smoke_passed": true,
+   "smoke_duration_secs": 10,
+   "smoke_execs_per_sec": 164997.0,
+   "smoke_crashes": 0,
+   "stop_ms": 380,
+   "campaign_run_id": "2c2b158c-1df2-45c2-9b67-794acd8fccee",
+   "replay_run_id": "1e58c165-740f-4439-9ba0-9acb446e5549",
+   "binary_sha256": "d815b8d237eaf4c3699cda2c00a9ff431990e030ec0206ba429c60e81f35cc74"
+  }
+ },
+ "related_records": {
+  "binary_only_engines": "https://oxfuzz.bionicloud.net/acceptance/v0.9.14/binary-only-engines.json",
+  "language_engines": "https://oxfuzz.bionicloud.net/acceptance/v0.9.8/language-and-binary-engines.json"
+ },
+ "limitations": [
+  "One short cycle per engine does not establish long-duration stability or a statistical latency percentile.",
+  "No crashes occurred; crash reproduction and symbolization are not claimed by this cycle.",
+  "Executed on macOS arm64 with a Linux arm64 Docker sandbox; not a Linux desktop installation test. Windows is not supported.",
+  "The pre-execution review used a small local model rather than the provider configured for the desktop app.",
+  "This cycle covers C sources on libFuzzer, AFL++ and honggfuzz. The Go, Python, Java and JavaScript engines were not requalified for this record; the 2026-12-01 end-to-end check on main 9bc754e6 ran each of them, and their last published live results are the 0.9.8 related record.",
+  "The qualification drives the service operations from a test, not from the desktop app.",
+  "The Docker socket was named with DOCKER_HOST (OrbStack's socket), because this host has no /var/run/docker.sock and the runs redirect HOME."
+ ]
+}
