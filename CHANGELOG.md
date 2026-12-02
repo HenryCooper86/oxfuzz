@@ -12,6 +12,12 @@ retain only the current release; older entries remain here as the record.
 
 ### Added
 
+- Run History checks the health of a campaign on demand, including whether a
+  coverage plateau could be judged (`oxfuzz health --run`).
+- Run History stops any active run: one from a campaign, a schedule or the
+  command line as well as the window's own (`oxfuzz runs stop`).
+- The automotive live capture takes a capture window in seconds
+  (`oxfuzz automotive monitor --seconds`).
 - **Fuzz this project** runs the fuzz harness a project already ships: a C/C++
   `LLVMFuzzerTestOneInput` or AFL++/honggfuzz loop, an Atheris script, a Jazzer
   `fuzzerTestOneInput` class or a Jazzer.js `fuzz` export. It is built and run

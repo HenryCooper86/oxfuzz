@@ -5,7 +5,9 @@ import { getTransport, isTauriEnvironment, onDataChanged, emitDataChanged } from
 import { formatInvokeError, formatRunHistoryError } from "../lib/invokeError";
 import { useI18n } from "../i18nContext";
 import { RunListFilters } from "../components/RunListFilters";
+import { RunHealthPanel } from "../components/RunHealthPanel";
 import { RunRecordPanel } from "../components/RunRecordPanel";
+import { StopRunButton } from "../components/StopRunButton";
 import { filterRuns, type RunListFilter } from "../lib/parityDiscovery";
 import { useProject } from "../providers/project";
 import { useToast } from "../components/ui/toastContext";
@@ -500,7 +502,9 @@ function ScopedRunsView({ onNavigate, focusedId, onClearFocus, onReviewFindings 
                 {isOpen && (
                   <div className="surface-card mt-1" style={{ padding: "var(--space-md)" }}>
                     <RunEvidenceSummary run={r} onFindings={onReviewFindings ? () => onReviewFindings(r) : undefined} onReport={onNavigate ? () => { setActiveProject(r.project_root); onNavigate("reports"); } : undefined} />
+                    <StopRunButton runId={r.id} status={r.status} />
                     <RunRecordPanel runId={r.id} />
+                    {r.kind.toLowerCase() === "campaign" && <RunHealthPanel runId={r.id} />}
                     {data === "loading" || data === undefined ? (
                       <p className="text-xs text-text-muted">{t("runs.loadingCurve")}</p>
                     ) : !Array.isArray(data) ? (

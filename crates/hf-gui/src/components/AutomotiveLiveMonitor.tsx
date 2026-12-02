@@ -1,3 +1,4 @@
+import "../i18n.parityDiscovery";
 import { useState } from "react";
 import { Radio, ShieldAlert } from "lucide-react";
 import { useI18n } from "../i18nContext";
@@ -9,7 +10,7 @@ import {
 } from "../lib/automotive";
 import { useToast } from "./ui/toastContext";
 import { AutomotiveSimulatorEnded } from "./AutomotiveSimulator";
-import { Badge, Button, Select } from "./ui";
+import { Badge, Button, Input, Select } from "./ui";
 
 interface AutomotiveLiveMonitorProps {
   projectRoot: string;
@@ -38,13 +39,18 @@ export function AutomotiveLiveMonitor({
   const [busy, setBusy] = useState(false);
   // The interface whose last capture saw no traffic, shown beside the button.
   const [quietInterface, setQuietInterface] = useState<string | null>(null);
+  // Empty: the service listens for its default window.
+  const [windowText, setWindowText] = useState("");
   const [ended, setEnded] = useState<AutomotiveSimulatorOutcome | null>(null);
   const allowed =
     settings.enabled && settings.allowed_modes.includes("virtual_can") && interfaces.length > 0;
   const ready = allowed && simulatorPath !== "";
+  const windowSecs = windowText.trim() === "" ? undefined : Number(windowText);
+  const windowInvalid =
+    windowSecs !== undefined && (!Number.isSafeInteger(windowSecs) || windowSecs < 1);
 
   async function start() {
-    if (!ready || busy) return;
+    if (!ready || busy || windowInvalid) return;
     setBusy(true);
     setQuietInterface(null);
     setEnded(null);
@@ -54,6 +60,7 @@ export function AutomotiveLiveMonitor({
         interface: iface,
         protocol,
         simulatorPath,
+        windowSecs,
       });
       setEnded(outcome.simulator ?? null);
       toast({
@@ -101,7 +108,18 @@ export function AutomotiveLiveMonitor({
           disabled={!ready}
           className="min-w-32"
         />
-        <Button variant="primary" loading={busy} disabled={!ready || busy} onClick={() => void start()}>
+        <Input
+          type="number"
+          min={1}
+          className="w-40"
+          aria-label={t("parityDiscovery.automotive.window")}
+          placeholder={t("parityDiscovery.automotive.window")}
+          aria-invalid={windowInvalid}
+          value={windowText}
+          disabled={!ready || busy}
+          onChange={(event) => setWindowText(event.target.value)}
+        />
+        <Button variant="primary" loading={busy} disabled={!ready || busy || windowInvalid} onClick={() => void start()}>
           {t("automotive.live.start")}
         </Button>
       </div>

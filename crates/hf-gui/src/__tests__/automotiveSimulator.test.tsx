@@ -101,3 +101,20 @@ it("says nothing about a simulator that ran to the end", async () => {
   );
   expect(host.textContent).toBe("");
 });
+
+it("sends the chosen capture window and the default when it is left empty", async () => {
+  await mount("ecu.py");
+  io.invoke.mockResolvedValue({
+    operation_id: "op", result: { result: "capture_analysis", data: {} }, transcript_sha256: null, artifact_dir: "a", simulator: null,
+  });
+  await act(async () => button("Start live capture").click());
+  expect(io.invoke.mock.calls[0][1]).not.toHaveProperty("windowSecs");
+  const field = host.querySelector<HTMLInputElement>('input[aria-label="Capture window (seconds)"]');
+  if (!field) throw new Error("no window field");
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(field, "12");
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => button("Start live capture").click());
+  expect(io.invoke.mock.calls[1][1]).toMatchObject({ windowSecs: 12 });
+});

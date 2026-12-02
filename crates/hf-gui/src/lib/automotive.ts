@@ -549,6 +549,8 @@ export interface LiveMonitorInput {
   protocol?: AutomotiveProtocol;
   /** Program in the project that answers on the private virtual bus. */
   simulatorPath: string;
+  /** Seconds to listen; the service default when absent. */
+  windowSecs?: number;
 }
 
 /**
@@ -566,6 +568,7 @@ export function liveMonitorAutomotive(
       interface: input.interface,
       protocol: input.protocol ?? "can",
       simulatorPath: input.simulatorPath,
+      ...(input.windowSecs === undefined ? {} : { windowSecs: input.windowSecs }),
     },
   );
 }
