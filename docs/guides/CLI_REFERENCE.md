@@ -102,8 +102,9 @@ A fully offline first run is therefore
 
 ### 3. Authorize execution before the first run
 
-Compiling or running a generated harness and launching a fuzzer are high-risk
-actions. The default guardrail policy requires approval for them. On a terminal
+Running a generated harness and launching a fuzzer are high-risk actions. The
+default guardrail policy requires approval for them. Compiling a harness in the
+sandbox is allowed without a prompt and recorded. On a terminal
 (stdin and stderr both TTYs) the CLI asks per action:
 
 ```text
@@ -284,7 +285,7 @@ measured no aggregate coverage gain. See
 | `build profile show\|set\|clear ...` | Read or explicitly change the optional project build profile (`--build-system cmake\|make\|meson\|autotools\|bazel`; see "Build profiles" below). `show` remains available in builds without Build Doctor. |
 | `build history <project> [--limit N] [--json]` | Read retained diagnosis and build output. |
 | `build run <project> --expected-profile-sha256 <digest> [--json]` | Execute the exact reviewed profile in the sandbox and reject a stale profile digest. |
-| `coverage <project> --target <sym> [--lcov <file>] [--html <file>]` | Summarize line/region/function coverage. `--lcov` writes the line-by-line result as an lcov tracefile with project-relative paths (for `genhtml`, Codecov, or an editor gutter); `--html` writes it as one self-contained page with the staged source, no script and no external resource. Both read the same cached measurement as the summary and exit non-zero when no measurement is available. The measurement is the C harness corpus replay under the libFuzzer coverage build. |
+| `coverage <project> --target <sym> [--lcov <file>] [--html <file>]` | Summarize line/region/function coverage. `--lcov` writes the line-by-line result as an lcov tracefile with project-relative paths (for `genhtml`, Codecov, or an editor gutter); `--html` writes it as one self-contained page with the staged source, no script and no external resource. Both read the same cached measurement as the summary and exit non-zero when no measurement is available. The measurement is the C or C++ harness corpus replay under the libFuzzer coverage build. |
 | `unreached <project> [--lang c]` | Rank entry points that no retained coverage measurement has ever covered. Reads cached measurements; never triggers one. |
 | `attribution <project> [--lang c]` | Attribute every discovered target against retained coverage and order the result for the next harness: untouched first, partial frontier next, saturated last. |
 | `regress <project> --target <sym>` | Re-run the known crash reproducers and report which still crash. honggfuzz inputs are replayed through honggfuzz, because its input buffer is what exposes a short over-read. A clean replay is reported as `NO CRASH ON REPLAY`, not as a fix. |

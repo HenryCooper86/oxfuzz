@@ -23,7 +23,7 @@ The open-source AI fuzzing agent for C, C++ and Rust.
 Point oxfuzz at a source folder. It picks the functions worth attacking, writes
 the harness, runs AFL++, libFuzzer, honggfuzz or syzkaller in a sandbox, and
 hands back every crash with the input and stack trace that reproduce it. You
-approve every step. Desktop app, CLI, and REST API over one service core.
+approve every run. Desktop app, CLI, and REST API over one service core.
 
 <p align="center">
   <img src="website/src/screenshots/oxfuzz-at-work.gif" alt="Recording of oxfuzz showing a generated harness, running a one-minute AFL++ campaign with live coverage and speed, and listing the resulting finding" width="900">
@@ -74,8 +74,8 @@ your team can replay it.
 
 **Nothing runs unreviewed**
 
-Generated code is built and run in a container with no network, and only after
-you approve it.
+Generated code is built in a container with no network, and runs there only
+after you approve it.
 
 </td>
 </tr>
@@ -227,7 +227,8 @@ The **[CLI Reference](docs/guides/CLI_REFERENCE.md)** covers every subcommand.
 
 Docker must be installed and running. An LLM provider is needed for harness
 drafting and AI ranking; without one, use the work-order flow below with
-`--ai off`. Harness compilation and fuzzer launches are approval-gated high-risk actions:
+`--ai off`. A harness compiles in the sandbox without a prompt; running one and
+launching a fuzzer are approval-gated high-risk actions:
 on a terminal the CLI asks per action (`[y]es` once, `[n]o`, or `[a]lways` for
 that action kind this session); piped or CI runs never prompt and read consent
 from the environment instead (`HF_AUTO_APPROVE=1`, or `HF_GUARDRAILS=permissive`

@@ -17,7 +17,9 @@ use uuid::Uuid;
 
 use super::coverage_cache::frontier_refine_lines;
 #[cfg(feature = "coverage-blockers")]
-use super::coverage_cache::{coverage_signature, export_cache, parse_covered_functions};
+use super::coverage_cache::{
+    coverage_signature, export_cache, has_measurable_harness, parse_covered_functions,
+};
 use super::crash_inputs::is_regular_file;
 use super::guards::{ensure_run_journal_durable, PersistedRunGuard};
 #[cfg(test)]
@@ -3189,7 +3191,7 @@ impl ServiceContainer {
         lang: TargetLanguage,
     ) -> Vec<hf_prompt::SeedFrontier> {
         let workspace = workspace_dir(project, target);
-        if !workspace.join("harness.c").exists() {
+        if !has_measurable_harness(&workspace) {
             return Vec::new();
         }
         // The cache key and signature mirror `coverage_export_json_cached`

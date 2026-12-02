@@ -56,9 +56,11 @@ the CLI (like `serve`, which always runs unattended) reads consent from the
 environment instead (`.env.example` documents every variable):
 
 - `HF_AUTO_APPROVE=1` -- with the default guardrail policy, approves the
-  high-risk actions (harness compile, harness run, fuzzer launch) for an
+  high-risk actions (harness run, promotion, fuzzer launch) for an
   unattended process. It also approves without prompting on a terminal. Leave
-  it unset until you have decided to trust the reviewed harness.
+  it unset until you have decided to trust the reviewed harness. A harness
+  compile needs no approval and is recorded: it runs the build tools in the
+  no-network sandbox, which for Rust can include the project's build scripts.
 - `HF_GUARDRAILS=permissive` -- auto-approves every action with an audit
   trail. For trusted local loops only.
 - `HF_USE_DOCKER=0` -- forces the non-executing stub runtime; every build and

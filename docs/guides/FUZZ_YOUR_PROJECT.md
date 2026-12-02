@@ -29,7 +29,7 @@ when something fails, see [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
 Every harness build and fuzz run executes inside the Docker sandbox with
 networking disabled. Nothing generated is executed on your host, and every
-high-risk step (compile, smoke run, fuzzer launch, project build) asks for
+high-risk step (smoke run, promotion, fuzzer launch, project build) asks for
 approval. See [SAFETY_MODEL.md](SAFETY_MODEL.md).
 
 ## What works today
@@ -383,7 +383,7 @@ oxfuzz build run $P --expected-profile-sha256 <profile_sha256 from the output>
 # Approve the project build when asked; it runs `cmake -S . -B .oxfuzz-build ...`
 oxfuzz discover $P --lang c
 oxfuzz fuzz $P --lang c --target tlv_decode --engine libfuzzer
-# Approve compile, smoke, promotion, and the campaign when asked.
+# Approve smoke, promotion, and the campaign when asked.
 oxfuzz triage $P --target tlv_decode
 oxfuzz repro $P --target tlv_decode --engine libfuzzer --out tlv-repro
 oxfuzz sarif $P --target tlv_decode --out tlv.sarif

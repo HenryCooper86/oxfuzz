@@ -292,7 +292,7 @@ impl Guardrails {
     }
 
     /// Construct from the environment. The default is the safe env-gated policy:
-    /// high-risk actions (harness compile/run, fuzzer execution) require explicit
+    /// high-risk actions (harness run, fuzzer execution) require explicit
     /// consent via `HF_AUTO_APPROVE=1`. `HF_GUARDRAILS=permissive` opts out into
     /// auto-approve-with-audit for trusted local loops; `strict` is an alias for
     /// the default and remains accepted for compatibility.

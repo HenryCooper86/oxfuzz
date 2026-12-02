@@ -57,6 +57,27 @@ class GateDispatcherTests(unittest.TestCase):
             cwd=REPOSITORY_ROOT,
         )
 
+    def test_sidecar_tests_skip_a_python_older_than_the_sidecar_needs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            stub_dir = pathlib.Path(directory)
+            chosen = stub_dir / "chosen"
+            # An old python3 fails the version check; 3.13 passes and records
+            # that the venv was created with it.
+            self.make_stub(stub_dir, "python3", "exit 1")
+            self.make_stub(
+                stub_dir,
+                "python3.14",
+                'if [ "$1" = -c ]; then exit 1; fi',
+            )
+            self.make_stub(
+                stub_dir,
+                "python3.13",
+                f'if [ "$1" = -c ]; then exit 0; fi\necho "$@" > "{chosen}"; exit 3',
+            )
+            result = self.run_gates(["sidecar-tests"], stub_dir)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("-m venv", chosen.read_text(encoding="utf-8"))
+
     def test_passing_tests_with_long_output_exit_zero(self) -> None:
         """A passing run must not fail the gate because its output was long.
 

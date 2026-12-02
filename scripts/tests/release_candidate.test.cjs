@@ -341,3 +341,14 @@ test('publication refuses a CI rerun or replacement during its final job query',
     assert.equal(fake.updates.length, 0);
   }
 }));
+
+test('Linux packages declare the OpenSSL 3 libraries the binary links', () => {
+  // Fedora 45 ships OpenSSL 4: the 0.9.13 RPM installed there and then failed
+  // to start, because nothing asked for libssl.so.3.
+  const config = JSON.parse(require('node:fs').readFileSync(
+    require('node:path').resolve(__dirname, '../../crates/hf-gui/src-tauri/tauri.conf.json'), 'utf8'));
+  assert.deepEqual(config.bundle.linux.rpm.depends, [
+    'libssl.so.3()(64bit)', 'libcrypto.so.3()(64bit)',
+  ]);
+  assert.deepEqual(config.bundle.linux.deb.depends, ['libssl3t64 | libssl3']);
+});

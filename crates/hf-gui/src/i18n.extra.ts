@@ -552,6 +552,7 @@ export const [enExtra, zhExtra] = dictionaries({
   "artifacts.loadFailed": ["Failed to load artifacts","加载产物失败"],
   "artifacts.minimized": ["minimized","已最小化"],
   "artifacts.savedTo": ["Saved to {path}","已保存到 {path}"],
+  "artifacts.noProjectHint": ["Open a project to see its crash reproducers and corpus inputs.","打开项目以查看其崩溃复现输入和语料库输入。"],
   "artifacts.scanHint": ["Scan to collect crash and corpus artifacts.","扫描以收集崩溃和语料库产物。"],
   "artifacts.scanning": ["Scanning...","扫描中…"],
   "artifacts.title": ["Artifacts","产物"],

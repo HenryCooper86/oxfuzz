@@ -526,16 +526,58 @@ fn in_call_backoff(attempt: usize, class: &error_classifier::StandardError) -> D
         .min(MAX_IN_CALL_BACKOFF)
 }
 
-#[async_trait]
-impl ProviderPool for ProviderPoolImpl {
-    #[instrument(skip(self, request), fields(tags = ?route.required_tags))]
-    async fn chat_completion(
+impl ProviderPoolImpl {
+    /// Run `call` on the provider the route selects, moving to the next one
+    /// while the failure froze the provider it ran on. A failure that froze
+    /// nothing (a budget denial, a refused prompt, an oversized request) is the
+    /// caller's on any provider, and a pinned route names its only provider,
+    /// so neither is tried elsewhere.
+    async fn with_failover<T, F, Fut>(
         &self,
-        request: &ChatRequest,
         route: &RouteRequest,
+        call: F,
+    ) -> Result<T, ProviderError>
+    where
+        F: Fn(usize) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ProviderError>>,
+    {
+        let mut tried = Vec::new();
+        let mut last_error: Option<ProviderError> = None;
+        loop {
+            let idx = match (
+                self.router.select(&self.routable_providers(), route),
+                last_error.take(),
+            ) {
+                (Ok(idx), None) => idx,
+                (Ok(idx), Some(_)) if !tried.contains(&idx) => idx,
+                // Nothing is left to try, or a concurrent thaw made a provider
+                // this call already used selectable again.
+                (_, Some(error)) | (Err(error), None) => return Err(error),
+            };
+            let error = match call(idx).await {
+                Ok(value) => return Ok(value),
+                Err(error) => error,
+            };
+            let entry = &self.providers[idx];
+            if route.pinned_provider_id.is_some() || !entry.freeze_manager.is_frozen() {
+                return Err(error);
+            }
+            tracing::warn!(
+                provider_id = %entry.provider.metadata().id,
+                %error,
+                "provider failed; trying the next one"
+            );
+            tried.push(idx);
+            last_error = Some(error);
+        }
+    }
+
+    /// Run one completion on the provider at `idx`, retrying it in place.
+    async fn complete_on(
+        &self,
+        idx: usize,
+        request: &ChatRequest,
     ) -> Result<ChatResponse, ProviderError> {
-        let routable = self.routable_providers();
-        let idx = self.router.select(&routable, route)?;
         let entry = &self.providers[idx];
 
         // Acquire global semaphore permit if configured.
@@ -568,7 +610,7 @@ impl ProviderPool for ProviderPoolImpl {
         // In-call retry (L7): a transient failure (5xx / network / rate-limit /
         // unknown) is retried on the selected provider with backoff before the
         // call gives up, so a single blip does not fail the whole turn. The
-        // provider is frozen (for next-call failover) only once the in-call
+        // provider is frozen (so the call fails over) only once the in-call
         // retries are spent, or immediately for a non-transient error. Permits and
         // the active-request guard are held across the retries -- this is one
         // logical in-flight call.
@@ -602,14 +644,12 @@ impl ProviderPool for ProviderPoolImpl {
         Err(error)
     }
 
-    #[instrument(skip(self, request), fields(tags = ?route.required_tags))]
-    async fn chat_completion_stream(
+    /// Start one stream on the provider at `idx`.
+    async fn stream_on(
         &self,
+        idx: usize,
         request: &ChatRequest,
-        route: &RouteRequest,
     ) -> Result<ChatStreamResponse, ProviderError> {
-        let routable = self.routable_providers();
-        let idx = self.router.select(&routable, route)?;
         let entry = &self.providers[idx];
 
         // Acquire OWNED permits: a streaming response outlives this function, so
@@ -752,6 +792,29 @@ impl ProviderPool for ProviderPoolImpl {
                 Err(e)
             }
         }
+    }
+}
+
+#[async_trait]
+impl ProviderPool for ProviderPoolImpl {
+    #[instrument(skip(self, request), fields(tags = ?route.required_tags))]
+    async fn chat_completion(
+        &self,
+        request: &ChatRequest,
+        route: &RouteRequest,
+    ) -> Result<ChatResponse, ProviderError> {
+        self.with_failover(route, |idx| self.complete_on(idx, request))
+            .await
+    }
+
+    #[instrument(skip(self, request), fields(tags = ?route.required_tags))]
+    async fn chat_completion_stream(
+        &self,
+        request: &ChatRequest,
+        route: &RouteRequest,
+    ) -> Result<ChatStreamResponse, ProviderError> {
+        self.with_failover(route, |idx| self.stream_on(idx, request))
+            .await
     }
 
     fn report_error(&self, provider_id: &ProviderId, error: &ProviderError) {
@@ -1305,6 +1368,140 @@ mod tests {
             result,
             Err(ProviderError::NoProviderAvailable { .. })
         ));
+    }
+
+    /// A provider whose every call is refused by the workflow's model budget.
+    struct BudgetDenied(Arc<dyn LlmProvider>);
+
+    #[async_trait]
+    impl LlmProvider for BudgetDenied {
+        async fn chat_completion(&self, _: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+            Err(ProviderError::ModelBudgetDenied {
+                scope_id: "scope".into(),
+                reason: "calls".into(),
+            })
+        }
+        async fn chat_completion_stream(
+            &self,
+            _: &ChatRequest,
+        ) -> Result<ChatStreamResponse, ProviderError> {
+            Err(ProviderError::ModelBudgetDenied {
+                scope_id: "scope".into(),
+                reason: "calls".into(),
+            })
+        }
+        fn metadata(&self) -> &ProviderMetadata {
+            self.0.metadata()
+        }
+    }
+
+    fn preferring_first() -> RouteRequest {
+        RouteRequest {
+            required_tags: vec!["gen".into()],
+            preferred_tags: vec!["first".into()],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn one_call_fails_over_to_the_next_provider() {
+        // A CLI command makes one call per process, so failing over only on the
+        // next call never did: a dead first provider failed every command.
+        let pool = ProviderPoolImpl::from_providers(
+            vec![
+                MockProvider::failing("p1", vec!["gen", "first"]),
+                MockProvider::ok("p2", vec!["gen"]),
+            ],
+            &test_config(),
+        );
+
+        let response = pool
+            .chat_completion(&test_request(), &preferring_first())
+            .await
+            .expect("p2 serves the call p1 could not");
+
+        assert_eq!(response.provider_id, Some(ProviderId::from_string("p2")));
+        let statuses = pool.provider_statuses().await;
+        assert!(statuses[0].is_frozen, "the failed provider is frozen");
+        assert_eq!(statuses[0].total_errors, 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_stream_start_fails_over_to_the_next_provider() {
+        let pool = ProviderPoolImpl::from_providers(
+            vec![
+                MockProvider::failing("p1", vec!["gen", "first"]),
+                MockProvider::ok("p2", vec!["gen"]),
+            ],
+            &test_config(),
+        );
+
+        let response = pool
+            .chat_completion_stream(&test_request(), &preferring_first())
+            .await
+            .expect("p2 streams the call p1 could not");
+
+        assert_eq!(response.provider_id, Some(ProviderId::from_string("p2")));
+    }
+
+    #[tokio::test]
+    async fn a_call_every_provider_fails_returns_the_last_error_once_each() {
+        let pool = ProviderPoolImpl::from_providers(
+            vec![
+                MockProvider::failing("p1", vec!["gen"]),
+                MockProvider::failing("p2", vec!["gen"]),
+            ],
+            &test_config(),
+        );
+
+        let error = pool
+            .chat_completion(&test_request(), &preferring_first())
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(error, ProviderError::ServerError { .. }),
+            "{error}"
+        );
+        for status in pool.provider_statuses().await {
+            assert_eq!(status.total_errors, 1, "{}", status.id);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pinned_provider_or_a_budget_denial_is_not_failed_over() {
+        let pinned = ProviderPoolImpl::from_providers(
+            vec![
+                MockProvider::failing("p1", vec!["gen"]),
+                MockProvider::ok("p2", vec!["gen"]),
+            ],
+            &test_config(),
+        );
+        let route = RouteRequest {
+            pinned_provider_id: Some(ProviderId::from_string("p1")),
+            ..Default::default()
+        };
+        assert!(pinned
+            .chat_completion(&test_request(), &route)
+            .await
+            .is_err());
+
+        let budget = ProviderPoolImpl::from_providers(
+            vec![
+                Arc::new(BudgetDenied(MockProvider::ok("p1", vec!["gen", "first"]))),
+                MockProvider::ok("p2", vec!["gen"]),
+            ],
+            &test_config(),
+        );
+        assert!(matches!(
+            budget
+                .chat_completion(&test_request(), &preferring_first())
+                .await,
+            Err(ProviderError::ModelBudgetDenied { .. })
+        ));
+        for pool in [&pinned, &budget] {
+            assert_eq!(pool.provider_statuses().await[1].total_requests, 0);
+        }
     }
 
     #[tokio::test]

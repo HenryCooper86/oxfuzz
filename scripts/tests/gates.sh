@@ -251,12 +251,28 @@ gate_frontend_test() {
 # a throwaway virtual environment. No CI job ran them before, and a capture
 # that is not PCAP reached users as "sidecar operation failed unexpectedly".
 gate_sidecar_tests() {
-  local venv
+  local venv python
+  python="$(sidecar_python)"
   venv="$(mktemp -d)"
-  python3 -m venv "${venv}"
+  "${python}" -m venv "${venv}"
   "${venv}/bin/python" -m pip install --quiet --no-deps \
     -r sidecars/scapy_automotive/requirements-can.txt
   sidecar_unittests "${venv}/bin/python"
+}
+
+# The first Python on PATH new enough for the sidecar (its pyproject.toml
+# requires 3.11). macOS ships an older python3 first on PATH.
+sidecar_python() {
+  local candidate
+  for candidate in python3 python3.14 python3.13 python3.12 python3.11; do
+    if command -v "${candidate}" >/dev/null &&
+      "${candidate}" -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+      command -v "${candidate}"
+      return 0
+    fi
+  done
+  echo "the sidecar tests need Python 3.11 or newer; none is on PATH" >&2
+  return 1
 }
 
 # Run every sidecar test module with `python`; the modules import their

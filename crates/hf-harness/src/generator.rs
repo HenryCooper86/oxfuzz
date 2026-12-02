@@ -2608,6 +2608,12 @@ pub fn project_build_failure(diagnostics: &str, harness_file: &str) -> Option<St
             if is_harness(unit) {
                 return None;
             }
+            // The engine's runtime asks for the entry point, and only the
+            // harness defines it (a C++ draft without `extern "C"` does not),
+            // so this line says nothing about the project.
+            if located.contains("undefined reference to `LLVMFuzzerTestOneInput'") {
+                continue;
+            }
             first_project_error.get_or_insert(located);
             continue;
         }
@@ -2782,6 +2788,19 @@ mod tests {
                        harness.c:(.text+0x40): undefined reference to `TIFFReadFromMemory'\n\
                        clang: error: linker command failed with exit code 1\n";
         assert_eq!(project_build_failure(harness, "harness.c"), None);
+        // A C++ draft without `extern "C"` leaves the engine's entry point
+        // unresolved in the engine's runtime. Only the harness defines that
+        // symbol, so it is the harness's to repair, not a project failure.
+        let entry = "/usr/bin/ld: /usr/lib/llvm-18/lib/clang/18/lib/linux/libclang_rt.fuzzer-aarch64.a(FuzzerMain.cpp.o): in function `main':\n\
+                     (.text.main+0x14): undefined reference to `LLVMFuzzerTestOneInput'\n\
+                     clang++: error: linker command failed with exit code 1 (use -v to see invocation)\n";
+        assert_eq!(project_build_failure(entry, "harness.cc"), None);
+        // A project symbol missing beside it is still the project's failure.
+        let both = format!(
+            "tif_lzma.c:(.text.LZMADecode+0x1f4): undefined reference to `lzma_code'\n{entry}"
+        );
+        assert!(project_build_failure(&both, "harness.cc")
+            .is_some_and(|line| line.contains("lzma_code")));
         // A bare summary names no unit; repair stays available.
         assert_eq!(
             project_build_failure(

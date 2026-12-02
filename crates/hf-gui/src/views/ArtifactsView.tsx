@@ -30,6 +30,9 @@ function ArtifactInventory({ activeProject, desktop }: { activeProject: string; 
   const mounted = useRef(true);
   const scanGeneration = useRef(0);
   const inventoryProject = desktop ? undefined : activeProject;
+  // The server scopes both reads to a project, so without one there is nothing
+  // to ask it.
+  const needsProject = !desktop && !activeProject;
 
   useEffect(() => {
     mounted.current = true;
@@ -40,6 +43,7 @@ function ArtifactInventory({ activeProject, desktop }: { activeProject: string; 
   }, []);
 
   const scan = useCallback(async () => {
+    if (needsProject) return;
     const generation = ++scanGeneration.current;
     setLoading(true);
     setError(null);
@@ -66,7 +70,7 @@ function ArtifactInventory({ activeProject, desktop }: { activeProject: string; 
         setLoading(false);
       }
     }
-  }, [desktop, inventoryProject]);
+  }, [desktop, inventoryProject, needsProject]);
 
   // Auto-scan on mount so the view isn't a dead "Scan" prompt.
   useEffect(() => {
@@ -186,7 +190,15 @@ function ArtifactInventory({ activeProject, desktop }: { activeProject: string; 
         </div>
       )}
 
-      {!scanned && !loading && (
+      {needsProject && (
+        <EmptyState
+          icon={<FileWarning size={20} />}
+          title={t("workflow.noProjectSelected")}
+          hint={t("artifacts.noProjectHint")}
+        />
+      )}
+
+      {!needsProject && !scanned && !loading && (
         <EmptyState
           icon={<FileWarning size={20} />}
           hint={t("artifacts.scanHint")}

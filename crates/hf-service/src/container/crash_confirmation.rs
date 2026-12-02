@@ -410,7 +410,7 @@ pub(crate) fn assess_control_evidence(
     let limit = hf_corpus::DEFAULT_CORPUS_LIMITS.max_input_bytes;
     let Some(input_len) = usize::try_from(controls.input_len)
         .ok()
-        .filter(|len| *len > 0 && controls.input_len <= limit)
+        .filter(|_| controls.input_len <= limit)
     else {
         return ControlAssessment::inconclusive("The retained input length is invalid.");
     };
@@ -476,9 +476,9 @@ fn read_bounded_input(path: &Path) -> Result<Vec<u8>, ClassifiedError> {
     file.take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| ClassifiedError::Storage(e.to_string()))?;
-    if bytes.is_empty() || bytes.len() as u64 > limit {
+    if bytes.len() as u64 > limit {
         return Err(ClassifiedError::Validation(
-            "crash confirmation input is empty or oversized".to_owned(),
+            "crash replay input is oversized".to_owned(),
         ));
     }
     Ok(bytes)
