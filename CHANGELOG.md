@@ -10,6 +10,8 @@ retain only the current release; older entries remain here as the record.
 
 ## Unreleased
 
+## 0.9.14 - 2026-12-02
+
 ### Added
 
 - Run History checks the health of a campaign on demand, including whether a
@@ -52,6 +54,10 @@ retain only the current release; older entries remain here as the record.
   server) say so instead of failing.
 - `oxfuzz harness --promote-with-findings` approves a harness whose smoke run
   found a real bug, from the command line.
+- The sandbox kit download carries the automotive sidecar recipe and
+  `scripts/build-scapy-sidecar.sh`, so the automotive commands can be set up
+  from an installed package. The built image is still not published; it
+  installs Scapy (GPL-2.0) and python-can (LGPL-3.0).
 
 ### Changed
 
