@@ -2,7 +2,7 @@
 
 This kit builds the local Docker image required by the desktop app. It contains
 only the sandbox recipe, verification scripts, Clang helper source, bundled
-Semgrep rules and license notices. Application source and credentials are not
+Semgrep rules, the optional automotive sidecar recipe and license notices. Application source and credentials are not
 included. The Dockerfile downloads pinned upstream toolchain releases.
 
 Requirements: Docker with its daemon running, Bash, Python 3, internet access
@@ -22,6 +22,19 @@ Keep the resulting image named oxfuzz/fuzz-sandbox:0.2.4. Start oxfuzz, configur
 a provider, and check sandbox readiness in Settings before opening a project.
 Every generated harness still requires the application's review and human
 approval flow. Do not execute generated harnesses on the host.
+
+## Optional: automotive sidecar
+
+The automotive commands (PCAP and DBC decoding, virtual CAN, the Stateful Lab
+and captured replay) run in a separate Scapy sidecar image. It is not
+published as a prebuilt image; build it yourself from this directory:
+
+    ./scripts/build-scapy-sidecar.sh
+
+That builds oxfuzz/scapy-automotive:2.7.0 from sidecars/scapy_automotive. The
+image installs Scapy (GPL-2.0-only) and python-can (LGPL-3.0-only); read
+sidecars/scapy_automotive/LICENSE-DISTRIBUTION.md before you share the built
+image with anyone. Nothing else in oxfuzz needs this image.
 
 Kernel fuzzing additionally requires a compatible instrumented kernel, rootfs
 and guest SSH key. Those files are not shipped in this kit. Physical automotive
