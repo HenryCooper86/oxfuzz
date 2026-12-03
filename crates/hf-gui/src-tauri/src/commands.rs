@@ -3837,6 +3837,33 @@ pub async fn remediation_operation(
     Err(patch_to_proof_feature_unavailable())
 }
 
+/// The newest remediation operation of a finding, or `null` when it has none.
+#[cfg(feature = "patch-to-proof")]
+#[tauri::command]
+pub async fn remediation_operation_for_finding(
+    state: tauri::State<'_, crate::state::AppState>,
+    finding_id: String,
+) -> Result<serde_json::Value, String> {
+    let finding_id = uuid::Uuid::parse_str(&finding_id).map_err(|error| error.to_string())?;
+    let view = state
+        .container
+        .latest_remediation_operation_for_finding(finding_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    serde_json::to_value(view).map_err(|error| error.to_string())
+}
+
+/// Explain that remediation operations were excluded from this build.
+#[cfg(not(feature = "patch-to-proof"))]
+#[tauri::command]
+pub async fn remediation_operation_for_finding(
+    state: tauri::State<'_, crate::state::AppState>,
+    finding_id: String,
+) -> Result<serde_json::Value, String> {
+    let _ = (state, finding_id);
+    Err(patch_to_proof_feature_unavailable())
+}
+
 /// Build the enriched Finding Proof Card for one finding.
 #[cfg(feature = "patch-to-proof")]
 #[tauri::command]

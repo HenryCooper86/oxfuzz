@@ -3,7 +3,7 @@ import { useState, useEffect, useRef } from "react";
 import { engineDisplayName } from "../lib/harnessScope";
 import { formatRunStat } from "../lib/runStats";
 import { useI18n } from "../i18nContext";
-import { pickFile, getTransport } from "../lib";
+import { pickFile, getTransport, isTauriEnvironment } from "../lib";
 import { useProject } from "../providers/project";
 import { usePipeline } from "../providers/pipeline";
 import { usePrefs } from "../providers/prefs";
@@ -124,6 +124,8 @@ export function RunView({
   const [runOptions, setRunOptions] = useState<RunOptionsState>(DEFAULT_RUN_OPTIONS);
 
   const isSyz = engine === "syzkaller";
+  // A kernel campaign boots VMs on the desktop host; the web server has no route for it.
+  const kernelNeedsDesktop = isSyz && !isTauriEnvironment();
   const maxCpus = fuzzingSettings?.sandbox.max_cpus ?? null;
   const runOptionsInvalid = !isSyz && runOptionsError(runOptions, { maxCpus }) !== null;
   const hasRunMetrics = liveStats.edges !== null || liveStats.currentExecs !== null || liveStats.meanExecs !== null || liveStats.peakExecs !== null || liveStats.rawCrashSignals !== null;
@@ -361,12 +363,13 @@ export function RunView({
         <p>{validDuration ? formatDuration(durationSeconds) : t("run.invalidBudget")} · {fuzzingSettings.sandbox.max_mem_mb} MiB · {fuzzingSettings.sandbox.max_cpus} CPU</p>
         <p>{t(isSyz ? "run.approvalKernel" : "run.approvalDetail")}</p>
       </section>}
+      {kernelNeedsDesktop && <p role="note" className="text-xs m-0" style={{ color: "var(--warning)" }}>{t("run.kernelDesktopOnly")}</p>}
       <div className="flex items-center gap-2">
         <Button
           variant="primary"
           className="self-start"
           onClick={run}
-          disabled={selectionBlocked || !validDuration || runOptionsInvalid || !fuzzingSettings || running || !project || (!isSyz && (!target || !harnessBuilt || !harnessApproved))}
+          disabled={kernelNeedsDesktop || selectionBlocked || !validDuration || runOptionsInvalid || !fuzzingSettings || running || !project || (!isSyz && (!target || !harnessBuilt || !harnessApproved))}
           loading={running}
         >
           {!running && <Play size={14} />}

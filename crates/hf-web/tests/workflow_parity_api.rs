@@ -257,8 +257,10 @@ async fn an_authenticated_workflow_request_approves_only_its_own_operation() {
             .contains("approval declined"),
         "{body}"
     );
-    // Coverage measurement is not an explicit approval route: it still asks
-    // the server's own gate, which declines.
+    // Coverage measurement is not an explicit approval route: the click does
+    // not consent to it. The operator is asked over the prompt channel, and
+    // with no `/events` client the prompt is refused at once; the server's
+    // own gate is never the one that answers.
     let (status, body) = post_as_operator(
         &app,
         "/coverage/functions",
@@ -267,7 +269,7 @@ async fn an_authenticated_workflow_request_approves_only_its_own_operation() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!([]));
-    assert_eq!(*gate.0.lock().unwrap(), vec![Action::RunHarness]);
+    assert!(gate.0.lock().unwrap().is_empty());
     let decisions = container.policy_decisions(10).await.unwrap();
     assert!(decisions.iter().any(|decision| {
         decision.origin == "harness_promote_with_findings" && decision.decision == "approved"
@@ -299,5 +301,165 @@ async fn an_explicit_workflow_request_cannot_override_a_hard_policy_denial() {
     assert!(
         body["error"].as_str().unwrap().contains("denied by policy"),
         "{body}"
+    );
+}
+
+/// The gate a request reached: the server's own (recorded in `gate`) or none.
+async fn token_app_with_deny_gate(project: &Path) -> (Router, Arc<DenyApproval>, ServiceContainer) {
+    let gate = Arc::new(DenyApproval::default());
+    let container = ServiceContainer::new(Arc::new(CoverageRuntime), None)
+        .with_store_path(project.join("state.db"))
+        .await
+        .unwrap()
+        .with_guardrails(Guardrails::new(GuardrailPolicy::default(), gate.clone()));
+    (token_router(container.clone(), project), gate, container)
+}
+
+/// The desktop asks the operator before a view or a report measures coverage
+/// (`with_approval_dialog`). The browser twin asks over the same prompt
+/// channel: the server's environment gate is not consulted, and a prompt no
+/// `/events` client can see is refused at once instead of being recorded as
+/// an operator's decision.
+#[tokio::test]
+async fn coverage_reads_ask_the_operator_instead_of_the_server_gate() {
+    let (_directory, project) = project_fixture();
+    let (app, gate, _container) = token_app_with_deny_gate(&project).await;
+    for (uri, body, expected) in [(
+        "/coverage/functions",
+        json!({ "project": project, "target": "parse" }),
+        json!([]),
+    )] {
+        let (status, answer) = post_as_operator(&app, uri, body).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {answer}");
+        assert_eq!(answer, expected, "{uri}");
+    }
+    assert!(
+        gate.0.lock().unwrap().is_empty(),
+        "the environment gate answered a question meant for the operator: {:?}",
+        gate.0.lock().unwrap()
+    );
+}
+
+/// The Corpus view sends the language as the lowercase name every other
+/// route takes; the blocker route used to require the Rust variant name.
+#[cfg(feature = "coverage-blockers")]
+#[tokio::test]
+async fn coverage_blockers_accepts_the_language_name_the_gui_sends() {
+    let (_directory, project) = project_fixture();
+    let (app, gate, _container) = token_app_with_deny_gate(&project).await;
+    let (status, body) = post_as_operator(
+        &app,
+        "/coverage/blockers",
+        json!({ "project": project, "target": "parse", "lang": "c" }),
+    )
+    .await;
+    // The fixture has no discovered target, which is the service's answer:
+    // the request was read, not rejected as malformed.
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("target 'parse'"),
+        "{body}"
+    );
+    assert!(gate.0.lock().unwrap().is_empty());
+    let (status, body) = post_as_operator(
+        &app,
+        "/coverage/blockers",
+        json!({ "project": project, "target": "parse", "lang": "cobol" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown target language"),
+        "{body}"
+    );
+}
+
+/// Opening the Corpus view reads coverage; only "Measure coverage" runs the
+/// harness. The read asks nobody and records no refusal, and the measuring
+/// click is the operator's decision on a token-authenticated server.
+#[tokio::test]
+async fn coverage_summary_reads_without_asking_and_measures_on_request() {
+    let (_directory, project) = project_fixture();
+    let (app, gate, container) = token_app_with_deny_gate(&project).await;
+    let (status, body) = post_as_operator(
+        &app,
+        "/coverage/summary",
+        json!({ "project": project, "target": "parse" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, Value::Null, "nothing was measured yet");
+    assert!(container.policy_decisions(10).await.unwrap().is_empty());
+
+    let (status, body) = post_as_operator(
+        &app,
+        "/coverage/summary",
+        json!({ "project": project, "target": "parse", "measure": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(gate.0.lock().unwrap().is_empty());
+    let decisions = container.policy_decisions(10).await.unwrap();
+    assert!(
+        decisions.iter().any(|decision| {
+            decision.origin == "coverage_measurement" && decision.decision == "approved"
+        }),
+        "the measuring click was not recorded as approved: {decisions:?}"
+    );
+}
+
+/// Corpus maintenance buttons are explicit workflow clicks on the desktop
+/// (`with_user_approval`). On a token-authenticated server the request is the
+/// same decision, so none of them may stop at the environment gate, and each
+/// must have a route.
+#[tokio::test]
+async fn corpus_maintenance_requests_are_the_operators_decision() {
+    let (_directory, project) = project_fixture();
+    let (app, gate, _container) = token_app_with_deny_gate(&project).await;
+    let mut routes = vec![
+        (
+            "/corpus/afl-cmin",
+            json!({ "project": project, "target": "parse" }),
+        ),
+        (
+            "/corpus/regenerate-dead-seeds",
+            json!({ "project": project, "target": "parse", "lang": "c" }),
+        ),
+        (
+            "/corpus/absorb-crashes",
+            json!({ "project": project, "target": "parse" }),
+        ),
+    ];
+    if cfg!(feature = "concolic-enrichment") {
+        routes.push((
+            "/corpus/concolic",
+            json!({ "project": project, "target": "parse" }),
+        ));
+    }
+    for (uri, body) in routes {
+        let (status, answer) = post_as_operator(&app, uri, body).await;
+        assert_ne!(status, StatusCode::NOT_FOUND, "{uri} has no route");
+        assert!(
+            !answer["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("unknown op"),
+            "{uri} fell through to the generic corpus route: {answer}"
+        );
+        assert!(
+            !answer["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("approval declined"),
+            "{uri}: {answer}"
+        );
+    }
+    assert!(
+        gate.0.lock().unwrap().is_empty(),
+        "the environment gate was asked: {:?}",
+        gate.0.lock().unwrap()
     );
 }

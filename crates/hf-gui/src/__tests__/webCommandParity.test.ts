@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHttpTransport, DESKTOP_ONLY_COMMANDS, isWebCommand } from "../lib/httpTransport";
 
-/** Every `invoke("name"` / `invoke<T>("name"` call outside the tests. */
+/** Every `invoke("name"` / `invoke<T>("name"` call and `command: "name"` hand-off outside the tests. */
 function invokedCommands(): Set<string> {
   const root = join(__dirname, "..");
   const names = new Set<string>();
@@ -14,7 +14,13 @@ function invokedCommands(): Set<string> {
       if (statSync(path).isDirectory()) {
         if (entry !== "__tests__") walk(path);
       } else if (/\.tsx?$/.test(entry)) {
-        for (const match of readFileSync(path, "utf8").matchAll(/invoke(?:<[^()]*>)?\(\s*"([a-z_0-9]+)"/g)) {
+        const source = readFileSync(path, "utf8");
+        for (const match of source.matchAll(/invoke(?:<[^()]*>)?\(\s*"([a-z_0-9]+)"/g)) {
+          names.add(match[1]);
+        }
+        // A command handed to a shared runner as `command: "name"` is invoked
+        // too: three Corpus buttons reached the browser unrouted that way.
+        for (const match of source.matchAll(/\bcommand:\s*"([a-z_0-9]+)"/g)) {
           names.add(match[1]);
         }
       }

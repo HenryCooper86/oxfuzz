@@ -1,4 +1,9 @@
 export const enGui = {
+  "patchToProof.detail.follow_up_engine_unsupported": "Follow-up fuzzing runs only for libFuzzer harnesses; this harness uses another engine, so the stage proves nothing.",
+  "gui.patchToProofAnother": "Try another patch",
+  "gui.runKindSmoke": "Smoke test",
+  "gui.searchHint.before": "Press ",
+  "gui.searchHint.after": " to search",
   "gui.serverPathTitle": "Choose a server path",
   "gui.serverPathHint": "This browser uses files on the oxfuzz server, not files on your computer. Enter the full server path provided by your administrator. Choosing a path does not upload files or run code.",
   "gui.folderPath": "Folder path on the server",
@@ -38,6 +43,11 @@ export const enGui = {
 };
 
 export const zhGui: Record<keyof typeof enGui, string> = {
+  "patchToProof.detail.follow_up_engine_unsupported": "后续模糊测试仅适用于 libFuzzer 测试桩;此测试桩使用其他引擎,因此该阶段无法证明任何结论。",
+  "gui.patchToProofAnother": "尝试其他补丁",
+  "gui.runKindSmoke": "冒烟测试",
+  "gui.searchHint.before": "按 ",
+  "gui.searchHint.after": " 搜索",
   "gui.serverPathTitle": "选择服务器路径",
   "gui.serverPathHint": "此浏览器使用 oxfuzz 服务器上的文件，而非您电脑上的文件。请输入管理员提供的完整服务器路径。选择路径不会上传文件或运行代码。",
   "gui.folderPath": "服务器上的文件夹路径",

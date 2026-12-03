@@ -37,6 +37,8 @@ it("reviews exact HTTP operation, separately approves and starts, polls retained
     const path = new URL(String(input)).pathname;
     const method = init.method ?? "GET";
     const body = init.body ? JSON.parse(String(init.body)) : null;
+    // Opening the panel looks for an operation the finding already has; none here.
+    if (/^\/findings\/[^/]+\/remediation$/.test(path)) return new Response("null");
     requests.push({ path, method, body });
     let response: unknown = view;
     if (path === "/remediation/operations") response = { operation_id: operation, status: "draft" };
@@ -124,6 +126,8 @@ it("offers the report's suggested fix, fills the editor on demand and carries it
     const path = new URL(String(input)).pathname;
     const method = init.method ?? "GET";
     const body = init.body ? JSON.parse(String(init.body)) : null;
+    // This finding has no operation yet when the panel opens.
+    if (/^\/findings\/[^/]+\/remediation$/.test(path)) return new Response("null");
     requests.push({ path, method, body });
     return new Response(JSON.stringify(path === "/remediation/operations" ? { operation_id: operation } : view));
   }));
@@ -165,4 +169,41 @@ it("renders no suggested-fix control when the report carries no usable fix", asy
   expect(useSuggestedFix()).toBeUndefined();
   await act(async () => root.render(<I18nProvider><PatchToProofPanel findingId={finding} runId={run} suggestedFix="   " /></I18nProvider>));
   expect(useSuggestedFix()).toBeUndefined();
+});
+
+it("finds the finding's stored operation again when the panel is reopened", async () => {
+  // The workflow outlives the panel. After a reload the panel knew only the
+  // finding, showed an empty form, and an approved operation could no longer
+  // be started or followed.
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.clear();
+  localStorage.setItem("hf_locale", "en");
+  const stored = {
+    operation_id: operation, run_id: run, finding_id: finding, status: "approved", current_stage: "review",
+    binding: { finding_id: finding, run_id: run, source_revision_sha256: digest, patch_sha256: "b".repeat(64), patch: "--- a/x.c\n+++ b/x.c\n",
+      reproducer_sha256: digest, harness_sha256: digest, original_binary_sha256: digest, sandbox_image_sha256: digest,
+      evidence_manifest_sha256: digest, regression_corpus_sha256: digest, verification_spec_sha256: digest,
+      verification_spec: { schema_version: 1, engine: "libfuzzer", replay_timeout_secs: 30, max_regression_cases: 10,
+        follow_up_fuzz_seconds: 300, max_mem_mb: 512, max_cpus: 1, seed: 7 } },
+    verification: null, failure_code: null, failure_message: null,
+  } as RemediationOperationView;
+  const paths: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input) => { paths.push(new URL(String(input)).pathname); return new Response(JSON.stringify(stored)); }));
+  mocks.transport = createHttpTransport();
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  cleanup = async () => { await act(async () => root.unmount()); host.remove(); };
+  await act(async () => root.render(<I18nProvider><PatchToProofPanel findingId={finding} runId={run} /></I18nProvider>));
+  await act(async () => {});
+  expect(paths[0]).toBe(`/findings/${finding}/remediation`);
+  expect(host.querySelector(`[title="${"b".repeat(64)}"]`)).toBeTruthy();
+  expect([...host.querySelectorAll("button")].some(item => item.textContent === "Start verification" || /verif/i.test(item.textContent ?? ""))).toBe(true);
+  expect([...host.querySelectorAll("button")].some(item => item.textContent === "Create draft")).toBe(false);
+  // An unstarted or finished attempt must not block the next one.
+  const again = [...host.querySelectorAll("button")].find(item => item.textContent === "Try another patch");
+  expect(again, host.textContent ?? "").toBeTruthy();
+  await act(async () => again!.click());
+  expect([...host.querySelectorAll("button")].some(item => item.textContent === "Create draft")).toBe(true);
+  expect(host.querySelector("textarea")).toBeTruthy();
 });

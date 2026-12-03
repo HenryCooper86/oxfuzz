@@ -266,6 +266,37 @@ impl ServiceContainer {
         &self,
         operation_id: Uuid,
     ) -> Result<RemediationOperationView, ClassifiedError> {
+        self.remediation_operation_view(operation_id).await
+    }
+
+    /// The newest remediation operation of one finding, or `None` when it has
+    /// none. The workflow outlives the view that started it, and a view that
+    /// reopens a finding knows only the finding: this is how it finds the
+    /// draft, approval or verification it left.
+    ///
+    /// # Errors
+    /// As [`Self::remediation_operation`].
+    pub async fn latest_remediation_operation_for_finding(
+        &self,
+        finding_id: Uuid,
+    ) -> Result<Option<RemediationOperationView>, ClassifiedError> {
+        let store = self.store().ok_or_else(|| {
+            ClassifiedError::Storage("remediation operations require persistent storage".to_owned())
+        })?;
+        let Some(record) = store
+            .latest_remediation_for_finding(finding_id)
+            .await
+            .map_err(|error| ClassifiedError::Storage(error.to_string()))?
+        else {
+            return Ok(None);
+        };
+        self.remediation_operation_view(record.id).await.map(Some)
+    }
+
+    async fn remediation_operation_view(
+        &self,
+        operation_id: Uuid,
+    ) -> Result<RemediationOperationView, ClassifiedError> {
         let store = self.store().ok_or_else(|| {
             ClassifiedError::Storage("remediation operations require persistent storage".to_owned())
         })?;
@@ -678,8 +709,46 @@ enum ReplayOutcome {
     Inconclusive,
 }
 
+/// Where the sandbox mounts the working directory of a command.
+const SANDBOX_WORK: &str = "/work";
+/// Read-only mount of the run's retained evidence (reproducer and corpus).
+const SANDBOX_EVIDENCE: &str = "/evidence";
+/// Read-only mount of the patched build, for the follow-up fuzzing stage.
+const SANDBOX_PATCHED: &str = "/patched";
+
+/// The sandbox path of `host` under a directory mounted at `container_root`,
+/// or `None` when `host` is not inside it. Only mounted directories exist in
+/// the sandbox: a host path on a command line names nothing there.
+fn sandbox_path(mounted: &Path, container_root: &str, host: &Path) -> Option<String> {
+    let relative = host.strip_prefix(mounted).ok()?;
+    Some(format!(
+        "{container_root}/{}",
+        hf_core::runtime::posix_relative(relative)
+    ))
+}
+
+/// `opts` plus read-only mounts of the given host directories.
+fn with_read_only_mounts(opts: &SandboxOptions, mounts: &[(&Path, &str)]) -> SandboxOptions {
+    let mut opts = opts.clone();
+    for (host, container) in mounts {
+        opts.extra_mounts
+            .push(hf_core::runtime::SandboxMount::read_only(
+                host.to_path_buf(),
+                *container,
+            ));
+    }
+    opts
+}
+
+/// Exit statuses a shell or container runtime reports when the program could
+/// not be executed at all. They say nothing about the input.
+const EXEC_FAILURE_EXIT_CODES: [i32; 2] = [126, 127];
+
 fn replay_outcome(result: &CommandResult) -> ReplayOutcome {
     match result.termination {
+        CommandTermination::Completed if EXEC_FAILURE_EXIT_CODES.contains(&result.exit_code) => {
+            ReplayOutcome::Inconclusive
+        }
         CommandTermination::Completed if result.exit_code != 0 => ReplayOutcome::Crashed,
         CommandTermination::Completed => ReplayOutcome::Clean,
         CommandTermination::TimedOut | CommandTermination::Cancelled => ReplayOutcome::Inconclusive,
@@ -751,6 +820,18 @@ fn resource_limits(spec: &RemediationVerificationSpec, timeout_secs: u64) -> Res
 /// about). The harness source is staged as `harness.c`; every
 /// other staged C/C++ source file is compiled in alongside it so the harness
 /// links the patched target it exercises.
+/// File name the patched harness is compiled to, inside the build directory.
+///
+/// The harness records the absolute host path of its approved binary. That
+/// path does not exist in the sandbox, and it names the binary the patched
+/// build must never overwrite, so only its file name is kept.
+fn patched_output_name(harness: &Harness) -> String {
+    harness.build_cmd.output.file_name().map_or_else(
+        || "harness_patched".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
 fn compile_command(harness: &Harness, build_dir: &Path) -> String {
     let mut sources = vec!["harness.c".to_owned()];
     let mut entries: Vec<_> = match std::fs::read_dir(build_dir) {
@@ -779,7 +860,7 @@ fn compile_command(harness: &Harness, build_dir: &Path) -> String {
         command.push_str(flag);
     }
     command.push_str(" -o ");
-    command.push_str(&harness.build_cmd.output.to_string_lossy());
+    command.push_str(&patched_output_name(harness));
     for source in &sources {
         command.push(' ');
         command.push_str(source);
@@ -827,10 +908,6 @@ fn sha256_bytes(bytes: &[u8]) -> String {
 /// Render a path losslessly for an opaque sandbox command argument. Paths are
 /// passed through to the runtime verbatim; the runtime is responsible for any
 /// container-relative translation when it mounts the workspace.
-fn path_string(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
-}
-
 /// Everything resolved from durable state before the first sandbox command.
 struct VerificationContext {
     binding: RemediationBinding,
@@ -847,7 +924,13 @@ struct VerificationContext {
 impl VerificationContext {
     /// Path the patched harness is compiled to.
     fn patched_binary(&self) -> PathBuf {
-        self.build_dir.join(&self.harness.build_cmd.output)
+        self.build_dir.join(patched_output_name(&self.harness))
+    }
+
+    /// The patched harness as the sandbox sees it when the build directory
+    /// is mounted at `container_root`.
+    fn patched_binary_in(&self, container_root: &str) -> String {
+        format!("{container_root}/{}", patched_output_name(&self.harness))
     }
 }
 
@@ -998,13 +1081,18 @@ async fn stage_original_replay(
     opts: &SandboxOptions,
 ) -> VerificationStageEvidence {
     let spec = &context.binding.verification_spec;
+    // The run's evidence directory is the mounted workspace of this replay.
+    let (Some(original_binary), Some(reproducer)) = (
+        sandbox_path(&context.run_root, SANDBOX_WORK, &context.original_binary),
+        sandbox_path(&context.run_root, SANDBOX_WORK, &context.reproducer),
+    ) else {
+        tracing::warn!("the reproducer is not retained in the run's evidence");
+        return inconclusive("original_replay_runtime_error", 1);
+    };
     match runtime
         .as_ref()
         .run_command_opts(
-            &[
-                path_string(&context.original_binary),
-                path_string(&context.reproducer),
-            ],
+            &[original_binary, reproducer],
             &context.run_root,
             &resource_limits(spec, spec.replay_timeout_secs),
             opts,
@@ -1096,16 +1184,18 @@ async fn stage_patched_replay(
     opts: &SandboxOptions,
 ) -> VerificationStageEvidence {
     let spec = &context.binding.verification_spec;
+    let Some(reproducer) = sandbox_path(&context.run_root, SANDBOX_EVIDENCE, &context.reproducer)
+    else {
+        tracing::warn!("the reproducer is not retained in the run's evidence");
+        return inconclusive("patched_replay_runtime_error", 1);
+    };
     match runtime
         .as_ref()
         .run_command_opts(
-            &[
-                path_string(&context.patched_binary()),
-                path_string(&context.reproducer),
-            ],
+            &[context.patched_binary_in(SANDBOX_WORK), reproducer],
             &context.build_dir,
             &resource_limits(spec, spec.replay_timeout_secs),
-            opts,
+            &with_read_only_mounts(opts, &[(&context.run_root, SANDBOX_EVIDENCE)]),
         )
         .await
     {
@@ -1133,17 +1223,22 @@ async fn stage_regression(
     if entries.is_empty() {
         return inconclusive("regression_empty", 0);
     }
-    let patched_binary = context.patched_binary();
+    let patched_binary = context.patched_binary_in(SANDBOX_WORK);
+    let opts = with_read_only_mounts(opts, &[(&context.run_root, SANDBOX_EVIDENCE)]);
     let mut crashes = 0usize;
     let mut inconclusive_run = false;
     for entry in &entries {
+        let Some(input) = sandbox_path(&context.run_root, SANDBOX_EVIDENCE, entry) else {
+            inconclusive_run = true;
+            continue;
+        };
         match runtime
             .as_ref()
             .run_command_opts(
-                &[path_string(&patched_binary), path_string(entry)],
+                &[patched_binary.clone(), input],
                 &context.build_dir,
                 &resource_limits(spec, spec.replay_timeout_secs),
-                opts,
+                &opts,
             )
             .await
         {
@@ -1173,13 +1268,34 @@ async fn stage_follow_up_fuzz(
     opts: &SandboxOptions,
 ) -> VerificationStageEvidence {
     let spec = &context.binding.verification_spec;
-    let _ = std::fs::create_dir_all(&context.follow_up_dir);
+    // The command below is libFuzzer's. A harness built for another engine
+    // does not fuzz when started this way, so a clean exit would prove
+    // nothing: the stage stays inconclusive instead of passing.
+    if spec.engine != hf_core::engine::EngineKind::LibFuzzer {
+        return inconclusive("follow_up_engine_unsupported", 0);
+    }
+    let Some(retained_corpus) =
+        sandbox_path(&context.run_root, SANDBOX_EVIDENCE, &context.corpus_dir)
+    else {
+        return inconclusive("follow_up_runtime_error", 1);
+    };
+    // libFuzzer writes what it finds into its first corpus directory: a fresh
+    // one under this stage's own directory. The retained corpus is only read.
+    let _ = std::fs::create_dir_all(context.follow_up_dir.join("corpus"));
     let cmd = vec![
-        path_string(&context.patched_binary()),
+        context.patched_binary_in(SANDBOX_PATCHED),
         format!("-max_total_time={}", spec.follow_up_fuzz_seconds),
         format!("-seed={}", hf_engine::seed::engine_seed(spec.seed)),
-        path_string(&context.corpus_dir),
+        format!("{SANDBOX_WORK}/corpus"),
+        retained_corpus,
     ];
+    let opts = &with_read_only_mounts(
+        opts,
+        &[
+            (&context.build_dir, SANDBOX_PATCHED),
+            (&context.run_root, SANDBOX_EVIDENCE),
+        ],
+    );
     match runtime
         .as_ref()
         .run_command_opts(

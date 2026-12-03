@@ -53,9 +53,10 @@ impl RuntimeAdapter for VerificationRuntime {
         if cmd.first().is_some_and(|program| program == "bash") {
             std::fs::write(cwd.join("fuzz_parse_packet"), b"patched-binary").unwrap();
         }
+        // The run's evidence is the mounted workspace of the original replay.
         let original_replay = cmd
             .first()
-            .is_some_and(|program| program.contains("/runs/") && program.ends_with("/harness"));
+            .is_some_and(|program| program == "/work/input/harness");
         Ok(CommandResult {
             exit_code: if original_replay { 77 } else { 0 },
             stdout: if cmd.iter().any(|arg| arg.starts_with("-max_total_time=")) {
@@ -169,7 +170,10 @@ async fn fixture() -> (
         build_cmd: BuildCommand {
             compiler: "clang".to_owned(),
             args: Vec::new(),
-            output: PathBuf::from("fuzz_parse_packet"),
+            // As the harness pipeline records it: the absolute host path of
+            // the approved binary in the target's workspace.
+            output: hf_service::workspace_dir(project.path(), "parse_packet")
+                .join("fuzz_parse_packet"),
             extra_flags: Vec::new(),
         },
         sanitizer: Sanitizer::Address,
@@ -343,6 +347,68 @@ async fn approved_patch_runs_all_required_stages_and_persists_verified_evidence(
     assert!(calls
         .iter()
         .any(|command| command.first().is_some_and(|value| value == "patch")));
+    // The patched build writes beside the patched sources. The recorded
+    // output is a host path that does not exist in the sandbox (every real
+    // verification was rejected at this stage) and names the approved binary,
+    // which the patched build must never overwrite.
+    // Only the working directory is mounted (at `/work`), so a host path in
+    // a command names nothing in the sandbox: the replay "crashed" with
+    // exit 127 whatever the patch did, and the original "reproduced" the
+    // same way. Every path a stage passes must be one the sandbox has.
+    let host_root = workspace_root().to_string_lossy().into_owned();
+    for command in &calls {
+        for argument in command {
+            assert!(
+                !argument.contains(&host_root),
+                "a host path reached the sandbox command line: {command:?}"
+            );
+        }
+    }
+    assert!(
+        calls.contains(&vec![
+            "/work/input/harness".to_owned(),
+            "/work/out/crash-proof".to_owned()
+        ]),
+        "{calls:?}"
+    );
+    assert!(
+        calls.contains(&vec![
+            "/work/fuzz_parse_packet".to_owned(),
+            "/evidence/out/crash-proof".to_owned()
+        ]),
+        "{calls:?}"
+    );
+    assert!(
+        calls.contains(&vec![
+            "/work/fuzz_parse_packet".to_owned(),
+            "/evidence/corpus/seed".to_owned()
+        ]),
+        "{calls:?}"
+    );
+    let follow_up = calls
+        .iter()
+        .find(|command| {
+            command
+                .iter()
+                .any(|value| value.starts_with("-max_total_time="))
+        })
+        .expect("follow-up fuzzing command");
+    assert_eq!(follow_up[0], "/patched/fuzz_parse_packet");
+    // libFuzzer writes what it finds into its first corpus directory: that is
+    // a fresh one, and the retained corpus is only read.
+    assert_eq!(
+        follow_up[follow_up.len() - 2..],
+        ["/work/corpus".to_owned(), "/evidence/corpus".to_owned()]
+    );
+    let build = calls
+        .iter()
+        .find(|command| command.first().is_some_and(|value| value == "bash"))
+        .expect("patched build command");
+    assert!(
+        build[2].contains(" -o fuzz_parse_packet "),
+        "patched build output is not build-relative: {}",
+        build[2]
+    );
     assert!(calls
         .iter()
         .any(|command| command.first().is_some_and(|value| value == "bash")));
@@ -511,4 +577,39 @@ async fn windows_refuses_patch_to_proof_without_secure_evidence_reads() {
         runtime.calls().is_empty(),
         "an unavailable evidence read executes nothing"
     );
+}
+
+/// The verification workflow outlives the view that started it. A view that
+/// reopens a finding has only the finding's id, so the newest operation must
+/// be reachable from it; before this, an approved operation could not be
+/// started or followed after a reload.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_newest_operation_of_a_finding_is_found_again_from_the_finding() {
+    let (container, _runtime, _project, run_id, finding_id) = fixture().await;
+    assert!(container
+        .latest_remediation_operation_for_finding(finding_id)
+        .await
+        .unwrap()
+        .is_none());
+    let draft = container
+        .create_remediation_operation(RemediationDraftRequest {
+            run_id,
+            finding_id,
+            patch: "--- a/parser.c\n+++ b/parser.c\n@@ -1 +1 @@\n-unsafe();\n+safe();\n".to_owned(),
+            follow_up_fuzz_seconds: 1,
+            pricing: CampaignEvidencePricing {
+                compute_usd_per_hour: 0.0,
+                model_cost_usd: 0.0,
+            },
+        })
+        .await
+        .unwrap();
+    let found = container
+        .latest_remediation_operation_for_finding(finding_id)
+        .await
+        .unwrap()
+        .expect("the draft is found from its finding");
+    assert_eq!(found.operation_id, draft.operation_id);
+    assert_eq!(found.status, RemediationOperationStatus::Draft);
 }

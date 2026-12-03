@@ -2,6 +2,7 @@
 import { registerDictionary } from "./i18nRegistry";
 
 export const enParityRun: Record<string, string> = {
+  "run.kernelDesktopOnly": "Kernel campaigns run from the desktop app: they boot virtual machines on that computer. This browser session cannot start one.",
   "runOpts.title": "Run options",
   "runOpts.hint": "Per-run settings; leave a field empty to use the configured default.",
   "runOpts.seed": "RNG seed",
@@ -87,6 +88,7 @@ export const enParityRun: Record<string, string> = {
   "preflight.missing": "missing",
 };
 export const zhParityRun: Record<string, string> = {
+  "run.kernelDesktopOnly": "内核测试活动需在桌面应用中运行:它会在该计算机上启动虚拟机。此浏览器会话无法启动。",
   "runOpts.title": "运行选项",
   "runOpts.hint": "单次运行的设置；留空则使用已配置的默认值。",
   "runOpts.seed": "随机种子",

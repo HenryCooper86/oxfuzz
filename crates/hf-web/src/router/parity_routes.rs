@@ -37,6 +37,12 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/dictionary/set", post(set_user_dictionary))
         .route("/dictionary/clear", post(clear_user_dictionary))
         .route("/coverage/line-report", post(coverage_line_report))
+        .route("/corpus/afl-cmin", post(corpus_afl_cmin))
+        .route(
+            "/corpus/regenerate-dead-seeds",
+            post(corpus_regenerate_dead_seeds),
+        )
+        .route("/corpus/absorb-crashes", post(corpus_absorb_crashes))
         .route("/fuzzing/preflight", post(fuzzing_preflight))
         .route("/clang/available", get(clang_available));
     let router = mutator_routes(router);
@@ -563,14 +569,62 @@ async fn clear_user_dictionary(
         .map_err(classified_api_error)
 }
 
+/// Minimize the corpus with `afl-cmin` in the sandbox.
+async fn corpus_afl_cmin(
+    State(state): State<AppState>,
+    Json(req): Json<ProjectTargetRequest>,
+) -> ApiResult<serde_json::Value> {
+    let project = approved_project(&state, &req.project)?;
+    let outcome = workflow_container(&state, ExplicitAction::RunFuzzer)
+        .corpus_afl_cmin(&project, &req.target)
+        .await
+        .map_err(classified_api_error)?;
+    Ok(Json(public_value(outcome)?))
+}
+
+#[derive(Deserialize)]
+struct RegenerateSeedsRequest {
+    project: PathBuf,
+    target: String,
+    lang: Option<String>,
+}
+
+/// Replace seeds that never survived into the fuzzer's queue.
+async fn corpus_regenerate_dead_seeds(
+    State(state): State<AppState>,
+    Json(req): Json<RegenerateSeedsRequest>,
+) -> ApiResult<serde_json::Value> {
+    let project = approved_project(&state, &req.project)?;
+    let lang = language(req.lang.as_deref())?;
+    let outcome = workflow_container(&state, ExplicitAction::RunFuzzer)
+        .regenerate_dead_seeds(&project, &req.target, lang)
+        .await
+        .map_err(classified_api_error)?;
+    Ok(Json(public_value(outcome)?))
+}
+
+/// Add the minimized crash inputs of a target to its corpus; answers the
+/// number of inputs absorbed.
+async fn corpus_absorb_crashes(
+    State(state): State<AppState>,
+    Json(req): Json<ProjectTargetRequest>,
+) -> ApiResult<usize> {
+    let project = approved_project(&state, &req.project)?;
+    workflow_container(&state, ExplicitAction::RunFuzzer)
+        .corpus_absorb_crashes(&project, &req.target)
+        .await
+        .map(Json)
+        .map_err(classified_api_error)
+}
+
 /// Line coverage as both documents; the browser saves the one it asked for.
 async fn coverage_line_report(
     State(state): State<AppState>,
     Json(req): Json<ProjectTargetRequest>,
 ) -> ApiResult<serde_json::Value> {
     let project = approved_project(&state, &req.project)?;
-    let report = state
-        .container
+    // "Save lcov" names the measurement it starts: the click approves it.
+    let report = workflow_container(&state, ExplicitAction::RunHarness)
         .coverage_line_report(&project, &req.target)
         .await
         .map_err(classified_api_error)?;

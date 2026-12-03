@@ -56,3 +56,16 @@ it("rejects a response for another pair of runs", async () => {
   expect(host.querySelector('[role="alert"]')?.textContent).toContain("does not match the selected runs");
   expect(host.textContent).not.toContain("Recorded setup matches");
 });
+it("offers no edge-set diff when a selected run is a smoke test or unfinished", async () => {
+  // Run History let a smoke run be picked, said campaigns only, and still
+  // offered "Compare edge sets", which then failed with a CLI-only remedy.
+  invoke.mockResolvedValue({ ...assessment("a", "b"), reason: "unfinished_campaign", harness_changed: false, binary_changed: false });
+  const { host } = await mount("a", "b");
+  expect(host.textContent).toContain("Select two completed campaigns");
+  expect(host.querySelector('[data-testid="edge-set-diff"]')).toBeNull();
+});
+it("keeps the edge-set diff for two campaigns", async () => {
+  invoke.mockResolvedValue(assessment("a", "b"));
+  const { host } = await mount("a", "b");
+  expect(host.querySelector('[data-testid="edge-set-diff"]')).not.toBeNull();
+});
