@@ -606,6 +606,7 @@ async fn seed_terminal_closeout_run(store: &Store, project: &Path) -> Uuid {
             input_timeout: None,
             resume: false,
             cmplog: false,
+            stdin_input: false,
         }),
         Utc::now(),
     );

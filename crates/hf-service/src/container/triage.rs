@@ -2365,6 +2365,22 @@ impl CrashReplay {
         }
     }
 
+    /// How the AFL++ tools feed the same harness: a run, a distillation and a
+    /// coverage map must give it its input the way a replay does.
+    pub(super) fn afl_delivery(self) -> hf_engine::afl::AflDelivery {
+        if self.persistent {
+            hf_engine::afl::AflDelivery::StdinAndFile
+        } else {
+            hf_engine::afl::AflDelivery::File
+        }
+    }
+
+    /// Whether an AFL++ run of the harness records standard-input delivery
+    /// (`FuzzRunConfig.stdin_input`). Other engines have one delivery.
+    pub(super) fn stdin_input(self, engine: hf_core::engine::EngineKind) -> bool {
+        engine == hf_core::engine::EngineKind::AflPlusPlus && self.persistent
+    }
+
     pub(super) fn env(self) -> std::collections::HashMap<String, String> {
         if self.persistent {
             persistent_replay_env()

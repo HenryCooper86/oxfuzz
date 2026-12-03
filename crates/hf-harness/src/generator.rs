@@ -5037,6 +5037,7 @@ Iterations : 12345
             input_timeout: None,
             resume: false,
             cmplog: false,
+            stdin_input: false,
         }
     }
 

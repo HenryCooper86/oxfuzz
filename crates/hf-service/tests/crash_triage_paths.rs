@@ -172,6 +172,7 @@ async fn triage_fixture_for(
             input_timeout: None,
             resume: false,
             cmplog: false,
+            stdin_input: false,
         }),
         Utc::now(),
     );

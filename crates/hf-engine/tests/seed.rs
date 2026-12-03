@@ -29,6 +29,7 @@ fn cfg(engine: EngineKind, seed: Option<u64>) -> FuzzRunConfig {
         input_timeout: None,
         resume: false,
         cmplog: false,
+        stdin_input: false,
     }
 }
 

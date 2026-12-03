@@ -52,6 +52,13 @@ const BATCH_SCRIPT: &str = "binary=$1; maps=$2; seconds=$3; shift 3; number=0; \
      timeout -k 1 \"$seconds\" afl-showmap -o \"$maps/$number\" -q -- \"$binary\" \"$input\" \
      >/dev/null 2>&1; echo $? >\"$maps/$number.exit\"; number=$((number + 1)); done";
 
+/// [`BATCH_SCRIPT`] for a harness that owns its AFL++ loop: each input is
+/// also redirected to standard input, which `afl-showmap` hands to the target.
+const BATCH_SCRIPT_STDIN: &str = "binary=$1; maps=$2; seconds=$3; shift 3; number=0; \
+     for input in \"$@\"; do \
+     timeout -k 1 \"$seconds\" afl-showmap -o \"$maps/$number\" -q -- \"$binary\" \"$input\" <\"$input\" \
+     >/dev/null 2>&1; echo $? >\"$maps/$number.exit\"; number=$((number + 1)); done";
+
 /// Build the command that writes each input's coverage map to `maps/<index>` and
 /// the exit status of its replay to `maps/<index>.exit`, one process per input
 /// in one container. All paths are container-internal.
@@ -61,11 +68,16 @@ pub fn build_showmap_batch_args(
     maps: &str,
     seconds_per_input: u64,
     inputs: &[String],
+    delivery: crate::afl::AflDelivery,
 ) -> Vec<String> {
+    let script = match delivery {
+        crate::afl::AflDelivery::File => BATCH_SCRIPT,
+        crate::afl::AflDelivery::StdinAndFile => BATCH_SCRIPT_STDIN,
+    };
     let mut args = vec![
         "sh".to_owned(),
         "-c".to_owned(),
-        BATCH_SCRIPT.to_owned(),
+        script.to_owned(),
         "showmap".to_owned(),
         binary.to_owned(),
         maps.to_owned(),
@@ -227,7 +239,13 @@ mod tests {
             "/work/corpus/a;id".to_owned(),
             "/work/corpus/$(b)".to_owned(),
         ];
-        let args = build_showmap_batch_args("/work/fuzz", "/maps", 10, &inputs);
+        let args = build_showmap_batch_args(
+            "/work/fuzz",
+            "/maps",
+            10,
+            &inputs,
+            crate::afl::AflDelivery::File,
+        );
         assert_eq!(args[2], BATCH_SCRIPT);
         assert_eq!(args[4..7], ["/work/fuzz", "/maps", "10"]);
         assert_eq!(args[7..], inputs);
@@ -253,7 +271,13 @@ mod tests {
         let maps = root.path().join("maps");
         std::fs::create_dir(&maps).unwrap();
         let inputs = ["a b", "-bad", "$(touch planted)"].map(str::to_owned);
-        let args = build_showmap_batch_args("fuzz", maps.to_str().unwrap(), 10, &inputs);
+        let args = build_showmap_batch_args(
+            "fuzz",
+            maps.to_str().unwrap(),
+            10,
+            &inputs,
+            crate::afl::AflDelivery::File,
+        );
         let status = std::process::Command::new("/bin/sh")
             .args(&args[1..])
             .current_dir(root.path())

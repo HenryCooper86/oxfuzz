@@ -71,6 +71,7 @@ async fn fixture(project: &std::path::Path) -> (ServiceContainer, Arc<Store>, Ru
         input_timeout: None,
         resume: false,
         cmplog: false,
+        stdin_input: false,
     };
     let mut run = RunRecord::new(
         project.to_string_lossy(),

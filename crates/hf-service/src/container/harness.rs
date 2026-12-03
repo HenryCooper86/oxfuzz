@@ -3956,6 +3956,9 @@ fn smoke_qualification_config(
         // Smoke qualification probes the main binary only; a CmpLog companion
         // build is never part of the qualification argv.
         cmplog: false,
+        // Qualification feeds the harness the way the campaign will.
+        stdin_input: super::triage::CrashReplay::of_source(Some(&harness.source))
+            .stdin_input(resolved.engine),
     }
 }
 

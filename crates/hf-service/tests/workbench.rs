@@ -99,6 +99,7 @@ fn sample_run(project: &str, harness_id: Uuid) -> RunRecord {
             input_timeout: None,
             resume: false,
             cmplog: false,
+            stdin_input: false,
         }),
         Utc::now(),
     );

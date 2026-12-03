@@ -114,6 +114,7 @@ impl ServiceContainer {
             MAPS_TARGET,
             batch.seconds_per_input,
             &paths,
+            super::triage::CrashReplay::of_workspace(batch.workspace).afl_delivery(),
         );
         let limits = ResourceLimits {
             max_mem_mb: batch.max_mem_mb,

@@ -465,9 +465,9 @@ async fn persistent_generate_compiles_driverless_and_smoke_qualifies_and_promote
         .await
         .expect("persistent harness smoke-qualifies");
 
-    // The smoke argv is the standard AFL++ run contract: the persistent
-    // binary's SHM capability makes afl-fuzz deliver inputs through shared
-    // memory, so `-- <binary> @@` needs no flavor-specific change.
+    // The smoke argv is the AFL++ run contract for a harness that owns its
+    // loop (ENGINE_ADAPTER_STANDARD section 3.2). A shared-memory harness
+    // still receives its inputs through shared memory.
     let smoke_argv = {
         let commands = fixture.runtime.commands.lock().unwrap();
         commands
@@ -480,7 +480,15 @@ async fn persistent_generate_compiles_driverless_and_smoke_qualifies_and_promote
         .iter()
         .position(|arg| arg == "--")
         .expect("target separator");
-    assert_eq!(smoke_argv[separator + 2], "@@", "{smoke_argv:?}");
+    // A harness that owns its loop is fed on standard input (no `@@`) and is
+    // also named afl-fuzz's current-input file: one that reads standard
+    // input, as AFL++'s own persistent demo does, received nothing from `@@`.
+    assert!(
+        smoke_argv[separator + 2].ends_with("/out/default/.cur_input"),
+        "{smoke_argv:?}"
+    );
+    assert_eq!(smoke_argv.len(), separator + 3, "{smoke_argv:?}");
+    assert!(!smoke_argv.iter().any(|arg| arg == "@@"), "{smoke_argv:?}");
     assert!(
         smoke_argv[separator + 1].ends_with("/input/harness"),
         "the staged retained binary is the smoke target: {smoke_argv:?}"

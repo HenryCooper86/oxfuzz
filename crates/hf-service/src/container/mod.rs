@@ -2642,6 +2642,7 @@ mod known_findings_continuation_tests {
             input_timeout: None,
             resume: false,
             cmplog: false,
+            stdin_input: false,
         }
     }
 
@@ -4246,6 +4247,7 @@ mod auto_revert_tests {
             input_timeout: None,
             resume: false,
             cmplog: false,
+            stdin_input: false,
         }
     }
 

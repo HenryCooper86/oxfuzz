@@ -49,6 +49,7 @@ fn config() -> FuzzRunConfig {
         input_timeout: None,
         resume: false,
         cmplog: false,
+        stdin_input: false,
     }
 }
 #[tokio::test]

@@ -32,32 +32,79 @@ pub fn cmplog_binary_path(binary: &str) -> String {
     format!("{binary}{CMPLOG_BINARY_SUFFIX}")
 }
 
-/// The one supported AFL++ harness input-delivery contract.
-///
-/// Generated harnesses expose `LLVMFuzzerTestOneInput` through AFL++'s
-/// libFuzzer-compatible driver. Fuzzing/minimization therefore use AFL++'s
-/// substituted file placeholder, while replay/showmap use an exact file path.
+/// How a harness receives its input from the AFL++ tools
+/// (`docs/standards/ENGINE_ADAPTER_STANDARD.md` section 3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AflDelivery {
+    /// The generated harness: `LLVMFuzzerTestOneInput` behind AFL++'s
+    /// libFuzzer-compatible driver, always given an input file.
+    File,
+    /// A harness that owns its AFL++ loop. It is built without the driver and
+    /// may read standard input, so it is fed there, and is also given the
+    /// input file wherever one exists.
+    StdinAndFile,
+}
+
+impl AflDelivery {
+    /// The delivery a run configuration records.
+    #[must_use]
+    pub fn of_run(cfg: &FuzzRunConfig) -> Self {
+        if cfg.stdin_input {
+            Self::StdinAndFile
+        } else {
+            Self::File
+        }
+    }
+}
+
+/// The name `afl-fuzz` gives its only instance when no `-M`/`-S` names one.
+const AFL_DEFAULT_INSTANCE: &str = "default";
+
+/// The file `afl-fuzz` writes every input to in standard-input mode, for the
+/// instance named `instance` under the output directory `out`. Naming it on
+/// the target command line serves a harness that opens the file it is given;
+/// `-f` cannot be used for this, because it turns standard-input mode off.
+fn current_input_file(out: &str, instance: &str) -> String {
+    format!("{}/{instance}/.cur_input", out.trim_end_matches('/'))
+}
+
+/// One input as the target of an AFL++ lifecycle command receives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AflInput<'a> {
     /// AFL++ replaces `@@` with its current input file.
     FuzzerFile,
     /// A concrete input file used for replay or coverage measurement.
     ConcreteFile(&'a str),
-}
-
-impl<'a> AflInput<'a> {
-    fn argument(self) -> &'a str {
-        match self {
-            Self::FuzzerFile => AFL_INPUT_PLACEHOLDER,
-            Self::ConcreteFile(path) => path,
-        }
-    }
+    /// No argument: the tool feeds standard input (`afl-cmin`).
+    FuzzerStdin,
 }
 
 /// Build the target portion shared by all AFL++ lifecycle commands.
 #[must_use]
 pub fn build_target_args(binary: &str, input: AflInput<'_>) -> Vec<String> {
-    vec![binary.to_owned(), input.argument().to_owned()]
+    match input {
+        AflInput::FuzzerFile => vec![binary.to_owned(), AFL_INPUT_PLACEHOLDER.to_owned()],
+        AflInput::ConcreteFile(path) => vec![binary.to_owned(), path.to_owned()],
+        AflInput::FuzzerStdin => vec![binary.to_owned()],
+    }
+}
+
+/// The target portion of an `afl-fuzz` instance named `instance`.
+fn build_fuzz_target_args(
+    binary: &str,
+    delivery: AflDelivery,
+    out: &str,
+    instance: &str,
+) -> Vec<String> {
+    match delivery {
+        AflDelivery::File => build_target_args(binary, AflInput::FuzzerFile),
+        // Omitting `@@` selects standard-input mode; the literal path is the
+        // file afl-fuzz keeps current for this instance.
+        AflDelivery::StdinAndFile => build_target_args(
+            binary,
+            AflInput::ConcreteFile(&current_input_file(out, instance)),
+        ),
+    }
 }
 
 /// Build a direct AFL++ harness replay command.
@@ -146,10 +193,16 @@ pub fn build_run_args(
         args.push("-c".to_owned());
         args.push(cmplog_binary_path(binary));
     }
-    // The binary and its AFL-substituted input file. Omitting `@@` selects
-    // stdin and would disagree with replay/showmap/minimization.
+    // The binary and its input, by the recorded delivery: the AFL-substituted
+    // file for a driver harness, standard input plus the current-input file
+    // for a harness that owns its loop.
     args.push("--".to_owned());
-    args.extend(build_target_args(binary, AflInput::FuzzerFile));
+    args.extend(build_fuzz_target_args(
+        binary,
+        AflDelivery::of_run(cfg),
+        out,
+        AFL_DEFAULT_INSTANCE,
+    ));
     Ok(args)
 }
 
@@ -253,6 +306,7 @@ fn build_parallel_run_args(
     use std::fmt::Write as _;
 
     let duration = cfg.duration.map_or(0, |d| d.as_secs());
+    let delivery = AflDelivery::of_run(cfg);
     let instance = |line: &mut String, role: &str, seed: Option<u64>, cmplog: bool| {
         write!(
             line,
@@ -281,7 +335,19 @@ fn build_parallel_run_args(
             write!(line, " -c {}", shell_quote(&cmplog_binary_path(binary)))
                 .expect("String formatting is infallible");
         }
-        write!(line, " -- {} @@ &", shell_quote(binary)).expect("String formatting is infallible");
+        // `role` is `-M <name>` or `-S <name>`; the name is the instance's
+        // directory under the output tree.
+        let name = role.rsplit(' ').next().unwrap_or(AFL_DEFAULT_INSTANCE);
+        line.push_str(" --");
+        for arg in build_fuzz_target_args(binary, delivery, out, name) {
+            // `@@` is afl-fuzz's own placeholder and stays unquoted.
+            if arg == AFL_INPUT_PLACEHOLDER {
+                write!(line, " {arg}").expect("String formatting is infallible");
+            } else {
+                write!(line, " {}", shell_quote(&arg)).expect("String formatting is infallible");
+            }
+        }
+        line.push_str(" &");
     };
 
     let mut script = String::new();

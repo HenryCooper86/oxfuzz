@@ -1262,6 +1262,7 @@ mod workspace_lease_tests {
             input_timeout: None,
             resume: false,
             cmplog: false,
+            stdin_input: false,
         };
         let mut run = RunRecord::new(
             project.to_string_lossy(),

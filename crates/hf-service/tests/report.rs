@@ -1006,6 +1006,7 @@ fn measured() -> ReportData {
         input_timeout: None,
         resume: false,
         cmplog: false,
+        stdin_input: false,
     });
     // The fixture's run ended one minute after it started.
     run.ended_at = Some(run.started_at + chrono::Duration::seconds(60));

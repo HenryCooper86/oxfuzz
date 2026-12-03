@@ -1217,6 +1217,8 @@ impl ServiceContainer {
             input_timeout: Some(std::time::Duration::from_millis(resolved.timeout_ms)),
             resume: resolved.resume,
             cmplog: resolved.cmplog,
+            stdin_input: super::triage::CrashReplay::of_source(Some(&qualified.source))
+                .stdin_input(engine),
         };
         let store = self.store.as_ref().ok_or_else(|| {
             ClassifiedError::Validation("fuzz runs require the persistent service store".to_owned())
