@@ -386,8 +386,12 @@ fn report_syzkaller_launch(
     duration_secs: u64,
     provided_config: bool,
     use_kvm: bool,
+    sizing: Option<&str>,
     log: &dyn Fn(&str),
 ) {
+    if let Some(sizing) = sizing {
+        log(sizing);
+    }
     if provided_config {
         log("Validated and rewrote the provided manager.cfg into isolated staging.");
     } else {
@@ -3059,6 +3063,9 @@ impl ServiceContainer {
             duration_secs,
             provided_config,
             use_kvm,
+            stage
+                .sizing_note(opts.vm_count, resolved.max_mem_mb)
+                .as_deref(),
             &log,
         );
 
@@ -3588,6 +3595,41 @@ mod syzkaller_health_lifecycle_tests {
         }
     }
 
+    /// A configuration directory whose sandbox budget hosts one emulated
+    /// guest; the default budget is refused before a kernel run is admitted.
+    /// Restores the previous directory on drop. Callers hold the workspace
+    /// environment gate.
+    struct KernelBudgetConfig {
+        previous: Option<std::ffi::OsString>,
+        _directory: tempfile::TempDir,
+    }
+
+    impl KernelBudgetConfig {
+        fn install() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            std::fs::write(
+                directory.path().join("oxfuzz.toml"),
+                "[fuzzing.sandbox]\nmax_mem_mb = 4096\n",
+            )
+            .unwrap();
+            let previous = std::env::var_os("HF_CONFIG_DIR");
+            std::env::set_var("HF_CONFIG_DIR", directory.path());
+            Self {
+                previous,
+                _directory: directory,
+            }
+        }
+    }
+
+    impl Drop for KernelBudgetConfig {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("HF_CONFIG_DIR", value),
+                None => std::env::remove_var("HF_CONFIG_DIR"),
+            }
+        }
+    }
+
     fn write_manager_config(directory: &Path) -> PathBuf {
         for (name, contents) in [
             ("kernel", b"kernel".as_slice()),
@@ -3620,6 +3662,7 @@ mod syzkaller_health_lifecycle_tests {
         let _environment = ServiceContainer::workspace_environment_test_gate()
             .lock()
             .await;
+        let _budget = KernelBudgetConfig::install();
         let directory = tempfile::tempdir().unwrap();
         let project = directory.path().join("project");
         std::fs::create_dir(&project).unwrap();
@@ -3699,6 +3742,7 @@ mod syzkaller_health_lifecycle_tests {
         let _environment = ServiceContainer::workspace_environment_test_gate()
             .lock()
             .await;
+        let _budget = KernelBudgetConfig::install();
         let directory = tempfile::tempdir().unwrap();
         let project = directory.path().join("project");
         std::fs::create_dir(&project).unwrap();
