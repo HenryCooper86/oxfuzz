@@ -2520,6 +2520,33 @@ pub fn coverage_build_script(
     ))
 }
 
+/// The `bash -c` script that builds a C or C++ harness revision again, in
+/// `workspace` mounted at `/work`, as `/work/{output_name}`: the revision's
+/// own compiler, engine arguments and project flags, with the project units
+/// and renamed program `main`s of the tree as it stands in `workspace` now.
+///
+/// A fix verification builds the patched tree with it, so a project that
+/// keeps its code in subdirectories or ships programs with their own `main`
+/// builds for the proof exactly when it built for fuzzing.
+///
+/// `None` for a language whose build is not a C or C++ compiler line.
+#[must_use]
+pub fn rebuild_script(harness: &Harness, workspace: &Path, output_name: &str) -> Option<String> {
+    if !matches!(harness.language, TargetLanguage::C | TargetLanguage::Cpp) {
+        return None;
+    }
+    let source_name = source_filename(harness.language);
+    Some(compile_script(
+        &harness.build_cmd.compiler,
+        &harness.build_cmd.args,
+        &harness.build_cmd.extra_flags,
+        "/work",
+        source_name,
+        output_name,
+        &ProjectLinkInputs::collect(workspace, &[source_name]),
+    ))
+}
+
 /// The shell command a reproduction bundle documents: the harness build of
 /// `language` -- `compiler` and `args` with the revision's project flags, its
 /// linked project units, renamed program `main`s and system libraries --
@@ -2989,6 +3016,60 @@ mod tests {
             ),
             "{script}"
         );
+    }
+
+    #[test]
+    fn a_rebuild_links_project_units_in_subdirectories() {
+        // honggfuzz's badcode example keeps `output()` in `targets/badcode1.c`
+        // beside its own `main`. A rebuild that compiled only top-level files
+        // could not link the harness, and a correct fix was reported as a
+        // build failure.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("targets")).unwrap();
+        std::fs::write(
+            dir.path().join("targets/badcode1.c"),
+            "int output(char *f){return 0;}\nint main(int c, char **v){return output(v[1]);}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("harness.c"), "int output(char *f);").unwrap();
+        let harness = Harness {
+            id: uuid::Uuid::nil(),
+            target_id: uuid::Uuid::nil(),
+            engine: EngineKind::Honggfuzz,
+            source: String::new(),
+            language: TargetLanguage::C,
+            build_cmd: BuildCommand {
+                compiler: "hfuzz-clang".to_owned(),
+                args: vec!["-fsanitize=address".to_owned()],
+                output: PathBuf::from("/host/workspace/fuzz_output"),
+                extra_flags: Vec::new(),
+            },
+            sanitizer: hf_core::target::Sanitizer::Address,
+            status: hf_core::harness::HarnessStatus::Promoted,
+            smoke_run: None,
+            cmplog: None,
+            custom_mutator: None,
+        };
+
+        let script = rebuild_script(&harness, dir.path(), "fuzz_output").unwrap();
+
+        assert!(
+            script.contains("hfuzz-clang -fsanitize=address"),
+            "{script}"
+        );
+        assert!(script.contains("/work/'harness.c'"), "{script}");
+        assert!(script.contains("targets/badcode1.c"), "{script}");
+        assert!(
+            script.ends_with(
+                "cp /tmp/'fuzz_output' /work/'fuzz_output' && chmod +x /work/'fuzz_output'"
+            ),
+            "{script}"
+        );
+        let rust = Harness {
+            language: TargetLanguage::Rust,
+            ..harness
+        };
+        assert!(rebuild_script(&rust, dir.path(), "fuzz_output").is_none());
     }
 
     #[test]

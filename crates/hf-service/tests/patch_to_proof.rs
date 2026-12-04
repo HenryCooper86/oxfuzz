@@ -405,11 +405,18 @@ async fn approved_patch_runs_all_required_stages_and_persists_verified_evidence(
         .iter()
         .find(|command| command.first().is_some_and(|value| value == "bash"))
         .expect("patched build command");
+    // The harness's own build script against the staged tree: the patched
+    // binary lands in the build directory, never at the approved binary's
+    // host path.
     assert!(
-        build[2].contains(" -o fuzz_parse_packet "),
+        build[2].ends_with(
+            "-o /tmp/'fuzz_parse_packet' && cp /tmp/'fuzz_parse_packet' \
+             /work/'fuzz_parse_packet' && chmod +x /work/'fuzz_parse_packet'"
+        ),
         "patched build output is not build-relative: {}",
         build[2]
     );
+    assert!(build[2].contains("/work/'parser.c'"), "{}", build[2]);
     assert!(calls
         .iter()
         .any(|command| command.first().is_some_and(|value| value == "bash")));

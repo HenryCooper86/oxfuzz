@@ -813,14 +813,6 @@ fn resource_limits(spec: &RemediationVerificationSpec, timeout_secs: u64) -> Res
     }
 }
 
-/// Render the in-container compile command for the approved harness against the
-/// staged (patched) sources. The command rebuilds the harness exactly as its
-/// revision was built: `build_cmd.args` carry the recorded sanitizer flags
-/// (including `-fno-sanitize-recover=undefined` for a `UBSan` build, without
-/// which the patched binary would recover past the very finding the proof is
-/// about). The harness source is staged as `harness.c`; every
-/// other staged C/C++ source file is compiled in alongside it so the harness
-/// links the patched target it exercises.
 /// File name the patched harness is compiled to, inside the build directory.
 ///
 /// The harness records the absolute host path of its approved binary. That
@@ -831,42 +823,6 @@ fn patched_output_name(harness: &Harness) -> String {
         || "harness_patched".to_owned(),
         |name| name.to_string_lossy().into_owned(),
     )
-}
-
-fn compile_command(harness: &Harness, build_dir: &Path) -> String {
-    let mut sources = vec!["harness.c".to_owned()];
-    let mut entries: Vec<_> = match std::fs::read_dir(build_dir) {
-        Ok(iterator) => iterator.flatten().collect(),
-        Err(_) => Vec::new(),
-    };
-    entries.sort_by_key(std::fs::DirEntry::file_name);
-    for entry in entries {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with("harness.") {
-            continue;
-        }
-        let path = entry.path();
-        let extension = path.extension().and_then(|value| value.to_str());
-        if matches!(extension, Some("c" | "cc" | "cpp" | "cxx")) {
-            sources.push(name);
-        }
-    }
-    let mut command = harness.build_cmd.compiler.clone();
-    for arg in &harness.build_cmd.args {
-        command.push(' ');
-        command.push_str(arg);
-    }
-    for flag in &harness.build_cmd.extra_flags {
-        command.push(' ');
-        command.push_str(flag);
-    }
-    command.push_str(" -o ");
-    command.push_str(&patched_output_name(harness));
-    for source in &sources {
-        command.push(' ');
-        command.push_str(source);
-    }
-    command
 }
 
 fn list_corpus(dir: &Path, max: usize) -> Vec<PathBuf> {
@@ -1028,6 +984,9 @@ async fn stage_build_tree(
     let sandbox_digest = context.binding.sandbox_image_sha256.clone();
     let expected_source = context.binding.source_revision_sha256.clone();
     let harness_source = context.harness.source.clone();
+    // Named as the harness's own build names it: the extension decides
+    // whether the compiler reads it as C or C++.
+    let harness_file = context.harness.language.harness_filename();
     let harness_sha = context.binding.harness_sha256.clone();
     let patch = context.binding.patch.clone();
     let original_binary = context.original_binary.clone();
@@ -1063,7 +1022,7 @@ async fn stage_build_tree(
                 "remediation pre-flight: reproducer digest does not match the binding".to_owned(),
             ));
         }
-        std::fs::write(build_dir.join("harness.c"), harness_source)
+        std::fs::write(build_dir.join(harness_file), harness_source)
             .map_err(|error| ClassifiedError::Storage(format!("stage harness source: {error}")))?;
         std::fs::write(build_dir.join("PATCH.diff"), patch).map_err(|error| {
             ClassifiedError::Storage(format!("stage remediation patch: {error}"))
@@ -1140,11 +1099,17 @@ async fn stage_patch_build(
         Ok(result) if result.termination == CommandTermination::Completed && result.exit_code == 0
     );
     if patch_ok {
-        let build_cmd = [
-            "bash".to_owned(),
-            "-c".to_owned(),
-            compile_command(&context.harness, &context.build_dir),
-        ];
+        // The harness's own build, rendered against the patched tree: the same
+        // compiler, flags, project units and renamed `main`s as the build
+        // that produced the approved binary.
+        let Some(script) = hf_harness::rebuild_script(
+            &context.harness,
+            &context.build_dir,
+            &patched_output_name(&context.harness),
+        ) else {
+            return (inconclusive("build_unsupported_language", 1), None);
+        };
+        let build_cmd = ["bash".to_owned(), "-c".to_owned(), script];
         let build_ok = matches!(
             runtime
                 .as_ref()
@@ -1292,16 +1257,23 @@ async fn stage_follow_up_fuzz(
     // The engine writes what it finds under this stage's own directory, which
     // starts empty. The retained corpus and the patched build are only read.
     let _ = std::fs::remove_dir_all(&context.follow_up_dir);
-    if std::fs::create_dir_all(context.follow_up_dir.join(FOLLOW_UP_CORPUS)).is_err() {
+    if std::fs::create_dir_all(context.follow_up_dir.join(FOLLOW_UP_CORPUS)).is_err()
+        || std::fs::create_dir_all(context.follow_up_dir.join(FOLLOW_UP_OUTPUT)).is_err()
+    {
         return inconclusive("follow_up_runtime_error", 1);
     }
-    let opts = &with_read_only_mounts(
+    let mut opts = with_read_only_mounts(
         opts,
         &[
             (&context.build_dir, SANDBOX_PATCHED),
             (&context.run_root, SANDBOX_EVIDENCE),
         ],
     );
+    opts.shm_size_mb = plan.shm_size_mb;
+    if plan.max_file_size_bytes.is_some() {
+        opts.max_file_size_bytes = plan.max_file_size_bytes;
+    }
+    let opts = &opts;
     let mut limits = resource_limits(spec, spec.follow_up_fuzz_seconds + FOLLOW_UP_GRACE_SECS);
     limits.env = plan.env;
     match runtime
@@ -1327,20 +1299,32 @@ async fn stage_follow_up_fuzz(
                             .join(AFL_FOLLOW_UP_INSTANCE)
                             .join("crashes"),
                     );
-                    if saved > 0 {
-                        failed("follow_up_crashed", 1, 1)
-                    } else if outcome == ReplayOutcome::Clean {
-                        passed("follow_up_clean", 1)
-                    } else {
-                        inconclusive("follow_up_inconclusive", 1)
-                    }
+                    saved_findings_verdict(Some(saved), outcome)
                 }
+                FollowUpFindings::SavedCrashes(engine) => saved_findings_verdict(
+                    saved_engine_crashes(engine, &context.follow_up_dir.join(FOLLOW_UP_OUTPUT)),
+                    outcome,
+                ),
             },
         },
         Err(error) => {
             tracing::warn!(%error, "follow-up fuzz command failed");
             inconclusive("follow_up_runtime_error", 1)
         }
+    }
+}
+
+/// The verdict of an engine that saves its findings and exits cleanly: any
+/// saved finding fails the stage; a pass also needs the engine's own clean
+/// exit, because a failing status means it did not fuzz.
+fn saved_findings_verdict(
+    saved: Option<usize>,
+    outcome: ReplayOutcome,
+) -> VerificationStageEvidence {
+    match saved {
+        Some(count) if count > 0 => failed("follow_up_crashed", 1, 1),
+        Some(_) if outcome == ReplayOutcome::Clean => passed("follow_up_clean", 1),
+        _ => inconclusive("follow_up_inconclusive", 1),
     }
 }
 
@@ -1360,6 +1344,9 @@ enum FollowUpFindings {
     ExitStatus,
     /// The engine saves findings in its output tree and exits cleanly (AFL++).
     AflCrashDirectory,
+    /// The engine saves findings in its output directory and exits cleanly;
+    /// they are the files a crash scan of that engine's output finds.
+    SavedCrashes(hf_core::engine::EngineKind),
 }
 
 /// One follow-up fuzzing run against the patched binary.
@@ -1368,6 +1355,10 @@ struct FollowUpPlan {
     command: Vec<String>,
     env: HashMap<String, String>,
     findings: FollowUpFindings,
+    /// Container shared memory the engine needs, when it needs any.
+    shm_size_mb: Option<u32>,
+    /// Largest file the engine must be able to write, when above the default.
+    max_file_size_bytes: Option<u64>,
 }
 
 /// The follow-up run for the harness's engine, or `None` when no adapter is
@@ -1380,6 +1371,25 @@ fn follow_up_plan(
 ) -> Result<Option<FollowUpPlan>, ClassifiedError> {
     use hf_core::engine::{EngineKind, FuzzRunConfig};
 
+    // One instance, the approved duration and seed, the harness's sanitizer.
+    let follow_up_config = |engine: EngineKind, stdin_input: bool| FuzzRunConfig {
+        harness_id: harness.id,
+        engine,
+        duration: Some(std::time::Duration::from_secs(spec.follow_up_fuzz_seconds)),
+        max_mem_mb: spec.max_mem_mb,
+        max_cpus: 1,
+        seed_corpus: None,
+        sanitizer: harness.sanitizer,
+        env: Vec::new(),
+        extra_args: Vec::new(),
+        seed: Some(spec.seed),
+        replay_of: None,
+        input_manifest_sha256: None,
+        input_timeout: Some(std::time::Duration::from_secs(spec.replay_timeout_secs)),
+        resume: false,
+        cmplog: false,
+        stdin_input,
+    };
     match spec.engine {
         EngineKind::LibFuzzer => Ok(Some(FollowUpPlan {
             // libFuzzer writes into its first corpus directory.
@@ -1392,28 +1402,16 @@ fn follow_up_plan(
             ],
             env: HashMap::new(),
             findings: FollowUpFindings::ExitStatus,
+            shm_size_mb: None,
+            max_file_size_bytes: None,
         })),
         EngineKind::AflPlusPlus => {
             // The same adapter, environment and input delivery as a campaign
             // of this harness (ENGINE_ADAPTER_STANDARD section 3.2).
-            let config = FuzzRunConfig {
-                harness_id: harness.id,
-                engine: EngineKind::AflPlusPlus,
-                duration: Some(std::time::Duration::from_secs(spec.follow_up_fuzz_seconds)),
-                max_mem_mb: spec.max_mem_mb,
-                max_cpus: 1,
-                seed_corpus: None,
-                sanitizer: harness.sanitizer,
-                env: Vec::new(),
-                extra_args: Vec::new(),
-                seed: Some(spec.seed),
-                replay_of: None,
-                input_manifest_sha256: None,
-                input_timeout: Some(std::time::Duration::from_secs(spec.replay_timeout_secs)),
-                resume: false,
-                cmplog: false,
-                stdin_input: hf_harness::persistent::is_persistent_source(&harness.source),
-            };
+            let config = follow_up_config(
+                EngineKind::AflPlusPlus,
+                hf_harness::persistent::is_persistent_source(&harness.source),
+            );
             let command = hf_engine::afl::build_run_args(
                 &config,
                 patched,
@@ -1424,14 +1422,48 @@ fn follow_up_plan(
                 command,
                 env: hf_engine::runner::run_env(EngineKind::AflPlusPlus, &config)?,
                 findings: FollowUpFindings::AflCrashDirectory,
+                shm_size_mb: None,
+                max_file_size_bytes: None,
             }))
         }
-        EngineKind::Honggfuzz
-        | EngineKind::Syzkaller
+        EngineKind::Honggfuzz => {
+            // The same adapter, environment and sandbox allowances as a
+            // campaign of this harness. honggfuzz reads the retained corpus
+            // and writes what it keeps, and what it finds, to its output.
+            let config = follow_up_config(EngineKind::Honggfuzz, false);
+            let command = hf_engine::honggfuzz::build_run_args(
+                &config,
+                patched,
+                retained_corpus,
+                &format!("{SANDBOX_WORK}/{FOLLOW_UP_OUTPUT}"),
+            )?;
+            Ok(Some(FollowUpPlan {
+                command,
+                env: hf_engine::runner::run_env(EngineKind::Honggfuzz, &config)?,
+                findings: FollowUpFindings::SavedCrashes(EngineKind::Honggfuzz),
+                shm_size_mb: Some(hf_engine::honggfuzz::SHARED_MEMORY_MB),
+                max_file_size_bytes: Some(hf_engine::runner::run_file_size_limit_bytes(
+                    EngineKind::Honggfuzz,
+                )),
+            }))
+        }
+        EngineKind::Syzkaller
         | EngineKind::GoNative
         | EngineKind::Atheris
         | EngineKind::Jazzer
         | EngineKind::JazzerJs => Ok(None),
+    }
+}
+
+/// Findings `engine` saved in its output directory `out`, as a crash scan of
+/// that engine's output counts them. `None` when the directory cannot be read.
+fn saved_engine_crashes(engine: hf_core::engine::EngineKind, out: &Path) -> Option<usize> {
+    match hf_crash::ingest_for_engine(out, engine, Uuid::nil(), Uuid::nil()) {
+        Ok(result) => Some(result.crashes.len()),
+        Err(error) => {
+            tracing::warn!(path = %out.display(), %error, "follow-up crash scan failed");
+            None
+        }
     }
 }
 
@@ -1552,16 +1584,82 @@ mod follow_up_tests {
         assert_eq!(plan.findings, FollowUpFindings::ExitStatus);
     }
 
+    /// honggfuzz is one of the three engines the design covers; its follow-up
+    /// stage used to end "inconclusive", so its findings never verified.
     #[test]
-    fn an_engine_without_a_follow_up_adapter_has_no_plan() {
-        assert!(follow_up_plan(
+    fn a_honggfuzz_harness_is_followed_up_with_honggfuzz_through_its_adapter() {
+        let plan = follow_up_plan(
             &spec(EngineKind::Honggfuzz),
             &harness(EngineKind::Honggfuzz, ""),
             "/patched/fuzz_parse",
             "/evidence/corpus",
         )
         .unwrap()
-        .is_none());
+        .expect("honggfuzz has a follow-up run");
+        assert_eq!(plan.command[0], "honggfuzz");
+        let joined = plan.command.join(" ");
+        assert!(joined.contains("--run_time=60"), "{joined}");
+        assert!(
+            joined.contains("--input /evidence/corpus --output /work/out"),
+            "{joined}"
+        );
+        assert!(joined.contains("--crashdir /work/out"), "{joined}");
+        assert!(joined.ends_with("-- /patched/fuzz_parse"), "{joined}");
+        assert_eq!(
+            plan.findings,
+            FollowUpFindings::SavedCrashes(EngineKind::Honggfuzz)
+        );
+        // honggfuzz keeps its feedback map in container shared memory.
+        assert_eq!(
+            plan.shm_size_mb,
+            Some(hf_engine::honggfuzz::SHARED_MEMORY_MB)
+        );
+        assert_eq!(
+            plan.max_file_size_bytes,
+            Some(hf_engine::honggfuzz::SHARED_MEMORY_BYTES)
+        );
+    }
+
+    #[test]
+    fn an_engine_outside_the_design_has_no_follow_up_plan() {
+        for engine in [
+            EngineKind::Syzkaller,
+            EngineKind::GoNative,
+            EngineKind::Atheris,
+            EngineKind::Jazzer,
+            EngineKind::JazzerJs,
+        ] {
+            assert!(follow_up_plan(
+                &spec(engine),
+                &harness(engine, ""),
+                "/patched/fuzz_parse",
+                "/evidence/corpus",
+            )
+            .unwrap()
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn honggfuzz_findings_are_its_saved_crash_files_not_its_corpus() {
+        let directory = tempfile::tempdir().unwrap();
+        let saved = |dir: &Path| saved_engine_crashes(EngineKind::Honggfuzz, dir);
+        assert_eq!(saved(directory.path()), Some(0));
+        std::fs::write(
+            directory.path().join("0a1b2c3d.00000004.honggfuzz.cov"),
+            "seed",
+        )
+        .unwrap();
+        std::fs::write(directory.path().join("honggfuzz-stats.csv"), "").unwrap();
+        assert_eq!(saved(directory.path()), Some(0));
+        std::fs::write(
+            directory
+                .path()
+                .join("SIGSEGV.PC.aaaa.STACK.1f57aa010.CODE.1.ADDR.0.INSTR.mov.fuzz"),
+            "boom",
+        )
+        .unwrap();
+        assert_eq!(saved(directory.path()), Some(1));
     }
 
     #[test]

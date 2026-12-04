@@ -11,10 +11,17 @@ allowing a draft, model response, exported directory, or presentation-supplied
 boolean to claim that a finding is fixed.
 
 The first release supports findings produced by AFL++, honggfuzz, and
-libFuzzer-family harnesses. Syzkaller verification remains unavailable because
-its kernel build, VM reset, and reproducer requirements need a separate typed
-workflow. A visible unavailable result is preferable to reusing userspace
-assumptions for a kernel finding.
+libFuzzer harnesses of C and C++ targets. Syzkaller verification remains
+unavailable because its kernel build, VM reset, and reproducer requirements
+need a separate typed workflow. Go native, Atheris, Jazzer, and Jazzer.js
+findings are unavailable too: the stages rebuild a C or C++ harness and replay
+the reproducer as a program argument, and each of those runtimes needs its own
+build, replay, and finding detection. A draft for an unsupported engine is
+refused before it is persisted, with the engine named. An AFL++ or libFuzzer
+finding must be minimized first; honggfuzz has no minimizer in the sandbox, so
+its retained input is used as recorded. A visible unavailable
+result is preferable to reusing C userspace assumptions for a kernel or
+managed-runtime finding.
 
 Windows Patch-to-Proof remains unavailable in this release. Evidence assembly
 fails closed before draft persistence because Windows does not yet have the
@@ -68,7 +75,8 @@ The binding names:
 - finding and run UUIDs;
 - original source revision;
 - patch text and SHA-256;
-- minimized reproducer SHA-256;
+- reproducer SHA-256: the minimized input, or for an engine with no crash
+  minimizer (honggfuzz) the input as retained;
 - approved harness source SHA-256;
 - original binary SHA-256;
 - pinned sandbox image SHA-256;
@@ -92,7 +100,7 @@ After durable approval and guardrail authorization, the service performs these
 steps through `hf-runtime` with the pinned image and no network access:
 
 1. **Original replay** -- execute the exact retained original binary with the
-   exact minimized reproducer. If the finding does not reproduce normally, the
+   exact reproducer of the binding. If the finding does not reproduce normally, the
    result is inconclusive and later steps are skipped.
 2. **Patch and build** -- copy the current staged source snapshot into the
    operation directory, prove that its digest still equals the original source
@@ -104,9 +112,11 @@ steps through `hf-runtime` with the pinned image and no network access:
 4. **Regression corpus** -- replay a bounded, deterministic ordering of the
    retained starting corpus. An empty set is inconclusive; a crash rejects the
    candidate.
-5. **Follow-up fuzzing** -- run the original engine against a disposable copy
-   of the retained corpus for the approved duration and seed. A new crash
-   rejects the candidate. Missing completion is inconclusive.
+5. **Follow-up fuzzing** -- run the original engine, through its adapter,
+   against the retained corpus (read-only) for the approved duration and seed,
+   writing into a disposable directory. A new crash rejects the candidate:
+   libFuzzer reports it by its exit status, AFL++ and honggfuzz by the crash
+   files they save. Missing completion is inconclusive.
 
 Each command uses an operation-owned writable directory below the managed
 workspace. The original run inputs and corpus remain read-only. The service
