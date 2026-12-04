@@ -411,6 +411,11 @@ fn report_syzkaller_launch(
     }
 }
 
+/// Exit status of a process ended by `SIGKILL` (128 + 9). Nothing in a
+/// campaign sends it but the kernel's out-of-memory killer and the sandbox
+/// deadline, and the deadline is reported as a timeout, not as this status.
+const SANDBOX_KILLED_EXIT_CODE: i32 = 137;
+
 /// What to do about a syz-manager failure whose cause the bare line does not
 /// say, appended to it. `None` for a line with no known remedy.
 fn syzkaller_failure_hint(detail: &str) -> Option<&'static str> {
@@ -424,7 +429,15 @@ fn syzkaller_failure_hint(detail: &str) -> Option<&'static str> {
 
 /// The error a failed syz-manager run reports: its exit code, its last
 /// stderr line and, when one is known, what to do about it.
-fn syzkaller_failure_message(exit_code: i32, detail: &str) -> String {
+fn syzkaller_failure_message(exit_code: i32, detail: &str, budget_mb: u64) -> String {
+    if exit_code == SANDBOX_KILLED_EXIT_CODE {
+        return format!(
+            "the sandbox killed the campaign (exit {exit_code}); a kill that syz-manager did \
+             not report itself is what exceeding the sandbox memory budget of {budget_mb} MiB \
+             looks like. Raise fuzzing.sandbox.max_mem_mb or request fewer VMs, then run it \
+             again. Last output: {detail}"
+        );
+    }
     match syzkaller_failure_hint(detail) {
         Some(hint) => format!("syz-manager exited with {exit_code}: {detail} ({hint})"),
         None => format!("syz-manager exited with {exit_code}: {detail}"),
@@ -3058,16 +3071,6 @@ impl ServiceContainer {
                 })??;
         let workspace = stage.root.clone();
         let sandbox_opts = crate::syzkaller::sandbox_options(&stage, &platform, use_kvm);
-        report_syzkaller_launch(
-            &target_triple,
-            duration_secs,
-            provided_config,
-            use_kvm,
-            stage
-                .sizing_note(opts.vm_count, resolved.max_mem_mb)
-                .as_deref(),
-            &log,
-        );
 
         // A graceful multi-VM syz-manager teardown scales with the VM count, so
         // the outer Docker deadline reuses the engine sandbox headroom per VM
@@ -3123,6 +3126,16 @@ impl ServiceContainer {
             }
         };
 
+        // What the campaign reached so far; a failed run keeps it too.
+        let figures = || hf_storage::RunStats {
+            edges: Some(peak_edges.load(Ordering::Relaxed)),
+            // A poisoned lock only means a progress callback panicked; no
+            // rate is then claimed for the run.
+            execs_per_sec: exec_rate_state.lock().ok().and_then(|state| state.peak),
+            execs_total: Some(last_execs.load(Ordering::Relaxed)),
+            crashes: crash_tally.lock().map_or(0, |tally| tally.total()),
+        };
+
         // Register the cancellation token so the UI Stop button (which fires
         // `cancel_all_runs`) and `cancel_run` can tear down a long KVM campaign.
         // `ActiveRunGuard` removes it again even if this future is aborted.
@@ -3151,6 +3164,18 @@ impl ServiceContainer {
             return Err(ClassifiedError::Storage(error.to_string()));
         }
         on_started(run_id);
+        // After admission: a note with no run id is attributed to no run, and
+        // the desktop shows only attributed output.
+        report_syzkaller_launch(
+            &target_triple,
+            duration_secs,
+            provided_config,
+            use_kvm,
+            stage
+                .sizing_note(opts.vm_count, resolved.max_mem_mb)
+                .as_deref(),
+            &log,
+        );
         let cmd = syzkaller_manager_command(
             crate::syzkaller::CONTAINER_MANAGER_CONFIG,
             duration_secs,
@@ -3178,7 +3203,7 @@ impl ServiceContainer {
         let result = match run_result {
             Ok(result) => result,
             Err(error) => {
-                let status_update = self.finish_syzkaller_run(run_id, RunStatus::Failed).await;
+                let status_update = self.fail_syzkaller_run(run_id, &figures()).await;
                 if status_update.is_ok() {
                     match close_run_journal(&self.run_journal, run_id) {
                         Ok(()) => persisted_run.disarm(),
@@ -3196,7 +3221,7 @@ impl ServiceContainer {
             }
         };
         if !within_budget {
-            let status_update = self.finish_syzkaller_run(run_id, RunStatus::Failed).await;
+            let status_update = self.fail_syzkaller_run(run_id, &figures()).await;
             if status_update.is_ok() {
                 match close_run_journal(&self.run_journal, run_id) {
                     Ok(()) => persisted_run.disarm(),
@@ -3225,8 +3250,9 @@ impl ServiceContainer {
                 if result.exit_code != 0 && result.exit_code != 124 =>
             {
                 let detail = result.stderr.lines().last().unwrap_or("no error output");
-                let message = syzkaller_failure_message(result.exit_code, detail);
-                let status_update = self.finish_syzkaller_run(run_id, RunStatus::Failed).await;
+                let message =
+                    syzkaller_failure_message(result.exit_code, detail, resolved.max_mem_mb);
+                let status_update = self.fail_syzkaller_run(run_id, &figures()).await;
                 if status_update.is_ok() {
                     match close_run_journal(&self.run_journal, run_id) {
                         Ok(()) => persisted_run.disarm(),
@@ -3275,13 +3301,12 @@ impl ServiceContainer {
         ) {
             emit_progress(FuzzProgress::Done);
         }
+        let reached = figures();
         let summary = SyzkallerSummary {
-            edges: peak_edges.load(Ordering::Relaxed),
-            // A poisoned lock only means a progress callback panicked; no
-            // rate is then claimed for the run.
-            execs: exec_rate_state.lock().ok().and_then(|state| state.peak),
-            execs_total: last_execs.load(Ordering::Relaxed),
-            crashes: crash_tally.lock().map_or(0, |tally| tally.total()),
+            edges: reached.edges.unwrap_or(0),
+            execs: reached.execs_per_sec,
+            execs_total: reached.execs_total.unwrap_or(0),
+            crashes: reached.crashes,
             exit_code: Some(result.exit_code),
             termination: Some(result.termination),
             run_id: Some(run_id),
@@ -3292,21 +3317,9 @@ impl ServiceContainer {
         // does it in that order: a `Done` record whose numbers were lost reads
         // as a campaign that found nothing.
         if let Some(store) = self.store.as_ref() {
-            let stats_update = store
-                .set_run_stats(
-                    run_id,
-                    &hf_storage::RunStats {
-                        edges: Some(summary.edges),
-                        execs_per_sec: summary.execs,
-                        execs_total: Some(summary.execs_total),
-                        crashes: summary.crashes,
-                    },
-                )
-                .await;
+            let stats_update = store.set_run_stats(run_id, &reached).await;
             if let Err(error) = stats_update {
-                if let Err(status_error) =
-                    self.finish_syzkaller_run(run_id, RunStatus::Failed).await
-                {
+                if let Err(status_error) = self.fail_syzkaller_run(run_id, &figures()).await {
                     tracing::warn!(%run_id, %status_error, "failed to retain failed syzkaller status");
                 }
                 #[cfg(feature = "campaign-health")]
@@ -3387,6 +3400,22 @@ impl ServiceContainer {
     /// Kept separate because `run_syzkaller` has four terminal exits and each
     /// one must leave the run out of `Running`; inlining the write at each site
     /// is how one of them ends up forgotten.
+    /// End a kernel run as failed, keeping the figures it reached: a campaign
+    /// killed after half an hour did cover what it covered. Losing the
+    /// figures is logged and does not hide the failure itself.
+    async fn fail_syzkaller_run(
+        &self,
+        run_id: Uuid,
+        reached: &hf_storage::RunStats,
+    ) -> Result<(), ClassifiedError> {
+        if let Some(store) = self.store.as_ref() {
+            if let Err(error) = store.set_run_stats(run_id, reached).await {
+                tracing::warn!(%run_id, %error, "failed to retain a failed kernel run's figures");
+            }
+        }
+        self.finish_syzkaller_run(run_id, RunStatus::Failed).await
+    }
+
     async fn finish_syzkaller_run(
         &self,
         run_id: Uuid,
@@ -3437,7 +3466,7 @@ mod syzkaller_failure_hint_tests {
         );
         assert_eq!(super::syzkaller_failure_hint("some other failure"), None);
         assert_eq!(
-            super::syzkaller_failure_message(1, "some other failure"),
+            super::syzkaller_failure_message(1, "some other failure", 4096),
             "syz-manager exited with 1: some other failure"
         );
     }
@@ -3523,6 +3552,51 @@ mod syzkaller_health_lifecycle_tests {
     struct CancelledKernelRuntime;
 
     struct FailingKernelRuntime;
+
+    /// Streams one status line, then ends the way a container the kernel
+    /// killed ends: status 137 with nothing further said.
+    struct KilledKernelRuntime;
+
+    #[async_trait::async_trait]
+    impl hf_core::runtime::RuntimeAdapter for KilledKernelRuntime {
+        async fn run_command(
+            &self,
+            _cmd: &[String],
+            _cwd: &Path,
+            _limits: &hf_core::runtime::ResourceLimits,
+        ) -> Result<hf_core::runtime::CommandResult, ClassifiedError> {
+            unreachable!("syzkaller uses the streaming runtime method")
+        }
+
+        async fn run_command_streaming_opts(
+            &self,
+            _cmd: &[String],
+            cwd: &Path,
+            _limits: &hf_core::runtime::ResourceLimits,
+            _opts: &hf_core::runtime::SandboxOptions,
+            _cancel: &CancellationToken,
+            on_line: &hf_core::runtime::LineSink<'_>,
+        ) -> Result<hf_core::runtime::CommandResult, ClassifiedError> {
+            on_line(
+                "candidates=0 corpus=12 coverage=5822 exec total=1234 (20/sec) pending=0 reproducing=0",
+            );
+            Ok(hf_core::runtime::CommandResult {
+                exit_code: 137,
+                stdout: String::new(),
+                stderr: String::new(),
+                workspace: cwd.to_path_buf(),
+                termination: hf_core::runtime::CommandTermination::Completed,
+            })
+        }
+
+        async fn write_file(&self, _path: &Path, _content: &str) -> Result<(), ClassifiedError> {
+            Ok(())
+        }
+
+        async fn read_file(&self, _path: &Path) -> Result<String, ClassifiedError> {
+            Ok(String::new())
+        }
+    }
 
     #[async_trait::async_trait]
     impl hf_core::runtime::RuntimeAdapter for CancelledKernelRuntime {
@@ -3735,6 +3809,84 @@ mod syzkaller_health_lifecycle_tests {
         assert_eq!(telemetry.managed_invocations_expected, 0);
         assert_eq!(telemetry.managed_invocations_alive, 0);
         assert!(service.live_campaign_telemetry(run_id).is_none());
+    }
+
+    /// A kernel campaign the sandbox killed: the operator is told it was
+    /// killed and which budget to raise, the run keeps the figures it reached,
+    /// and every launch note is attributed to the admitted run (a note sent
+    /// before admission has no run id and the desktop drops it).
+    #[tokio::test]
+    async fn a_killed_kernel_campaign_names_the_memory_budget_and_keeps_its_figures() {
+        let _environment = ServiceContainer::workspace_environment_test_gate()
+            .lock()
+            .await;
+        let _budget = KernelBudgetConfig::install();
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let project = std::fs::canonicalize(project).unwrap();
+        let artifacts = directory.path().join("artifacts");
+        std::fs::create_dir(&artifacts).unwrap();
+        let manager_cfg = write_manager_config(&artifacts);
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let store = Arc::new(
+            hf_storage::Store::connect(directory.path().join("kernel.db"))
+                .await
+                .unwrap(),
+        );
+        let service = ServiceContainer::new(Arc::new(KilledKernelRuntime), None)
+            .with_store(Arc::clone(&store));
+        let options = SyzkallerRunOpts {
+            project,
+            arch: Some("amd64".to_owned()),
+            duration_secs: 60,
+            kernel_image: None,
+            disk_image: None,
+            ssh_key: None,
+            manager_cfg: Some(manager_cfg.to_string_lossy().into_owned()),
+            vm_count: Some(1),
+        };
+        let started = Mutex::new(None);
+        let events = Mutex::new(Vec::new());
+
+        let error = service
+            .run_syzkaller_observed_with_environment(
+                &options,
+                &|progress| {
+                    if let FuzzProgress::LogLine(line) = progress {
+                        events.lock().unwrap().push(line);
+                    }
+                },
+                &|run_id| {
+                    *started.lock().unwrap() = Some(run_id);
+                    events.lock().unwrap().push("<admitted>".to_owned());
+                },
+                true,
+                Some(workspace),
+            )
+            .await
+            .unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("killed"), "{message}");
+        assert!(
+            message.contains("fuzzing.sandbox.max_mem_mb") && message.contains("4096"),
+            "{message}"
+        );
+        let events = events.lock().unwrap().clone();
+        assert_eq!(events.first().map(String::as_str), Some("<admitted>"));
+        assert!(
+            events
+                .iter()
+                .any(|line| line.contains("Launching syz-manager")),
+            "{events:?}"
+        );
+        let run_id = started.lock().unwrap().expect("admitted run id");
+        let run = store.get_run(run_id).await.unwrap().unwrap();
+        assert_eq!(run.status, RunStatus::Failed);
+        assert_eq!(run.edges, Some(5822));
+        assert_eq!(run.execs_total, Some(1234));
     }
 
     #[tokio::test]
