@@ -117,6 +117,7 @@ fn run(project: &str, harness_id: Uuid, engine: EngineKind, offset_minutes: i64)
             input_timeout: None,
             resume: false,
             cmplog: false,
+            stdin_input: false,
         }),
         Utc::now() + Duration::minutes(offset_minutes),
     );

@@ -119,18 +119,31 @@ pub async fn corpus_concolic(
     json(outcome)
 }
 
-/// Line, function and region coverage of a target's corpus, or `None` when
-/// no coverage can be measured yet.
+/// Line, function and region coverage of a target's corpus. Without
+/// `measure` it only reads a measurement already held, and answers `None`
+/// when there is none; with it, it measures in the sandbox first.
 #[tauri::command]
 pub async fn coverage_summary(
     state: tauri::State<'_, AppState>,
     project: PathBuf,
     target: String,
+    measure: Option<bool>,
 ) -> Result<Option<hf_service::CoverageSummaryView>, String> {
-    Ok(state
-        .container
-        .coverage_summary(&project, &target)
-        .await
+    let summary = if measure.unwrap_or(false) {
+        // Measuring compiles and executes the harness. "Measure coverage" is
+        // the click that names it; the default gate would decline unasked and
+        // record a refusal nobody made.
+        with_user_approval(&state.container, ExplicitAction::RunHarness)
+            .coverage_summary(&project, &target)
+            .await
+    } else {
+        // Opening the Corpus view only reads what was already measured.
+        state
+            .container
+            .coverage_summary_cached(&project, &target)
+            .await
+    };
+    Ok(summary
         .map_err(|error| error.to_string())?
         .map(hf_service::CoverageSummaryView::from))
 }
@@ -169,8 +182,8 @@ pub async fn export_coverage_line_report<R: tauri::Runtime>(
     use tauri_plugin_dialog::DialogExt;
 
     let (file_name, extension) = line_report_file(&target, &format)?;
-    let report = state
-        .container
+    // "Save lcov" names the measurement it starts: the click approves it.
+    let report = with_user_approval(&state.container, ExplicitAction::RunHarness)
         .coverage_line_report(&project, &target)
         .await
         .map_err(|error| error.to_string())?;
@@ -288,6 +301,31 @@ pub async fn capture_run_edges(
 #[cfg(test)]
 mod tests {
     use super::line_report_file;
+
+    #[test]
+    fn coverage_summary_measures_only_on_the_operators_click() {
+        // Measuring compiles and executes the harness. The container's default
+        // gate declines without asking and recorded `denied_by_operator` each
+        // time the Corpus view opened: opening must only read, and measuring
+        // must be the explicit, approved click.
+        let source = include_str!("parity_analysis.rs");
+        let start = source
+            .find("pub async fn coverage_summary(")
+            .expect("coverage_summary command");
+        let rest = &source[start..];
+        let end = rest
+            .find("#[tauri::command]")
+            .expect("a following command delimits coverage_summary");
+        let command = &rest[..end];
+        assert!(
+            command.contains("with_user_approval(&state.container, ExplicitAction::RunHarness)"),
+            "measuring must be the operator's approved click:\n{command}"
+        );
+        assert!(
+            command.contains(".coverage_summary_cached(&project, &target)"),
+            "opening the view must only read a held measurement:\n{command}"
+        );
+    }
 
     #[test]
     fn a_line_report_is_named_after_the_target_and_only_known_formats_are_accepted() {

@@ -307,6 +307,17 @@ pub struct FuzzRunConfig {
     /// so run manifests sealed before this field existed keep verifying.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cmplog: bool,
+    /// Feed the harness on standard input as well as through the input file.
+    /// A harness that owns its AFL++ loop is built without the libFuzzer
+    /// driver and, by AFL++'s convention, may read standard input; given only
+    /// the `@@` file it would receive nothing. Resolved by `hf-service` from
+    /// the harness source before a campaign launches and recorded, so a replay
+    /// feeds the harness the same way; only the AFL++ adapter consumes it
+    /// (`docs/standards/ENGINE_ADAPTER_STANDARD.md` section 3.2). `false` is
+    /// omitted from the wire so run manifests sealed before this field
+    /// existed keep verifying.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stdin_input: bool,
 }
 
 /// A point-in-time statistics snapshot from a running (or just-finished)
@@ -770,6 +781,7 @@ mod tests {
             input_timeout: None,
             resume: false,
             cmplog: false,
+            stdin_input: false,
         };
         // `false` stays off the wire: run manifests persisted before the field
         // existed carry no `resume` key and must keep verifying against it.
@@ -808,6 +820,7 @@ mod tests {
             input_timeout: None,
             resume: false,
             cmplog: false,
+            stdin_input: false,
         };
         // `false` stays off the wire: run manifests persisted before the field
         // existed carry no `cmplog` key and must keep verifying against it.
@@ -846,6 +859,7 @@ mod tests {
             input_timeout: Some(Duration::from_millis(1500)),
             resume: false,
             cmplog: false,
+            stdin_input: false,
         };
         let encoded = serde_json::to_value(&config).unwrap();
         assert_eq!(

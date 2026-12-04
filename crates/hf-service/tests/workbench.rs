@@ -99,6 +99,7 @@ fn sample_run(project: &str, harness_id: Uuid) -> RunRecord {
             input_timeout: None,
             resume: false,
             cmplog: false,
+            stdin_input: false,
         }),
         Utc::now(),
     );
@@ -555,6 +556,65 @@ async fn dashboard_names_an_approval_with_known_findings() {
         item.next_action,
         "Approved with known findings; triage the 2 smoke crashes"
     );
+}
+
+#[tokio::test]
+async fn dashboard_asks_to_scan_only_what_a_scan_covers() {
+    // A scan classifies each target's newest run. An older run's artifacts
+    // (a smoke test's four crashes, superseded by a campaign) were counted
+    // too, so "Scan 4 retained crash artifacts" stayed after every scan.
+    let (container, _dir) = test_container().await;
+    let store = container.store().unwrap();
+    let target = sample_target("/proj-superseded");
+    let harness = sample_harness(target.id);
+    let mut smoke = RunRecord::new(
+        "/proj-superseded",
+        EngineKind::LibFuzzer,
+        sample_run("/proj-superseded", harness.id).config,
+        Utc::now() - chrono::Duration::minutes(10),
+    );
+    smoke.status = RunStatus::Done;
+    smoke.crash_count = Some(4);
+    let mut campaign = sample_run("/proj-superseded", harness.id);
+    campaign.status = RunStatus::Done;
+    campaign.crash_count = Some(8);
+    store.upsert_target(&target, Utc::now()).await.unwrap();
+    store.upsert_harness(&harness).await.unwrap();
+    store.insert_run(&smoke).await.unwrap();
+    store.insert_run(&campaign).await.unwrap();
+
+    let before = container
+        .workbench_dashboard(Some(Path::new("/proj-superseded")), None)
+        .await
+        .unwrap();
+    assert_eq!(before.totals.crashes_unscanned, 8, "the newest run only");
+
+    // The scan of the newest run stored its finding.
+    let crash = Crash {
+        control_replay: None,
+        reproduction: None,
+        id: Uuid::new_v4(),
+        run_id: campaign.id,
+        target_id: target.id,
+        input_path: PathBuf::from("out/crash-1"),
+        stack_signature: "sig".to_owned(),
+        kind: CrashKind::Asan,
+        summary: "heap-buffer-overflow".to_owned(),
+        minimized: true,
+        bug_report: None,
+        casr: None,
+        origin: hf_core::crash::CrashOrigin::Unknown,
+    };
+    store.upsert_crash(&crash).await.unwrap();
+    let after = container
+        .workbench_dashboard(Some(Path::new("/proj-superseded")), None)
+        .await
+        .unwrap();
+    assert_eq!(after.totals.crashes_unscanned, 0);
+    assert!(!after
+        .next_action_items
+        .iter()
+        .any(|item| item.code == "scan_crashes"));
 }
 
 #[tokio::test]

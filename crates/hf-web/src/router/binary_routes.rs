@@ -6,9 +6,10 @@
 use std::path::{Path, PathBuf};
 
 use super::{
-    approved_project, classified_api_error, map_err, post, public_value, ApiError, ApiResult,
-    AppState, Deserialize, Json, Router, State, StatusCode,
+    approved_project, classified_api_error, map_err, post, public_value, workflow_container,
+    ApiError, ApiResult, AppState, Deserialize, Json, Router, State, StatusCode,
 };
+use hf_service::workflow_approval::ExplicitAction;
 use hf_service::{BinaryFuzzRequest, BinaryInput, BinaryPersistent};
 
 pub(super) fn routes() -> Router<AppState> {
@@ -98,8 +99,8 @@ async fn fuzz(
         .as_deref()
         .map(|path| approved_project(&state, path))
         .transpose()?;
-    let outcome = state
-        .container
+    // Starting a session is the operator's explicit click, as on the desktop.
+    let outcome = workflow_container(&state, ExplicitAction::RunHarness)
         .binary_fuzz(&BinaryFuzzRequest {
             project,
             binary,

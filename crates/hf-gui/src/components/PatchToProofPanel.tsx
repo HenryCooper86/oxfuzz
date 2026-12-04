@@ -97,6 +97,22 @@ export function PatchToProofPanel({
     }
   }, []);
 
+  // The workflow outlives this component: on opening, pick up the operation
+  // this finding already has (a draft, an approval awaiting its start, or a
+  // verification in flight) instead of an empty form that cannot reach it.
+  useEffect(() => {
+    let active = true;
+    getTransport().invoke<RemediationOperationView | null>("remediation_operation_for_finding", { findingId })
+      .then((view) => {
+        if (!active || !mounted.current || !view || typeof view !== "object") return;
+        setOperation((current) => current ?? view);
+        setOperationId((current) => current ?? view.operation_id);
+      })
+      // A failed lookup leaves the form for a new draft; creating one reports its own errors.
+      .catch(() => {});
+    return () => { active = false; };
+  }, [findingId]);
+
   // Durable status polling: the workflow outlives this component, so the panel
   // re-reads the persisted row instead of tracking progress in memory.
   useEffect(() => {
@@ -308,6 +324,19 @@ export function PatchToProofPanel({
               {t(`patchToProof.failure.${operation.failure_code}`)}
               {operation.failure_message ? ` -- ${operation.failure_message}` : ""}
             </p>
+          )}
+          {/* The stored attempt is reopened with the finding; one that is not
+              running must not block the next. Its record stays retained. */}
+          {operation.status !== "running" && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="self-start"
+              disabled={busy}
+              onClick={() => { setOperation(null); setOperationId(null); setConfirmed(false); setError(null); }}
+            >
+              {t("gui.patchToProofAnother")}
+            </Button>
           )}
         </div>
       )}

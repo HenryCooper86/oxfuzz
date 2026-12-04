@@ -652,6 +652,7 @@ impl ServiceContainer {
             std::time::Duration::from_millis(resolved.timeout_ms),
             resolved.max_cpus,
             &artifacts.binary_container,
+            super::triage::CrashReplay::of_source(Some(&qualified.source)).afl_delivery(),
         );
         let limits = hf_core::runtime::ResourceLimits {
             max_mem_mb: resolved.max_mem_mb,

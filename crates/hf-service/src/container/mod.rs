@@ -1536,8 +1536,9 @@ impl ServiceContainer {
             if harness.engine != engine {
                 return Err(ClassifiedError::Validation(format!(
                     "this needs a {wanted} harness, but the active harness for '{target}' is \
-                     built for {active}; build one with `oxfuzz harness <project> --target \
-                     {target} --engine {wanted}`",
+                     built for {active}; build a {wanted} harness for it first (the Harness \
+                     step with {wanted} selected, or `oxfuzz harness <project> --target \
+                     {target} --engine {wanted}`)",
                     active = harness.engine.as_str(),
                     wanted = engine.as_str()
                 )));
@@ -2642,6 +2643,7 @@ mod known_findings_continuation_tests {
             input_timeout: None,
             resume: false,
             cmplog: false,
+            stdin_input: false,
         }
     }
 
@@ -4246,6 +4248,7 @@ mod auto_revert_tests {
             input_timeout: None,
             resume: false,
             cmplog: false,
+            stdin_input: false,
         }
     }
 

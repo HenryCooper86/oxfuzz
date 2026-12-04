@@ -100,16 +100,32 @@ a file argument:
 | Reproduction | `<binary> <input>` |
 
 All five forms must be built through `hf-engine::afl`'s typed input-delivery
-helpers. Omitting `@@` selects AFL++'s stdin mode and is a contract violation.
+helpers (`AflDelivery::File`). For this harness, omitting `@@` selects AFL++'s
+stdin mode and is a contract violation.
 
-This contract is unchanged for an AFL++ persistent-mode harness (one carrying
-`__AFL_LOOP`/`__AFL_FUZZ_INIT`, built per §3.8): afl-fuzz detects the binary's
-shared-memory capability in the forkserver handshake, unlinks the `@@` output
-file, and delivers every input through shared memory (4.09c, afl-fuzz.c's
-`use_shmem_fuzz` switch); the standalone forms (`<binary> <input>`) reach the
-harness's own replay branch. The stock driver build already receives
-shared-memory input the same way, so this pipeline has no stdin-mode harness
-at all.
+**A harness that owns its AFL++ loop** (one carrying `__AFL_LOOP` or
+`__AFL_FUZZ_INIT`, built without the driver per §3.8; this includes harnesses
+a project ships) has the second delivery, `AflDelivery::StdinAndFile`. By
+AFL++'s convention such a harness may read standard input, as AFL++'s own
+`utils/persistent_mode/persistent_demo.c` does; given only `@@` it receives
+nothing and the run reports executions without coverage. It is therefore fed
+on standard input, and is also given the input file wherever one exists:
+
+| Phase | Target argv after `--` | Standard input |
+| --- | --- | --- |
+| Fuzz run | `<binary> <out>/<instance>/.cur_input` | the input (stdin mode) |
+| `afl-showmap` (batch) | `<binary> <input>` | `<input>` |
+| `afl-cmin` | `<binary>` | the input (stdin mode) |
+| Reproduction | `<binary> <input>` | `<input>` |
+
+`<out>/<instance>/.cur_input` is the file afl-fuzz writes every input to in
+stdin mode (`default`, or the `-M`/`-S` name). `-f <file>` must not be used to
+name it: `-f` turns stdin mode off. A shared-memory harness (`__AFL_FUZZ_INIT`)
+still receives every input through shared memory in both modes (4.09c,
+afl-fuzz.c's `use_shmem_fuzz` switch). The delivery is derived from the
+harness source, recorded on the run as `FuzzRunConfig.stdin_input`, and a
+replayed run reuses the recorded value. The service derives all four forms
+from one place (`CrashReplay`), so a harness is fed the same way by each.
 
 ### 3.3 Per-Input Timeout
 
@@ -398,8 +414,8 @@ afl-cmin -i <corpus> -o <out> -m none -t <ms> [-T <tasks>] -- <binary> @@
   greater than one: afl-cmin 4.09c rejects `-T 1` (its "between 1 and nproc"
   check reads strictly greater than one), so a one-CPU allocation keeps the
   sequential default path. The value never exceeds the sandbox CPU ceiling.
-- The target argv is the §3.2 file-input contract (`<binary> @@`), the same
-  form `afl-fuzz` and `afl-tmin` take.
+- The target argv follows the harness's §3.2 delivery: `<binary> @@` for a
+  driver harness, `<binary>` (stdin mode) for one that owns its loop.
 - `-A`/`-C` are never passed. afl-cmin's default drops inputs that crash or
   time out from the distilled set (afl-showmap writes an empty trace for
   them); crash reproducers are triage-owned and re-enter the corpus through
@@ -448,9 +464,11 @@ harness follows the same driver choice
 (`hf_harness::cmplog_build_command_for_source`), since it compiles the same
 source.
 
-**Run side.** Unchanged: `afl-fuzz ... -- <binary> @@` (§3.2). The harness
-advertises shared-memory input in the forkserver handshake; afl-fuzz 4.09c
-unlinks the `@@` file and switches to shared-memory delivery, and the
+**Run side.** The §3.2 delivery of a harness that owns its loop:
+`afl-fuzz ... -- <binary> <out>/<instance>/.cur_input`. A harness built from
+oxfuzz's template advertises shared-memory input in the forkserver handshake
+and afl-fuzz 4.09c delivers through shared memory; a shipped harness that
+reads standard input is fed there. The
 harness's `__AFL_LOOP(N)` bounds each forkserver child's lifetime (N defaults
 to 1000 and honors the `AFL_FUZZER_LOOPCOUNT` override, the same knob the
 driver documents and the function-coverage proof path sets to 100 on profiled

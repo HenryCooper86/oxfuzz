@@ -226,6 +226,7 @@ fn smoke_config(harness: &hf_core::harness::Harness) -> hf_core::engine::FuzzRun
         input_timeout: None,
         resume: false,
         cmplog: false,
+        stdin_input: false,
     }
 }
 

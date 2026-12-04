@@ -63,11 +63,14 @@ it("labels Harness target options with the same score as the Discover card", asy
   const base = { project_root: "/p", language: "C", kind: "Parser", signature: null, input_surface: "Bytes", complexity: 1, sanitizers: [], rationale: "", reachable_functions: [], accumulated_complexity: 1 };
   const a = { ...base, id: "a", symbol: "parse_a", fit_score: 0.9, location: { file: "/p/a.c", line: 1, col: 1 } };
   const b = { ...base, id: "b", symbol: "parse_b", fit_score: 0.5, location: { file: "/p/b.c", line: 1, col: 1 } };
-  const options = harnessTargetOptions([b, a], "", [{ target_id: "b", advisory_score: 0.75 }], new Map());
+  const source = (kind: string) => `from:${kind}`;
+  const options = harnessTargetOptions([b, a], "", [{ target_id: "b", advisory_score: 0.75 }], new Map(), source);
+  // The number alone looked like a disagreement with Discover when one view
+  // held the AI assessment and the other did not; each score names its source.
   expect(options).toEqual([
-    { value: "parse_a", label: "parse_a · 90/100" },
-    { value: "parse_b", label: "parse_b · 75/100" },
+    { value: "parse_a", label: "parse_a · 90/100 · from:scan" },
+    { value: "parse_b", label: "parse_b · 75/100 · from:ai" },
   ]);
-  const withSemgrep = harnessTargetOptions([a], "", [], new Map([["a", 0.42]]));
-  expect(withSemgrep[0].label).toBe("parse_a · 42/100");
+  const withSemgrep = harnessTargetOptions([a], "", [], new Map([["a", 0.42]]), source);
+  expect(withSemgrep[0].label).toBe("parse_a · 42/100 · from:semgrep");
 });

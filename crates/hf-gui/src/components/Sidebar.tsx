@@ -258,7 +258,7 @@ export function Sidebar({ activeView, onNavigate, onNewTarget, onSelectTarget }:
         />
         <div className="text-text-muted text-center flex flex-col items-center gap-0.5" style={{ padding: "6px 10px 0", fontSize: "11px" }}>
           <span>
-            Press <kbd style={{ padding: "0 4px", border: "1px solid var(--border-strong)", borderRadius: 4, fontFamily: "var(--font-sans)", fontSize: "10px" }}>⌘K</kbd> to search
+            {t("gui.searchHint.before")}<kbd style={{ padding: "0 4px", border: "1px solid var(--border-strong)", borderRadius: 4, fontFamily: "var(--font-sans)", fontSize: "10px" }}>⌘K</kbd>{t("gui.searchHint.after")}
           </span>
           <span>oxfuzz v{APP_VERSION}</span>
         </div>

@@ -12,7 +12,8 @@ import { ToastProvider } from "../components/ui/Toast";
 import { RunView } from "../views/RunView";
 
 const invoke = vi.hoisted(() => vi.fn());
-vi.mock("../lib", async () => ({ ...await vi.importActual("../lib"), getTransport: () => ({ invoke, listen: async () => () => {} }) }));
+// These are desktop flows: a kernel campaign cannot be launched from a browser session.
+vi.mock("../lib", async () => ({ ...await vi.importActual("../lib"), isTauriEnvironment: () => true, getTransport: () => ({ invoke, listen: async () => () => {} }) }));
 
 const RUN_ID = "40000000-0000-4000-8000-000000000004";
 const PROMOTED = {

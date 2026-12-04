@@ -141,6 +141,27 @@ describe("BinaryView", () => {
     expect(host.textContent).toContain("3 crash files");
   });
 
+  it("shows the session directory only when the server sent a real path", async () => {
+    mocks.invoke.mockResolvedValue(outcome);
+    mocks.pickFile.mockResolvedValue("/bin/server");
+    render();
+    await click(button("Browse"));
+    await click(button("Start session"));
+    expect(host.textContent).toContain("Session directory");
+    expect(host.textContent).toContain("/ws/session-1");
+    act(() => root.unmount());
+    root = createRoot(host);
+    // Browser mode: the web API replaces host paths with a marker, which is
+    // not a directory to show or to copy.
+    mocks.invoke.mockResolvedValue({ ...outcome, workspace: "<redacted-path>" });
+    render();
+    await click(button("Browse"));
+    await click(button("Start session"));
+    expect(host.textContent).toContain("12,345");
+    expect(host.textContent).not.toContain("Session directory");
+    expect(host.textContent).not.toContain("<redacted-path>");
+  });
+
   it("shows stack frames on demand and drafts an issue from the session report", async () => {
     mocks.invoke.mockImplementation(async (name: string) => name === "binary_fuzz" ? outcome : {
       crash_id: SHA, title: "Crash in parse", description: "body text", labels: ["fuzzing"],

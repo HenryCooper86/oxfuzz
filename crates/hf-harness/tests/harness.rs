@@ -34,6 +34,7 @@ fn smoke_config(harness: &Harness) -> FuzzRunConfig {
         input_timeout: None,
         resume: false,
         cmplog: false,
+        stdin_input: false,
     }
 }
 
@@ -443,6 +444,7 @@ async fn smoke_fuzz_uses_one_resolved_config_for_command_runtime_and_summary() {
         input_timeout: None,
         resume: false,
         cmplog: false,
+        stdin_input: false,
     };
     let workspace = tempfile::tempdir().expect("temp workspace");
 
@@ -570,6 +572,7 @@ async fn honggfuzz_smoke_bounds_feedback_shared_memory() {
         input_timeout: None,
         resume: false,
         cmplog: false,
+        stdin_input: false,
     };
     let workspace = tempfile::tempdir().unwrap();
     smoke_fuzz_in_paths_with_config_and_sandbox_image(
@@ -631,6 +634,7 @@ async fn smoke_fuzz_uses_the_resolved_immutable_sandbox_image() {
         input_timeout: None,
         resume: false,
         cmplog: false,
+        stdin_input: false,
     };
     let workspace = tempfile::tempdir().expect("temp workspace");
     let image = format!("sha256:{}", "a".repeat(64));

@@ -185,6 +185,28 @@ fn absolute_host_paths_outside_project_are_redacted() {
 }
 
 #[test]
+fn sandbox_crash_lines_anchor_to_project_relative_files() {
+    // The sanitizer reports the path it saw in the sandbox, where the project
+    // is mounted at `/work`. That is not a host path and must not be redacted:
+    // a real export of the bundled example read `<redacted-host-path>` and
+    // anchored nowhere in code scanning.
+    let crashes = vec![crash(
+        CrashKind::Asan,
+        CrashSeverity::ProbablyExploitable,
+        "use-after-poison",
+        "/work/src/utf8.c:31:27",
+    )];
+    let doc = crashes_to_sarif(
+        &crashes,
+        "1.0.0",
+        std::path::Path::new("/Users/dev/projects/utf8_decoder"),
+    );
+    let location = &doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
+    assert_eq!(location["artifactLocation"]["uri"], "src/utf8.c");
+    assert_eq!(location["region"]["startLine"], 31);
+}
+
+#[test]
 fn sarif_uris_use_forward_slashes_for_native_input_paths() {
     // The input path is built with the host's native separator; the SARIF uri
     // must still come out `/`-separated (on Windows, `out\crash-1` is not a

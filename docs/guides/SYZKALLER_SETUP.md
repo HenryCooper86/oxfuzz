@@ -221,9 +221,15 @@ synthesized config uses `accel=tcg` and `-cpu max`, a supplied config has
 `accel=kvm` and `-cpu host` rewritten, and the campaign log says so. The
 campaign is the same; it is far slower.
 
-Give the sandbox more than its default budget. The default (`max_cpus = 1`,
-`max_mem_mb = 2048`) leaves the one guest a single virtual CPU and 1,536 MiB,
-which is too little for an emulated kernel with KASAN:
+Give the sandbox more than its default budget. An emulated guest costs its
+qemu process far more than the guest's RAM: qemu keeps a translation cache
+of up to 1,024 MiB per VM. oxfuzz plans for it. Each emulated VM is counted
+as its guest RAM plus 1,152 MiB, and 896 MiB is kept for syz-manager, so one
+emulated guest needs a budget of at least 3,072 MiB and the default
+(`max_cpus = 1`, `max_mem_mb = 2048`) is refused before anything starts. A
+4,096 MiB budget hosts one emulated guest (2,048 MiB), whatever VM count is
+asked for; two need 5,248 MiB or more. Measured on 2026-12-03: two emulated
+1,024 MiB KASAN guests held up to 2,002 MiB each and syz-manager 871 MiB.
 
 ```toml
 [fuzzing.sandbox]

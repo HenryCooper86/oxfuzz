@@ -1482,20 +1482,30 @@ impl ServiceContainer {
         crate::workbench::harness_review_queue(self.store.as_deref(), project, target).await
     }
 
-    /// Read qualification evidence for the revision currently active in the workspace.
+    /// Read qualification evidence for the revision currently active in the
+    /// target's workspace, whatever engine it was built for. `None` when the
+    /// target has no harness there yet: the state of every target before its
+    /// first compile.
+    ///
+    /// The caller compares the item's engine with the one it has selected. A
+    /// lookup by selected engine answered "wrong engine" as an error, so a
+    /// page showing libFuzzer could not tell the operator that the target's
+    /// approved harness was an AFL++ one.
     ///
     /// # Errors
-    /// Rejects missing or inconsistent active revisions instead of substituting history.
+    /// Rejects inconsistent active revisions instead of substituting history.
     pub async fn harness_active_review(
         &self,
         project: &Path,
         target: &str,
-        engine: EngineKind,
-    ) -> Result<crate::HarnessReviewItem, ClassifiedError> {
+    ) -> Result<Option<crate::HarnessReviewItem>, ClassifiedError> {
         let project = canonical_project_root(project)?;
         let project = project.as_path();
         let _workspace_operation = self.acquire_workspace_operation().await?;
         let _target_revision = self.acquire_target_revision(project, target).await?;
+        let Some(engine) = self.active_harness_engine(project, target).await? else {
+            return Ok(None);
+        };
         let active = self.active_harness_locked(project, target, engine).await?;
         let project_harness = review_facts(&active, target, Some(project)).await?.runs;
         self.harness_review_queue(Some(project), Some(target))
@@ -1513,6 +1523,36 @@ impl ServiceContainer {
                     active.id
                 ))
             })
+            .map(Some)
+    }
+
+    /// The engine the harness active in the target's workspace was built for:
+    /// that of the recorded revision, or for a workspace written before
+    /// revisions were recorded, that of the persisted harness with the same
+    /// source. `None` when the workspace holds no harness or no record of it.
+    async fn active_harness_engine(
+        &self,
+        project: &Path,
+        target: &str,
+    ) -> Result<Option<EngineKind>, ClassifiedError> {
+        let workspace = workspace_dir(project, target);
+        let (Some(source), Some(store)) =
+            (read_current_harness_source(&workspace), self.store.as_ref())
+        else {
+            return Ok(None);
+        };
+        let storage = |error: hf_storage::StorageError| ClassifiedError::Storage(error.to_string());
+        if let Some(id) = super::read_current_harness_id(&workspace) {
+            let recorded = store.get_harness(id).await.map_err(storage)?;
+            return Ok(recorded.map(|harness| harness.engine));
+        }
+        let target_id = self.resolve_target_id_any_language(project, target).await?;
+        let persisted = store.list_harnesses(target_id).await.map_err(storage)?;
+        Ok(persisted
+            .into_iter()
+            .filter(|harness| harness.source == source)
+            .max_by_key(|harness| harness.status == HarnessStatus::Promoted)
+            .map(|harness| harness.engine))
     }
 
     /// Draft a harness for a target using the LLM provider pool.
@@ -3956,6 +3996,9 @@ fn smoke_qualification_config(
         // Smoke qualification probes the main binary only; a CmpLog companion
         // build is never part of the qualification argv.
         cmplog: false,
+        // Qualification feeds the harness the way the campaign will.
+        stdin_input: super::triage::CrashReplay::of_source(Some(&harness.source))
+            .stdin_input(resolved.engine),
     }
 }
 

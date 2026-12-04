@@ -29,11 +29,34 @@ const MAX_WRITABLE_GROWTH_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_WRITABLE_ENTRIES: usize = 100_000;
 pub(crate) const MAX_VM_COUNT: u32 = 4;
 /// RAM (MiB) reserved for `syz-manager` and the container userland before any
-/// guest is provisioned. Kept out of the pool divided among VMs.
-const SYZ_MANAGER_OVERHEAD_MB: u64 = 512;
+/// guest is provisioned. Kept out of the pool divided among VMs. Measured on
+/// 2026-12-03 (30-minute arm64 campaign): the manager's resident memory
+/// reached 871 MiB.
+const SYZ_MANAGER_OVERHEAD_MB: u64 = 896;
 /// Smallest RAM (MiB) a KCOV-instrumented guest is given. VM fan-out is reduced
 /// until every VM receives at least this much within the container budget.
 const SYZ_MIN_VM_MEM_MB: u64 = 1024;
+/// Host memory (MiB) one qemu process uses beyond its guest's RAM under
+/// hardware virtualization: device models, the display-less machine, I/O.
+const SYZ_VM_HOST_OVERHEAD_KVM_MB: u64 = 128;
+/// qemu's translation cache under emulation (MiB): its default `tb-size` on
+/// a 64-bit host, which a long campaign fills.
+const SYZ_TCG_TRANSLATION_CACHE_MB: u64 = 1024;
+/// The same under emulation. Measured on 2026-12-03: each emulated qemu held
+/// up to 2,002 MiB for a 1,024 MiB KASAN guest. A plan without this reserve
+/// was OOM-killed after 27 minutes, and one with half of it ran at the
+/// cgroup limit (4,075 of 4,096 MiB anonymous memory).
+const SYZ_VM_HOST_OVERHEAD_TCG_MB: u64 = SYZ_VM_HOST_OVERHEAD_KVM_MB + SYZ_TCG_TRANSLATION_CACHE_MB;
+
+/// Host memory (MiB) reserved per VM on top of the guest's RAM.
+const fn vm_host_overhead_mb(use_kvm: bool) -> u64 {
+    if use_kvm {
+        SYZ_VM_HOST_OVERHEAD_KVM_MB
+    } else {
+        SYZ_VM_HOST_OVERHEAD_TCG_MB
+    }
+}
+
 /// Parallel test processes per VM. This is syzkaller's `procs`, which is the
 /// in-guest concurrency and is independent of the number of VMs.
 const SYZ_PROCS_PER_VM: u32 = 6;
@@ -67,8 +90,8 @@ struct CampaignResources {
     vm_cpu: u32,
 }
 
-/// Size the VM fan-out so `count * vm_mem_mb + manager overhead` never exceeds
-/// the container memory budget.
+/// Size the VM fan-out so `count * (vm_mem_mb + per-VM qemu overhead) +
+/// manager overhead` never exceeds the container memory budget.
 ///
 /// The container runs swap-less (Docker `--memory-swap` is pinned to
 /// `--memory`), so over-provisioning VMs OOM-kills qemu and yields a campaign
@@ -83,26 +106,30 @@ fn plan_campaign_resources(
     container_mem_mb: u64,
     max_cpus: u32,
     requested_count: Option<u32>,
+    use_kvm: bool,
 ) -> Result<CampaignResources, ClassifiedError> {
+    let per_vm_overhead = vm_host_overhead_mb(use_kvm);
+    let min_per_vm = SYZ_MIN_VM_MEM_MB + per_vm_overhead;
     let requested = requested_count.unwrap_or(2).clamp(1, MAX_VM_COUNT);
     let available = container_mem_mb
         .checked_sub(SYZ_MANAGER_OVERHEAD_MB)
-        .filter(|available| *available >= SYZ_MIN_VM_MEM_MB)
+        .filter(|available| *available >= min_per_vm)
         .ok_or_else(|| {
             ClassifiedError::Validation(format!(
                 "syzkaller needs at least {} MiB (>= {SYZ_MIN_VM_MEM_MB} MiB per VM plus \
-                 {SYZ_MANAGER_OVERHEAD_MB} MiB manager overhead) but the sandbox memory budget \
-                 is {container_mem_mb} MiB; raise fuzzing.sandbox.max_mem_mb",
-                SYZ_MIN_VM_MEM_MB + SYZ_MANAGER_OVERHEAD_MB
+                 {per_vm_overhead} MiB for its qemu process and {SYZ_MANAGER_OVERHEAD_MB} MiB \
+                 manager overhead) but the sandbox memory budget is {container_mem_mb} MiB; \
+                 raise fuzzing.sandbox.max_mem_mb",
+                min_per_vm + SYZ_MANAGER_OVERHEAD_MB
             ))
         })?;
-    let max_fit = u32::try_from(available / SYZ_MIN_VM_MEM_MB)
+    let max_fit = u32::try_from(available / min_per_vm)
         .unwrap_or(MAX_VM_COUNT)
         .clamp(1, MAX_VM_COUNT);
     let count = requested.min(max_fit);
-    // count <= floor(available / SYZ_MIN_VM_MEM_MB), so this share is always
-    // at least SYZ_MIN_VM_MEM_MB and the total never exceeds `available`.
-    let vm_mem_mb = available / u64::from(count);
+    // count <= floor(available / min_per_vm), so each share is at least
+    // min_per_vm; the guest gets it less its qemu process's own reserve.
+    let vm_mem_mb = available / u64::from(count) - per_vm_overhead;
     let vm_cpu = max_cpus.clamp(1, 2);
     Ok(CampaignResources {
         count,
@@ -119,6 +146,39 @@ pub(crate) struct SyzkallerStage {
     pub writable_roots: Vec<PathBuf>,
     pub writable_budget_bytes: u64,
     pub writable_budget_entries: usize,
+}
+
+impl SyzkallerStage {
+    /// The VM count and per-guest RAM (MiB) the staged config was sized to.
+    pub(crate) fn vm_sizing(&self) -> Option<(u64, u64)> {
+        let config = std::fs::read(self.root.join("inputs/manager.cfg")).ok()?;
+        let config: Value = serde_json::from_slice(&config).ok()?;
+        Some((
+            config.pointer("/vm/count")?.as_u64()?,
+            config.pointer("/vm/mem")?.as_u64()?,
+        ))
+    }
+
+    /// The campaign log's line about this stage's VM sizing.
+    pub(crate) fn sizing_note(&self, requested: Option<u32>, budget_mb: u64) -> Option<String> {
+        self.vm_sizing()
+            .map(|sizing| vm_sizing_note(sizing, requested, budget_mb))
+    }
+}
+
+/// The line a campaign log carries about its VM sizing. It says so when the
+/// memory budget hosts fewer VMs than were asked for.
+fn vm_sizing_note(sizing: (u64, u64), requested: Option<u32>, budget_mb: u64) -> String {
+    let (count, mem_mb) = sizing;
+    let sized = format!(
+        "Sized {count} VM(s) with {mem_mb} MiB each within the {budget_mb} MiB sandbox budget."
+    );
+    match requested.filter(|requested| u64::from(*requested) > count) {
+        Some(requested) => format!(
+            "{sized} {requested} were requested; raise fuzzing.sandbox.max_mem_mb to host more."
+        ),
+        None => sized,
+    }
 }
 
 impl Drop for SyzkallerStage {
@@ -461,6 +521,7 @@ fn rewrite_manager_config(
         request.container_mem_mb,
         request.max_cpus,
         request.vm_count.or(inherited_count),
+        request.use_kvm,
     )?;
     let root = config.as_object_mut().ok_or_else(|| {
         ClassifiedError::Validation("manager.cfg must contain a JSON object".to_owned())
@@ -1167,9 +1228,9 @@ mod tests {
 
     use super::{
         plan_campaign_resources, prepare_stage, retain_campaign_evidence, sandbox_options,
-        writable_trees_scan, writable_trees_within_budget, SyzkallerStageRequest,
-        WritableBudgetScan, MAX_SSH_KEY_BYTES, SYZ_MANAGER_OVERHEAD_MB, SYZ_MIN_VM_MEM_MB,
-        SYZ_PROCS_PER_VM,
+        vm_host_overhead_mb, writable_trees_scan, writable_trees_within_budget,
+        SyzkallerStageRequest, WritableBudgetScan, MAX_SSH_KEY_BYTES, SYZ_MANAGER_OVERHEAD_MB,
+        SYZ_MIN_VM_MEM_MB, SYZ_PROCS_PER_VM,
     };
 
     fn write_artifacts(directory: &Path) {
@@ -1664,25 +1725,78 @@ mod tests {
 
     #[test]
     fn campaign_memory_fits_within_container_budget() {
-        // A 2048 MiB swap-less container hosts exactly one guest after the
-        // manager overhead; requesting two would OOM, so the count is reduced.
-        let one = plan_campaign_resources(2048, 1, Some(2)).unwrap();
+        // A 2048 MiB swap-less container hosts exactly one hardware-virtualized
+        // guest after the manager overhead; requesting two would OOM, so the
+        // count is reduced.
+        let one = plan_campaign_resources(2048, 1, Some(2), true).unwrap();
         assert_eq!(one.count, 1);
         assert!(one.vm_mem_mb >= SYZ_MIN_VM_MEM_MB);
         assert!(one.vm_mem_mb * u64::from(one.count) + SYZ_MANAGER_OVERHEAD_MB <= 2048);
 
         // A larger budget admits the requested fan-out and still fits.
-        let three = plan_campaign_resources(6144, 2, Some(3)).unwrap();
+        let three = plan_campaign_resources(6144, 2, Some(3), true).unwrap();
         assert_eq!(three.count, 3);
         assert!(three.vm_mem_mb >= SYZ_MIN_VM_MEM_MB);
         assert!(three.vm_mem_mb * u64::from(three.count) + SYZ_MANAGER_OVERHEAD_MB <= 6144);
 
         // Too small to host even one guest fails loudly instead of OOM-as-success.
-        let error = plan_campaign_resources(1024, 1, Some(1)).unwrap_err();
+        let error = plan_campaign_resources(1024, 1, Some(1), false).unwrap_err();
         assert!(
             error.to_string().contains("syzkaller needs at least"),
             "{error}"
         );
+    }
+
+    /// A guest's RAM is not all its qemu process uses. On 2026-12-03 the
+    /// default desktop campaign (4096 MiB, two emulated guests) was planned as
+    /// 2 x 1792 MiB + 512 MiB = the whole budget; qemu's translation cache
+    /// grew on top of that and Docker OOM-killed the sandbox after 27 minutes.
+    #[test]
+    fn campaign_memory_leaves_room_for_each_qemu_process() {
+        for (budget, requested, use_kvm) in [
+            (4096, 2, false),
+            (4096, 2, true),
+            (2048, 2, true),
+            (8192, 4, false),
+        ] {
+            let plan = plan_campaign_resources(budget, 2, Some(requested), use_kvm).unwrap();
+            let overhead = vm_host_overhead_mb(use_kvm);
+            assert!(plan.vm_mem_mb >= SYZ_MIN_VM_MEM_MB, "{budget} {plan:?}");
+            assert!(
+                (plan.vm_mem_mb + overhead) * u64::from(plan.count) + SYZ_MANAGER_OVERHEAD_MB
+                    <= budget,
+                "{budget} {plan:?}"
+            );
+        }
+        // Emulation needs the larger reserve: its translation cache is host
+        // memory that hardware virtualization does not use.
+        assert!(vm_host_overhead_mb(false) > vm_host_overhead_mb(true));
+        // The default desktop budget hosts one emulated guest, not two.
+        let emulated = plan_campaign_resources(4096, 2, Some(2), false).unwrap();
+        assert_eq!((emulated.count, emulated.vm_mem_mb), (1, 2048));
+        // With hardware virtualization the same budget hosts both.
+        let virtualized = plan_campaign_resources(4096, 2, Some(2), true).unwrap();
+        assert_eq!((virtualized.count, virtualized.vm_mem_mb), (2, 1472));
+        // A budget that cannot hold one emulated guest is refused up front.
+        let error = plan_campaign_resources(2048, 2, Some(1), false).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("raise fuzzing.sandbox.max_mem_mb"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_campaign_log_says_when_fewer_vms_fit_than_were_requested() {
+        let reduced = super::vm_sizing_note((1, 2048), Some(2), 4096);
+        assert!(
+            reduced.starts_with("Sized 1 VM(s) with 2048 MiB each"),
+            "{reduced}"
+        );
+        assert!(reduced.contains("2 were requested"), "{reduced}");
+        let as_asked = super::vm_sizing_note((2, 1472), Some(2), 4096);
+        assert!(!as_asked.contains("requested"), "{as_asked}");
     }
 
     #[test]
@@ -1700,7 +1814,7 @@ mod tests {
             ssh_key: None,
             vm_count: Some(2),
             use_kvm: false,
-            container_mem_mb: 2048,
+            container_mem_mb: 4096,
             max_cpus: 1,
         })
         .unwrap();
@@ -1710,9 +1824,13 @@ mod tests {
 
         let count = staged["vm"]["count"].as_u64().unwrap();
         let mem = staged["vm"]["mem"].as_u64().unwrap();
-        assert_eq!(count, 1, "two guests would OOM a 2048 MiB swap-less cgroup");
+        assert_eq!(stage.vm_sizing(), Some((count, mem)));
+        assert_eq!(
+            count, 1,
+            "two emulated guests would OOM a 4096 MiB swap-less cgroup"
+        );
         assert!(mem >= SYZ_MIN_VM_MEM_MB);
-        assert!(mem * count + SYZ_MANAGER_OVERHEAD_MB <= 2048);
+        assert!((mem + vm_host_overhead_mb(false)) * count + SYZ_MANAGER_OVERHEAD_MB <= 4096);
     }
 
     #[test]

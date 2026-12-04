@@ -21,7 +21,8 @@ pub enum Action {
     DraftHarness,
     /// Compile untrusted harness + target source in the sandbox.
     CompileHarness,
-    /// Execute a compiled harness binary (smoke fuzz) in the sandbox.
+    /// Execute a compiled harness binary in the sandbox: a smoke fuzz, a
+    /// coverage measurement, a replay.
     RunHarness,
     /// Promote a smoke-qualified harness to the state every campaign admits.
     /// This is the transition that unlocks execution, so it carries the same
@@ -153,7 +154,7 @@ impl Action {
             Action::AnalyzeSource { analyzer } => format!("analyze source with {analyzer}"),
             Action::DraftHarness => "draft harness".to_owned(),
             Action::CompileHarness => "compile harness in sandbox".to_owned(),
-            Action::RunHarness => "run harness (smoke fuzz)".to_owned(),
+            Action::RunHarness => "run the compiled harness in the sandbox".to_owned(),
             Action::PromoteHarness => "promote harness".to_owned(),
             Action::RunFuzzer {
                 engine,
@@ -260,5 +261,20 @@ impl RiskTier {
             RiskTier::High => "high",
             RiskTier::Critical => "critical",
         }
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::Action;
+
+    /// The same action gates a smoke fuzz, a coverage measurement and a
+    /// replay, so its prompt must not name one of them: an operator who
+    /// clicked "Measure coverage" was asked to approve a "smoke fuzz".
+    #[test]
+    fn the_harness_run_prompt_names_no_single_operation() {
+        let label = Action::RunHarness.label();
+        assert_eq!(label, "run the compiled harness in the sandbox");
+        assert!(!label.contains("smoke"));
     }
 }

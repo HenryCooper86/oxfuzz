@@ -49,7 +49,8 @@ function SelectedComparison({ baselineId, resultId }: Selection) {
     </div>
     {value.comparable && value.edge_delta !== null ? <p className="m-0 font-semibold">{t("runs.comparison.delta")}: {value.edge_delta}</p> : null}
     {value.comparable ? <p className="m-0 text-text-muted">{t("runs.comparison.measurement")}</p> : null}
-    <EdgeSetDiff baselineId={baselineId} resultId={resultId} />
+    {/* Edge sets are captured for completed campaigns only. */}
+    {value.reason !== "unfinished_campaign" && <EdgeSetDiff baselineId={baselineId} resultId={resultId} />}
   </div>;
 }
 

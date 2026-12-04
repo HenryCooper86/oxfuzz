@@ -1922,6 +1922,41 @@ impl ServiceContainer {
             .and_then(|json| hf_coverage::parse_llvm_cov_summary(&json)))
     }
 
+    /// The coverage summary of `target` when a measurement of its current
+    /// corpus and harness is already held, and `None` otherwise. It never
+    /// measures: a view reads this when it opens, where nobody asked for the
+    /// harness to be executed, so no approval is requested and no refusal is
+    /// recorded. [`Self::coverage_summary`] is the measuring twin.
+    ///
+    /// # Errors
+    /// Returns [`ClassifiedError::Validation`] naming the reason when the
+    /// active harness is in a language source coverage does not measure.
+    pub async fn coverage_summary_cached(
+        &self,
+        project: &Path,
+        target: &str,
+    ) -> Result<Option<hf_coverage::CoverageSummary>, ClassifiedError> {
+        if let Some(reason) = self.coverage_unmeasured_reason(project, target).await {
+            return Err(ClassifiedError::Validation(reason));
+        }
+        let workspace = workspace_dir(project, target);
+        if !has_measurable_harness(&workspace) {
+            return Ok(None);
+        }
+        // The key and signature mirror `coverage_export_json_cached_locked`;
+        // this peek deliberately skips its compute-on-miss half.
+        let cache_key = format!("{}::{target}", project.display());
+        let signature = coverage_signature(&workspace);
+        // A poisoned cache lock reads as "not measured": the measuring path
+        // reports the failure, and a reader has nothing better to show.
+        let json = export_cache().lock().ok().and_then(|map| {
+            map.get(&cache_key)
+                .filter(|(cached, _)| *cached == signature)
+                .map(|(_, json)| json.clone())
+        });
+        Ok(json.and_then(|json| hf_coverage::parse_llvm_cov_summary(&json)))
+    }
+
     /// Why the active harness of `target` has no source coverage: `Some` for
     /// a language whose engine is not an LLVM build ([`coverage_unmeasured`]).
     async fn coverage_unmeasured_reason(&self, project: &Path, target: &str) -> Option<String> {
@@ -2328,6 +2363,22 @@ impl CrashReplay {
         } else {
             libfuzzer_replay_command(binary, input)
         }
+    }
+
+    /// How the AFL++ tools feed the same harness: a run, a distillation and a
+    /// coverage map must give it its input the way a replay does.
+    pub(super) fn afl_delivery(self) -> hf_engine::afl::AflDelivery {
+        if self.persistent {
+            hf_engine::afl::AflDelivery::StdinAndFile
+        } else {
+            hf_engine::afl::AflDelivery::File
+        }
+    }
+
+    /// Whether an AFL++ run of the harness records standard-input delivery
+    /// (`FuzzRunConfig.stdin_input`). Other engines have one delivery.
+    pub(super) fn stdin_input(self, engine: hf_core::engine::EngineKind) -> bool {
+        engine == hf_core::engine::EngineKind::AflPlusPlus && self.persistent
     }
 
     pub(super) fn env(self) -> std::collections::HashMap<String, String> {

@@ -843,6 +843,7 @@ async fn triage_fixture() -> (
         input_timeout: None,
         resume: false,
         cmplog: false,
+        stdin_input: false,
     });
     run.status = hf_storage::RunStatus::Done;
     run.ended_at = Some(Utc::now());

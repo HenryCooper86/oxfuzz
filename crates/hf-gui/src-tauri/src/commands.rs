@@ -1002,11 +1002,10 @@ pub async fn harness_active_review(
     state: tauri::State<'_, crate::state::AppState>,
     project: PathBuf,
     target: String,
-    engine: String,
-) -> Result<hf_service::HarnessReviewItem, String> {
+) -> Result<Option<hf_service::HarnessReviewItem>, String> {
     state
         .container
-        .harness_active_review(&project, &target, parse_engine(&engine)?)
+        .harness_active_review(&project, &target)
         .await
         .map_err(|error| error.to_string())
 }
@@ -3834,6 +3833,33 @@ pub async fn remediation_operation(
     operation_id: String,
 ) -> Result<serde_json::Value, String> {
     let _ = (state, operation_id);
+    Err(patch_to_proof_feature_unavailable())
+}
+
+/// The newest remediation operation of a finding, or `null` when it has none.
+#[cfg(feature = "patch-to-proof")]
+#[tauri::command]
+pub async fn remediation_operation_for_finding(
+    state: tauri::State<'_, crate::state::AppState>,
+    finding_id: String,
+) -> Result<serde_json::Value, String> {
+    let finding_id = uuid::Uuid::parse_str(&finding_id).map_err(|error| error.to_string())?;
+    let view = state
+        .container
+        .latest_remediation_operation_for_finding(finding_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    serde_json::to_value(view).map_err(|error| error.to_string())
+}
+
+/// Explain that remediation operations were excluded from this build.
+#[cfg(not(feature = "patch-to-proof"))]
+#[tauri::command]
+pub async fn remediation_operation_for_finding(
+    state: tauri::State<'_, crate::state::AppState>,
+    finding_id: String,
+) -> Result<serde_json::Value, String> {
+    let _ = (state, finding_id);
     Err(patch_to_proof_feature_unavailable())
 }
 

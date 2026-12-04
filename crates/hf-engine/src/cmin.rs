@@ -25,7 +25,7 @@
 
 use std::time::Duration;
 
-use crate::afl::{build_target_args, AflInput};
+use crate::afl::{build_target_args, AflDelivery, AflInput};
 
 /// Build the `afl-cmin` command that distills `input` into `output` in a
 /// single invocation. All paths are container-internal; `timeout` is the
@@ -58,6 +58,7 @@ pub fn build_cmin_args(
     timeout: Duration,
     tasks: u32,
     binary: &str,
+    delivery: AflDelivery,
 ) -> Vec<String> {
     let mut args = vec![
         "afl-cmin".to_owned(),
@@ -75,6 +76,14 @@ pub fn build_cmin_args(
         args.push(tasks.to_string());
     }
     args.push("--".to_owned());
-    args.extend(build_target_args(binary, AflInput::FuzzerFile));
+    // A harness that owns its loop is distilled in standard-input mode: fed
+    // nothing through `@@`, every input would trace alike and one would stay.
+    args.extend(build_target_args(
+        binary,
+        match delivery {
+            AflDelivery::File => AflInput::FuzzerFile,
+            AflDelivery::StdinAndFile => AflInput::FuzzerStdin,
+        },
+    ));
     args
 }

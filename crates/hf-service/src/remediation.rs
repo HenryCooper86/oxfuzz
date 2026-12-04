@@ -128,11 +128,6 @@ impl ServiceContainer {
                     "finding {finding_id} does not belong to run {run_id}"
                 ))
             })?;
-        if !finding.minimized {
-            return Err(ClassifiedError::Validation(
-                "remediation handoff requires a minimized reproducer".to_owned(),
-            ));
-        }
         let store = self.store().ok_or_else(|| {
             ClassifiedError::Storage("remediation export requires persistent storage".to_owned())
         })?;
@@ -151,6 +146,7 @@ impl ServiceContainer {
         let run_config = run.config.as_ref().ok_or_else(|| {
             ClassifiedError::Validation("run has no retained configuration".to_owned())
         })?;
+        require_usable_reproducer(run.engine, finding.minimized)?;
         // The manifest body carries the bare symbol; the reproducer lives
         // under the workspace spelling the run was actually staged under, so
         // resolve the retained selector exactly as the manifest does.
@@ -164,6 +160,7 @@ impl ServiceContainer {
                         run_config.harness_id
                     ))
                 })?;
+        require_verifiable_harness(run.engine, qualification_harness.language)?;
         let qualification_target = store
             .list_targets(&run.project_root)
             .await?
@@ -226,6 +223,68 @@ impl ServiceContainer {
             #[cfg(feature = "patch-to-proof")]
             target: manifest.body.target.clone(),
         })
+    }
+}
+
+/// Refuse a reproducer that could have been minimized and was not.
+///
+/// A minimized input keeps the proof about one fault. honggfuzz has no
+/// minimizer (`EngineArtifacts::supports_crash_minimization`), so its inputs
+/// stay as recorded: requiring minimization there refused every honggfuzz
+/// finding, although the design lists honggfuzz as supported. The first
+/// verification stage still has to reproduce the fault with the input.
+fn require_usable_reproducer(
+    engine: hf_core::engine::EngineKind,
+    minimized: bool,
+) -> Result<(), ClassifiedError> {
+    if minimized || !engine.capabilities().artifacts.supports_crash_minimization {
+        return Ok(());
+    }
+    Err(ClassifiedError::Validation(
+        "remediation handoff requires a minimized reproducer; run AI triage on this run first, \
+         which minimizes its inputs"
+            .to_owned(),
+    ))
+}
+
+/// Refuse an engine or harness language the verification stages cannot check.
+///
+/// The stages rebuild a C or C++ harness, replay the reproducer as a program
+/// argument and fuzz through the AFL++, honggfuzz or libFuzzer adapter
+/// (`docs/design/patch-to-proof-design.md`). Run on a Go, Python, Java or
+/// JavaScript harness they would report a build failure for a correct patch,
+/// which reads as "the patch is wrong".
+fn require_verifiable_harness(
+    engine: hf_core::engine::EngineKind,
+    language: hf_core::target::TargetLanguage,
+) -> Result<(), ClassifiedError> {
+    use hf_core::engine::EngineKind;
+    use hf_core::target::TargetLanguage;
+    match engine {
+        EngineKind::AflPlusPlus | EngineKind::Honggfuzz | EngineKind::LibFuzzer => {
+            if matches!(language, TargetLanguage::C | TargetLanguage::Cpp) {
+                Ok(())
+            } else {
+                // A Rust target runs under libFuzzer through cargo-fuzz, a
+                // build the stages do not perform.
+                Err(ClassifiedError::Validation(format!(
+                    "Patch to Proof verifies fixes for C and C++ targets; it has no \
+                     verification workflow for a {} harness yet. Confirm this fix by running \
+                     the target again with the patch applied.",
+                    language.as_str()
+                )))
+            }
+        }
+        EngineKind::Syzkaller
+        | EngineKind::GoNative
+        | EngineKind::Atheris
+        | EngineKind::Jazzer
+        | EngineKind::JazzerJs => Err(ClassifiedError::Validation(format!(
+            "Patch to Proof verifies fixes for AFL++, honggfuzz and libFuzzer findings; it has \
+             no verification workflow for a {} finding yet. Confirm this fix by running the \
+             target again with the patch applied.",
+            engine.as_str()
+        ))),
     }
 }
 
@@ -401,6 +460,64 @@ fn render_summary(handoff: &RemediationHandoff) -> String {
         handoff.binding.reproducer_sha256,
         handoff.binding.evidence_manifest_sha256,
     )
+}
+
+#[cfg(test)]
+mod engine_scope_tests {
+    use hf_core::engine::EngineKind;
+    use hf_core::target::TargetLanguage;
+
+    /// Every honggfuzz finding was refused for an input that no tool in the
+    /// sandbox can minimize.
+    #[test]
+    fn minimization_is_required_only_where_the_engine_can_minimize() {
+        assert!(super::require_usable_reproducer(EngineKind::Honggfuzz, false).is_ok());
+        assert!(super::require_usable_reproducer(EngineKind::LibFuzzer, true).is_ok());
+        for engine in [EngineKind::AflPlusPlus, EngineKind::LibFuzzer] {
+            let message = super::require_usable_reproducer(engine, false)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains("minimized reproducer"), "{message}");
+        }
+    }
+
+    /// The stages are C-only: they would compile a Java or Go harness as
+    /// `harness.c` and reject a correct patch for the build failure. The
+    /// engines the design does not cover are refused before a draft exists.
+    #[test]
+    fn only_the_engines_the_stages_can_check_are_accepted() {
+        for engine in [
+            EngineKind::AflPlusPlus,
+            EngineKind::Honggfuzz,
+            EngineKind::LibFuzzer,
+        ] {
+            assert!(
+                super::require_verifiable_harness(engine, TargetLanguage::C).is_ok(),
+                "{engine:?}"
+            );
+        }
+        for engine in [
+            EngineKind::Syzkaller,
+            EngineKind::GoNative,
+            EngineKind::Atheris,
+            EngineKind::Jazzer,
+            EngineKind::JazzerJs,
+        ] {
+            let message = super::require_verifiable_harness(engine, TargetLanguage::C)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains(engine.as_str()), "{message}");
+            assert!(message.contains("no verification workflow"), "{message}");
+        }
+        // libFuzzer drives Rust targets too, through a build the stages lack.
+        assert!(
+            super::require_verifiable_harness(EngineKind::LibFuzzer, TargetLanguage::Cpp).is_ok()
+        );
+        let rust = super::require_verifiable_harness(EngineKind::LibFuzzer, TargetLanguage::Rust)
+            .unwrap_err()
+            .to_string();
+        assert!(rust.contains("rust harness"), "{rust}");
+    }
 }
 
 #[cfg(test)]

@@ -433,6 +433,7 @@ function ScopedRunsView({ onNavigate, focusedId, onClearFocus, onReviewFindings 
                   >
                     <Play size={14} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
                     <span className="text-sm font-medium truncate" style={{ minWidth: 90 }}>{engineDisplayName(r.engine)}</span>
+                    {r.kind.toLowerCase() === "smoke" && <span className="text-xs shrink-0 text-text-muted">{t("gui.runKindSmoke")}</span>}
                     {r.target && <span className="text-xs text-text-muted truncate hidden md:inline" style={{ maxWidth: 140 }}>{r.target}</span>}
                     <span className="text-xs shrink-0" style={{ color: STATUS_COLOR[r.status] ?? "var(--text-muted)" }}>{r.status}</span>
                     {r.harness_rev && (

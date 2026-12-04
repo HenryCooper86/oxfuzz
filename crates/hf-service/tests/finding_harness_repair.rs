@@ -159,6 +159,7 @@ async fn fixture_with_source(
             input_timeout: None,
             resume: false,
             cmplog: false,
+            stdin_input: false,
         }),
         chrono::Utc::now(),
     );

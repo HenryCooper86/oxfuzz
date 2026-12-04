@@ -790,6 +790,10 @@ fn patch_to_proof_routes() -> Router<AppState> {
             get(remediation_operation_get),
         )
         .route(
+            "/findings/{id}/remediation",
+            get(remediation_operation_for_finding),
+        )
+        .route(
             "/findings/{id}/proof-card",
             get(finding_proof_card_for_crash),
         )
@@ -1498,15 +1502,30 @@ async fn oracle_violation(
     Ok(Json(public_value(violation)?))
 }
 
+/// The blocker request as the GUI sends it: the language is the lowercase
+/// name every other route takes, not the Rust variant name.
+#[cfg(feature = "coverage-blockers")]
+#[derive(Debug, Deserialize)]
+struct CoverageBlockersBody {
+    project: String,
+    target: String,
+    lang: String,
+}
+
 #[cfg(feature = "coverage-blockers")]
 async fn coverage_blockers(
     State(state): State<AppState>,
-    Json(request): Json<hf_service::CoverageBlockerRequest>,
+    Json(request): Json<CoverageBlockersBody>,
 ) -> ApiResult<serde_json::Value> {
     let _project = approved_project(&state, std::path::Path::new(&request.project))?;
-    let view = state
-        .container
-        .explore_coverage_blockers(request)
+    let lang = parse_lang(&request.lang).map_err(map_err(StatusCode::BAD_REQUEST))?;
+    // Measuring executes the harness; the desktop asks through its dialog.
+    let view = operator_prompt_container(&state)
+        .explore_coverage_blockers(hf_service::CoverageBlockerRequest {
+            project: request.project,
+            target: request.target,
+            lang,
+        })
         .await
         .map_err(classified_api_error)?;
     Ok(Json(public_value(view)?))
@@ -1727,6 +1746,20 @@ async fn remediation_operation_get(
     Ok(Json(public_value(view)?))
 }
 
+/// The newest remediation operation of a finding, or `null`.
+#[cfg(feature = "patch-to-proof")]
+async fn remediation_operation_for_finding(
+    State(state): State<AppState>,
+    Path(id): Path<uuid::Uuid>,
+) -> ApiResult<serde_json::Value> {
+    let view = state
+        .container
+        .latest_remediation_operation_for_finding(id)
+        .await
+        .map_err(classified_api_error)?;
+    Ok(Json(public_value(view)?))
+}
+
 #[cfg(feature = "run-closeout")]
 async fn run_closeout(
     State(state): State<AppState>,
@@ -1923,8 +1956,7 @@ async fn corpus_concolic(
     Json(req): Json<ConcolicRequestBody>,
 ) -> ApiResult<serde_json::Value> {
     let project = approved_project(&state, &req.project)?;
-    let outcome = state
-        .container
+    let outcome = workflow_container(&state, ExplicitAction::RunConcolic)
         .corpus_concolic(&project, &req.target)
         .await
         .map_err(classified_api_error)?;
@@ -2583,9 +2615,9 @@ async fn coverage_functions(
     Json(req): Json<CoverageFunctionsRequest>,
 ) -> ApiResult<Vec<String>> {
     let project = approved_project(&state, &req.project)?;
+    // Measuring executes the harness; the desktop asks through its dialog.
     Ok(Json(
-        state
-            .container
+        operator_prompt_container(&state)
             .coverage_functions(&project, &req.target)
             .await,
     ))
@@ -2593,16 +2625,35 @@ async fn coverage_functions(
 
 /// Line, function and region coverage of a target's corpus; `null` until
 /// a coverage build has measured it.
+#[derive(Debug, Deserialize)]
+struct CoverageSummaryRequest {
+    project: PathBuf,
+    target: String,
+    /// Measure now when nothing is held; without it the route only reads.
+    #[serde(default)]
+    measure: bool,
+}
+
 async fn coverage_summary(
     State(state): State<AppState>,
-    Json(req): Json<CoverageFunctionsRequest>,
+    Json(req): Json<CoverageSummaryRequest>,
 ) -> ApiResult<Option<hf_service::CoverageSummaryView>> {
     let project = approved_project(&state, &req.project)?;
-    Ok(Json(
-        state
-            .container
+    let summary = if req.measure {
+        // "Measure coverage" is the operator's explicit click, as on the
+        // desktop: it names the harness execution it approves.
+        workflow_container(&state, ExplicitAction::RunHarness)
             .coverage_summary(&project, &req.target)
             .await
+    } else {
+        // Opening the view only reads what was already measured.
+        state
+            .container
+            .coverage_summary_cached(&project, &req.target)
+            .await
+    };
+    Ok(Json(
+        summary
             .map_err(classified_api_error)?
             .map(hf_service::CoverageSummaryView::from),
     ))
@@ -3487,10 +3538,12 @@ async fn harness_active_review(
     Json(req): Json<HarnessQualificationRequest>,
 ) -> ApiResult<serde_json::Value> {
     let project = approved_project(&state, &req.project)?;
-    let engine = parse_engine(&req.engine).map_err(map_err(StatusCode::BAD_REQUEST))?;
+    // The page's selected engine is still validated, but the answer is the
+    // target's active harness whatever engine it was built for.
+    parse_engine(&req.engine).map_err(map_err(StatusCode::BAD_REQUEST))?;
     let review = state
         .container
-        .harness_active_review(&project, &req.target, engine)
+        .harness_active_review(&project, &req.target)
         .await
         .map_err(classified_api_error)?;
     Ok(Json(public_value(review)?))
@@ -3913,8 +3966,10 @@ async fn report(
     Json(req): Json<ReportRequest>,
 ) -> ApiResult<String> {
     let project = approved_project(&state, std::path::Path::new(&req.project))?;
-    let markdown = state
-        .container
+    // The report measures coverage by compiling and executing the harness.
+    // Composing a report does not name that execution, so the operator is
+    // asked rather than assumed to consent or to refuse.
+    let markdown = operator_prompt_container(&state)
         .generate_report_for_run(
             &project,
             &req.target,
@@ -4054,11 +4109,14 @@ pub(crate) fn workflow_container(state: &AppState, action: ExplicitAction) -> Se
     }
 }
 
-/// The container a web chat turn runs on: on a token-authenticated server the
-/// approvals the policy requires are asked of the browser over SSE, unless
-/// `HF_AUTO_APPROVE` already approves them for this headless server. Any other
-/// server keeps the container's environment gate.
-fn chat_container(state: &AppState) -> ServiceContainer {
+/// The container for work whose approvals the operator is asked about: a web
+/// chat turn, and a read or report that measures coverage (the request names
+/// no execution, so the click is not consent to one). On a token-authenticated
+/// server the approvals the policy requires are asked of the browser over SSE,
+/// unless `HF_AUTO_APPROVE` already approves them for this headless server.
+/// Any other server keeps the container's environment gate. The desktop twin
+/// is `with_approval_dialog`.
+pub(crate) fn operator_prompt_container(state: &AppState) -> ServiceContainer {
     if !interactive_approval_enabled(state) || hf_service::EnvApprovalGate::auto_approve_enabled() {
         return state.container.clone();
     }
@@ -4098,7 +4156,7 @@ async fn chat_agent(
         .into_iter()
         .map(|t| Message::new(parse_role(&t.role), t.content))
         .collect();
-    let answer = chat_container(&state)
+    let answer = operator_prompt_container(&state)
         .run_chat_turn(
             hf_service::AgentTurnRequest {
                 project,

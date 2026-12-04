@@ -139,8 +139,29 @@ it("shows coverage percentages and saves both line report formats", async () => 
 it("explains an unmeasured target instead of showing zeros", async () => {
   mocks.invoke.mockResolvedValue(null);
   await mount(<CoverageSummaryPanel project="/p" target="decode" />);
-  expect(host.textContent).toContain("No coverage can be measured yet");
+  expect(host.textContent).toContain("Coverage has not been measured yet");
   expect(host.textContent).not.toContain("0.0%");
+});
+
+it("only reads coverage when it opens and measures on the operator's click", async () => {
+  // Opening the Corpus view must not start a harness execution (it asked for
+  // approval, or was refused unasked, on every visit); the button does.
+  mocks.invoke.mockImplementation(async (_command: string, args: { measure?: boolean }) => args.measure
+    ? { lines_covered: 9, lines_total: 10, line_percent: 90, functions_covered: 1, functions_total: 1, function_percent: 100, regions_covered: 0, regions_total: 0, region_percent: 0 }
+    : null);
+  await mount(<CoverageSummaryPanel project="/p" target="decode" />);
+  expect(mocks.invoke).toHaveBeenCalledTimes(1);
+  expect(mocks.invoke).toHaveBeenCalledWith("coverage_summary", { project: "/p", target: "decode" });
+  await click("Measure coverage");
+  expect(mocks.invoke).toHaveBeenLastCalledWith("coverage_summary", { project: "/p", target: "decode", measure: true });
+  expect(host.textContent).toContain("9 / 10 (90.0%)");
+});
+
+it("says why a requested measurement produced nothing", async () => {
+  mocks.invoke.mockResolvedValue(null);
+  await mount(<CoverageSummaryPanel project="/p" target="decode" />);
+  await click("Measure coverage");
+  expect(host.textContent).toContain("No coverage could be measured");
 });
 
 it("lists unreached entry points and attribution from cached measurements, stating nothing is run", async () => {

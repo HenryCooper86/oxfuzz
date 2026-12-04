@@ -42,6 +42,7 @@ beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   for (const fn of [mocks.invoke, mocks.runFuzzer, mocks.setTarget, mocks.setEngine, mocks.setLang, mocks.markDone, mocks.markSkipped, open]) fn.mockClear();
   api = null;
+  sessionStorage.clear();
   mocks.project = "/proj";
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
   await act(async () => root.render(<I18nProvider><OneClickFuzz onOpen={open} apiRef={(value) => { api = value; }} /></I18nProvider>));
@@ -83,6 +84,39 @@ it("prepares, stops at approval, and starts one run only after that harness is a
   // from the Run step does; a crash-free run leaves nothing to triage.
   expect(mocks.markDone).toHaveBeenCalledWith("run", "/proj");
   expect(mocks.markSkipped).toHaveBeenCalledWith("triage", "/proj");
+});
+
+it("still starts the run when the page was reloaded before the approval", async () => {
+  mocks.invoke.mockResolvedValue({ target: "parse_number", lang: "C", engine: "libfuzzer", harness_reused: false, repairs_used: 0, smoke_repairs: 0 });
+  await act(async () => button("Fuzz this project")!.click());
+  await flush();
+  expect(host.textContent).toContain("approve it to start a 10 min run");
+  // A reload: the component starts over, the tab's session storage stays.
+  // It used to come back idle, so the promised run never started.
+  await act(async () => root.unmount());
+  root = createRoot(host);
+  await act(async () => root.render(<I18nProvider><OneClickFuzz onOpen={open} apiRef={(value) => { api = value; }} /></I18nProvider>));
+  expect(host.textContent).toContain("approve it to start a 10 min run");
+  expect(mocks.runFuzzer).not.toHaveBeenCalled();
+  await act(async () => api!.approved({ project: "/proj", target: "parse_number", engine: "libfuzzer" }));
+  await flush();
+  expect(mocks.runFuzzer).toHaveBeenCalledWith({ project: "/proj", target: "parse_number", engine: "libfuzzer", duration: 600 });
+  // Once started, a later reload does not wait for an approval again.
+  await act(async () => root.unmount());
+  root = createRoot(host);
+  await act(async () => root.render(<I18nProvider><OneClickFuzz onOpen={open} apiRef={(value) => { api = value; }} /></I18nProvider>));
+  expect(host.textContent).not.toContain("approve it to start a 10 min run");
+});
+
+it("does not carry a pending approval over to another project", async () => {
+  mocks.invoke.mockResolvedValue({ target: "parse_number", lang: "C", engine: "libfuzzer", harness_reused: false, repairs_used: 0, smoke_repairs: 0 });
+  await act(async () => button("Fuzz this project")!.click());
+  await flush();
+  mocks.project = "/other";
+  await act(async () => root.unmount());
+  root = createRoot(host);
+  await act(async () => root.render(<I18nProvider><OneClickFuzz onOpen={open} apiRef={(value) => { api = value; }} /></I18nProvider>));
+  expect(host.textContent).not.toContain("approve it to start a 10 min run");
 });
 
 it("asks before running when the target already had an approved harness", async () => {

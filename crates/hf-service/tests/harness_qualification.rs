@@ -1433,6 +1433,19 @@ async fn dropping_another_fixture_preserves_qualification_configuration() {
     assert!(outcome.summary.passed);
 }
 
+/// The Harness and Run views ask for the active review as soon as a target is
+/// selected. Before any harness is compiled that is an ordinary empty state,
+/// not a failed request.
+#[tokio::test]
+async fn active_review_before_any_harness_exists_is_an_empty_answer() {
+    let (project, _store, container) = qualified_fixture().await;
+    let none = container
+        .harness_active_review(project.path(), "parse_entry")
+        .await
+        .expect("no harness yet is not an error");
+    assert!(none.is_none());
+}
+
 #[tokio::test]
 async fn active_review_tracks_recompilation_instead_of_historical_qualification() {
     let (project, _store, container) = qualified_fixture().await;
@@ -1476,10 +1489,14 @@ async fn active_review_tracks_recompilation_instead_of_historical_qualification(
         .unwrap();
     assert_ne!(first.harness_id, second.harness_id);
     let active = container
-        .harness_active_review(project.path(), "parse_entry", EngineKind::LibFuzzer)
+        .harness_active_review(project.path(), "parse_entry")
         .await
-        .unwrap();
+        .unwrap()
+        .expect("an active harness");
     assert_eq!(active.harness_id, second.harness_id.to_string());
+    // The answer names the engine the active revision was built for, so a
+    // page with another engine selected can say which engine has the harness.
+    assert_eq!(active.engine, "LibFuzzer");
     assert_eq!(active.status, "Compiled");
     assert!(active.smoke_run_id.is_none());
     assert!(active.ai_review.is_none());
@@ -1502,9 +1519,10 @@ async fn active_review_tracks_recompilation_instead_of_historical_qualification(
         .await
         .unwrap();
     let qualified = container
-        .harness_active_review(project.path(), "parse_entry", EngineKind::LibFuzzer)
+        .harness_active_review(project.path(), "parse_entry")
         .await
-        .unwrap();
+        .unwrap()
+        .expect("an active harness");
     assert_eq!(qualified.harness_id, second.harness_id.to_string());
     assert!(qualified.smoke_run_id.is_some());
     assert!(qualified.ai_review.is_some());

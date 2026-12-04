@@ -145,6 +145,7 @@ fn run(harness_id: Uuid, status: RunStatus) -> RunRecord {
             input_timeout: None,
             resume: false,
             cmplog: false,
+            stdin_input: false,
         }),
         Utc::now(),
     );

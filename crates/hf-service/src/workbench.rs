@@ -400,11 +400,8 @@ pub async fn dashboard<S: std::hash::BuildHasher>(
         .iter()
         .filter(|r| matches!(r.status, RunStatus::Pending | RunStatus::Running))
         .count();
-    let crashes_unscanned = filtered_runs
-        .iter()
-        .filter(|run| !crash_count_by_run.contains_key(&run.id))
-        .map(|run| crate::container::run_crash_count(run, None))
-        .sum();
+    let crashes_unscanned =
+        scannable_unscanned_crashes(&filtered_runs, &harness_to_target, &crash_count_by_run);
 
     let totals = WorkbenchTotals {
         projects: project_count,
@@ -790,6 +787,53 @@ fn path_key(path: &Path) -> String {
 
 fn project_matches(project: &Path, filter: Option<&str>) -> bool {
     filter.is_none_or(|f| project.to_string_lossy() == f)
+}
+
+/// Crash artifacts a Triage scan would classify now.
+///
+/// A scan covers the newest finished run of a target. Artifacts of an older
+/// run stay retained but no scan reaches them, so counting them left "Scan 4
+/// retained crash artifacts" on the Dashboard after every scan. A run with no
+/// harness (a kernel campaign) is its own unit and always counts.
+fn scannable_unscanned_crashes(
+    runs: &[RunRecord],
+    harness_to_target: &HashMap<Uuid, Uuid>,
+    stored: &BTreeMap<Uuid, usize>,
+) -> usize {
+    let finished = |run: &&RunRecord| {
+        matches!(
+            run.status,
+            RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled
+        )
+    };
+    let target_of = |run: &RunRecord| {
+        run.config
+            .as_ref()
+            .and_then(|config| harness_to_target.get(&config.harness_id))
+            .copied()
+    };
+    let mut newest: HashMap<Uuid, &RunRecord> = HashMap::new();
+    let mut total = 0;
+    for run in runs.iter().filter(finished) {
+        match target_of(run) {
+            Some(target) => {
+                let current = newest.entry(target).or_insert(run);
+                if run.started_at > current.started_at {
+                    *current = run;
+                }
+            }
+            None if !stored.contains_key(&run.id) => {
+                total += crate::container::run_crash_count(run, None);
+            }
+            None => {}
+        }
+    }
+    total
+        + newest
+            .values()
+            .filter(|run| !stored.contains_key(&run.id))
+            .map(|run| crate::container::run_crash_count(run, None))
+            .sum::<usize>()
 }
 
 fn crash_count_by_run(crashes: &[Crash]) -> BTreeMap<Uuid, usize> {

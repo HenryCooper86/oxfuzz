@@ -214,8 +214,8 @@ pub(crate) fn parse_location(crashline: &str) -> Option<(String, u32)> {
 /// GitHub code scanning anchors alerts using repo-relative URIs, and an absolute
 /// build path (e.g. `/home/builder/src/parse.c`) both fails to anchor and leaks
 /// the operator's host layout into a shared dashboard. So a path under
-/// `project_root` is made project-relative, and any other absolute path is
-/// redacted. Relative paths (already repo-relative) keep their components.
+/// `project_root` or under the sandbox's project mount is made
+/// project-relative, and any other absolute path is redacted. Relative paths (already repo-relative) keep their components.
 /// Every emitted uri is `/`-separated: a Windows-host `out\crash-1` is not a
 /// valid SARIF uri and would not anchor.
 fn sarif_uri(raw: &str, project_root: &std::path::Path) -> String {
@@ -227,11 +227,20 @@ fn sarif_uri(raw: &str, project_root: &std::path::Path) -> String {
     if !raw.starts_with('/') && !path.is_absolute() {
         return hf_core::runtime::posix_relative(path);
     }
-    match path.strip_prefix(project_root) {
+    // A sanitizer names the file as the sandbox saw it: the project is mounted
+    // at `SANDBOX_PROJECT_ROOT` there, so that prefix maps onto the project and
+    // discloses nothing about the host.
+    match path
+        .strip_prefix(project_root)
+        .or_else(|_| path.strip_prefix(SANDBOX_PROJECT_ROOT))
+    {
         Ok(relative) => hf_core::runtime::posix_relative(relative),
         Err(_) => "<redacted-host-path>".to_owned(),
     }
 }
+
+/// Where the sandbox mounts the project; crash lines recorded there carry it.
+const SANDBOX_PROJECT_ROOT: &str = "/work";
 
 /// Render triaged crashes as a SARIF 2.1.0 document.
 ///

@@ -23,6 +23,7 @@ fn cfg(engine: EngineKind, duration_secs: u64) -> FuzzRunConfig {
         input_timeout: None,
         resume: false,
         cmplog: false,
+        stdin_input: false,
     }
 }
 
@@ -158,6 +159,7 @@ fn afl_input_delivery_is_identical_across_lifecycle_builders() {
         Duration::from_millis(1000),
         1,
         "/work/fuzz_bin",
+        hf_engine::afl::AflDelivery::File,
     );
     let cmin_separator = cmin.iter().position(|arg| arg == "--").unwrap();
     assert_eq!(&cmin[cmin_separator + 1..], fuzz_target);
@@ -176,6 +178,7 @@ fn afl_cmin_argv_matches_the_pinned_afl_cmin_interface() {
         Duration::from_millis(1000),
         1,
         "/work/runs/x/input/harness",
+        hf_engine::afl::AflDelivery::File,
     );
     assert_eq!(
         args.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -205,6 +208,7 @@ fn afl_cmin_threads_the_configured_input_timeout_in_exact_milliseconds() {
         Duration::from_millis(250),
         1,
         "/work/fuzz_bin",
+        hf_engine::afl::AflDelivery::File,
     );
     let flag = args.iter().position(|arg| arg == "-t").expect("-t flag");
     assert_eq!(
@@ -225,6 +229,7 @@ fn afl_cmin_disables_the_memory_limit_for_sanitizer_builds() {
         Duration::from_millis(1000),
         1,
         "/work/fuzz_bin",
+        hf_engine::afl::AflDelivery::File,
     );
     let flag = args.iter().position(|arg| arg == "-m").expect("-m flag");
     assert_eq!(args.get(flag + 1).map(String::as_str), Some("none"));
@@ -241,6 +246,7 @@ fn afl_cmin_parallelizes_only_above_one_cpu() {
         Duration::from_millis(1000),
         1,
         "/work/fuzz_bin",
+        hf_engine::afl::AflDelivery::File,
     );
     assert!(
         !sequential.iter().any(|arg| arg == "-T"),
@@ -252,6 +258,7 @@ fn afl_cmin_parallelizes_only_above_one_cpu() {
         Duration::from_millis(1000),
         3,
         "/work/fuzz_bin",
+        hf_engine::afl::AflDelivery::File,
     );
     let flag = parallel
         .iter()
@@ -1217,4 +1224,102 @@ fn a_jazzer_run_passes_a_seed_jazzer_accepts() {
     let args =
         hf_engine::jazzer::build_run_args(&c, "/work/fuzz", "/work/corpus", "/work/out").unwrap();
     assert!(args.iter().any(|a| a == "-seed=1"), "{args:?}");
+}
+
+/// The target argv of an `afl-fuzz` command.
+fn afl_target(args: &[String]) -> Vec<&str> {
+    args.iter()
+        .skip_while(|arg| arg.as_str() != "--")
+        .skip(1)
+        .map(String::as_str)
+        .collect()
+}
+
+/// A harness that owns its AFL++ loop may read standard input (AFL++'s own
+/// `persistent_demo.c` does). Given only `@@` it received nothing: a million
+/// executions, three edges, no finding. Without `@@` afl-fuzz feeds standard
+/// input, and it still writes each input to its current-input file, whose
+/// path serves a harness that opens the file it is given.
+#[test]
+fn afl_feeds_a_loop_owning_harness_on_stdin_and_names_the_current_input_file() {
+    let mut c = cfg(EngineKind::AflPlusPlus, 60);
+    c.stdin_input = true;
+    let args =
+        hf_engine::afl::build_run_args(&c, "/work/fuzz_bin", "/work/corpus", "/work/out").unwrap();
+    assert_eq!(
+        afl_target(&args),
+        ["/work/fuzz_bin", "/work/out/default/.cur_input"]
+    );
+    assert!(
+        !args.iter().any(|arg| arg == "@@" || arg == "-f"),
+        "{args:?}"
+    );
+}
+
+#[test]
+fn afl_parallel_instances_each_name_their_own_current_input_file() {
+    let mut c = cfg(EngineKind::AflPlusPlus, 60);
+    c.stdin_input = true;
+    c.max_cpus = 3;
+    let args =
+        hf_engine::afl::build_run_args(&c, "/work/fuzz_bin", "/work/corpus", "/work/out").unwrap();
+    let script = args.join(" ");
+    assert!(!script.contains("@@"), "{script}");
+    for instance in ["main", "s1", "s2"] {
+        assert!(
+            script.contains(&format!(
+                "-- '/work/fuzz_bin' '/work/out/{instance}/.cur_input' &"
+            )),
+            "{instance}: {script}"
+        );
+    }
+}
+
+/// The corpus tools follow the run: `afl-cmin` in standard-input mode, and the
+/// batch `afl-showmap` form redirects each input as well as naming it. A
+/// distillation that fed such a harness nothing would keep one input.
+#[test]
+fn afl_corpus_tools_feed_a_loop_owning_harness_on_stdin() {
+    use hf_engine::afl::AflDelivery;
+
+    let cmin = hf_engine::cmin::build_cmin_args(
+        "/work/corpus",
+        "/work/out",
+        Duration::from_millis(1000),
+        1,
+        "/work/fuzz_bin",
+        AflDelivery::StdinAndFile,
+    );
+    assert_eq!(afl_target(&cmin), ["/work/fuzz_bin"]);
+    let driver = hf_engine::cmin::build_cmin_args(
+        "/work/corpus",
+        "/work/out",
+        Duration::from_millis(1000),
+        1,
+        "/work/fuzz_bin",
+        AflDelivery::File,
+    );
+    assert_eq!(afl_target(&driver), ["/work/fuzz_bin", "@@"]);
+
+    let inputs = ["/work/corpus/a".to_owned()];
+    let batch = hf_engine::showmap::build_showmap_batch_args(
+        "/work/fuzz_bin",
+        "/maps",
+        10,
+        &inputs,
+        AflDelivery::StdinAndFile,
+    );
+    assert!(
+        batch[2].contains("-- \"$binary\" \"$input\" <\"$input\""),
+        "{}",
+        batch[2]
+    );
+    let plain = hf_engine::showmap::build_showmap_batch_args(
+        "/work/fuzz_bin",
+        "/maps",
+        10,
+        &inputs,
+        AflDelivery::File,
+    );
+    assert!(!plain[2].contains("<\"$input\""), "{}", plain[2]);
 }
