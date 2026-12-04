@@ -24,25 +24,28 @@ export function targetScore(
 
 /**
  * Harness target options, ordered and labelled by the same headline score the
- * Discover card shows. Duplicate symbols use the file-qualified selector.
+ * Discover card shows, with the evidence that produced it. Duplicate symbols use the file-qualified selector.
  */
 export function harnessTargetOptions(
   candidates: readonly TargetCandidate[],
   selectedTarget: string,
   assessments: readonly { target_id: string; advisory_score: number }[],
   semgrepEffective: ReadonlyMap<string, number>,
+  sourceLabel: (source: TargetScoreSource) => string,
 ): { value: string; label: string }[] {
   const assessmentById = new Map(assessments.map((assessment) => [assessment.target_id, assessment]));
   return candidates
     .map((candidate) => ({
       candidate,
-      score: targetScore(candidate.fit_score, assessmentById.get(candidate.id), semgrepEffective.get(candidate.id)).value,
+      ...targetScore(candidate.fit_score, assessmentById.get(candidate.id), semgrepEffective.get(candidate.id)),
     }))
-    .sort((left, right) => right.score - left.score)
-    .map(({ candidate, score }) => {
+    .sort((left, right) => right.value - left.value)
+    .map(({ candidate, value: score, source }) => {
       const qualified = candidateTargetSelector(candidate);
       const duplicate = candidates.filter((other) => other.symbol === candidate.symbol).length > 1;
       const value = selectedTarget === qualified || duplicate ? qualified : candidate.symbol;
-      return { value, label: `${value} · ${score}/100` };
+      // The source is named because a score from the code scan and one from
+      // the AI assessment differ for the same target.
+      return { value, label: `${value} · ${score}/100 · ${sourceLabel(source)}` };
     });
 }

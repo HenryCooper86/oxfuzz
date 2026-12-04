@@ -24,6 +24,7 @@ import {
 import { HarnessReadyCard } from "../components/StageHandoff";
 import { lineDiff } from "../lib/diff";
 import { harnessTargetOptions } from "../lib/targetScore";
+import { OtherEngineHarness } from "../components/OtherEngineHarness";
 import { useFuzzingSettings } from "../hooks/useFuzzingSettings";
 import { enabledEngineOptions, fuzzingActionsEnabled } from "../lib/fuzzingSettings";
 import { FuzzingPolicyNotice } from "../components/FuzzingPolicyNotice";
@@ -158,6 +159,8 @@ export function HarnessView({
   // Fuzzing Workflow). Hydrated from the store so this view reflects work done
   // elsewhere, not just what was generated in this component instance.
   const [existing, setExisting] = useState<HarnessReviewItem | null>(null);
+  // The target's active harness as the service reports it, whatever its engine.
+  const [activeReview, setActiveReview] = useState<HarnessReviewItem | null>(null);
   const [reviewRefresh, setReviewRefresh] = useState(0);
   const [externalPromotion, setExternalPromotion] = useState<ExternalPromotionSelection | null>(null);
   const [discoverError, setDiscoverError] = useState<string | null>(null);
@@ -309,16 +312,25 @@ export function HarnessView({
     (async () => {
       if (selectionBlocked || !project || !selectedTarget || qualificationBusy || harnessStatus === "loading"
         || (harness !== null && compileStatus !== "done" && !externalPromotion)) {
-        if (!cancelled) setExisting(null);
+        if (!cancelled) {
+          setExisting(null);
+          setActiveReview(null);
+        }
         return;
       }
       try {
-        const item = await getTransport().invoke<HarnessReviewItem>("harness_active_review", {
+        const item = await getTransport().invoke<HarnessReviewItem | null>("harness_active_review", {
           project,
           target: selectedTarget,
           engine,
         });
         if (cancelled || generation !== draftGeneration.current) return;
+        setActiveReview(item);
+        // No harness in the workspace yet: the ordinary state before a first compile.
+        if (!item) {
+          setExisting(null);
+          return;
+        }
         const promotedId = externalPromotion
           && externalPromotion.project === project
           && externalPromotion.target === selectedTarget
@@ -348,7 +360,10 @@ export function HarnessView({
           if (promoted) markDone("approve", project);
         }
       } catch {
-        if (!cancelled && generation === draftGeneration.current) setExisting(null);
+        if (!cancelled && generation === draftGeneration.current) {
+          setExisting(null);
+          setActiveReview(null);
+        }
       }
     })();
     return () => { cancelled = true; };
@@ -664,6 +679,10 @@ export function HarnessView({
         </div>
       )}
 
+      {!selectionBlocked && !harness && (
+        <OtherEngineHarness item={activeReview} target={selectedTarget} engine={engine} onSwitch={setEngine} />
+      )}
+
       {/* An existing harness for this target (e.g. built in the Fuzzing Workflow),
           surfaced so this view reflects work done elsewhere. Hidden once a fresh
           harness is generated in this session. */}
@@ -746,6 +765,7 @@ export function HarnessView({
                 new Map(discovery?.semgrep?.inventory.overlay_state === "current"
                   ? discovery.semgrep.inventory.candidates.map((candidate) => [candidate.id, candidate.effective_score] as const)
                   : []),
+                (source) => t(`discover.scoreSource.${source}`),
               )}
             />
           </div>

@@ -807,6 +807,45 @@ describe("retained finding navigation", () => {
     });
   });
 
+  it("saves a composed report even when the view was left while it was being written", async () => {
+    const selected = {
+      ...newer,
+      target_symbol: "selected_target",
+      target_selector: "src/selected.c::selected_target",
+      latest_scoped_actions_allowed: true,
+      latest_scoped_action_reason: null,
+    };
+    localStorage.setItem(FINDING_SELECTION_STORAGE_KEY, JSON.stringify({
+      [PROJECT_A]: { findingId: selected.crash.id, runId: selected.crash.run_id },
+    }));
+    let finish: (markdown: string) => void = () => undefined;
+    invoke.mockImplementation((command: string) => {
+      if (command === "finding_review_queue") return Promise.resolve([selected]);
+      if (command === "finding_review") return Promise.resolve(selected);
+      if (command === "report_formats") return Promise.resolve(["md"]);
+      if (command === "generate_report") return new Promise<string>((resolve) => { finish = resolve; });
+      if (command === "save_report_draft") return Promise.resolve({ id: "draft-id" });
+      if (command === "binary_sessions") return Promise.resolve([]);
+      throw new Error(`unexpected command ${command}`);
+    });
+    await act(async () => root.render(<Providers><TriageView /></Providers>));
+    await flush();
+    const compose = [...container.querySelectorAll("button")]
+      .find((button) => button.textContent?.includes("triage.composeReport"));
+    await act(async () => compose?.click());
+    // Composing takes a minute or more; the operator opens another view.
+    await act(async () => root.render(<Providers><div /></Providers>));
+    await act(async () => { finish("# Report"); await Promise.resolve(); });
+    await flush();
+    // The finished text used to be discarded with the view that asked for it.
+    expect(invoke.mock.calls.find(([command]) => command === "save_report_draft")?.[1]).toMatchObject({
+      project: PROJECT_A,
+      target: "src/selected.c::selected_target",
+      status: "Draft",
+      content: "# Report",
+    });
+  });
+
   it("offers only Markdown export for a browser-composed triage report", async () => {
     const selected = {
       ...newer,

@@ -1602,6 +1602,59 @@ async fn fuzz_prepare_stops_before_approval_and_never_asks_for_it() {
     assert!(refused.is_err(), "preparation must not approve the harness");
 }
 
+/// A reloaded Workflow page sends no engine. The target's approved harness
+/// then decides it: a project approved for AFL++ got a new libFuzzer draft
+/// (the default engine) instead of the offer to start its approved harness.
+#[tokio::test]
+async fn fuzz_prepare_without_an_engine_keeps_the_approved_harness_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let _workspace_root = common::install_managed_workspace("oxfuzz_fuzz_prepare_engine_it");
+    let project = c_project(&dir);
+    let store = Arc::new(
+        hf_storage::Store::connect(dir.path().join("fuzz.db"))
+            .await
+            .unwrap(),
+    );
+    let container = pipeline_container(&store);
+    container
+        .fuzz_onboard(
+            FuzzRequest {
+                prepared_harness: None,
+                project: &project,
+                target: None,
+                engine: EngineKind::AflPlusPlus,
+                lang: None,
+                duration_secs: 1,
+                iterations: 1,
+                timeout_ms: None,
+                resume: None,
+                review_bypass: hf_service::HarnessReviewBypass::NotRequested,
+                fresh: false,
+                sanitizer: None,
+                cmplog: false,
+                seed: None,
+            },
+            &noop_stage(),
+            &noop_progress(),
+        )
+        .await
+        .expect("the first pipeline approves an AFL++ harness");
+
+    let prepared = container
+        .fuzz_prepare(
+            hf_service::FuzzPrepareRequest {
+                engine: None,
+                ..prepare_request(&project)
+            },
+            &noop_stage(),
+            &noop_progress(),
+        )
+        .await
+        .expect("preparation reuses the approved harness");
+    assert_eq!(prepared.engine, EngineKind::AflPlusPlus);
+    assert!(prepared.harness_reused);
+}
+
 #[tokio::test]
 async fn fuzz_prepare_reuses_an_approved_harness_without_smoke() {
     let dir = tempfile::tempdir().unwrap();

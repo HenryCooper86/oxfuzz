@@ -896,6 +896,7 @@ impl ServiceContainer {
         };
         let policy = crate::config::effective_fuzzing_settings()
             .map_err(|error| super::fuzzing_policy_error(&error))?;
+        let requested = engine;
         let driver = |candidate: &TargetCandidate| engine_for(candidate, engine, &policy);
         if let Some(target) = target {
             let candidate = select_target_candidate(&candidates, target)?.ok_or_else(|| {
@@ -904,15 +905,19 @@ impl ServiceContainer {
                     candidates.len()
                 ))
             })?;
+            let picked = driver(candidate).map_err(|error| match error {
+                ClassifiedError::Validation(reason) => {
+                    ClassifiedError::Validation(format!("target '{target}': {reason}"))
+                }
+                other => other,
+            })?;
+            let selector = target_selector(candidate, &candidates);
             return Ok(PickedTarget {
-                selector: target_selector(candidate, &candidates),
+                engine: self
+                    .approved_engine_or(project, &selector, candidate, engine, picked, &policy)
+                    .await,
+                selector,
                 lang: candidate.language,
-                engine: driver(candidate).map_err(|error| match error {
-                    ClassifiedError::Validation(reason) => {
-                        ClassifiedError::Validation(format!("target '{target}': {reason}"))
-                    }
-                    other => other,
-                })?,
                 shipped: super::shipped_harness::is_shipped(candidate),
             });
         }
@@ -946,12 +951,54 @@ impl ServiceContainer {
                 |candidate| driver(candidate).err(),
             )));
         };
+        let selector = target_selector(best, &candidates);
         Ok(PickedTarget {
-            selector: target_selector(best, &candidates),
+            engine: self
+                .approved_engine_or(project, &selector, best, requested, engine, &policy)
+                .await,
+            selector,
             lang: best.language,
-            engine,
             shipped: super::shipped_harness::is_shipped(best),
         })
+    }
+
+    /// The engine a pick without an engine request settles on: the engine of
+    /// the target's approved harness while it is enabled and can drive the
+    /// target, otherwise `picked`. A page that was reloaded sends no engine;
+    /// drafting a harness for the default engine then replaced an approved
+    /// honggfuzz harness instead of offering to run it.
+    async fn approved_engine_or(
+        &self,
+        project: &Path,
+        selector: &str,
+        candidate: &TargetCandidate,
+        requested: Option<EngineKind>,
+        picked: EngineKind,
+        policy: &crate::config::FuzzingSettings,
+    ) -> EngineKind {
+        if requested.is_some() {
+            return picked;
+        }
+        let workspace = super::workspace_dir(project, selector);
+        let (Some(id), Some(store)) = (
+            super::read_current_harness_id(&workspace),
+            self.store.as_ref(),
+        ) else {
+            return picked;
+        };
+        match store.get_harness(id).await {
+            Ok(Some(harness))
+                if harness.status == HarnessStatus::Promoted
+                    && engine_for(candidate, Some(harness.engine), policy).is_ok()
+                    && policy
+                        .enabled_engines
+                        .iter()
+                        .any(|enabled| enabled.parse() == Ok(harness.engine)) =>
+            {
+                harness.engine
+            }
+            _ => picked,
+        }
     }
 
     /// Scan every supported language and merge the candidates. Languages whose

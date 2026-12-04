@@ -1002,11 +1002,10 @@ pub async fn harness_active_review(
     state: tauri::State<'_, crate::state::AppState>,
     project: PathBuf,
     target: String,
-    engine: String,
-) -> Result<hf_service::HarnessReviewItem, String> {
+) -> Result<Option<hf_service::HarnessReviewItem>, String> {
     state
         .container
-        .harness_active_review(&project, &target, parse_engine(&engine)?)
+        .harness_active_review(&project, &target)
         .await
         .map_err(|error| error.to_string())
 }

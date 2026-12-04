@@ -11,6 +11,7 @@ import { BisectPanel } from "../components/BisectPanel";
 import { HarnessRepairPanel } from "../components/HarnessRepairPanel";
 import { TriageParityPanel } from "../components/TriageParityPanel";
 import { emitDataChanged, getTransport, isTauriEnvironment } from "../lib";
+import { useLeaveGuard } from "../hooks/useLeaveGuard";
 import { useI18n } from "../i18nContext";
 import { useFindingSelection } from "../providers/findingSelection";
 import { usePipeline } from "../providers/pipeline";
@@ -373,6 +374,8 @@ function ScopedTriageView({ embedded, initialRunId, onNavigate }: { embedded: bo
     : Boolean(lastTarget);
   const disabledReason = activeFinding?.latest_scoped_action_reason ?? undefined;
   const actionsBusy = scanning || reporting || pushing || Object.values(verdicts).includes("loading");
+  // A report being written exists only in this request until it is saved.
+  useLeaveGuard(reporting);
 
   const composeReport = useCallback(async () => {
     if (!actionTarget || !latestActionsAllowed) return;
@@ -381,11 +384,14 @@ function ScopedTriageView({ embedded, initialRunId, onNavigate }: { embedded: bo
     setMessage(null);
     try {
       const markdown = await getTransport().invoke<string>("generate_report", { project: activeProject || ".", target: actionTarget, language: locale, expectedRunId: activeFinding?.crash.run_id });
-      if (request !== actionRequest.current || !mounted.current) return;
-      setReportMd(markdown);
+      const current = () => request === actionRequest.current && mounted.current;
+      if (current()) setReportMd(markdown);
+      // Saved whether or not this view is still the one on screen: the text
+      // took a model a minute or more to write, and the Reports list is where
+      // the operator finds it after opening another view meanwhile.
       await getTransport().invoke("save_report_draft", { title: t("reports.triageDraftTitle", { target: actionDisplayTarget }), project: activeProject || ".", target: actionTarget, status: "Draft", content: markdown });
-      if (request !== actionRequest.current || !mounted.current) return;
       emitDataChanged();
+      if (!current()) return;
       setMessage(t("triage.reportComposed"));
     } catch (error) {
       if (request === actionRequest.current && mounted.current) setMessage(t("triage.reportFailed", { error: String(error) }));

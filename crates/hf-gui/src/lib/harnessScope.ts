@@ -112,3 +112,15 @@ export function candidateTargetSelector(candidate: TargetCandidate): string {
   const prefix = [`${root}/`, `${root}\\`].find(value => file.startsWith(value));
   return qualifiedTargetSelector(prefix ? file.slice(prefix.length) : file, candidate.symbol);
 }
+
+/**
+ * The engine of the target's active harness when it is not the selected one,
+ * as the id the engine selector uses. Selecting a target puts the selector on
+ * the language's default engine; a target whose approved harness was built for
+ * AFL++ then read "not built" under libFuzzer with nothing pointing at AFL++.
+ */
+export function otherHarnessEngine(item: HarnessReviewItem | null, target: string, engine: string): string | null {
+  if (!item || !matchesTargetSelection(item.target_symbol, item.target_selector, target)) return null;
+  const built = canonicalHarnessEngine(item.engine);
+  return built && built !== canonicalHarnessEngine(engine) ? built : null;
+}

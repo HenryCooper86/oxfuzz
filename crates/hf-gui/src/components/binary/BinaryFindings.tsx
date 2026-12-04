@@ -18,6 +18,7 @@ import {
   type BinaryFuzzOutcome,
 } from "../../lib/parityBinary";
 import { formatDuration } from "../../lib/duration";
+import { isRedactedPath } from "../../lib/publicPaths";
 import { useConfirm } from "../../providers/confirm";
 import type { CreatedIssue, IssueExport } from "../../types";
 
@@ -259,11 +260,14 @@ export function BinaryOutcome({ project, outcome }: { project: string; outcome: 
           <span className="font-mono truncate min-w-0">{outcome.target_args.join(" ")}</span>
         </div>
       )}
-      <div className="flex items-center gap-2 text-sm min-w-0">
-        <span className="text-text-muted shrink-0">{t("binary.workspace")}</span>
-        <span className="font-mono truncate min-w-0">{outcome.workspace}</span>
-        <PathActions path={outcome.workspace} />
-      </div>
+      {/* Browser mode receives no host path; a redacted marker is not a directory to show or copy. */}
+      {!isRedactedPath(outcome.workspace) && (
+        <div className="flex items-center gap-2 text-sm min-w-0">
+          <span className="text-text-muted shrink-0">{t("binary.workspace")}</span>
+          <span className="font-mono truncate min-w-0">{outcome.workspace}</span>
+          <PathActions path={outcome.workspace} />
+        </div>
+      )}
       <h3 className="text-sm font-semibold text-text-primary border-t border-border" style={{ paddingTop: "var(--space-md)" }}>{t("binary.findings")}</h3>
       <BinaryFindingList project={project} outcome={outcome} />
     </section>

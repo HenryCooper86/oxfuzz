@@ -114,6 +114,33 @@ const PINNABLE_LANGUAGES = [
   { value: "javascript", label: "JavaScript" },
 ] as const;
 
+/** Session-storage key of the harness this tab prepared and is waiting to see approved. */
+const PENDING_APPROVAL_KEY = "oxfuzz.oneClick.awaitingApproval";
+
+/**
+ * The approval this tab was waiting for before a reload, when it belongs to
+ * `project`. The banner promises a run on approval; without this a reload
+ * kept the promise on screen and dropped the run.
+ */
+function pendingApproval(project: string | null): Phase {
+  try {
+    const stored: unknown = JSON.parse(sessionStorage.getItem(PENDING_APPROVAL_KEY) ?? "null");
+    if (stored && typeof stored === "object") {
+      const { scope, smokeCrashes } = stored as { scope?: Partial<HarnessScope>; smokeCrashes?: unknown };
+      if (scope && project && scope.project === project && typeof scope.target === "string" && typeof scope.engine === "string") {
+        return {
+          kind: "awaitingApproval",
+          scope: { project, target: scope.target, engine: scope.engine },
+          smokeCrashes: typeof smokeCrashes === "number" ? smokeCrashes : 0,
+        };
+      }
+    }
+  } catch {
+    // Unreadable storage or a malformed entry: start idle.
+  }
+  return { kind: "idle" };
+}
+
 /**
  * "Fuzz this project": prepare a target and harness in one click, then stop
  * for the person to approve the harness. The click carries only the smoke-test
@@ -139,7 +166,7 @@ function OneClickSession({ onOpen, apiRef }: {
   const { markDone, markSkipped } = usePipeline();
   const { runFuzzer } = useRunOutput();
   const { settings } = useFuzzingSettings();
-  const [phase, setPhase] = useState<Phase>({ kind: "idle" });
+  const [phase, setPhase] = useState<Phase>(() => pendingApproval(activeProject));
   const [steps, setSteps] = useState<StepRow[]>([]);
   const [log, setLog] = useState<string[]>([]);
   const [logOpen, setLogOpen] = useState(false);
@@ -176,6 +203,19 @@ function OneClickSession({ onOpen, apiRef }: {
   // Keep the latest phase reachable from the stable approval callback.
   const phaseRef = useRef(phase);
   useEffect(() => { phaseRef.current = phase; }, [phase]);
+  // A harness waiting for approval outlives a reload of the page; every
+  // later phase ends the wait.
+  useEffect(() => {
+    try {
+      if (phase.kind === "awaitingApproval") {
+        sessionStorage.setItem(PENDING_APPROVAL_KEY, JSON.stringify({ scope: phase.scope, smokeCrashes: phase.smokeCrashes }));
+      } else if (phase.kind !== "idle") {
+        sessionStorage.removeItem(PENDING_APPROVAL_KEY);
+      }
+    } catch {
+      // Storage is unavailable: the wait then lasts only as long as the page.
+    }
+  }, [phase]);
   useEffect(() => {
     apiRef?.({
       approved: (scope) => {

@@ -3538,10 +3538,12 @@ async fn harness_active_review(
     Json(req): Json<HarnessQualificationRequest>,
 ) -> ApiResult<serde_json::Value> {
     let project = approved_project(&state, &req.project)?;
-    let engine = parse_engine(&req.engine).map_err(map_err(StatusCode::BAD_REQUEST))?;
+    // The page's selected engine is still validated, but the answer is the
+    // target's active harness whatever engine it was built for.
+    parse_engine(&req.engine).map_err(map_err(StatusCode::BAD_REQUEST))?;
     let review = state
         .container
-        .harness_active_review(&project, &req.target, engine)
+        .harness_active_review(&project, &req.target)
         .await
         .map_err(classified_api_error)?;
     Ok(Json(public_value(review)?))

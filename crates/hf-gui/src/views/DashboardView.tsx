@@ -30,6 +30,7 @@ import { Button, EmptyState, Input, LoadingState, Select, Textarea, ViewHeader }
 import { useToast } from "../components/ui/toastContext";
 import { useConfirm } from "../providers/confirm";
 import { getTransport, onDataChanged, emitDataChanged, useDefectDojo, usesHttpBackend } from "../lib";
+import { useLeaveGuard } from "../hooks/useLeaveGuard";
 import {
   dashboardActionDestination,
   isDashboardActionInteractive,
@@ -163,6 +164,9 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
   const editorSession = useRef(0);
   const savePending = useRef(false);
   const [savingReport, setSavingReport] = useState(false);
+  const [composingReport, setComposingReport] = useState(false);
+  // A report being written exists only in this request until it reaches the editor.
+  useLeaveGuard(composingReport);
   const [system, setSystem] = useState<SystemStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
@@ -304,6 +308,7 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
       setTab("reports");
       return;
     }
+    setComposingReport(true);
     try {
       const content = await getTransport().invoke<string>("generate_report", {
         project: activeProject,
@@ -327,6 +332,8 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
     } catch (e) {
       setError(t("dashboard.reportGenFailed", { error: String(e) }));
       setTab("reports");
+    } finally {
+      setComposingReport(false);
     }
   }
 

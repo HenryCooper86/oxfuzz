@@ -1,6 +1,7 @@
 import "../i18n.parityRun";
 import { useState, useEffect, useRef } from "react";
 import { engineDisplayName } from "../lib/harnessScope";
+import { OtherEngineHarness } from "../components/OtherEngineHarness";
 import { formatRunStat } from "../lib/runStats";
 import { useI18n } from "../i18nContext";
 import { pickFile, getTransport, isTauriEnvironment } from "../lib";
@@ -146,6 +147,8 @@ export function RunView({
   // with "compiled harness not found".
   const [harnessBuilt, setHarnessBuilt] = useState(compiled);
   const [harnessApproved, setHarnessApproved] = useState(compiled);
+  // The target's active harness as the service reports it, whatever its engine.
+  const [activeReview, setActiveReview] = useState<HarnessReviewItem | null>(null);
   useEffect(() => {
     // syzkaller has no harness binary; the badge is hidden for it anyway.
     if (selectionBlocked || isSyz) return;
@@ -154,15 +157,17 @@ export function RunView({
     const harnessState = target
       ? Promise.all([
         getTransport().invoke<{ harness_built: boolean | null }>("artifact_summary", { project: project ?? "", target }),
-        getTransport().invoke<HarnessReviewItem>("harness_active_review", { project: project ?? "", target, engine }),
+        getTransport().invoke<HarnessReviewItem | null>("harness_active_review", { project: project ?? "", target, engine }),
       ])
       : Promise.reject(new Error("no target"));
     harnessState
       .then(([artifacts, item]) => {
         if (!cancelled) {
+          setActiveReview(item);
           setHarnessBuilt(Boolean(artifacts.harness_built));
           setHarnessApproved(
-            matchesTargetSelection(item.target_symbol, item.target_selector, target)
+            item !== null
+            && matchesTargetSelection(item.target_symbol, item.target_selector, target)
             && item.status === "Promoted"
             && canonicalHarnessEngine(item.engine) === canonicalHarnessEngine(engine),
           );
@@ -170,6 +175,7 @@ export function RunView({
       })
       .catch(() => {
         if (!cancelled) {
+          setActiveReview(null);
           setHarnessBuilt(false);
           setHarnessApproved(false);
         }
@@ -413,6 +419,10 @@ export function RunView({
             <>{" "}{t("run.discoverFirstHint")}</>
           )}
         </div>
+      )}
+
+      {!isSyz && target && project && !running && (
+        <OtherEngineHarness item={activeReview} target={target} engine={engine} onSwitch={setEngine} />
       )}
 
       {!isSyz && target && project && !running && (!harnessBuilt || !harnessApproved) && (
