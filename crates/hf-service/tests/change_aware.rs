@@ -367,6 +367,93 @@ fn comparability_requires_matching_harness_source_and_run_settings() {
     );
 }
 
+/// A change that only removes lines adds nothing to the new side. The lines
+/// around the removal are where it happened.
+#[test]
+fn a_hunk_that_only_removes_lines_changes_the_definition_it_was_removed_from() {
+    // `git diff --unified=0`: two lines removed after new-side line 11.
+    let zero_context = "\
+diff --git a/src/parse.c b/src/parse.c
+--- a/src/parse.c
++++ b/src/parse.c
+@@ -12,2 +11,0 @@
+-    if (len > MAX) return -1;
+-    check(len);
+";
+    // The same removal with three lines of context.
+    let with_context = "\
+diff --git a/src/parse.c b/src/parse.c
+--- a/src/parse.c
++++ b/src/parse.c
+@@ -9,8 +9,6 @@
+ int parse(const char *data, int len)
+ {
+     int total = 0;
+-    if (len > MAX) return -1;
+-    check(len);
+     total += len;
+     return total;
+ }
+";
+    for diff in [zero_context, with_context] {
+        let parsed = parse_unified_diff(diff).unwrap();
+        let targets = [
+            target("parse", "/project/src/parse.c", 9, Some(14)),
+            target("before", "/project/src/parse.c", 1, Some(7)),
+            target("after", "/project/src/parse.c", 16, Some(30)),
+        ];
+        let impact = |symbol: &str| {
+            map_affected_targets(&parsed, &targets)
+                .into_iter()
+                .find(|entry| entry.symbol == symbol)
+                .unwrap()
+                .impact
+        };
+        assert_eq!(impact("parse"), TargetImpact::Changed, "{diff}");
+        assert_eq!(impact("before"), TargetImpact::Unknown, "{diff}");
+        assert_eq!(impact("after"), TargetImpact::Unknown, "{diff}");
+    }
+}
+
+/// Lines removed between two definitions belong to neither.
+#[test]
+fn a_removal_between_two_definitions_changes_neither() {
+    let diff = "\
+diff --git a/src/parse.c b/src/parse.c
+--- a/src/parse.c
++++ b/src/parse.c
+@@ -8,3 +7,0 @@
+-
+-static int unused(void) { return 0; }
+-
+";
+    let parsed = parse_unified_diff(diff).unwrap();
+    let targets = [
+        target("before", "/project/src/parse.c", 1, Some(7)),
+        target("after", "/project/src/parse.c", 8, Some(20)),
+    ];
+    for entry in map_affected_targets(&parsed, &targets) {
+        assert_eq!(entry.impact, TargetImpact::Unknown, "{}", entry.symbol);
+    }
+}
+
+#[test]
+fn unchanged_coverage_is_never_a_regression_whatever_the_threshold() {
+    // With a zero threshold any drop regresses, and no drop does not.
+    assert_eq!(
+        compare_coverage(Some(1000), Some(1000), 0.0),
+        CoverageComparison::Stable { delta_pct: 0.0 },
+    );
+    assert_eq!(
+        compare_coverage(Some(1000), Some(1010), 0.0),
+        CoverageComparison::Stable { delta_pct: 1.0 },
+    );
+    assert_eq!(
+        compare_coverage(Some(1000), Some(999), 0.0),
+        CoverageComparison::Regressed { delta_pct: -0.1 },
+    );
+}
+
 #[test]
 fn coverage_regression_needs_retained_peak_edges_from_both_runs() {
     assert_eq!(

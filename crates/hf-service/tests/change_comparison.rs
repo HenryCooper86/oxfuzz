@@ -283,6 +283,47 @@ async fn a_supplied_diff_maps_to_affected_targets_and_a_baseline_plan() {
 }
 
 #[tokio::test]
+async fn a_request_naming_both_a_diff_and_a_revision_range_is_refused() {
+    let fixture = fixture().await;
+    let error = fixture
+        .container
+        .change_impact(ChangeImpactRequest {
+            project: fixture.project.path().display().to_string(),
+            revisions: Some(hf_service::RevisionRange {
+                base: "main".to_owned(),
+                head: "HEAD".to_owned(),
+            }),
+            diff: Some(PARSER_DIFF.to_owned()),
+        })
+        .await
+        .expect_err("the caller must say which change it means");
+    assert!(
+        matches!(error, hf_core::error::ClassifiedError::Validation(_)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_regression_threshold_that_is_not_a_percentage_is_refused() {
+    let fixture = fixture().await;
+    for threshold in [-5.0, f64::NAN, f64::INFINITY] {
+        let error = fixture
+            .container
+            .compare_revisions(RevisionComparisonRequest {
+                base_run_id: fixture.base_run,
+                head_run_id: fixture.head_run,
+                regression_threshold_pct: threshold,
+            })
+            .await
+            .expect_err("a negative or non-finite threshold has no meaning");
+        assert!(
+            matches!(error, hf_core::error::ClassifiedError::Validation(_)),
+            "{threshold}: {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn comparable_runs_classify_findings_and_report_the_coverage_drop() {
     let fixture = fixture().await;
     let view = fixture
