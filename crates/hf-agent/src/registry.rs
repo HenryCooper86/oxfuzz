@@ -172,7 +172,8 @@ impl AgentRegistry {
     }
 
     /// A registry of built-ins plus user agents loaded from `dir`. User files
-    /// override built-ins with the same id; unreadable/invalid files are
+    /// override built-ins with the same id, and a file is loaded only when its
+    /// id is safe and equals its file name; unreadable/invalid files are
     /// skipped with a warning.
     #[must_use]
     pub fn with_user_dir(dir: impl Into<PathBuf>) -> Self {
@@ -203,6 +204,15 @@ impl AgentRegistry {
             match std::fs::read_to_string(&path) {
                 Ok(src) => match AgentDefinition::from_toml(&src) {
                     Ok(mut def) => {
+                        let stem = path.file_stem().and_then(|s| s.to_str());
+                        if !is_safe_id(&def.id) || stem != Some(def.id.as_str()) {
+                            tracing::warn!(
+                                "skipping agent {}: its id '{}' must be a safe id equal to the file name",
+                                path.display(),
+                                def.id
+                            );
+                            continue;
+                        }
                         def.trust_tier = TrustTier::UserDefined;
                         self.agents.insert(def.id.clone(), def);
                     }
@@ -359,6 +369,38 @@ mod tests {
             TrustTier::BuiltIn
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn agent_toml(id: &str) -> String {
+        let base = AgentRegistry::builtin().get("crash-triager").unwrap().clone();
+        AgentDefinition {
+            id: id.to_owned(),
+            ..base
+        }
+        .to_toml()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_file_whose_name_differs_from_its_id_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("foo.toml"), agent_toml("orchestrator")).unwrap();
+        std::fs::write(dir.path().join("bar.toml"), agent_toml("baz")).unwrap();
+        let reg = AgentRegistry::with_user_dir(dir.path());
+        assert_eq!(
+            reg.get("orchestrator").unwrap().trust_tier,
+            TrustTier::BuiltIn,
+            "a mismatched file must not override the built-in"
+        );
+        assert!(reg.get("baz").is_none());
+    }
+
+    #[test]
+    fn a_file_with_an_unsafe_id_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a b.toml"), agent_toml("a b")).unwrap();
+        let reg = AgentRegistry::with_user_dir(dir.path());
+        assert!(reg.get("a b").is_none());
     }
 
     #[cfg(unix)]
