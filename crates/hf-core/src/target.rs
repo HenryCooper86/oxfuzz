@@ -36,8 +36,7 @@ impl TargetLanguage {
     }
 
     /// Source-file extensions (without the dot) that belong to this language.
-    /// The single source of truth for the discovery scanners; the
-    /// [`LanguageBackend`] trait delegates here.
+    /// The single source of truth for the discovery scanners.
     #[must_use]
     pub const fn extensions(self) -> &'static [&'static str] {
         match self {
@@ -150,45 +149,6 @@ impl TargetLanguage {
             .map(|language| language.as_str())
             .collect::<Vec<_>>()
             .join(", ")
-    }
-}
-
-/// Per-language facts the fuzzing pipeline dispatches on: source extensions, the
-/// harness filename, whether the language compiles to a libFuzzer binary, and
-/// whether a harness can be built for it at all.
-///
-/// Centralizing these makes [`TargetLanguage`] the single source of truth,
-/// replacing the `match TargetLanguage` arms that were scattered across the
-/// discovery, harness, and engine crates. Adding a language means adding a
-/// variant plus one arm to each method here -- not editing every dispatch site.
-pub trait LanguageBackend {
-    /// Source-file extensions (without the dot) that belong to this language.
-    fn extensions(&self) -> &'static [&'static str];
-    /// The generated harness source filename (e.g. `harness.c`).
-    fn harness_filename(&self) -> &'static str;
-    /// Whether a target in this language compiles to a libFuzzer binary, so the
-    /// libFuzzer can drive it.
-    fn libfuzzer_compatible(&self) -> bool;
-    /// Whether the harness pipeline can draft, build, and qualify a harness
-    /// for this language today.
-    fn harnessable(&self) -> bool;
-}
-
-impl LanguageBackend for TargetLanguage {
-    fn extensions(&self) -> &'static [&'static str] {
-        (*self).extensions()
-    }
-
-    fn harness_filename(&self) -> &'static str {
-        (*self).harness_filename()
-    }
-
-    fn libfuzzer_compatible(&self) -> bool {
-        (*self).libfuzzer_compatible()
-    }
-
-    fn harnessable(&self) -> bool {
-        (*self).harnessable()
     }
 }
 
@@ -361,9 +321,7 @@ impl TargetInventory {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        InputSurface, LanguageBackend, SourceLocation, TargetCandidate, TargetKind, TargetLanguage,
-    };
+    use super::{InputSurface, SourceLocation, TargetCandidate, TargetKind, TargetLanguage};
     use std::path::PathBuf;
 
     fn candidate(project_root: &str, file: &str) -> TargetCandidate {
@@ -400,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn language_backend_delegates_to_inherent_facts() {
+    fn language_facts_are_consistent() {
         for lang in [
             TargetLanguage::C,
             TargetLanguage::Cpp,
@@ -408,18 +366,6 @@ mod tests {
             TargetLanguage::Go,
             TargetLanguage::Python,
         ] {
-            // The trait is a thin, dyn-capable view over the inherent const
-            // methods -- both must agree so the single source of truth holds.
-            assert_eq!(LanguageBackend::extensions(&lang), lang.extensions());
-            assert_eq!(
-                LanguageBackend::harness_filename(&lang),
-                lang.harness_filename()
-            );
-            assert_eq!(
-                LanguageBackend::libfuzzer_compatible(&lang),
-                lang.libfuzzer_compatible()
-            );
-            assert_eq!(LanguageBackend::harnessable(&lang), lang.harnessable());
             // The harness filename carries a matching extension.
             let ext = lang.harness_filename().rsplit('.').next().unwrap();
             assert!(lang.extensions().contains(&ext), "{lang:?} harness ext");
