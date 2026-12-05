@@ -14,6 +14,7 @@ use crate::config::{ConcurrencyPolicy, MissedPolicy, SchedulerConfig};
 use crate::dispatcher::WorkflowDispatcher;
 use crate::event_bridge::{EventBridge, IncomingEvent};
 use crate::executor::{ExecutionStatus, ExecutionStore, ScheduleExecution, ScheduleExecutor};
+use crate::interval::IntervalSchedule;
 use crate::occurrence::{
     OneTimeAcknowledgement, OneTimeOccurrence, OneTimeOccurrenceState, OneTimeOccurrenceTransition,
     OneTimeReservation, OneTimeRuntimeStatus, OneTimeTransitionResult, ONE_TIME_HEARTBEAT,
@@ -21,8 +22,8 @@ use crate::occurrence::{
 };
 use crate::queue::{trigger_queue, TriggerReceiver, TriggerSender};
 use crate::recovery;
-use crate::store::{Schedule, ScheduleStore};
-use crate::trigger::{evaluate_all, FiredTrigger};
+use crate::store::{Schedule, ScheduleStore, TriggerConfig};
+use crate::trigger::{evaluate_all, FiredTrigger, TriggerType};
 
 /// Persistence errors emitted by scheduler state adapters.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -450,6 +451,47 @@ impl SchedulerManager {
             fired.fired_at
         } else {
             fired.fired_at.max(now)
+        }
+    }
+
+    /// Advance a schedule's cursor past the occurrence `fired` handled.
+    ///
+    /// A live interval fire advances to the occurrence it stands for rather
+    /// than to the handling time `now`, so handling latency never pushes the
+    /// next occurrence past the evaluation tick that should find it due.
+    fn advance_cursor(
+        store: &mut ScheduleStore,
+        schedule_id: &str,
+        fired: &FiredTrigger,
+        now: DateTime<Utc>,
+    ) {
+        let cursor = store
+            .get(schedule_id)
+            .and_then(|schedule| Self::interval_occurrence(schedule, fired))
+            .unwrap_or_else(|| Self::cursor_time(fired, now));
+        store.update_last_fire(schedule_id, cursor);
+    }
+
+    /// The interval occurrence a live interval fire stands for: the latest
+    /// one due at evaluation, or the evaluation time for a first fire. `None`
+    /// for other fires and for an interval fire evaluated before anything was
+    /// due.
+    fn interval_occurrence(schedule: &Schedule, fired: &FiredTrigger) -> Option<DateTime<Utc>> {
+        let TriggerConfig::Interval { interval_secs } = schedule.trigger else {
+            return None;
+        };
+        if fired.is_recovery || fired.trigger_type != TriggerType::Interval {
+            return None;
+        }
+        // The evaluator starts from the later of the cursor and the fires a
+        // pending recovery batch covers; the due occurrence is on that grid.
+        let covered = schedule
+            .recovery_pending
+            .as_ref()
+            .map(recovery::RecoveryCheckpoint::latest_fire);
+        match schedule.last_fire.max(covered) {
+            Some(last) => IntervalSchedule::new(interval_secs).latest_due(last, fired.fired_at),
+            None => Some(fired.fired_at),
         }
     }
 
@@ -1549,7 +1591,7 @@ impl SchedulerManager {
         execution_store.lock().await.record(record.clone());
         let updated_schedule = {
             let mut schedules = store.lock().await;
-            schedules.update_last_fire(&schedule.id, Self::cursor_time(fired, now));
+            Self::advance_cursor(&mut schedules, &schedule.id, fired, now);
             schedules.get(&schedule.id).cloned()
         };
         if let Some(updated_schedule) = &updated_schedule {
@@ -1597,7 +1639,7 @@ impl SchedulerManager {
         execution_store.lock().await.record(record.clone());
         let updated_schedule = {
             let mut schedules = store.lock().await;
-            schedules.update_last_fire(&schedule.id, Self::cursor_time(fired, now));
+            Self::advance_cursor(&mut schedules, &schedule.id, fired, now);
             schedules.get(&schedule.id).cloned()
         };
         if let Some(updated_schedule) = &updated_schedule {
@@ -2754,7 +2796,7 @@ impl SchedulerManager {
             // the durable cursor backwards while they drain.
             let updated_schedule = {
                 let mut store_guard = store.lock().await;
-                store_guard.update_last_fire(&schedule.id, Self::cursor_time(&fired, now));
+                Self::advance_cursor(&mut store_guard, &schedule.id, &fired, now);
                 store_guard.get(&schedule.id).cloned()
             };
             if let Some(updated_schedule) = &updated_schedule {
@@ -2995,12 +3037,13 @@ impl SchedulerManager {
         let mut store_guard = store.lock().await;
         let mut exec_guard = executor.lock().await;
         let mut exec_store_guard = execution_store.lock().await;
+        let now = Utc::now();
         let mut persisted = exec_guard.trigger_execution_at(
             schedule,
-            &mut store_guard,
             &mut exec_store_guard,
-            Self::cursor_time(fired, Utc::now()),
+            Self::cursor_time(fired, now),
         );
+        Self::advance_cursor(&mut store_guard, &schedule.id, fired, now);
         persisted.request_summary["cascade_depth"] = serde_json::json!(fired.cascade_depth);
         persisted.request_summary["is_recovery"] = serde_json::json!(fired.is_recovery);
         exec_store_guard.update(&persisted.execution_id, |record| {
@@ -3766,6 +3809,86 @@ mod tests {
         assert_eq!(snapshot.expired_non_terminal, 1);
         assert_eq!(snapshot.acknowledgements, 1);
         assert_eq!(snapshot.corrupt_journal_blocks, 1);
+    }
+
+    /// Drive one interval schedule through evaluation ticks at `tick` spacing,
+    /// handling each fire `handling_delay` after its tick, and count fires.
+    fn count_interval_fires(
+        interval_secs: u64,
+        tick: TimeDelta,
+        ticks: i32,
+        handling_delay: TimeDelta,
+    ) -> usize {
+        let start = Utc::now();
+        let mut store = ScheduleStore::new();
+        store.register(Schedule::new(
+            "interval",
+            "interval",
+            TriggerConfig::Interval { interval_secs },
+            "wf",
+        ));
+        let mut fires = 0;
+        for index in 0..ticks {
+            let at = start + tick * index;
+            let schedule = store.get("interval").unwrap().clone();
+            if let Some(fired) = crate::trigger::evaluate_trigger(&schedule, at) {
+                fires += 1;
+                SchedulerManager::advance_cursor(
+                    &mut store,
+                    "interval",
+                    &fired,
+                    at + handling_delay,
+                );
+            }
+        }
+        fires
+    }
+
+    #[test]
+    fn interval_cadence_matches_its_interval_under_late_handling() {
+        // Ten intervals of 60 s, ticked every 30 s: one fire at start and one
+        // per interval, even though every fire is handled after its tick.
+        assert_eq!(
+            count_interval_fires(60, TimeDelta::seconds(30), 21, TimeDelta::milliseconds(5)),
+            11
+        );
+        assert_eq!(
+            count_interval_fires(
+                3600,
+                TimeDelta::seconds(30),
+                10 * 120 + 1,
+                TimeDelta::milliseconds(5)
+            ),
+            11
+        );
+    }
+
+    #[test]
+    fn a_late_interval_fire_advances_to_the_latest_due_occurrence() {
+        let start = Utc::now();
+        let mut store = ScheduleStore::new();
+        let mut schedule = Schedule::new(
+            "interval",
+            "interval",
+            TriggerConfig::Interval { interval_secs: 60 },
+            "wf",
+        );
+        schedule.last_fire = Some(start);
+        store.register(schedule);
+        let at = start + TimeDelta::seconds(200);
+        let fired = crate::trigger::evaluate_trigger(store.get("interval").unwrap(), at).unwrap();
+
+        SchedulerManager::advance_cursor(
+            &mut store,
+            "interval",
+            &fired,
+            at + TimeDelta::seconds(1),
+        );
+
+        assert_eq!(
+            store.get("interval").unwrap().last_fire,
+            Some(start + TimeDelta::seconds(180))
+        );
     }
 
     #[tokio::test]

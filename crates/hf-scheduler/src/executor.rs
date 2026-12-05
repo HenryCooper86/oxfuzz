@@ -329,14 +329,17 @@ impl ScheduleExecutor {
         store: &mut ScheduleStore,
         execution_store: &mut ExecutionStore,
     ) -> String {
-        self.trigger_execution_at(schedule, store, execution_store, Utc::now())
-            .execution_id
+        let now = Utc::now();
+        let execution = self.trigger_execution_at(schedule, execution_store, now);
+        store.update_last_fire(&schedule.id, now);
+        execution.execution_id
     }
 
+    /// Record an instant-completion execution at `now`; the caller advances
+    /// the schedule's cursor.
     pub(crate) fn trigger_execution_at(
         &mut self,
         schedule: &Schedule,
-        store: &mut ScheduleStore,
         execution_store: &mut ExecutionStore,
         now: DateTime<Utc>,
     ) -> ScheduleExecution {
@@ -377,9 +380,6 @@ impl ScheduleExecutor {
         };
 
         execution_store.record(execution.clone());
-
-        // Update last-fire time in schedule store.
-        store.update_last_fire(&schedule.id, now);
 
         execution
     }

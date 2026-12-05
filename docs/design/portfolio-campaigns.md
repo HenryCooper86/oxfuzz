@@ -271,8 +271,13 @@ returned instants but does not calculate schedule rules.
 The preview uses the evaluator's current persisted cursor and calendar parser.
 New cron schedules start after creation; intervals are initially due now. An
 overdue trigger is labelled due at the next scheduler tick, followed by future
-calendar occurrences. Interval projections assume dispatch at the displayed
-opportunity and therefore shift with actual dispatch time. A one-time schedule
+calendar occurrences. Interval occurrences follow the grid of the cursor: a fire
+handled after its due time advances the cursor to the latest due occurrence, not
+to the dispatch time, so the cadence does not drift with tick or dispatch
+latency, and live firing agrees with the occurrences recovery computes after a
+restart. Projections after an overdue interval opportunity are counted from the
+displayed opportunity, so they can be later than the actual occurrences by up to
+the overdue amount. A one-time schedule
 has at most one opportunity; an event schedule has no predicted timestamp.
 
 Recovery-required and consumed one-time schedules have no opportunities. An
