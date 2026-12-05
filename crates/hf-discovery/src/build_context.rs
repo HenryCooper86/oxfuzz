@@ -255,12 +255,21 @@ pub fn extract_build_context(entries: &[CompileEntry], project_root: &Path) -> B
                 continue;
             }
             if token.starts_with("-D") {
-                if accepted_define(token) {
-                    if seen_defines.insert(token.clone()) {
-                        context.defines.push(token.clone());
+                // `-D NAME[=v]` splits the definition into the following
+                // token, like `-I dir`.
+                let define = if token == "-D" {
+                    arguments
+                        .next_if(|next| !next.starts_with('-'))
+                        .map_or_else(|| token.clone(), |body| format!("-D{body}"))
+                } else {
+                    token.clone()
+                };
+                if accepted_define(&define) {
+                    if seen_defines.insert(define.clone()) {
+                        context.defines.push(define);
                     }
                 } else {
-                    record_dropped(&mut context, &mut seen_dropped, token);
+                    record_dropped(&mut context, &mut seen_dropped, &define);
                 }
                 continue;
             }
@@ -517,6 +526,20 @@ mod tests {
         assert_eq!(
             staged_compile_flags(&ctx, &PathBuf::from("/proj"), "/work"),
             vec!["-I/work"]
+        );
+    }
+
+    #[test]
+    fn a_define_split_across_two_tokens_is_kept_like_an_include_dir() {
+        let db = r#"[{"directory":"/proj","file":"/proj/a.c",
+                      "arguments":["cc","-D","FOO=1","-D","BAR","-I","/proj/include","-c","/proj/a.c"]}]"#;
+        let entries = parse_compile_database(db).expect("parse compile database");
+        let context = extract_build_context(&entries, &PathBuf::from("/proj"));
+        assert_eq!(context.defines, vec!["-DFOO=1", "-DBAR"]);
+        assert!(
+            !context.dropped.iter().any(|flag| flag.starts_with("-D")),
+            "{:?}",
+            context.dropped
         );
     }
 
