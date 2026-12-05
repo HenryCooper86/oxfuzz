@@ -494,8 +494,8 @@ fn extract_python_frames(log: &str, n: usize) -> Vec<String> {
 }
 
 /// Whether a line is a stack frame: `#<digits>` followed by a hex address
-/// (`#0 0x4f2a80 ...`), by the symbolized ` in ` form or by a module offset
-/// group. libFuzzer's status
+/// (`#0 0x4f2a80 ...`), by the symbolized ` in ` form, by a module offset
+/// group or by a debugger's `function (arguments) at file` form. libFuzzer's status
 /// lines (`#2 INITED cov: ...`, `#1234 NEW cov: ...`) share the `#<digits>`
 /// prefix but are volatile engine output, not frames.
 fn is_sanitizer_frame_line(line: &str) -> bool {
@@ -513,6 +513,9 @@ fn is_sanitizer_frame_line(line: &str) -> bool {
         || after.contains(" in ")
         // `TSan` frames carry no address column: `#0 w /work/t.c:5:35 (t+0x1294f8)`.
         || (after.ends_with(')') && after.contains("+0x"))
+        // gdb omits the address of an innermost frame at the start of a
+        // source line: `#0  parse (data=0x1) at /work/parse.c:12`.
+        || after.contains(") at ")
 }
 
 fn extract_top_frames(log: &str, n: usize) -> Vec<String> {

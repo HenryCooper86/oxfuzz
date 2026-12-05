@@ -247,6 +247,25 @@ fn libfuzzer_status_lines_are_not_frames() {
 }
 
 #[test]
+fn a_debugger_innermost_frame_without_an_address_is_a_frame() {
+    // gdb prints the innermost frame without a program counter when it sits
+    // at the start of a source line.
+    let trace = |callee: &str| {
+        format!(
+            "Program received signal SIGSEGV, Segmentation fault.\n\
+#0  {callee} (data=0x1, len=4) at /work/magic.c:12\n\
+#1  0x0000aaaa in LLVMFuzzerTestOneInput (data=0x1, size=4) at /work/harness.c:15\n"
+        )
+    };
+    let (_, first, _) = classify(&trace("match_magic"));
+    let (_, second, _) = classify(&trace("match_header"));
+    assert_ne!(
+        first, second,
+        "the innermost frame is part of the signature"
+    );
+}
+
+#[test]
 fn a_leak_report_outranks_the_oom_kill_marker() {
     let log = format!(
         "{}\n==1==ERROR: LeakSanitizer: detected memory leaks\n\
