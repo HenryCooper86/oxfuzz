@@ -7,21 +7,6 @@
 //! and corpus minimization can drop one. This is what turns `corpus prune` from
 //! content-dedup into true coverage-based distillation.
 
-/// Build the `afl-showmap` command that captures one input's edge coverage on
-/// stdout. `binary` and `input` are container-internal paths.
-#[must_use]
-pub fn build_showmap_args(binary: &str, input: &str) -> Vec<String> {
-    let mut args = vec![
-        "afl-showmap".to_owned(),
-        "-o".to_owned(),
-        "-".to_owned(),  // write the map to stdout
-        "-q".to_owned(), // quiet: only the map
-        "--".to_owned(),
-    ];
-    args.extend(crate::afl::build_reproduction_args(binary, input));
-    args
-}
-
 /// Build the `afl-showmap` command that prints the union of the coverage every
 /// file below `directory` exercises.
 ///
@@ -302,16 +287,6 @@ mod tests {
             args.join(" "),
             "afl-showmap -C -i /work/corpus -o /dev/stdout -q -- /work/fuzz"
         );
-    }
-
-    #[test]
-    fn showmap_args_target_stdout_and_input() {
-        let args = build_showmap_args("/work/fuzz", "/work/corpus/a");
-        assert_eq!(args[0], "afl-showmap");
-        assert!(args.windows(2).any(|w| w == ["-o", "-"]));
-        let dd = args.iter().position(|a| a == "--").unwrap();
-        assert_eq!(args[dd + 1], "/work/fuzz");
-        assert_eq!(args[dd + 2], "/work/corpus/a");
     }
 
     #[test]

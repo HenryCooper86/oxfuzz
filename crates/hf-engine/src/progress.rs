@@ -4,34 +4,13 @@
 
 use hf_core::engine::{EngineStats, FuzzProgress};
 
-/// Parse a single line of engine stdout into a `FuzzProgress` event.
-#[must_use]
-pub fn parse_progress_line(line: &str) -> Option<FuzzProgress> {
-    let lower = line.to_ascii_lowercase();
-    // Check coverage first (libFuzzer lines contain both "cov:" and "exec/s").
-    if let Some(edges) = edges_from_line(line) {
-        return Some(FuzzProgress::EdgesCovered(edges));
-    }
-    if let Some(eps) = execs_from_line(line) {
-        return Some(FuzzProgress::ExecsPerSec(eps));
-    }
-    if is_finding_signal(&lower) {
-        return Some(FuzzProgress::CrashesFound(1));
-    }
-    if lower.contains("done") || lower.contains("finished") {
-        return Some(FuzzProgress::Done);
-    }
-    None
-}
-
 /// Parse a `syz-manager` status line into `(cover, executed, crashes)`.
 ///
 /// syz-manager periodically logs a status line of the form:
 /// `VMs 2, executed 12345, cover 6789, signal 5432, crashes 0, repro 0`.
 /// Newer managers use `coverage=6789 exec total=12345 (20/sec)` and omit crashes.
-/// Returns `None` for lines that are not a status line. Unlike
-/// [`parse_progress_line`], this does not treat the literal `crashes 0` token
-/// as a crash event -- it reports the absolute crash count instead.
+/// Returns `None` for lines that are not a status line. The literal `crashes 0`
+/// token is not a crash event; the absolute crash count is reported instead.
 #[must_use]
 pub fn parse_syzkaller_status(line: &str) -> Option<(u64, u64, u64)> {
     if let Some(cover) = line
@@ -127,9 +106,8 @@ impl SyzkallerCrashTally {
 
 /// Parse every progress event present in a single line.
 ///
-/// Unlike [`parse_progress_line`] (which returns the first match), a libFuzzer
-/// pulse line carries both coverage and exec/s, so this can yield several
-/// events -- useful for live stat updates as the fuzzer streams output.
+/// A libFuzzer pulse line carries both coverage and exec/s, so this can yield
+/// several events -- useful for live stat updates as the fuzzer streams output.
 #[must_use]
 pub fn parse_progress_events(line: &str) -> Vec<FuzzProgress> {
     let lower = line.to_ascii_lowercase();
@@ -620,10 +598,6 @@ mod tests {
             FuzzProgress::Stats(stats) => stats.execs_per_sec.is_none(),
             _ => true,
         }));
-        assert!(!matches!(
-            super::parse_progress_line("#6\tINITED exec/s: 0 rss: 30Mb"),
-            Some(FuzzProgress::ExecsPerSec(_))
-        ));
         // An engine that measures its own rate may report a real zero.
         assert!(parse_progress_events("Speed : 0/sec")
             .iter()

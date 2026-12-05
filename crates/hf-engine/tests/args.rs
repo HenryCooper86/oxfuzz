@@ -147,10 +147,6 @@ fn afl_input_delivery_is_identical_across_lifecycle_builders() {
         build_reproduction_args("/work/fuzz_bin", "/work/crash-1")
     );
 
-    let showmap = hf_engine::showmap::build_showmap_args("/work/fuzz_bin", "/work/crash-1");
-    let showmap_separator = showmap.iter().position(|arg| arg == "--").unwrap();
-    assert_eq!(&showmap[showmap_separator + 1..], replay_target);
-
     // afl-cmin distills a corpus, so it fuzzes from a file placeholder like
     // afl-fuzz/afl-tmin, never a concrete input path.
     let cmin = hf_engine::cmin::build_cmin_args(

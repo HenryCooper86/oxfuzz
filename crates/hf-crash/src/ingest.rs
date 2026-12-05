@@ -365,11 +365,6 @@ fn collect_artifacts(run_dir: &Path, mode: IngestMode) -> Result<BoundedPaths, C
     Ok(artifacts)
 }
 
-/// Where `go test` writes failing fuzz inputs, relative to the directory the
-/// test binary ran in. The service runs the binary with the run's output
-/// directory as its working directory, so this sits under `run_dir`.
-pub const GO_FAILING_INPUT_DIR: &str = "testdata/fuzz";
-
 /// Collect the failing inputs of a Go native fuzzing run:
 /// `<run_dir>/testdata/fuzz/<FuzzXxx>/<hash>`, one corpus-encoded file per
 /// failure (Go 1.26.5 `internal/fuzz`, verified in the pinned sandbox image).
