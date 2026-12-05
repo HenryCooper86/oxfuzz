@@ -816,13 +816,7 @@ impl ServiceContainer {
         // The export goes to a workspace file, not stdout: a real project's
         // export runs to megabytes, past the sandbox's captured-output cap,
         // and a truncated JSON parses as "no line data".
-        let pipeline = format!(
-            "rm -f {COVERAGE_EXPORT_FILE}; ( {build} ) >/dev/null 2>&1 \
-             && LLVM_PROFILE_FILE=cov.profraw ./fuzz_cov -runs=0 corpus 2>/dev/null; \
-             llvm-profdata merge -sparse cov.profraw -o cov.profdata 2>/dev/null \
-             && llvm-cov export ./fuzz_cov -instr-profile=cov.profdata \
-                > {COVERAGE_EXPORT_FILE} 2>/dev/null"
-        );
+        let pipeline = coverage_pipeline(&build);
         tracing::debug!(%pipeline, "source-coverage pipeline");
         let cmd = vec!["sh".to_owned(), "-c".to_owned(), pipeline];
         let limits = hf_core::runtime::ResourceLimits {
@@ -2415,6 +2409,25 @@ fn replay_reports_a_fault(log: &str, input: &Path) -> bool {
 /// The workspace file the source-coverage pipeline writes its export to.
 const COVERAGE_EXPORT_FILE: &str = "cov.json";
 
+/// The sandbox shell line that builds the coverage binary, replays the corpus
+/// through it, and exports the result to [`COVERAGE_EXPORT_FILE`].
+///
+/// The replay's exit status is not chained: a corpus input that crashes the
+/// harness still leaves the counters of the inputs before it. The binary and
+/// profiles of an earlier measurement are therefore removed first; left in
+/// place, a failed build would skip the replay and export the old binary and
+/// profile with exit status 0, which reads as a fresh measurement.
+fn coverage_pipeline(build: &str) -> String {
+    format!(
+        "rm -f {COVERAGE_EXPORT_FILE} fuzz_cov cov.profraw cov.profdata; \
+         ( {build} ) >/dev/null 2>&1 \
+         && LLVM_PROFILE_FILE=cov.profraw ./fuzz_cov -runs=0 corpus 2>/dev/null; \
+         llvm-profdata merge -sparse cov.profraw -o cov.profdata 2>/dev/null \
+         && llvm-cov export ./fuzz_cov -instr-profile=cov.profdata \
+            > {COVERAGE_EXPORT_FILE} 2>/dev/null"
+    )
+}
+
 /// Largest coverage export read back from the workspace. A large C project's
 /// full export is tens of megabytes; past this the measurement is refused
 /// rather than read without bound.
@@ -2442,6 +2455,69 @@ fn coverage_export_output(workspace: &Path, stdout: String) -> Option<String> {
     };
     let _ = std::fs::remove_file(&path);
     read
+}
+
+#[cfg(all(test, unix))]
+mod coverage_pipeline_tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use super::{coverage_pipeline, COVERAGE_EXPORT_FILE};
+
+    fn executable(path: &Path, body: &str) {
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Run the pipeline in `workspace` with stand-ins for the LLVM tools that
+    /// behave like the real ones as far as the pipeline can tell: the merge
+    /// needs a raw profile, the export needs the binary and the merged
+    /// profile.
+    fn run(workspace: &Path, build: &str) -> bool {
+        let tools = workspace.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        executable(
+            &tools.join("llvm-profdata"),
+            "test -f cov.profraw && : > cov.profdata",
+        );
+        executable(
+            &tools.join("llvm-cov"),
+            "test -x ./fuzz_cov && test -f cov.profdata && echo '{\"data\":[]}'",
+        );
+        let path = format!(
+            "{}:{}",
+            tools.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(coverage_pipeline(build))
+            .current_dir(workspace)
+            .env("PATH", path)
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    const BUILD_OK: &str =
+        "printf '#!/bin/sh\\n: > \"$LLVM_PROFILE_FILE\"\\n' > fuzz_cov && chmod +x fuzz_cov";
+
+    #[test]
+    fn a_clean_build_and_replay_exports() {
+        let workspace = tempfile::tempdir().unwrap();
+        assert!(run(workspace.path(), BUILD_OK));
+        assert!(workspace.path().join(COVERAGE_EXPORT_FILE).exists());
+    }
+
+    #[test]
+    fn a_failed_build_does_not_export_the_previous_measurement() {
+        let workspace = tempfile::tempdir().unwrap();
+        assert!(run(workspace.path(), BUILD_OK));
+        // The harness changed and no longer builds; the earlier binary and
+        // profiles are still in the workspace.
+        assert!(!run(workspace.path(), "false"));
+        assert!(!workspace.path().join(COVERAGE_EXPORT_FILE).exists());
+    }
 }
 
 #[cfg(test)]
