@@ -1546,6 +1546,10 @@ fn python_input_surface(params: &str) -> InputSurface {
     }
 }
 
+/// Upper bound of `TargetCandidate::complexity`, the scale `compute_fit_score`
+/// assumes.
+const MAX_COMPLEXITY: u32 = 100;
+
 /// Opening minus closing brackets in `text`.
 fn bracket_balance(text: &str) -> i32 {
     text.chars().fold(0, |depth, ch| match ch {
@@ -1587,7 +1591,7 @@ fn python_body_complexity(s: &str, def_indent: usize) -> u32 {
         count += u32::try_from(trimmed.matches(" and ").count() + trimmed.matches(" or ").count())
             .unwrap_or(0);
     }
-    count.min(200)
+    count.min(MAX_COMPLEXITY)
 }
 
 /// If `line` (already left-trimmed) declares a public function, return the slice
@@ -1752,7 +1756,7 @@ fn brace_body_complexity(s: &str, keywords: &[&str]) -> u32 {
     for kw in keywords {
         count += u32::try_from(body.matches(kw).count()).unwrap_or(0);
     }
-    count.min(200)
+    count.min(MAX_COMPLEXITY)
 }
 
 /// Rust cyclomatic estimate over the balanced-brace body heuristic.
@@ -2694,7 +2698,7 @@ fn compute_complexity(func: tree_sitter::Node) -> u32 {
         _ => {}
     };
     walk_nodes(func, &mut f);
-    score.min(100)
+    score.min(MAX_COMPLEXITY)
 }
 
 /// The heuristic score before the reachability and public-declaration
@@ -4298,5 +4302,20 @@ func Parse(data []byte) int { return 0 }
         assert_eq!(symbols, ["outer", "Codec.decode"]);
         assert_eq!(found[0].complexity, 3, "if and for in the body");
         assert_eq!(found[1].complexity, 2, "the if in the body");
+    }
+
+    #[test]
+    fn complexity_is_capped_at_the_scale_the_fit_score_assumes() {
+        let branches = "    if a:\n        pass\n".repeat(150);
+        let py = python_candidates(&format!("def parse(a):\n{branches}"));
+        assert_eq!(py[0].complexity, 100);
+        let ifs = "    if a { }\n".repeat(150);
+        let mut rs = Vec::new();
+        super::extract_rust_functions(
+            &format!("pub fn parse(a: &[u8]) {{\n{ifs}}}\n"),
+            Path::new("lib.rs"),
+            &mut rs,
+        );
+        assert_eq!(rs[0].complexity, 100);
     }
 }
