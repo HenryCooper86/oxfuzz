@@ -27,7 +27,8 @@ COVERAGE_INFRASTRUCTURE_CRATES=(
 
 # Each product subsystem is independently selectable in hf-cli and forwards to
 # hf-web and hf-service. Checking them one at a time catches undeclared feature
-# coupling that default and all-feature builds both hide.
+# coupling that default and all-feature builds both hide. The list must name
+# every non-default feature of crates/hf-cli/Cargo.toml; test_gates.py enforces it.
 PRODUCT_FEATURES=(
   managed-mutators
   model-budgets
@@ -54,6 +55,15 @@ PRODUCT_FEATURES=(
   semgrep-enrichment
   triage-disposition
   unreached-surface
+  binary-only-fuzzing
+  crash-alerts
+  crash-bisection
+  go-native-fuzzing
+  jvm-jazzer
+  js-jazzer
+  python-atheris
+  control-replay
+  finding-repair
 )
 
 # Output noise that hides real results in a workspace this size.
