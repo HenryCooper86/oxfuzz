@@ -181,6 +181,16 @@ mod tests {
     }
 
     #[test]
+    fn test_bm25_is_empty_follows_the_indexed_chunks() {
+        let mut index = Bm25Index::new(SimpleTokenizer::new());
+        assert!(index.is_empty());
+        index.add("c1", "Rust error handling");
+        assert!(!index.is_empty());
+        index.remove("c1");
+        assert!(index.is_empty());
+    }
+
+    #[test]
     fn test_bm25_basic_search() {
         let index = make_index();
         let results = index.search("Rust error", 10);
