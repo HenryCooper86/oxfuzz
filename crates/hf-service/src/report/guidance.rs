@@ -134,11 +134,12 @@ pub(super) fn render_recommendations(
     md: &mut String,
     data: &ReportData,
     harness_defects: usize,
+    held: usize,
     labels: &Labels,
 ) {
     let mut items: Vec<String> = Vec::new();
 
-    let untriaged = super::untriaged_crashing_inputs(data);
+    let untriaged = super::untriaged_crashing_inputs(data, harness_defects + held);
     if untriaged > 0 {
         items.push(
             labels
@@ -248,6 +249,8 @@ pub(super) fn render_recommendations(
     if data.crashes.is_empty()
         && data.earlier_findings.is_empty()
         && untriaged == 0
+        && harness_defects == 0
+        && held == 0
         && data.run.is_some()
     {
         let coverage = data.coverage.map_or_else(
