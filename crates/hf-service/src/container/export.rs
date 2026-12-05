@@ -326,7 +326,7 @@ impl ServiceContainer {
     }
 
     /// Assemble a self-contained reproduction bundle for `crash` into `dest`:
-    /// the current harness source, the crash input bytes, and a `REPRODUCE.md`
+    /// the run's own harness source, the crash input bytes, and a `REPRODUCE.md`
     /// manifest carrying the exact build and run steps. A maintainer can then
     /// reproduce the finding with only the target toolchain -- no `oxfuzz`
     /// install (VISION reproducibility). Returns the bundle directory.
@@ -347,13 +347,29 @@ impl ServiceContainer {
         let _workspace_operation = self.acquire_workspace_operation().await?;
         let project_root = canonical_project_root(project)?;
         let workspace = workspace_dir(&project_root, target);
-        let harness_source = read_current_harness_source(&workspace).ok_or_else(|| {
-            ClassifiedError::Validation(format!("no harness source for '{target}' to bundle"))
-        })?;
+        let run_config = self.run_record(crash.run_id).await?.config;
+        // The run's own harness revision produced the crash; the workspace
+        // source may have been edited since. A run without a stored revision
+        // (legacy records) falls back to the workspace source.
+        let run_harness = match &run_config {
+            Some(config) => match &self.store {
+                Some(store) => store.get_harness(config.harness_id).await?,
+                None => None,
+            },
+            None => None,
+        };
+        let harness_source = run_harness
+            .as_ref()
+            .map(|harness| harness.source.clone())
+            .filter(|source| !source.trim().is_empty())
+            .or_else(|| read_current_harness_source(&workspace))
+            .ok_or_else(|| {
+                ClassifiedError::Validation(format!("no harness source for '{target}' to bundle"))
+            })?;
         // The bundle must document the build the finding came from. The run
         // that produced the crash records its sanitizer; legacy records
         // predate selectable sanitizers and were all AddressSanitizer builds.
-        let sanitizer = match self.run_record(crash.run_id).await?.config {
+        let sanitizer = match &run_config {
             Some(config) => config.sanitizer,
             None => hf_core::target::Sanitizer::Address,
         };
@@ -379,13 +395,6 @@ impl ServiceContainer {
         // A C or C++ bundle carries what the harness build compiled and
         // documents that build, rooted at the bundle; other languages keep the
         // staged tree and the engine's compiler line.
-        let run_harness = match self.run_record(crash.run_id).await?.config {
-            Some(config) => match &self.store {
-                Some(store) => store.get_harness(config.harness_id).await?,
-                None => None,
-            },
-            None => None,
-        };
         let project_flags = run_harness
             .map(|harness| harness.build_cmd.extra_flags)
             .unwrap_or_default();
