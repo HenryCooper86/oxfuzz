@@ -95,19 +95,6 @@ async fn run_id_evidence_routes_reject_a_run_outside_approved_roots() {
         json!({"run_id": fx.outside_run, "compute_usd_per_hour": 1.0, "model_cost_usd": 0.0}),
     )
     .await;
-    assert_forbidden(
-        &fx.app,
-        Method::POST,
-        "/remediation/draft",
-        json!({
-            "run_id": fx.outside_run,
-            "finding_id": fx.outside_crash,
-            "patch": "",
-            "compute_usd_per_hour": 1.0,
-            "model_cost_usd": 0.0,
-        }),
-    )
-    .await;
 }
 
 #[cfg(feature = "oracle-studio")]

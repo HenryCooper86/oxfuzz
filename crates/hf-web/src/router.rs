@@ -759,9 +759,7 @@ fn automotive_routes() -> Router<AppState> {
 
 #[cfg(feature = "proof-carrying")]
 fn proof_carrying_routes() -> Router<AppState> {
-    Router::new()
-        .route("/campaign/evidence", post(campaign_evidence))
-        .route("/remediation/draft", post(remediation_draft))
+    Router::new().route("/campaign/evidence", post(campaign_evidence))
 }
 
 #[cfg(not(feature = "proof-carrying"))]
@@ -1418,38 +1416,6 @@ async fn campaign_evidence(
         .await
         .map_err(classified_api_error)?;
     Ok(Json(public_value(evidence)?))
-}
-
-#[cfg(feature = "proof-carrying")]
-#[derive(Debug, Deserialize)]
-struct RemediationDraftRequest {
-    run_id: uuid::Uuid,
-    finding_id: uuid::Uuid,
-    patch: String,
-    compute_usd_per_hour: f64,
-    model_cost_usd: f64,
-}
-
-#[cfg(feature = "proof-carrying")]
-async fn remediation_draft(
-    State(state): State<AppState>,
-    Json(request): Json<RemediationDraftRequest>,
-) -> ApiResult<serde_json::Value> {
-    approve_run_owner(&state, &request.run_id.to_string()).await?;
-    let handoff = state
-        .container
-        .remediation_draft(
-            request.run_id,
-            request.finding_id,
-            &request.patch,
-            hf_service::evidence::CampaignEvidencePricing {
-                compute_usd_per_hour: request.compute_usd_per_hour,
-                model_cost_usd: request.model_cost_usd,
-            },
-        )
-        .await
-        .map_err(classified_api_error)?;
-    Ok(Json(public_value(handoff)?))
 }
 
 #[cfg(feature = "automotive-lab")]

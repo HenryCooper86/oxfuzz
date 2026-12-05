@@ -72,7 +72,7 @@ pub mod oracle_studio;
 #[cfg(any(feature = "ai-target-ranking", feature = "patch-to-proof"))]
 mod process_ownership;
 pub mod recovery;
-#[cfg(feature = "proof-carrying")]
+#[cfg(feature = "patch-to-proof")]
 pub mod remediation;
 #[cfg(feature = "patch-to-proof")]
 pub mod remediation_workflow;
