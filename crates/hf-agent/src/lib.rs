@@ -119,15 +119,19 @@ struct Step {
     /// Set when the step was decoded from DSML function-call markup instead of
     /// the JSON protocol; never read from the wire.
     #[serde(skip)]
-    dsml: Option<DsmlStep>,
+    dsml: bool,
+    /// Names of the tool calls after the first in the same reply, which the
+    /// one-tool-per-step loop does not execute; never read from the wire.
+    #[serde(skip)]
+    unexecuted: Vec<String>,
 }
 
-/// What a DSML-decoded [`Step`] carries beyond its executed call.
-#[derive(Debug)]
-struct DsmlStep {
-    /// Names of the invokes after the first, which the one-tool-per-step loop
-    /// does not execute.
-    unexecuted: Vec<String>,
+impl Step {
+    /// Whether the object carries any protocol field. A JSON object with none of
+    /// them (a count, a report, `{}`) is part of a plain-text answer, not a step.
+    fn is_protocol_step(&self) -> bool {
+        self.tool.is_some() || self.final_answer.is_some() || self.thought.is_some()
+    }
 }
 
 /// The JSON protocol encoding of a tool step, recorded in the conversation in
@@ -142,16 +146,17 @@ fn protocol_tool_step(thought: Option<&str>, tool: &str, args: &Value) -> String
     Value::Object(step).to_string()
 }
 
-/// The tool-result feedback for one executed step, naming any DSML invokes the
-/// step carried but did not execute so the model can issue them again.
-fn tool_feedback(tool: &str, result: &str, dsml: Option<&DsmlStep>) -> String {
-    match dsml.filter(|d| !d.unexecuted.is_empty()) {
-        Some(skipped) => format!(
+/// The tool-result feedback for one executed step, naming any calls the reply
+/// carried but did not execute so the model can issue them again.
+fn tool_feedback(tool: &str, result: &str, unexecuted: &[String]) -> String {
+    if unexecuted.is_empty() {
+        format!("result of {tool}: {result}")
+    } else {
+        format!(
             "result of {tool}: {result}\n[note] Only one tool runs per step; these calls \
              were not executed: {}. Issue each as its own JSON step if still needed.",
-            skipped.unexecuted.join(", ")
-        ),
-        None => format!("result of {tool}: {result}"),
+            unexecuted.join(", ")
+        )
     }
 }
 
@@ -576,17 +581,9 @@ impl Agent {
                 continue;
             };
 
-            let args = step.args.unwrap_or(Value::Null);
-            // Record that a completion-required tool was invoked (L4), so the turn
-            // may finish once the model has called it.
-            if self
-                .definition
-                .completion_requirement
-                .as_ref()
-                .is_some_and(|req| req.tool == tool)
-            {
-                required_tool_called = true;
-            }
+            let args = step
+                .args
+                .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
             sink.emit(AgentEvent::ToolCall {
                 name: tool.clone(),
                 args: args.clone(),
@@ -655,7 +652,19 @@ impl Agent {
                 match self.project.as_deref() {
                     Some(project) => {
                         match self.backend.dispatch_tool(project, &tool, &args).await {
-                            Ok(response) => response,
+                            Ok(response) => {
+                                // A completion-required tool counts only once it
+                                // has actually run (L4), not when merely named.
+                                if self
+                                    .definition
+                                    .completion_requirement
+                                    .as_ref()
+                                    .is_some_and(|req| req.tool == tool)
+                                {
+                                    required_tool_called = true;
+                                }
+                                response
+                            }
                             Err(error) => agent_tools::error_json(error),
                         }
                     }
@@ -702,7 +711,7 @@ impl Agent {
             );
             // A DSML-decoded step is recorded in the JSON protocol: replaying the
             // markup would show the model its own off-protocol syntax to repeat.
-            let recorded = if step.dsml.is_some() {
+            let recorded = if step.dsml {
                 protocol_tool_step(step.thought.as_deref(), &tool, &args)
             } else {
                 content
@@ -710,7 +719,7 @@ impl Agent {
             messages.push(Message::new(Role::Assistant, recorded));
             messages.push(Message::new(
                 Role::Tool,
-                tool_feedback(&tool, &bounded, step.dsml.as_ref()),
+                tool_feedback(&tool, &bounded, &step.unexecuted),
             ));
         }
 
@@ -745,9 +754,13 @@ impl Agent {
         // from: built-ins plus user agents/overrides in the backend's agents
         // dir (mirroring how skills resolve through `SkillRegistry`).
         let registry = AgentRegistry::with_user_dir(self.backend.agents_dir());
-        let Some(definition) = registry.get(agent_id).cloned() else {
+        let Some(mut definition) = registry.get(agent_id).cloned() else {
             return agent_tools::error_json(format!("unknown agent '{agent_id}' to delegate to"));
         };
+        // Per-tool operator approval extends to everything a Manual agent starts.
+        if self.definition.autonomy == Autonomy::Manual {
+            definition.autonomy = Autonomy::Manual;
+        }
         // The orchestrator must not delegate to itself (that is just recursion
         // with no specialization).
         if definition.id == self.definition.id {
@@ -974,7 +987,9 @@ impl ReminderHandle {
 /// parameter as an empty step.
 fn parse_step(content: &str) -> Option<Step> {
     if let Ok(step) = serde_json::from_str::<Step>(content) {
-        return Some(step);
+        if step.is_protocol_step() {
+            return Some(step);
+        }
     }
     if let Some(step) = parse_dsml_step(content) {
         return Some(step);
@@ -983,14 +998,35 @@ fn parse_step(content: &str) -> Option<Step> {
     // The streaming deserializer stops at the end of the first value, so it
     // ignores any trailing characters (closing fences, extra braces, prose).
     let start = content.find('{')?;
-    if let Ok(step) = serde_json::Deserializer::from_str(&content[start..])
-        .into_iter::<Step>()
-        .next()?
-    {
+    let mut values = serde_json::Deserializer::from_str(&content[start..]).into_iter::<Step>();
+    if let Ok(mut step) = values.next()? {
+        if !step.is_protocol_step() {
+            return None;
+        }
+        if step.tool.is_some() {
+            let end = start + values.byte_offset();
+            step.unexecuted = later_tool_names(&content[end..]);
+        }
         return Some(step);
     }
 
     parse_relaxed_final_step(&content[start..])
+}
+
+/// Tool names of the further step objects that follow the first in a reply.
+fn later_tool_names(mut rest: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    while let Some(open) = rest.find('{') {
+        let mut values = serde_json::Deserializer::from_str(&rest[open..]).into_iter::<Step>();
+        match values.next() {
+            Some(Ok(step)) => {
+                names.extend(step.tool);
+                rest = &rest[open + values.byte_offset()..];
+            }
+            _ => rest = &rest[open + 1..],
+        }
+    }
+    names
 }
 
 /// Decode a DSML `function_calls` reply into the tool step of its first
@@ -1011,7 +1047,8 @@ fn parse_dsml_step(content: &str) -> Option<Step> {
         tool: Some(first.name),
         args: Some(Value::Object(first.arguments)),
         final_answer: None,
-        dsml: Some(DsmlStep { unexecuted }),
+        dsml: true,
+        unexecuted,
     })
 }
 
@@ -1026,7 +1063,8 @@ fn parse_relaxed_final_step(content: &str) -> Option<Step> {
         tool: None,
         args: None,
         final_answer: Some(final_answer),
-        dsml: None,
+        dsml: false,
+        unexecuted: Vec::new(),
     })
 }
 
