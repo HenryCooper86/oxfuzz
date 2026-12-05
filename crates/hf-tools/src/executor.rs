@@ -27,6 +27,11 @@ impl ToolExecutor {
         }
     }
 
+    /// Number of distinct compiled parameter schemas this executor has cached.
+    pub fn cached_schemas(&self) -> usize {
+        self.validator.cached_schemas()
+    }
+
     /// Execute a tool by name with the given input.
     #[instrument(skip(self, registry, input), fields(tool_name = %name.as_str()))]
     pub async fn execute(

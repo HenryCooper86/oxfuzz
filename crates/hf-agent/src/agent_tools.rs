@@ -240,8 +240,10 @@ impl Tool for ProjectStatusTool {
 
 /// Execute an inspection tool through the registry executor, returning the
 /// tool output (or error) rendered as a JSON string for the agent transcript.
+/// The caller owns `executor` so its compiled-schema cache survives across calls.
 pub async fn dispatch_inspection(
     registry: &ToolRegistryImpl,
+    executor: &mut ToolExecutor,
     name: &str,
     args: &serde_json::Value,
     working_dir: Option<&str>,
@@ -256,7 +258,6 @@ pub async fn dispatch_inspection(
         additional_read_dirs: Vec::new(),
         command_runner: None,
     };
-    let mut executor = ToolExecutor::new();
     match executor.execute(registry, &tool_name, input).await {
         Ok(out) => out.content.to_string(),
         Err(e) => error_json(e),
@@ -354,6 +355,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_executor_compiles_each_tool_schema_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("target.c");
+        std::fs::write(&path, "int main(void) { return 0; }").unwrap();
+        let registry = build_inspection_registry(
+            test_backend(),
+            hf_core::grep_limits::GrepLimitsConfig::default()
+                .resolve()
+                .unwrap(),
+        )
+        .await;
+        let args = serde_json::json!({ "path": path.to_str().unwrap() });
+        let mut executor = ToolExecutor::new();
+        for _ in 0..3 {
+            dispatch_inspection(
+                &registry,
+                &mut executor,
+                "FileRead",
+                &args,
+                dir.path().to_str(),
+            )
+            .await;
+        }
+        assert_eq!(executor.cached_schemas(), 1);
+    }
+
+    #[tokio::test]
     async fn registry_executes_file_read() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("target.c");
@@ -367,7 +395,14 @@ mod tests {
         )
         .await;
         let args = serde_json::json!({ "path": path.to_str().unwrap() });
-        let out = dispatch_inspection(&registry, "FileRead", &args, dir.path().to_str()).await;
+        let out = dispatch_inspection(
+            &registry,
+            &mut ToolExecutor::new(),
+            "FileRead",
+            &args,
+            dir.path().to_str(),
+        )
+        .await;
 
         assert!(
             out.contains("parse_value"),
@@ -439,8 +474,14 @@ mod tests {
         .await;
         let args = serde_json::json!({ "query": "copy_chunk" });
         // working_dir carries the project root, exactly as the agent passes it.
-        let out =
-            dispatch_inspection(&registry, "KnowledgeSearch", &args, dir.path().to_str()).await;
+        let out = dispatch_inspection(
+            &registry,
+            &mut ToolExecutor::new(),
+            "KnowledgeSearch",
+            &args,
+            dir.path().to_str(),
+        )
+        .await;
 
         assert!(
             out.contains("copy_chunk") && out.contains("chunk.c"),
@@ -462,6 +503,7 @@ mod tests {
         .await;
         let out = dispatch_inspection(
             &registry,
+            &mut ToolExecutor::new(),
             "ProjectStatus",
             &serde_json::json!({}),
             dir.path().to_str(),

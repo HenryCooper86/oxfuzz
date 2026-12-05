@@ -372,7 +372,10 @@ mod tests {
     }
 
     fn agent_toml(id: &str) -> String {
-        let base = AgentRegistry::builtin().get("crash-triager").unwrap().clone();
+        let base = AgentRegistry::builtin()
+            .get("crash-triager")
+            .unwrap()
+            .clone();
         AgentDefinition {
             id: id.to_owned(),
             ..base

@@ -169,6 +169,9 @@ pub struct Agent {
     definition: AgentDefinition,
     max_iterations: usize,
     registry: OnceCell<Arc<ToolRegistryImpl>>,
+    /// Shared by every inspection call of this agent so each tool's parameter
+    /// schema is compiled once.
+    inspection_executor: tokio::sync::Mutex<hf_tools::executor::ToolExecutor>,
     grep_limits: hf_core::grep_limits::GrepLimits,
     /// How many delegation hops deep this agent is. The orchestrator runs at 0
     /// and may delegate to specialists (depth 1); specialists cannot delegate
@@ -258,6 +261,7 @@ impl Agent {
             definition,
             max_iterations,
             registry: OnceCell::new(),
+            inspection_executor: tokio::sync::Mutex::new(hf_tools::executor::ToolExecutor::new()),
             grep_limits: hf_core::grep_limits::GrepLimitsConfig::default()
                 .resolve()
                 .expect("valid Grep defaults"),
@@ -631,7 +635,15 @@ impl Agent {
                                 agent_tools::build_inspection_registry(backend, self.grep_limits)
                             })
                             .await;
-                        agent_tools::dispatch_inspection(registry, &tool, &args, Some(wd)).await
+                        let mut executor = self.inspection_executor.lock().await;
+                        agent_tools::dispatch_inspection(
+                            registry,
+                            &mut executor,
+                            &tool,
+                            &args,
+                            Some(wd),
+                        )
+                        .await
                     }
                     None => agent_tools::error_json(
                         "no project workspace is set; file inspection is unavailable",

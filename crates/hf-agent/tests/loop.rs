@@ -1587,7 +1587,8 @@ async fn a_tool_step_without_args_runs_with_an_empty_object() {
 
 #[tokio::test]
 async fn extra_json_steps_in_one_reply_are_reported_as_not_executed() {
-    let reply = "{\"tool\":\"discover\",\"args\":{}}\n{\"tool\":\"triage\",\"args\":{\"target\":\"p\"}}";
+    let reply =
+        "{\"tool\":\"discover\",\"args\":{}}\n{\"tool\":\"triage\",\"args\":{\"target\":\"p\"}}";
     let pool = Arc::new(ScriptedPool::new(vec![reply, r#"{"final":"done"}"#]));
     let captured = Arc::clone(&pool);
     let provider: Arc<dyn ProviderPool> = pool;

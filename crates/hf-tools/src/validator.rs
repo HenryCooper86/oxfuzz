@@ -57,6 +57,11 @@ impl JsonSchemaValidator {
             })
     }
 
+    /// Number of distinct compiled schemas held.
+    pub fn cached_schemas(&self) -> usize {
+        self.cache.len()
+    }
+
     /// Check if a schema is already cached.
     pub fn is_cached(&self, schema: &serde_json::Value) -> bool {
         let key = Self::cache_key(schema);
