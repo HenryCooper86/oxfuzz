@@ -174,6 +174,9 @@ impl Schedule {
 /// schedule store.
 pub struct ScheduleStore {
     schedules: Vec<Schedule>,
+    /// Bumped when a schedule is registered, replaced, enabled, disabled or
+    /// removed, so work held for a paused schedule can wait without polling.
+    changes: tokio::sync::watch::Sender<u64>,
 }
 
 impl ScheduleStore {
@@ -181,19 +184,35 @@ impl ScheduleStore {
     pub fn new() -> Self {
         Self {
             schedules: Vec::new(),
+            changes: tokio::sync::watch::Sender::new(0),
         }
+    }
+
+    /// Subscribe to schedule registration, enablement and removal changes.
+    ///
+    /// Subscribe while holding the store, before reading the state to wait
+    /// on: a change made after that read is then always observed.
+    pub(crate) fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn notify_change(&self) {
+        self.changes
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     /// Register a schedule (inserts or replaces by ID).
     pub fn register(&mut self, schedule: Schedule) {
         self.schedules.retain(|s| s.id != schedule.id);
         self.schedules.push(schedule);
+        self.notify_change();
     }
 
     /// Update an existing schedule. Returns `false` if not found.
     pub fn update(&mut self, schedule: Schedule) -> bool {
         if let Some(existing) = self.schedules.iter_mut().find(|s| s.id == schedule.id) {
             *existing = schedule;
+            self.notify_change();
             true
         } else {
             false
@@ -248,6 +267,7 @@ impl ScheduleStore {
             }
             s.enabled = enabled;
             s.updated_at = now;
+            self.notify_change();
             true
         } else {
             false
@@ -258,7 +278,31 @@ impl ScheduleStore {
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.schedules.len();
         self.schedules.retain(|s| s.id != id);
-        self.schedules.len() < before
+        let removed = self.schedules.len() < before;
+        if removed {
+            self.notify_change();
+        }
+        removed
+    }
+
+    /// Wait until schedule `id` is enabled. Returns `false` once it is removed.
+    pub(crate) async fn wait_until_enabled(store: &tokio::sync::Mutex<Self>, id: &str) -> bool {
+        loop {
+            let mut changes = {
+                let store = store.lock().await;
+                match store.get(id).map(|schedule| schedule.enabled) {
+                    Some(true) => return true,
+                    None => return false,
+                    Some(false) => store.subscribe_changes(),
+                }
+            };
+            if changes.changed().await.is_err() {
+                // The sender lives in the store borrowed above, so it cannot
+                // close while this waits; treating closure as removal fails
+                // closed rather than spinning.
+                return false;
+            }
+        }
     }
 
     /// Update last fire time.

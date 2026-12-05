@@ -1120,20 +1120,20 @@ impl SchedulerManager {
                     () = context.shutdown.notified() => return,
                     () = context.arm.wait_until_armed() => {},
                 }
-                let schedule = context
-                    .store
-                    .lock()
-                    .await
-                    .get(&advance.schedule_id)
-                    .cloned();
-                match schedule {
-                    Some(schedule) if schedule.enabled && context.arm.is_armed() => break,
-                    Some(_) => {}
-                    None => return,
-                }
-                tokio::select! {
+                let enabled = tokio::select! {
                     () = context.shutdown.notified() => return,
-                    () = tokio::time::sleep(Duration::from_millis(10)) => {},
+                    enabled = ScheduleStore::wait_until_enabled(
+                        &context.store,
+                        &advance.schedule_id,
+                    ) => enabled,
+                };
+                if !enabled {
+                    return;
+                }
+                // Disarming while the schedule was paused sends this back to
+                // wait for arming.
+                if context.arm.is_armed() {
+                    break;
                 }
             }
             let dispatcher = context.dispatcher.lock().await.clone();
@@ -2504,21 +2504,9 @@ impl SchedulerManager {
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {
         loop {
             if let Some(failed) = recovery_failed {
-                let enabled = store
-                    .lock()
-                    .await
-                    .get(schedule_id)
-                    .map(|schedule| schedule.enabled);
-                match enabled {
-                    Some(true) => {}
-                    Some(false) => {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                        continue;
-                    }
-                    None => {
-                        failed.store(true, Ordering::SeqCst);
-                        return None;
-                    }
+                if !ScheduleStore::wait_until_enabled(store, schedule_id).await {
+                    failed.store(true, Ordering::SeqCst);
+                    return None;
                 }
             }
             let permit = slots
@@ -6076,6 +6064,76 @@ mod tests {
         assert!(delivered.is_ok(), "missed work was lost before arming");
     }
 
+    /// A restarted, armed manager whose only schedule is paused with a held
+    /// recovery batch.
+    async fn restarted_with_paused_recovery() -> (SchedulerManager, Arc<CountingDispatcher>) {
+        let initial = SchedulerManager::with_defaults();
+        let mut schedule = Schedule::new(
+            "paused-recovery",
+            "paused-recovery",
+            TriggerConfig::Interval {
+                interval_secs: 3600,
+            },
+            "wf",
+        )
+        .with_policies(SchedulePolicies {
+            missed_policy: Some(MissedPolicy::CatchUp),
+            ..SchedulePolicies::default()
+        });
+        schedule.last_fire = Some(Utc::now() - TimeDelta::hours(2));
+        initial.register(schedule).await;
+        initial.start(Duration::from_mins(1)).await;
+        assert!(initial.pause("paused-recovery").await);
+        let saved = initial.get_schedule("paused-recovery").await.unwrap();
+        initial.stop().await;
+
+        let restarted = SchedulerManager::with_defaults();
+        let dispatcher = Arc::new(CountingDispatcher::default());
+        restarted.set_dispatcher(dispatcher.clone()).await;
+        restarted.register(saved).await;
+        restarted.start(Duration::from_mins(1)).await;
+        restarted.arm();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        (restarted, dispatcher)
+    }
+
+    #[tokio::test]
+    async fn stop_ends_recovery_held_for_a_paused_schedule() {
+        let (mgr, dispatcher) = restarted_with_paused_recovery().await;
+
+        tokio::time::timeout(Duration::from_secs(2), mgr.stop())
+            .await
+            .expect("stop waited on recovery held for a paused schedule");
+
+        assert_eq!(dispatcher.total_calls().await, 0);
+        assert_eq!(mgr.runtime_status(), SchedulerRuntimeStatus::Stopped);
+    }
+
+    #[tokio::test]
+    async fn removing_a_paused_schedule_ends_its_held_recovery() {
+        let (mgr, dispatcher) = restarted_with_paused_recovery().await;
+        let recovery = mgr
+            .runtime
+            .lock()
+            .unwrap()
+            .recovery_handle
+            .as_ref()
+            .unwrap()
+            .abort_handle();
+
+        assert!(mgr.remove("paused-recovery").await);
+        let ended = tokio::time::timeout(Duration::from_secs(2), async {
+            while !recovery.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        mgr.stop().await;
+
+        assert!(ended.is_ok(), "removal left recovery waiting");
+        assert_eq!(dispatcher.total_calls().await, 0);
+    }
+
     #[tokio::test]
     async fn paused_checkpoint_resumes_recovery_after_restart() {
         let mgr = SchedulerManager::with_defaults();
@@ -6121,6 +6179,103 @@ mod tests {
             resumed.is_ok(),
             "pending recovery was stranded after resume"
         );
+    }
+
+    /// Counts how often the wrapped future is polled.
+    struct CountPolls<F> {
+        inner: std::pin::Pin<Box<F>>,
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl<F: std::future::Future> std::future::Future for CountPolls<F> {
+        type Output = F::Output;
+
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<F::Output> {
+            let this = self.get_mut();
+            this.polls.fetch_add(1, Ordering::SeqCst);
+            this.inner.as_mut().poll(cx)
+        }
+    }
+
+    fn store_with_paused(id: &str) -> Arc<Mutex<ScheduleStore>> {
+        let mut store = ScheduleStore::new();
+        let mut schedule = Schedule::new(
+            id,
+            id,
+            TriggerConfig::Interval {
+                interval_secs: 3600,
+            },
+            "wf",
+        );
+        schedule.enabled = false;
+        store.register(schedule);
+        Arc::new(Mutex::new(store))
+    }
+
+    /// Start a recovery dispatch waiting for its paused schedule; return its
+    /// task, its poll count, and its recovery failure flag.
+    async fn paused_permit_waiter(
+        store: &Arc<Mutex<ScheduleStore>>,
+    ) -> (
+        JoinHandle<Option<tokio::sync::OwnedSemaphorePermit>>,
+        Arc<AtomicUsize>,
+        Arc<AtomicBool>,
+    ) {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let slots = Arc::new(Semaphore::new(1));
+        let waiter = {
+            let store = Arc::clone(store);
+            let failed = Arc::clone(&failed);
+            async move {
+                SchedulerManager::acquire_execution_permit(&slots, &store, "paused", Some(&failed))
+                    .await
+            }
+        };
+        let handle = tokio::spawn(CountPolls {
+            inner: Box::pin(waiter),
+            polls: Arc::clone(&polls),
+        });
+        // Paused time advances through every timer the waiter sets.
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        (handle, polls, failed)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_recovery_permit_waits_for_resume_without_polling() {
+        let store = store_with_paused("paused");
+        let (handle, polls, failed) = paused_permit_waiter(&store).await;
+        assert!(!handle.is_finished());
+        assert!(
+            polls.load(Ordering::SeqCst) <= 3,
+            "{} polls while paused",
+            polls.load(Ordering::SeqCst)
+        );
+
+        assert!(store.lock().await.set_enabled("paused", true));
+        let permit = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("resume did not wake the waiter")
+            .unwrap();
+        assert!(permit.is_some());
+        assert!(!failed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_recovery_permit_ends_when_its_schedule_is_removed() {
+        let store = store_with_paused("paused");
+        let (handle, _, failed) = paused_permit_waiter(&store).await;
+
+        assert!(store.lock().await.remove("paused"));
+        let permit = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("removal did not wake the waiter")
+            .unwrap();
+        assert!(permit.is_none());
+        assert!(failed.load(Ordering::SeqCst));
     }
 
     struct SlotGateDispatcher {
