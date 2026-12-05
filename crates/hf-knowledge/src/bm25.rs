@@ -91,41 +91,6 @@ impl<T: Tokenizer> Bm25Index<T> {
         }
     }
 
-    /// Index multiple chunks in one call (upsert semantics).
-    ///
-    /// Functionally equivalent to calling [`Self::add`] for each item, but
-    /// pre-reserves capacity in the document-lengths map to reduce
-    /// allocator pressure when indexing thousands of chunks at once.
-    pub fn add_bulk(&mut self, documents: &[(&str, &str)]) {
-        self.doc_lengths.reserve(documents.len());
-
-        for &(chunk_id, content) in documents {
-            // Upsert: remove stale data before re-inserting.
-            if self.doc_lengths.contains_key(chunk_id) {
-                self.remove(chunk_id);
-            }
-
-            let tokens = self.tokenizer.tokenize(content);
-            let doc_len = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
-
-            self.doc_lengths.insert(chunk_id.to_string(), doc_len);
-            self.doc_count += 1;
-            self.total_length += f64::from(doc_len);
-
-            let mut term_freqs: HashMap<String, u32> = HashMap::new();
-            for token in tokens {
-                *term_freqs.entry(token).or_insert(0) += 1;
-            }
-
-            for (term, tf) in term_freqs {
-                self.index.entry(term).or_default().push(Posting {
-                    chunk_id: chunk_id.to_string(),
-                    tf,
-                });
-            }
-        }
-    }
-
     /// Remove a chunk from the index.
     pub fn remove(&mut self, chunk_id: &str) {
         if let Some(doc_len) = self.doc_lengths.remove(chunk_id) {
@@ -306,22 +271,6 @@ mod tests {
         assert!(
             index.search("Rust error", 10).is_empty(),
             "no results expected after removal"
-        );
-    }
-
-    #[test]
-    fn test_bm25_add_bulk_idempotent() {
-        let mut index = Bm25Index::new(SimpleTokenizer::new());
-        index.add("c1", "Rust error handling");
-        index.add_bulk(&[("c1", "Rust error handling"), ("c2", "Python web")]);
-
-        assert_eq!(index.len(), 2, "should have 2 unique chunks");
-
-        index.remove("c1");
-        assert_eq!(index.len(), 1, "only c2 should remain");
-        assert!(
-            index.search("Rust error", 10).is_empty(),
-            "c1 should be fully removed"
         );
     }
 
