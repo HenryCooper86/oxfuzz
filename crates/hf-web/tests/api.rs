@@ -50,13 +50,13 @@ fn allow_open_dev_mode() {
 #[tokio::test]
 async fn oversized_json_request_is_rejected_before_handler_execution() {
     allow_open_dev_mode();
-    let oversized = serde_json::json!({"message": "x".repeat(1024 * 1024)});
+    let oversized = serde_json::json!({"project": "x".repeat(1024 * 1024)});
 
     let response = hf_web::router::build()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/chat/send")
+                .uri("/projects/select")
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::to_vec(&oversized).unwrap()))
                 .unwrap(),

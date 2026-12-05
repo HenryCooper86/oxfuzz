@@ -615,7 +615,6 @@ pub fn build_with_state_and_security(mut state: AppState, security: WebSecurityC
         .route("/defectdojo/status", get(defectdojo_status))
         .route("/defectdojo/start", post(defectdojo_start))
         .route("/defectdojo/stop", post(defectdojo_stop))
-        .route("/chat/send", post(chat_send))
         .route("/chat/agent", post(chat_agent))
         .route("/chat/cancel", post(chat_cancel))
         .route("/chat/permission", post(chat_answer_permission))
@@ -3980,23 +3979,6 @@ async fn report(
         .await
         .map_err(classified_api_error)?;
     Ok(Json(markdown))
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatSendRequest {
-    message: String,
-}
-
-async fn chat_send(
-    State(state): State<AppState>,
-    Json(req): Json<ChatSendRequest>,
-) -> ApiResult<String> {
-    let resp = state
-        .container
-        .chat_send(&req.message)
-        .await
-        .map_err(classified_api_error)?;
-    Ok(Json(resp))
 }
 
 #[derive(Debug, Deserialize)]
