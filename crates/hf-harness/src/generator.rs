@@ -5194,8 +5194,10 @@ Iterations : 12345
         .unwrap();
         // The real libFuzzer adapter argv for the same single-instance
         // config: self-limit, artifact prefix, value profile, final counters
-        // (so a smoke that crashes at once still reports its executions), and
-        // the corpus positional.
+        // (so a smoke that crashes at once still reports its executions), the
+        // RSS limit held under the sandbox memory limit (so libFuzzer reports
+        // the leak instead of the kernel killing it), and the corpus
+        // positional.
         assert_eq!(
             cmd,
             vec![
@@ -5204,6 +5206,7 @@ Iterations : 12345
                 "-artifact_prefix=/work/out/",
                 "-use_value_profile=1",
                 "-print_final_stats=1",
+                "-rss_limit_mb=2304",
                 "/work/corpus",
             ]
         );
