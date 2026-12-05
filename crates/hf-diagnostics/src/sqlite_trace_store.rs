@@ -788,6 +788,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retention_removes_an_expired_trace_together_with_its_observations() {
+        let (store, traces, _dir) = test_store().await;
+        let mut expired = Trace::new(Uuid::new_v4(), "expired");
+        expired.started_at = Utc::now() - chrono::Duration::days(100);
+        let current = Trace::new(Uuid::new_v4(), "current");
+        for trace in [&expired, &current] {
+            traces.insert_trace(trace.clone()).await.unwrap();
+            traces
+                .insert_observation(Observation::new(
+                    trace.id,
+                    ObservationType::Generation,
+                    "model response",
+                ))
+                .await
+                .unwrap();
+        }
+
+        let removed = traces
+            .delete_before(Utc::now() - chrono::Duration::days(90))
+            .await
+            .unwrap();
+
+        assert_eq!(removed, 1);
+        assert!(traces.get_trace(current.id).await.is_ok());
+        assert!(traces.get_trace(expired.id).await.is_err());
+        let observations: i64 = sqlx::query_scalar("SELECT count(*) FROM diag_observations")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            observations, 1,
+            "the expired trace's observation went with it"
+        );
+    }
+
+    #[tokio::test]
     async fn corrupt_trace_payloads_fail_instead_of_becoming_empty_defaults() {
         let (store, traces, _dir) = test_store().await;
         let trace = Trace::new(Uuid::new_v4(), "durable trace");

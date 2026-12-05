@@ -941,6 +941,12 @@ and rollback preserve the successful turn's evidence.
 
 ## 4. Diagnostics tables
 
+Every model call writes one `diag_traces` row and one `diag_observations` row.
+They are read back only for the cost summary of the session that wrote them.
+At start-up the service deletes traces that started more than 90 days ago
+(`hf_service::diagnostics::TRACE_RETENTION_DAYS`); their observations go with
+them through the foreign key.
+
 ### `diag_traces`
 
 | column | SQLite declaration |

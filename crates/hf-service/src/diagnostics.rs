@@ -25,6 +25,11 @@ pub type SharedTraceStore = Arc<dyn TraceStore>;
 /// does not fail the read.
 const TRACE_ID_CHUNK: usize = 900;
 
+/// How long a recorded LLM call is kept. A call is read back only for the
+/// cost summary of the session that made it, so older rows are history; the
+/// window leaves a quarter of it for inspecting the database by hand.
+pub const TRACE_RETENTION_DAYS: i64 = 90;
+
 /// Per-model cost/usage rollup.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct ModelCost {
@@ -113,6 +118,19 @@ impl DiagnosticsRecorder {
         if let Err(e) = self.store.insert_observation(obs).await {
             tracing::warn!("diagnostics insert_observation failed: {e}");
         }
+    }
+
+    /// Delete recorded calls older than `days`, returning how many went.
+    ///
+    /// Every model call writes a trace and an observation and nothing else
+    /// removes them, so a store that is never pruned grows for as long as the
+    /// installation is used.
+    ///
+    /// # Errors
+    /// Returns [`DiagnosticsError::Store`] when the store cannot delete.
+    pub async fn prune_older_than(&self, days: i64) -> Result<u64, DiagnosticsError> {
+        let cutoff = chrono::Utc::now() - chrono::Duration::days(days);
+        Ok(self.store.delete_before(cutoff).await?)
     }
 
     /// Aggregate cost/usage across every recorded generation this session.
@@ -219,6 +237,31 @@ mod tests {
         // LLM wait time is folded in from the generation observation and can
         // never exceed the trace's total wall-clock duration.
         assert!(trace.llm_duration_ms <= trace.total_duration_ms.unwrap());
+    }
+
+    #[tokio::test]
+    async fn pruning_removes_only_calls_older_than_the_window() {
+        let store = Arc::new(InMemoryTraceStore::new());
+        let rec = DiagnosticsRecorder::with_store(HashMap::new(), store.clone());
+        let mut old = Trace::new(Uuid::new_v4(), "chat");
+        old.started_at = chrono::Utc::now() - chrono::Duration::days(TRACE_RETENTION_DAYS + 1);
+        let mut recent = Trace::new(Uuid::new_v4(), "chat");
+        recent.started_at = chrono::Utc::now() - chrono::Duration::days(TRACE_RETENTION_DAYS - 1);
+        let recent_id = recent.id;
+        store.insert_trace(old).await.expect("insert old");
+        store.insert_trace(recent).await.expect("insert recent");
+        rec.record("triage", "gpt", &usage(10, 10)).await;
+
+        let removed = rec
+            .prune_older_than(TRACE_RETENTION_DAYS)
+            .await
+            .expect("prune");
+
+        assert_eq!(removed, 1);
+        let kept = store.list_traces(None, None, 10).await.expect("list");
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().any(|trace| trace.id == recent_id));
+        assert_eq!(rec.summary().await.expect("summary").calls, 1);
     }
 
     #[tokio::test]
