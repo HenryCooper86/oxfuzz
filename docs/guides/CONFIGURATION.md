@@ -181,7 +181,7 @@ set it is disabled.
 | `max_calls` | none | Upstream attempts, including retries and paid health probes |
 | `max_tokens` | none | Input plus output tokens, including unresolved reservations |
 | `max_cost_microusd` | none | Cost in millionths of a US dollar (`5000000` is $5.00) |
-| `max_output_tokens` | `4096` | Output cap written into every request (1 to 1,000,000) |
+| `max_output_tokens` | `4096` | Output cap written into every request while a limit is set; ignored with no limit (1 to 1,000,000) |
 
 How it is enforced:
 
