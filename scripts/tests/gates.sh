@@ -12,6 +12,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
+# clang-analysis is deliberately absent: it needs a built LLVM image and a
+# clang-analysis CLI, so it runs only when named (.github/workflows/ci.yml).
 ALL_GATES=(fmt clippy check check-no-default-features check-feature-matrix test feature-behavior doc deny coverage performance script-tests translation-pairing sidecar-tests frontend-test frontend-lint)
 
 # Keep the two package groups separate so each instrumented test run has an
