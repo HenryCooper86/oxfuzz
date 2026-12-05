@@ -3018,48 +3018,6 @@ pub async fn allocation_review(
         .map_err(|error| error.to_string())
 }
 
-/// Assemble final proof-carrying evidence for a terminal campaign.
-#[cfg(feature = "proof-carrying")]
-#[tauri::command]
-pub async fn campaign_evidence(
-    state: tauri::State<'_, crate::state::AppState>,
-    run_id: String,
-    compute_usd_per_hour: f64,
-    model_cost_usd: f64,
-) -> Result<serde_json::Value, String> {
-    let run_id = uuid::Uuid::parse_str(&run_id).map_err(|error| error.to_string())?;
-    let evidence = state
-        .container
-        .campaign_evidence_manifest(
-            run_id,
-            hf_service::evidence::CampaignEvidencePricing {
-                compute_usd_per_hour,
-                model_cost_usd,
-            },
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    serde_json::to_value(evidence).map_err(|error| error.to_string())
-}
-
-/// Explain that campaign evidence was excluded from this build.
-#[cfg(not(feature = "proof-carrying"))]
-#[tauri::command]
-pub async fn campaign_evidence(
-    state: tauri::State<'_, crate::state::AppState>,
-    run_id: String,
-    compute_usd_per_hour: f64,
-    model_cost_usd: f64,
-) -> Result<serde_json::Value, String> {
-    let _ = (state, run_id, compute_usd_per_hour, model_cost_usd);
-    Err(proof_carrying_feature_unavailable())
-}
-
-#[cfg(not(feature = "proof-carrying"))]
-fn proof_carrying_feature_unavailable() -> String {
-    "proof-carrying campaign intelligence is not included in this application build".to_owned()
-}
-
 /// Explain that the change-aware surface was excluded from this build.
 #[cfg(not(feature = "change-aware"))]
 fn change_aware_feature_unavailable() -> String {
@@ -3229,33 +3187,6 @@ pub async fn oracle_scaffold(
     spec: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let _ = (state, spec);
-    Err(oracle_studio_feature_unavailable())
-}
-
-/// Classify one retained finding as an oracle violation, if its log says so.
-#[cfg(feature = "oracle-studio")]
-#[tauri::command]
-pub async fn oracle_violation(
-    state: tauri::State<'_, crate::state::AppState>,
-    crash_id: String,
-) -> Result<serde_json::Value, String> {
-    let crash_id = uuid::Uuid::parse_str(&crash_id).map_err(|error| error.to_string())?;
-    let violation = state
-        .container
-        .oracle_violation_for_crash(crash_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    serde_json::to_value(violation).map_err(|error| error.to_string())
-}
-
-/// Explain that the oracle studio was excluded from this build.
-#[cfg(not(feature = "oracle-studio"))]
-#[tauri::command]
-pub async fn oracle_violation(
-    state: tauri::State<'_, crate::state::AppState>,
-    crash_id: String,
-) -> Result<serde_json::Value, String> {
-    let _ = (state, crash_id);
     Err(oracle_studio_feature_unavailable())
 }
 
@@ -3790,35 +3721,6 @@ pub async fn remediation_operation_for_finding(
     finding_id: String,
 ) -> Result<serde_json::Value, String> {
     let _ = (state, finding_id);
-    Err(patch_to_proof_feature_unavailable())
-}
-
-/// Build the enriched Finding Proof Card for one finding.
-#[cfg(feature = "patch-to-proof")]
-#[tauri::command]
-pub async fn finding_proof_card_for_crash(
-    state: tauri::State<'_, crate::state::AppState>,
-    project: String,
-    finding_id: String,
-) -> Result<serde_json::Value, String> {
-    let finding_id = uuid::Uuid::parse_str(&finding_id).map_err(|error| error.to_string())?;
-    let card = state
-        .container
-        .finding_proof_card_for_crash(std::path::Path::new(&project), finding_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    serde_json::to_value(card).map_err(|error| error.to_string())
-}
-
-/// Explain that the enriched proof card was excluded from this build.
-#[cfg(not(feature = "patch-to-proof"))]
-#[tauri::command]
-pub async fn finding_proof_card_for_crash(
-    state: tauri::State<'_, crate::state::AppState>,
-    project: String,
-    finding_id: String,
-) -> Result<serde_json::Value, String> {
-    let _ = (state, project, finding_id);
     Err(patch_to_proof_feature_unavailable())
 }
 

@@ -53,10 +53,8 @@ describe("service-owned oracle studio surface", () => {
   it("keeps REST and Tauri as transports", () => {
     const transport = source("../lib/httpTransport.ts");
     expect(transport).toContain('path: "/oracles/scaffold"');
-    expect(transport).toContain('path: "/findings/{crash_id}/oracle-violation"');
     const commands = source("../../src-tauri/src/commands.rs");
     expect(commands).toContain("pub async fn oracle_scaffold");
-    expect(commands).toContain("pub async fn oracle_violation");
     expect(source("../../../hf-web/src/router.rs")).toContain('.route("/oracles/scaffold"');
   });
 

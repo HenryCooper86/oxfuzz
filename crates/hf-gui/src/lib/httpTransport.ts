@@ -95,7 +95,6 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
   automotive_live_monitor: { method: "POST", path: "/automotive/live-monitor" },
   work_order_export: { method: "POST", path: "/harness/work-orders" },
   work_order_list: { method: "GET", path: "/harness/work-orders" },
-  work_order_get: { method: "GET", path: "/harness/work-orders/{work_order_id}" },
   work_order_import: {
     method: "POST",
     path: "/harness/work-orders/{work_order_id}/submissions",
@@ -112,10 +111,6 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
   work_order_attempts: {
     method: "GET",
     path: "/harness/work-order-submissions/{submission_id}/qualifications",
-  },
-  work_order_attempt: {
-    method: "GET",
-    path: "/harness/work-order-attempts/{attempt_id}",
   },
   work_order_rank: { method: "POST", path: "/harness/work-order-attempts/rank" },
   work_order_promote: {
@@ -154,7 +149,6 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
   allocation_status: { method: "POST", path: "/campaign/allocation/status" },
   allocation_propose: { method: "POST", path: "/campaign/allocation/propose" },
   allocation_review: { method: "POST", path: "/campaign/allocation/review" },
-  campaign_evidence: { method: "POST", path: "/campaign/evidence" },
   create_remediation_operation: { method: "POST", path: "/remediation/operations" },
   approve_remediation_operation: {
     method: "POST",
@@ -166,7 +160,6 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
   },
   remediation_operation: { method: "GET", path: "/remediation/operations/{operation_id}" },
   remediation_operation_for_finding: { method: "GET", path: "/findings/{finding_id}/remediation" },
-  finding_proof_card_for_crash: { method: "GET", path: "/findings/{crash_id}/proof-card" },
   finding_review_queue: { method: "POST", path: "/findings/review" },
   finding_review: { method: "GET", path: "/findings/{finding_id}/review" },
   finding_usage_review: { method: "POST", path: "/findings/{finding_id}/usage-review" },
@@ -201,7 +194,6 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
   automotive_lab_simulate: { method: "POST", path: "/automotive/lab/simulate" },
   automotive_lab_reset: { method: "POST", path: "/automotive/lab/reset" },
   oracle_scaffold: { method: "POST", path: "/oracles/scaffold" },
-  oracle_violation: { method: "GET", path: "/findings/{crash_id}/oracle-violation" },
   project_auto_revert_override: { method: "POST", path: "/projects/auto-revert" },
   project_auto_revert_overrides: { method: "GET", path: "/projects/auto-revert/all" },
   effective_auto_revert_policy: { method: "POST", path: "/projects/auto-revert/effective" },
