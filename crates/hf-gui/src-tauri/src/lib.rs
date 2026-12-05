@@ -110,10 +110,12 @@ use commands::{
 /// # Panics
 /// Panics if the Tauri runtime fails to initialize.
 pub fn run() {
+    let context = tauri::generate_context!();
     let app_state = match build_app_state() {
         Ok(state) => state,
         Err(error) => {
             eprintln!("failed to initialize oxfuzz application state: {error}");
+            report_startup_failure(context, error);
             return;
         }
     };
@@ -175,8 +177,46 @@ pub fn run() {
 
         Ok(())
     })
-    .run(tauri::generate_context!())
+    .run(context)
     .expect("error while running oxfuzz GUI");
+}
+
+/// Show why the app cannot open, then exit.
+///
+/// A double-clicked app has no terminal, so the error on stderr alone would
+/// leave the user with an app that never appears. The main window is not
+/// created: its commands need the state that failed to build.
+fn report_startup_failure(mut context: tauri::Context<tauri::Wry>, message: String) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+
+    context.config_mut().app.windows.clear();
+    let shown = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            app.dialog()
+                .message(message)
+                .title("oxfuzz cannot start")
+                .kind(MessageDialogKind::Error)
+                .show(move |_| handle.exit(1));
+            Ok(())
+        })
+        .run(context);
+    if let Err(error) = shown {
+        eprintln!("could not show the startup error: {error}");
+    }
+}
+
+/// The startup error a desktop user can act on.
+fn scheduler_startup_error(error: &hf_service::scheduler::CampaignSchedulerError) -> String {
+    match error {
+        hf_service::scheduler::CampaignSchedulerError::OwnedByAnotherProcess { path } => format!(
+            "Another oxfuzz process owns the scheduled campaigns in {}: an `oxfuzz serve` \
+             server or a second copy of this app. Quit that process, then open oxfuzz again.",
+            path.display()
+        ),
+        other => other.to_string(),
+    }
 }
 
 /// The command registration list. A flat list with one entry per command is
@@ -566,7 +606,7 @@ fn build_app_state() -> Result<AppState, String> {
                 None,
             )
             .await
-            .map_err(|error| error.to_string())?,
+            .map_err(|error| scheduler_startup_error(&error))?,
         );
         Ok(AppState::new(container, scheduler))
     })
@@ -730,6 +770,22 @@ mod tests {
             received[0]["event"]["id"],
             retained[0].id.unwrap().to_string()
         );
+    }
+
+    #[test]
+    fn a_scheduler_owned_elsewhere_names_the_process_to_quit() {
+        let path = std::path::PathBuf::from("/data/oxfuzz/schedules.json");
+        let message = super::scheduler_startup_error(
+            &hf_service::scheduler::CampaignSchedulerError::OwnedByAnotherProcess {
+                path: path.clone(),
+            },
+        );
+        assert!(message.contains("oxfuzz serve"), "{message}");
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains("Quit"), "{message}");
+
+        let other = hf_service::scheduler::CampaignSchedulerError::Startup("boom".to_owned());
+        assert_eq!(super::scheduler_startup_error(&other), other.to_string());
     }
 
     #[test]
