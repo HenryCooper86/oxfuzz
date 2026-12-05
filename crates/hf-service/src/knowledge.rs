@@ -968,11 +968,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = fixture_target();
         let related = harness_related_context(dir.path(), &target);
-        let prompt = hf_prompt::render_harness_prompt_with_context(
+        let prompt = hf_prompt::render_harness_prompt_with_examples(
             &target,
             EngineKind::LibFuzzer,
             &related,
             None,
+            &[],
         );
         assert_eq!(
             prompt,
@@ -989,11 +990,12 @@ mod tests {
         let target = fixture_target();
 
         let related = harness_related_context(dir.path(), &target);
-        let prompt = hf_prompt::render_harness_prompt_with_context(
+        let prompt = hf_prompt::render_harness_prompt_with_examples(
             &target,
             EngineKind::LibFuzzer,
             &related,
             None,
+            &[],
         );
 
         assert!(prompt.contains("Related project context"), "{prompt}");

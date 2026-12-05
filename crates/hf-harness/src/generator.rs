@@ -3632,11 +3632,12 @@ mod tests {
         let prompt = seen.lock().expect("capture lock").clone();
         assert_eq!(
             prompt,
-            hf_prompt::render_harness_prompt_with_context(
+            hf_prompt::render_harness_prompt_with_examples(
                 &target,
                 EngineKind::LibFuzzer,
                 &[],
-                None
+                None,
+                &[]
             )
         );
     }
