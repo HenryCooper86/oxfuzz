@@ -510,8 +510,17 @@ the standard capability and privilege hardening, and passes through only
 `/dev/kvm` when native KVM is available: a Linux host whose `/dev/kvm` is a
 character device node and a sandbox platform equal to the host's. The same
 condition writes `accel=kvm -cpu host` into a synthesized config; otherwise it
-writes `accel=tcg -cpu max` and rewrites a supplied config to match. The
-runtime independently refuses any other device (see the runtime design).
+writes `accel=tcg -cpu max` and rewrites a supplied config to match,
+including the `-enable-kvm` and `-accel kvm` spellings, which become the
+machine property `accel=tcg`. The runtime independently refuses any other
+device (see the runtime design).
+
+The outer sandbox deadline adds a teardown grace per VM to the campaign
+duration. The VM count comes from the staged manager config, so a supplied
+config's own `vm.count` sets it. An exit status of 137 is reported from the
+time the campaign ran: after the full window it is attributed to the
+`timeout --kill-after` escalation (with the memory budget named as the other
+possible cause), before it to the memory limit.
 
 The container runs as the image's root user with every capability dropped,
 so on a Linux host it owns none of the staged files and cannot bypass their

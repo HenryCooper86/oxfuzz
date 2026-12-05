@@ -159,6 +159,14 @@ impl SyzkallerStage {
         ))
     }
 
+    /// The VM count the staged manager config actually uses, which differs
+    /// from the requested count when the budget hosts fewer VMs or an
+    /// operator-supplied config carries its own.
+    pub(crate) fn effective_vm_count(&self) -> Option<u32> {
+        self.vm_sizing()
+            .and_then(|(count, _)| u32::try_from(count).ok())
+    }
+
     /// The campaign log's line about this stage's VM sizing.
     pub(crate) fn sizing_note(&self, requested: Option<u32>, budget_mb: u64) -> Option<String> {
         self.vm_sizing()
@@ -502,9 +510,13 @@ fn synthesized_config(request: &SyzkallerStageRequest) -> Value {
 /// Normalize a supplied `qemu_args` for a sandbox that cannot pass `/dev/kvm`
 /// through: rewrite `accel=kvm` to `accel=tcg` and `-cpu host` to `-cpu max` so
 /// qemu boots under emulation instead of failing to find KVM and reporting an
-/// empty campaign as complete.
+/// empty campaign as complete. `-enable-kvm` and `-accel kvm` select the same
+/// accelerator and become the machine property `accel=tcg`, the spelling the
+/// synthesized configuration uses.
 fn normalize_qemu_accel_for_tcg(args: &str) -> String {
     args.replace("accel=kvm", "accel=tcg")
+        .replace("-enable-kvm", "-machine accel=tcg")
+        .replace("-accel kvm", "-machine accel=tcg")
         .replace("-cpu host", "-cpu max")
 }
 
@@ -1942,5 +1954,43 @@ mod tests {
         // procs is set independently of the VM count.
         assert_eq!(staged["procs"], SYZ_PROCS_PER_VM);
         assert_ne!(staged["procs"], staged["vm"]["count"]);
+    }
+
+    #[test]
+    fn other_kvm_spellings_are_normalized_for_a_tcg_sandbox() {
+        for (supplied, expected) in [
+            (
+                "-enable-kvm -machine pc -cpu host",
+                "-machine accel=tcg -machine pc -cpu max",
+            ),
+            (
+                "-machine pc -accel kvm -cpu host",
+                "-machine pc -machine accel=tcg -cpu max",
+            ),
+            (
+                "-machine pc,accel=tcg -cpu max",
+                "-machine pc,accel=tcg -cpu max",
+            ),
+        ] {
+            assert_eq!(super::normalize_qemu_accel_for_tcg(supplied), expected);
+        }
+    }
+
+    #[test]
+    fn effective_vm_count_follows_the_supplied_config() {
+        let workspace = tempfile::tempdir().unwrap();
+        let artifacts = tempfile::tempdir().unwrap();
+        write_artifacts(artifacts.path());
+        let config = supplied_config(
+            artifacts.path(),
+            json!({ "vm": { "count": 3, "kernel": "kernel" } }),
+        );
+        let mut stage_request = request(workspace.path(), &config);
+        stage_request.vm_count = None;
+        stage_request.container_mem_mb = 16384;
+
+        let stage = prepare_stage(&stage_request).unwrap();
+
+        assert_eq!(stage.effective_vm_count(), Some(3));
     }
 }
