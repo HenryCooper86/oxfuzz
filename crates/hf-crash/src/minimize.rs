@@ -8,7 +8,7 @@ use hf_core::engine::EngineKind;
 /// policy budget is threaded: `EXEC_TIMEOUT` in the pinned AFL++ 4.09c,
 /// 1000 ms. The service-side threading of the resolved policy timeout is a
 /// separate follow-up.
-const AFL_TMIN_DEFAULT_TIMEOUT: Duration = Duration::from_millis(1000);
+pub const AFL_TMIN_DEFAULT_TIMEOUT: Duration = Duration::from_millis(1000);
 
 /// Construct the minimization command args for an engine at the pinned
 /// AFL++ default per-execution timeout.
@@ -29,6 +29,7 @@ pub fn build_minimize_args(
         crash_input,
         output,
         AFL_TMIN_DEFAULT_TIMEOUT,
+        false,
     )
 }
 
@@ -42,6 +43,11 @@ pub fn build_minimize_args(
 /// longer than afl-tmin's 1 s default to reproduce would otherwise make the
 /// minimizer FATAL ("Target binary times out").
 ///
+/// `stdin_input` selects AFL++ standard-input delivery, for a harness that
+/// owns its loop and reads stdin: afl-tmin then runs the bare binary and feeds
+/// the crash on stdin, as `afl-cmin` does for the same harness. Otherwise the
+/// target gets the `@@` input-file placeholder. libFuzzer has one delivery.
+///
 /// Returns `None` if the engine has no built-in minimizer.
 #[must_use]
 pub fn build_minimize_args_with_timeout(
@@ -50,6 +56,7 @@ pub fn build_minimize_args_with_timeout(
     crash_input: &str,
     output: &str,
     timeout: Duration,
+    stdin_input: bool,
 ) -> Option<Vec<String>> {
     match engine {
         // `binary -minimize_crash=1 -exact_artifact_path=<output> <crash>`:
@@ -69,18 +76,23 @@ pub fn build_minimize_args_with_timeout(
         // instrumented target and its `@@` file-argument placeholder must
         // follow `--`, or afl-tmin has no program to run; `-t` takes the
         // per-execution timeout in exact milliseconds, like afl-fuzz.
-        EngineKind::AflPlusPlus => Some(vec![
-            "afl-tmin".to_owned(),
-            "-i".to_owned(),
-            crash_input.to_owned(),
-            "-o".to_owned(),
-            output.to_owned(),
-            "-t".to_owned(),
-            timeout_millis(timeout).to_string(),
-            "--".to_owned(),
-            binary.to_owned(),
-            "@@".to_owned(),
-        ]),
+        EngineKind::AflPlusPlus => {
+            let mut args = vec![
+                "afl-tmin".to_owned(),
+                "-i".to_owned(),
+                crash_input.to_owned(),
+                "-o".to_owned(),
+                output.to_owned(),
+                "-t".to_owned(),
+                timeout_millis(timeout).to_string(),
+                "--".to_owned(),
+                binary.to_owned(),
+            ];
+            if !stdin_input {
+                args.push("@@".to_owned());
+            }
+            Some(args)
+        }
         // No built-in raw-binary minimizer for these engines:
         // - honggfuzz has no inline minimizer.
         // - syzkaller uses `syz-repro` on the crash log, driven separately from

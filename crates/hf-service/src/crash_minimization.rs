@@ -94,6 +94,7 @@ pub(crate) fn prepare(
     crash_input: &Path,
     crash_id: Uuid,
     input_timeout: Option<std::time::Duration>,
+    stdin_input: bool,
 ) -> Result<PreparedMinimization, ClassifiedError> {
     if !matches!(engine, EngineKind::LibFuzzer | EngineKind::AflPlusPlus) {
         return Ok(PreparedMinimization::Unsupported);
@@ -159,12 +160,15 @@ pub(crate) fn prepare(
             &input_container,
             &output_container,
             timeout,
+            stdin_input,
         ),
-        None => hf_crash::build_minimize_args(
+        None => hf_crash::build_minimize_args_with_timeout(
             engine,
             &binary_container,
             &input_container,
             &output_container,
+            hf_crash::AFL_TMIN_DEFAULT_TIMEOUT,
+            stdin_input,
         ),
     }
     .ok_or_else(|| ClassifiedError::Validation("engine has no crash minimizer".to_owned()))?;
@@ -433,6 +437,7 @@ mod tests {
             &run_root.join("out").join("crash-input"),
             Uuid::nil(),
             timeout,
+            false,
         )
         .unwrap();
         let command = match prepared {

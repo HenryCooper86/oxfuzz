@@ -128,6 +128,7 @@ fn minimize_args_thread_the_resolved_per_input_timeout() {
         "/work/crash-1",
         "/work/minimized",
         Duration::from_millis(2500),
+        false,
     )
     .expect("AFL++ should have a minimizer");
     let flag = afl.iter().position(|a| a == "-t").expect("-t flag");
@@ -141,6 +142,7 @@ fn minimize_args_thread_the_resolved_per_input_timeout() {
         "/work/crash-1",
         "/work/out",
         Duration::from_millis(2500),
+        false,
     )
     .expect("libFuzzer should have a minimizer");
     assert!(
@@ -149,6 +151,27 @@ fn minimize_args_thread_the_resolved_per_input_timeout() {
     );
     // The crash file stays the positional input.
     assert_eq!(libfuzzer.last().map(String::as_str), Some("/work/crash-1"));
+}
+
+#[test]
+fn afl_tmin_feeds_a_stdin_harness_on_standard_input() {
+    use std::time::Duration;
+
+    let args = |stdin_input| {
+        hf_crash::build_minimize_args_with_timeout(
+            EngineKind::AflPlusPlus,
+            "/work/fuzz_bin",
+            "/work/crash-1",
+            "/work/minimized",
+            Duration::from_millis(1000),
+            stdin_input,
+        )
+        .expect("AFL++ should have a minimizer")
+    };
+    assert_eq!(args(false).last().map(String::as_str), Some("@@"));
+    // Without `@@` afl-tmin writes the input to the target's stdin.
+    assert_eq!(args(true).last().map(String::as_str), Some("/work/fuzz_bin"));
+    assert!(!args(true).iter().any(|a| a == "@@"));
 }
 
 #[test]

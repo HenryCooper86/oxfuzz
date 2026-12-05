@@ -115,6 +115,7 @@ on standard input, and is also given the input file wherever one exists:
 | --- | --- | --- |
 | Fuzz run | `<binary> <out>/<instance>/.cur_input` | the input (stdin mode) |
 | `afl-showmap` (batch) | `<binary> <input>` | `<input>` |
+| `afl-tmin` | `<binary>` | the input (stdin mode) |
 | `afl-cmin` | `<binary>` | the input (stdin mode) |
 | Reproduction | `<binary> <input>` | `<input>` |
 
@@ -124,7 +125,7 @@ name it: `-f` turns stdin mode off. A shared-memory harness (`__AFL_FUZZ_INIT`)
 still receives every input through shared memory in both modes (4.09c,
 afl-fuzz.c's `use_shmem_fuzz` switch). The delivery is derived from the
 harness source, recorded on the run as `FuzzRunConfig.stdin_input`, and a
-replayed run reuses the recorded value. The service derives all four forms
+replayed run reuses the recorded value. The service derives all five forms
 from one place (`CrashReplay`), so a harness is fed the same way by each.
 
 ### 3.3 Per-Input Timeout

@@ -608,6 +608,8 @@ impl ServiceContainer {
         // The run's retained per-input budget is the one the crash reproduced
         // under; the minimizer must judge executions by the same clock.
         let input_timeout = run.config.as_ref().and_then(|config| config.input_timeout);
+        let stdin_input = CrashReplay::of_workspace(workspace).afl_delivery()
+            == hf_engine::afl::AflDelivery::StdinAndFile;
         for crash in crashes.iter_mut().take(MAX_CRASH_MINIMIZATIONS) {
             if enrichment_window(deadline, tokio::time::Instant::now()).is_none() {
                 tracing::warn!(
@@ -625,6 +627,7 @@ impl ServiceContainer {
                 &original,
                 crash.id,
                 input_timeout,
+                stdin_input,
             ) {
                 Ok(prepared) => prepared,
                 Err(error) => {
