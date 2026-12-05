@@ -260,6 +260,68 @@ async fn a_web_client_answers_an_approval_prompt_delivered_over_sse() {
     assert_eq!(json(stale).await, serde_json::json!(false));
 }
 
+/// A browser whose event stream lagged or reconnected missed the prompt
+/// event; it reads the prompts still waiting instead, and answers as usual.
+#[tokio::test]
+async fn a_web_client_that_missed_a_prompt_lists_the_waiting_prompts() {
+    let agent = manual_agent();
+    let pool = ScriptedPool::new(&[
+        r#"{"tool":"discover","args":{"lang":"c"}}"#,
+        r#"{"final":"declined and reported"}"#,
+    ]);
+    let app = app(pool);
+    let mut events = send(&app, Method::GET, "/events", None, true)
+        .await
+        .into_body()
+        .into_data_stream();
+    let turn = spawn_turn(
+        &app,
+        serde_json::json!({"message": "discover", "agent_id": agent}),
+    );
+    let prompt = next_event(&mut events, "chat:permission_request").await;
+
+    let unauthorized = send(&app, Method::GET, "/chat/permission/pending", None, false).await;
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    let listed = send(&app, Method::GET, "/chat/permission/pending", None, true).await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed = json(listed).await;
+    let listed = listed.as_array().expect("a list of prompts");
+    assert_eq!(listed.len(), 1);
+    for field in ["id", "action", "reason", "risk"] {
+        assert_eq!(listed[0][field], prompt[field], "{field}");
+    }
+    assert!(
+        listed[0]["timeout_secs"].as_u64().unwrap() <= prompt["timeout_secs"].as_u64().unwrap()
+    );
+
+    let answered = send(
+        &app,
+        Method::POST,
+        "/chat/permission",
+        Some(serde_json::json!({"id": prompt["id"], "approved": false})),
+        true,
+    )
+    .await;
+    assert_eq!(json(answered).await, serde_json::json!(true));
+    let response = tokio::time::timeout(WAIT, turn).await.unwrap().unwrap();
+    assert_eq!(json(response).await, "declined and reported");
+
+    let after = send(&app, Method::GET, "/chat/permission/pending", None, true).await;
+    assert_eq!(json(after).await, serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn an_open_access_server_refuses_to_list_prompts_as_it_refuses_answers() {
+    let app = open_access_app(ScriptedPool::new(&[]));
+
+    let listed = send(&app, Method::GET, "/chat/permission/pending", None, false).await;
+
+    assert_eq!(listed.status(), StatusCode::FORBIDDEN);
+    let error = json(listed).await["error"].as_str().unwrap().to_owned();
+    assert!(error.contains("HF_WEB_TOKEN"), "{error}");
+}
+
 #[tokio::test]
 async fn a_web_client_stops_a_turn_waiting_for_approval() {
     let agent = manual_agent();

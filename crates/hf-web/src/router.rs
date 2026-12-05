@@ -618,6 +618,7 @@ pub fn build_with_state_and_security(mut state: AppState, security: WebSecurityC
         .route("/chat/agent", post(chat_agent))
         .route("/chat/cancel", post(chat_cancel))
         .route("/chat/permission", post(chat_answer_permission))
+        .route("/chat/permission/pending", get(chat_pending_permissions))
         .route("/agents", get(list_agents))
         .route("/agents/info", get(agent_info))
         .route("/agents/tools", get(agent_tools))
@@ -4283,23 +4284,28 @@ struct ChatPermissionRequest {
     approved: bool,
 }
 
+/// The refusal of the approval-prompt routes on a server without a bearer
+/// token, which never prompts (see [`interactive_approval_enabled`]).
+fn approval_prompts_disabled() -> ApiError {
+    (
+        StatusCode::FORBIDDEN,
+        Json(ErrorResponse {
+            error: "approval prompts are answered only on a server with HF_WEB_TOKEN set; \
+                    this open-access server uses the environment gate instead (set \
+                    HF_AUTO_APPROVE=1 on the server to approve gated actions)"
+                .to_owned(),
+        }),
+    )
+}
+
 /// Answer a pending approval prompt. Returns whether a prompt was waiting.
-/// Refused on a server without a bearer token, which never prompts (see
-/// [`interactive_approval_enabled`]).
+/// Refused on a server without a bearer token.
 async fn chat_answer_permission(
     State(state): State<AppState>,
     Json(req): Json<ChatPermissionRequest>,
 ) -> ApiResult<bool> {
     if !interactive_approval_enabled(&state) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(ErrorResponse {
-                error: "approval prompts are answered only on a server with HF_WEB_TOKEN set; \
-                        this open-access server uses the environment gate instead (set \
-                        HF_AUTO_APPROVE=1 on the server to approve gated actions)"
-                    .to_owned(),
-            }),
-        ));
+        return Err(approval_prompts_disabled());
     }
     let id = uuid::Uuid::parse_str(&req.id).map_err(|error| {
         (
@@ -4310,6 +4316,16 @@ async fn chat_answer_permission(
         )
     })?;
     Ok(Json(state.pending_approvals.resolve(id, req.approved)))
+}
+
+/// The approval prompts still waiting for an answer, as `chat:permission_request`
+/// announced them, so a browser whose event stream lagged or reconnected can
+/// show a prompt it missed. Answers nothing; refused where answering is.
+async fn chat_pending_permissions(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
+    if !interactive_approval_enabled(&state) {
+        return Err(approval_prompts_disabled());
+    }
+    Ok(Json(public_value(state.pending_approvals.pending())?))
 }
 
 #[cfg(test)]

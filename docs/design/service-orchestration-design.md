@@ -426,7 +426,10 @@ that asks a person: requests are registered in `PendingApprovals`, announced as
 `chat:permission_request` (a Tauri event, or an SSE event in web mode), and
 answered through `chat_answer_permission` / `POST /chat/permission`. Whatever
 ends a wait -- an answer, the five-minute timeout, or cancellation -- removes
-the request and announces `chat:permission_closed`. A notifier reports whether
+the request and announces `chat:permission_closed`. While a request waits,
+`PendingApprovals::pending` lists its prompt (with the seconds left), which the
+web UI reads on SSE reconnect and on `stream:lagged` to recover a dropped
+`chat:permission_request`. A notifier reports whether
 the prompt reached a client; one that reached nobody (no `/events` subscriber,
 or a failed emit) is denied at once instead of waiting for the timeout. The
 web routes sit behind the same bearer-token middleware as every other

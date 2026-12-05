@@ -49,6 +49,9 @@ export function ApprovalPrompt() {
   const [queue, setQueue] = useState<QueuedRequest[]>([]);
   const [now, setNow] = useState(() => Date.now());
   const denyRef = useRef<HTMLButtonElement>(null);
+  // Requests answered here or withdrawn by the backend; a pending list read
+  // before that happened must not show them again.
+  const settled = useRef(new Set<string>());
 
   useEffect(() => {
     let active = true;
@@ -57,13 +60,23 @@ export function ApprovalPrompt() {
       if (active) unlisteners.push(u);
       else u();
     };
+    const show = (requests: PermissionRequest[]) => {
+      const current = Date.now();
+      setQueue((q) => {
+        const shown = new Set(q.map((r) => r.id));
+        const added: QueuedRequest[] = [];
+        for (const request of requests) {
+          if (shown.has(request.id) || settled.current.has(request.id)) continue;
+          shown.add(request.id);
+          added.push({ ...request, deadline: current + request.timeout_secs * 1000 });
+        }
+        return added.length > 0 ? [...q, ...added] : q;
+      });
+      setNow(current);
+    };
     const transport = getTransport();
     transport
-      .listen<PermissionRequest>("chat:permission_request", (ev) => {
-        const request = ev.payload;
-        setQueue((q) => [...q, { ...request, deadline: Date.now() + request.timeout_secs * 1000 }]);
-        setNow(Date.now());
-      })
+      .listen<PermissionRequest>("chat:permission_request", (ev) => show([ev.payload]))
       .then(keep)
       .catch(() => {
         // Without a subscription no prompt can appear; the backend then denies
@@ -73,6 +86,7 @@ export function ApprovalPrompt() {
     // elsewhere, timed out, or its chat turn was stopped).
     transport
       .listen<PermissionClosed>("chat:permission_closed", (ev) => {
+        settled.current.add(ev.payload.id);
         setQueue((q) => q.filter((r) => r.id !== ev.payload.id));
       })
       .then(keep)
@@ -80,6 +94,26 @@ export function ApprovalPrompt() {
         // A withdrawn prompt then stays until its deadline; answering it is
         // refused by the backend as no longer pending.
       });
+    // Web mode only: the event stream drops events when it lags and misses
+    // those sent while it reconnects, so the waiting requests are read back.
+    const resync = () => {
+      transport
+        .invoke<PermissionRequest[]>("chat_pending_permissions")
+        .then((requests) => {
+          if (active && Array.isArray(requests)) show(requests);
+        })
+        .catch(() => {
+          // A prompt missed for good is denied by the backend at its deadline.
+        });
+    };
+    for (const event of ["stream:connected", "stream:lagged"]) {
+      transport
+        .listen(event, resync)
+        .then(keep)
+        .catch(() => {
+          // Without the stream notice a missed prompt is denied at its deadline.
+        });
+    }
     return () => {
       active = false;
       unlisteners.forEach((u) => u());
@@ -109,6 +143,7 @@ export function ApprovalPrompt() {
   const answer = useCallback(
     async (approved: boolean) => {
       if (!head) return;
+      settled.current.add(head.id);
       setQueue((q) => q.filter((r) => r.id !== head.id));
       try {
         await getTransport().invoke("chat_answer_permission", { id: head.id, approved });
