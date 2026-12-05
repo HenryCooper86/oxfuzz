@@ -2876,7 +2876,9 @@ impl Store {
     /// Remove child rows whose parent target no longer exists: harnesses,
     /// corpus entries, and crashes pointing at a `target_id` absent from
     /// `targets`. Repairs data orphaned by older partial clears (which is why
-    /// such harnesses render with an "unknown" symbol). Idempotent.
+    /// such harnesses render with an "unknown" symbol). Crashes of a kernel
+    /// campaign are kept while their run exists, because a kernel never has a
+    /// `targets` row. Idempotent.
     ///
     /// # Errors
     /// Returns an error on a SQL failure.
@@ -2907,13 +2909,24 @@ impl Store {
         )
         .execute(&mut *tx)
         .await?;
-        for table in ["harnesses", "corpus_entries", "crashes"] {
+        for table in ["harnesses", "corpus_entries"] {
             sqlx::query(&format!(
                 "DELETE FROM {table} WHERE target_id NOT IN (SELECT id FROM targets)"
             ))
             .execute(&mut *tx)
             .await?;
         }
+        // A kernel campaign has no `targets` row: its crashes carry a target id
+        // derived from the project and the kernel label. They belong to their
+        // run, so they are orphans only once that run is gone.
+        sqlx::query(
+            "DELETE FROM crashes
+             WHERE target_id NOT IN (SELECT id FROM targets)
+               AND run_id NOT IN (SELECT id FROM runs WHERE engine = ?1)",
+        )
+        .bind(enum_str(&EngineKind::Syzkaller)?)
+        .execute(&mut *tx)
+        .await?;
         // Chat checkpoints whose session metadata row is gone (deleted by an
         // older binary before the delete cascade existed) are unreachable
         // dead weight; prune them with the other orphans.

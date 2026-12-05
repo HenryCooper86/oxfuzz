@@ -3979,6 +3979,58 @@ async fn delete_orphans_removes_dangling_children_keeps_valid() {
     assert!(store.list_crashes_by_run(run_id).await.unwrap().is_empty());
 }
 
+/// A kernel campaign's crashes are attributed to a target id derived from the
+/// project and the kernel label; no `targets` row exists for a kernel. The
+/// connect-time orphan purge must not treat those findings as orphans.
+#[tokio::test]
+async fn reconnecting_keeps_the_crashes_of_a_kernel_campaign() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    let store = Store::connect(&path).await.expect("connect");
+
+    let run = RunRecord::new("/kernel", EngineKind::Syzkaller, None, Utc::now());
+    store.insert_run(&run).await.unwrap();
+    let derived_target = Uuid::new_v4();
+    let crash = |run_id: Uuid| Crash {
+        control_replay: None,
+        reproduction: None,
+        id: Uuid::new_v4(),
+        run_id,
+        target_id: derived_target,
+        input_path: PathBuf::from("crashes/0/log0"),
+        stack_signature: "KASAN: use-after-free in foo".to_owned(),
+        kind: CrashKind::Asan,
+        summary: "KASAN: use-after-free in foo".to_owned(),
+        minimized: false,
+        bug_report: None,
+        casr: None,
+        origin: hf_core::crash::CrashOrigin::Unknown,
+    };
+    store.upsert_crash(&crash(run.id)).await.unwrap();
+    // The same target id on a run that is not a kernel campaign, and on a run
+    // that no longer exists, is still an orphan.
+    let userspace = RunRecord::new("/kernel", EngineKind::LibFuzzer, None, Utc::now());
+    store.insert_run(&userspace).await.unwrap();
+    store.upsert_crash(&crash(userspace.id)).await.unwrap();
+    let deleted_run = Uuid::new_v4();
+    store.upsert_crash(&crash(deleted_run)).await.unwrap();
+    drop(store);
+
+    let store = Store::connect(&path).await.expect("reconnect");
+
+    assert_eq!(store.list_crashes_by_run(run.id).await.unwrap().len(), 1);
+    assert!(store
+        .list_crashes_by_run(userspace.id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .list_crashes_by_run(deleted_run)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
 #[tokio::test]
 async fn crash_and_corpus_roundtrip() {
     let (store, _dir) = temp_store().await;
