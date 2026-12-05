@@ -310,21 +310,6 @@ impl SessionManager {
             })
     }
 
-    /// Read the last N messages from a session's transcript.
-    pub async fn read_last_messages(
-        &self,
-        session_id: &SessionId,
-        count: usize,
-    ) -> Result<Vec<Message>, SessionManagerError> {
-        self.session_store.get(session_id).await?;
-        self.transcript_store
-            .read_last(session_id, count)
-            .await
-            .map_err(|e| SessionManagerError::Transcript {
-                message: e.to_string(),
-            })
-    }
-
     /// Create a branch session from an existing one.
     ///
     /// The branch is a new child of the specified session with type Branch.
@@ -373,37 +358,6 @@ impl SessionManager {
         session_id: &SessionId,
     ) -> Result<Vec<SessionNode>, SessionManagerError> {
         Ok(self.session_store.ancestors(session_id).await?)
-    }
-
-    /// Collect this session and all of its descendants within the same session tree.
-    pub async fn descendants_including_self(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<Vec<SessionNode>, SessionManagerError> {
-        let current = self.session_store.get(session_id).await?;
-        let all_in_tree = self
-            .session_store
-            .list(&SessionFilter {
-                root_id: Some(current.root_id.clone()),
-                ..Default::default()
-            })
-            .await?;
-
-        Ok(all_in_tree
-            .into_iter()
-            .filter(|node| node.id == current.id || node.path.contains(&current.id))
-            .collect())
-    }
-
-    /// Update only the session title.
-    #[instrument(skip(self), fields(session_id = %id))]
-    pub async fn update_title(
-        &self,
-        id: &SessionId,
-        title: String,
-    ) -> Result<(), SessionManagerError> {
-        self.session_store.set_title(id, title).await?;
-        Ok(())
     }
 
     /// Set or clear the manual (user-edited) title for a session.
@@ -1100,7 +1054,6 @@ mod tests {
 
         assert!(mgr.read_transcript(&unknown).await.is_err());
         assert!(mgr.read_display_transcript(&unknown).await.is_err());
-        assert!(mgr.read_last_messages(&unknown, 10).await.is_err());
     }
 
     #[tokio::test]
@@ -1413,60 +1366,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_descendants_including_self_returns_only_subtree() {
-        let mgr = setup().await;
-        let root = mgr
-            .create_session(CreateSessionOptions {
-                parent_id: None,
-                session_type: SessionType::Main,
-                agent_id: None,
-                title: Some("root".into()),
-            })
-            .await
-            .unwrap();
-
-        let target = mgr
-            .create_session(CreateSessionOptions {
-                parent_id: Some(root.id.clone()),
-                session_type: SessionType::SubAgent,
-                agent_id: None,
-                title: Some("target".into()),
-            })
-            .await
-            .unwrap();
-
-        let descendant = mgr
-            .create_session(CreateSessionOptions {
-                parent_id: Some(target.id.clone()),
-                session_type: SessionType::SubAgent,
-                agent_id: None,
-                title: Some("descendant".into()),
-            })
-            .await
-            .unwrap();
-
-        let sibling = mgr
-            .create_session(CreateSessionOptions {
-                parent_id: Some(root.id.clone()),
-                session_type: SessionType::SubAgent,
-                agent_id: None,
-                title: Some("sibling".into()),
-            })
-            .await
-            .unwrap();
-
-        let collected = mgr.descendants_including_self(&target.id).await.unwrap();
-        let collected_ids: Vec<_> = collected.into_iter().map(|node| node.id).collect();
-
-        assert_eq!(
-            collected_ids,
-            vec![target.id.clone(), descendant.id.clone()]
-        );
-        assert!(!collected_ids.contains(&root.id));
-        assert!(!collected_ids.contains(&sibling.id));
-    }
-
-    #[tokio::test]
     async fn test_delete_session_tombstones_and_clears_transcripts() {
         let mgr = setup().await;
         let parent = mgr
@@ -1603,14 +1502,10 @@ mod tests {
         let mgr = setup().await;
         let session = main_session(&mgr).await;
 
-        mgr.update_title(&session.id, "generated".into())
-            .await
-            .unwrap();
         mgr.set_manual_title(&session.id, Some("edited".into()))
             .await
             .unwrap();
         let titled = mgr.get_session(&session.id).await.unwrap();
-        assert_eq!(titled.title.as_deref(), Some("generated"));
         assert_eq!(titled.manual_title.as_deref(), Some("edited"));
 
         mgr.set_manual_title(&session.id, None).await.unwrap();
@@ -1672,9 +1567,6 @@ mod tests {
         let snapshot = mgr.snapshot_transcripts(&session.id).await.unwrap();
         assert_eq!(snapshot.context_count(), 2);
 
-        let last = mgr.read_last_messages(&session.id, 1).await.unwrap();
-        assert_eq!(last.len(), 1);
-        assert_eq!(last[0].content, "two");
         assert_eq!(
             mgr.transcript_store()
                 .message_count(&session.id)
