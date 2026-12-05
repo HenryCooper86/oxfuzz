@@ -2956,21 +2956,59 @@ async fn session_manager_persists_chat_transcript() {
     assert_eq!(transcript[1].content, "hi there");
 }
 
-#[tokio::test]
-async fn chat_rollback_undoes_last_turn() {
-    use hf_core::session::{CreateSessionOptions, SessionType};
-    use hf_core::types::Message;
+/// Run one persisted chat turn through the production path, which checkpoints
+/// the transcript length before the exchange is appended.
+async fn persisted_chat_turn(
+    container: &ServiceContainer,
+    session: &hf_core::types::SessionId,
+    message: &str,
+) {
+    let answer = container
+        .run_chat_turn(
+            hf_service::AgentTurnRequest {
+                project: None,
+                agent_id: None,
+                session: Some(session.clone()),
+                history_fallback: Vec::new(),
+                message: message.to_owned(),
+                display_message: None,
+                response_language: None,
+                provider: None,
+                turn_id: None,
+            },
+            &hf_service::NullSink,
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer, "ok");
+}
 
-    let rt = Arc::new(hf_runtime::StubRuntime);
-    let dir = tempfile::tempdir().unwrap();
+/// A container whose one provider answers every turn with `ok`, over a store
+/// in `dir`.
+async fn chat_container(dir: &std::path::Path) -> ServiceContainer {
     let store = Arc::new(
-        hf_storage::Store::connect(dir.path().join("cp.db"))
+        hf_storage::Store::connect(dir.join("chat.db"))
             .await
             .expect("connect store"),
     );
-    let container = ServiceContainer::new(rt, None).with_store(store);
-    let manager = container.session_manager().expect("session manager");
+    let provider: Arc<dyn hf_core::provider::LlmProvider> = Arc::new(
+        hf_test_utils::mock_provider::MockProvider::fixed(r#"{"final":"ok"}"#),
+    );
+    let pool: Arc<dyn hf_core::provider::ProviderPool> =
+        Arc::new(hf_provider::ProviderPoolImpl::from_providers(
+            vec![provider],
+            &hf_provider::ProviderPoolConfig::default(),
+        ));
+    ServiceContainer::new(Arc::new(hf_runtime::StubRuntime), Some(pool)).with_store(store)
+}
 
+#[tokio::test]
+async fn chat_rollback_undoes_last_turn() {
+    use hf_core::session::{CreateSessionOptions, SessionType};
+
+    let dir = tempfile::tempdir().unwrap();
+    let container = chat_container(dir.path()).await;
+    let manager = container.session_manager().expect("session manager");
     let node = manager
         .create_session(CreateSessionOptions {
             parent_id: None,
@@ -2981,28 +3019,8 @@ async fn chat_rollback_undoes_last_turn() {
         .await
         .expect("create session");
 
-    // Turn 1: checkpoint before (0 messages), then append the exchange.
-    container.chat_create_checkpoint(&node.id, 0).await.unwrap();
-    manager
-        .append_message(&node.id, &Message::user("q1"))
-        .await
-        .unwrap();
-    manager
-        .append_message(&node.id, &Message::assistant("a1"))
-        .await
-        .unwrap();
-
-    // Turn 2: checkpoint before (2 messages), then append.
-    container.chat_create_checkpoint(&node.id, 2).await.unwrap();
-    manager
-        .append_message(&node.id, &Message::user("q2"))
-        .await
-        .unwrap();
-    manager
-        .append_message(&node.id, &Message::assistant("a2"))
-        .await
-        .unwrap();
-
+    persisted_chat_turn(&container, &node.id, "q1").await;
+    persisted_chat_turn(&container, &node.id, "q2").await;
     assert_eq!(manager.read_transcript(&node.id).await.unwrap().len(), 4);
 
     // Roll back the last turn -> back to the turn-1 state.
@@ -3010,24 +3028,17 @@ async fn chat_rollback_undoes_last_turn() {
     assert_eq!(removed, 2, "should remove the two turn-2 messages");
     let transcript = manager.read_transcript(&node.id).await.unwrap();
     assert_eq!(transcript.len(), 2);
-    assert_eq!(transcript[1].content, "a1");
+    assert_eq!(transcript[0].content, "q1");
+    assert_eq!(transcript[1].content, "ok");
 }
 
 #[tokio::test]
 async fn chat_checkpoint_picker_rolls_back_to_turn() {
     use hf_core::session::{CreateSessionOptions, SessionType};
-    use hf_core::types::Message;
 
-    let rt = Arc::new(hf_runtime::StubRuntime);
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        hf_storage::Store::connect(dir.path().join("pick.db"))
-            .await
-            .expect("connect store"),
-    );
-    let container = ServiceContainer::new(rt, None).with_store(store);
+    let container = chat_container(dir.path()).await;
     let manager = container.session_manager().expect("session manager");
-
     let node = manager
         .create_session(CreateSessionOptions {
             parent_id: None,
@@ -3038,23 +3049,8 @@ async fn chat_checkpoint_picker_rolls_back_to_turn() {
         .await
         .unwrap();
 
-    // Three turns, each checkpointed before its messages are appended.
-    for (i, (q, a)) in [("q1", "a1"), ("q2", "a2"), ("q3", "a3")]
-        .iter()
-        .enumerate()
-    {
-        container
-            .chat_create_checkpoint(&node.id, u32::try_from(i * 2).unwrap())
-            .await
-            .unwrap();
-        manager
-            .append_message(&node.id, &Message::user(*q))
-            .await
-            .unwrap();
-        manager
-            .append_message(&node.id, &Message::assistant(*a))
-            .await
-            .unwrap();
+    for question in ["q1", "q2", "q3"] {
+        persisted_chat_turn(&container, &node.id, question).await;
     }
 
     // The picker lists three turns, each previewing its user message.
@@ -3073,7 +3069,7 @@ async fn chat_checkpoint_picker_rolls_back_to_turn() {
     assert_eq!(removed, 4, "turns 2 and 3 (4 messages) removed");
     let transcript = manager.read_transcript(&node.id).await.unwrap();
     assert_eq!(transcript.len(), 2);
-    assert_eq!(transcript[1].content, "a1");
+    assert_eq!(transcript[0].content, "q1");
 
     // Only turn 1's checkpoint remains valid.
     assert_eq!(container.chat_checkpoints(&node.id).await.unwrap().len(), 1);
@@ -3180,16 +3176,9 @@ async fn persistent_chat_operations_reject_unknown_sessions() {
 #[tokio::test]
 async fn chat_rollback_waits_for_the_shared_session_mutation_lock() {
     use hf_core::session::{CreateSessionOptions, SessionType};
-    use hf_core::types::Message;
 
-    let rt = Arc::new(hf_runtime::StubRuntime);
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        hf_storage::Store::connect(dir.path().join("chat-lock.db"))
-            .await
-            .expect("connect store"),
-    );
-    let container = ServiceContainer::new(rt, None).with_store(store);
+    let container = chat_container(dir.path()).await;
     let manager = container.session_manager().unwrap();
     let session = manager
         .create_session(CreateSessionOptions {
@@ -3200,17 +3189,7 @@ async fn chat_rollback_waits_for_the_shared_session_mutation_lock() {
         })
         .await
         .unwrap();
-    container
-        .chat_create_checkpoint(&session.id, 0)
-        .await
-        .unwrap();
-    manager
-        .append_messages(
-            &session.id,
-            &[Message::user("question"), Message::assistant("answer")],
-        )
-        .await
-        .unwrap();
+    persisted_chat_turn(&container, &session.id, "question").await;
 
     let guard = container.session_turn_lock(&session.id).lock_owned().await;
     let worker = container.clone();
