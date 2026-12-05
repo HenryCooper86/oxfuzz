@@ -356,13 +356,7 @@ impl ServiceContainer {
         }
         let count = u32::try_from(assessments.len())
             .map_err(|error| ClassifiedError::Validation(error.to_string()))?;
-        let source = if assessments.is_empty() {
-            AiRankingSource::Heuristic
-        } else if assessments.len() == inventory.candidates.len() && !had_error {
-            AiRankingSource::Ai
-        } else {
-            AiRankingSource::Mixed
-        };
+        let source = ranking_source(assessments.len(), selected.len(), had_error);
         let reason = if had_error {
             Some("partial_or_failed_ai")
         } else {
@@ -374,6 +368,18 @@ impl ServiceContainer {
             .finish_ai_discovery(id, &encoded, source, reason, count)
             .await?;
         Ok(())
+    }
+}
+
+/// The source of a finished ranking: `Ai` when every candidate sent to the
+/// model was assessed and no batch failed.
+fn ranking_source(assessed: usize, selected: usize, had_error: bool) -> AiRankingSource {
+    if assessed == 0 {
+        AiRankingSource::Heuristic
+    } else if assessed == selected && !had_error {
+        AiRankingSource::Ai
+    } else {
+        AiRankingSource::Mixed
     }
 }
 
@@ -426,4 +432,17 @@ fn result_from_record(record: AiDiscoveryRecord) -> Result<RankedDiscoveryResult
         ranking_source: record.source,
         reason_code: record.reason_code,
     })
+}
+
+#[cfg(test)]
+mod ranking_source_tests {
+    use super::{ranking_source, AiRankingSource};
+
+    #[test]
+    fn a_fully_assessed_selection_is_ai_even_when_the_inventory_is_larger() {
+        assert_eq!(ranking_source(64, 64, false), AiRankingSource::Ai);
+        assert_eq!(ranking_source(63, 64, false), AiRankingSource::Mixed);
+        assert_eq!(ranking_source(64, 64, true), AiRankingSource::Mixed);
+        assert_eq!(ranking_source(0, 64, false), AiRankingSource::Heuristic);
+    }
 }
