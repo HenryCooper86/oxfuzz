@@ -1,7 +1,6 @@
 //! Chat sessions, transcripts, checkpoints, and branches.
 
 use hf_core::error::ClassifiedError;
-use hf_guardrails::Action;
 
 use super::{chat_storage_error, ServiceContainer};
 
@@ -215,43 +214,5 @@ impl ServiceContainer {
                 }
             })
             .collect())
-    }
-
-    /// Send a chat message to the LLM provider pool.
-    ///
-    /// # Errors
-    /// Returns `ClassifiedError` if no provider is configured or the LLM
-    /// call fails.
-    pub async fn chat_send(&self, message: &str) -> Result<String, ClassifiedError> {
-        use hf_core::provider::{ChatRequest, RouteRequest};
-        use hf_core::types::Message;
-        self.authorize_recorded(Action::Chat, "chat_send", None)
-            .await?;
-        let pool = self
-            .provider_pool()
-            .ok_or_else(|| ClassifiedError::Provider("no LLM provider configured".to_owned()))?;
-        let messages = vec![
-            Message::system(
-                "You are oxfuzz, an AI fuzzing assistant. You help users discover \
-                 fuzzing targets, generate harnesses, run fuzzing engines, triage crashes, \
-                 and manage corpora. Be concise and actionable.",
-            ),
-            Message::user(message),
-        ];
-        let req = ChatRequest::from_messages(messages);
-        let resp = pool
-            .chat_completion(
-                &req,
-                &RouteRequest::preferring_tags(vec![
-                    "general".to_owned(),
-                    "reasoning".to_owned(),
-                    "code".to_owned(),
-                ]),
-            )
-            .await?;
-        self.diagnostics
-            .record("chat", &resp.model, &resp.usage)
-            .await;
-        Ok(resp.text().to_owned())
     }
 }
