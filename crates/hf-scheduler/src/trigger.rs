@@ -49,7 +49,7 @@ impl std::fmt::Display for TriggerType {
             Self::Cron => write!(f, "cron"),
             Self::Interval => write!(f, "interval"),
             Self::Event => write!(f, "event"),
-            Self::OneTime => write!(f, "onetime"),
+            Self::OneTime => write!(f, "one_time"),
         }
     }
 }
@@ -127,6 +127,21 @@ pub fn evaluate_all(schedules: &[Schedule], now: DateTime<Utc>) -> Vec<FiredTrig
 mod tests {
     use super::*;
     use chrono::Duration;
+
+    #[test]
+    fn display_spells_each_trigger_type_like_its_serialized_form() {
+        for trigger_type in [
+            TriggerType::Cron,
+            TriggerType::Interval,
+            TriggerType::Event,
+            TriggerType::OneTime,
+        ] {
+            assert_eq!(
+                serde_json::to_value(trigger_type).unwrap(),
+                trigger_type.to_string()
+            );
+        }
+    }
 
     #[test]
     fn new_cron_waits_for_its_first_calendar_occurrence() {
