@@ -1926,26 +1926,32 @@ const AUXILIARY_PENALTY: f64 = 0.3;
 /// and reached 7 edges in 30 seconds.
 const PATH_INPUT_PENALTY: f64 = 0.2;
 
-/// Directory names that hold a project's auxiliary programs, not its library.
-const AUXILIARY_DIRS: [&str; 17] = [
+/// Directories whose sources build programs around a library -- its tests,
+/// examples, benchmarks, fuzzers, demos -- rather than the library itself.
+pub(crate) const AUXILIARY_DIRS: [&str; 17] = [
     "test",
     "tests",
     "testing",
+    "unittest",
+    "unittests",
     "example",
     "examples",
-    "sample",
-    "samples",
-    "demo",
-    "demos",
-    "demo_template",
     "bench",
     "benches",
     "benchmark",
     "benchmarks",
-    "support",
-    "docs",
-    "doc",
+    "fuzz",
+    "fuzzing",
+    "demo",
+    "demos",
+    "sample",
+    "samples",
 ];
+
+/// Directories that only the ranking treats as auxiliary. A candidate there
+/// is ranked lower; a compile entry there still contributes build flags,
+/// because projects keep library sources under `support/`.
+const RANKING_ONLY_AUXILIARY_DIRS: [&str; 4] = ["support", "docs", "doc", "demo_template"];
 
 /// Parameter names that mean "a path to read", not data.
 const PATH_PARAMETER_NAMES: [&str; 10] = [
@@ -1974,7 +1980,9 @@ fn deprioritize_secondary_surface(candidates: &mut [TargetCandidate], root: &Pat
         let auxiliary = relative.parent().is_some_and(|parent| {
             parent.components().any(|component| {
                 component.as_os_str().to_str().is_some_and(|name| {
-                    AUXILIARY_DIRS.contains(&name.to_ascii_lowercase().as_str())
+                    let name = name.to_ascii_lowercase();
+                    AUXILIARY_DIRS.contains(&name.as_str())
+                        || RANKING_ONLY_AUXILIARY_DIRS.contains(&name.as_str())
                 })
             })
         });
@@ -3018,6 +3026,12 @@ mod tests {
                 "int parse_file_header(const uint8_t *data, size_t len)",
                 0.6,
             ),
+            candidate(
+                "fuzz/driver.c",
+                "drive_input",
+                "int drive_input(const uint8_t *data, size_t len)",
+                0.6,
+            ),
         ];
         super::deprioritize_secondary_surface(&mut candidates, root);
         let score = |symbol: &str| {
@@ -3034,6 +3048,7 @@ mod tests {
         // "file" in a function name, not a parameter, is no path input.
         assert!((score("parse_file_header") - 0.6).abs() < f64::EPSILON);
         assert!((score("load") - 0.223).abs() < f64::EPSILON);
+        assert!((score("drive_input") - 0.3).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -4558,7 +4573,13 @@ func Parse(data []byte) int { return 0 }
         let names = super::called_or_declared_names(header);
         assert!(names.contains(&"parse_real".to_owned()), "{names:?}");
         assert!(names.contains(&"exported_one".to_owned()), "{names:?}");
-        for noise in ["parse_frame", "decode_frame", "log_it", "inner_call", "WRAP"] {
+        for noise in [
+            "parse_frame",
+            "decode_frame",
+            "log_it",
+            "inner_call",
+            "WRAP",
+        ] {
             assert!(!names.contains(&noise.to_owned()), "{noise} in {names:?}");
         }
     }

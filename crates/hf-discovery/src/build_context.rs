@@ -116,28 +116,6 @@ pub fn parse_compile_database(json: &str) -> Result<Vec<CompileEntry>, BuildCont
         .collect()
 }
 
-/// Directories whose sources build programs around a library -- its tests,
-/// examples, benchmarks, fuzzers, demos -- rather than the library itself.
-const AUXILIARY_DIRS: [&str; 17] = [
-    "test",
-    "tests",
-    "testing",
-    "unittest",
-    "unittests",
-    "example",
-    "examples",
-    "bench",
-    "benches",
-    "benchmark",
-    "benchmarks",
-    "fuzz",
-    "fuzzing",
-    "demo",
-    "demos",
-    "sample",
-    "samples",
-];
-
 /// Whether `entry` compiles for one of the project's auxiliary programs: its
 /// source, or the object it writes, lies under a directory such as `tests`,
 /// `examples`, `bench` or `fuzz`. The object path counts because build systems compile library
@@ -147,9 +125,9 @@ const AUXILIARY_DIRS: [&str; 17] = [
 pub fn is_auxiliary_entry(entry: &CompileEntry, project_root: &Path) -> bool {
     let auxiliary = |path: &Path| {
         path.components().any(|component| match component {
-            Component::Normal(name) => name
-                .to_str()
-                .is_some_and(|name| AUXILIARY_DIRS.contains(&name.to_ascii_lowercase().as_str())),
+            Component::Normal(name) => name.to_str().is_some_and(|name| {
+                crate::scanner::AUXILIARY_DIRS.contains(&name.to_ascii_lowercase().as_str())
+            }),
             _ => false,
         })
     };
