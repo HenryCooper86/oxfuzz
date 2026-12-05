@@ -29,7 +29,6 @@ sha2 = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }
-futures = { workspace = true }
 uuid = { workspace = true }
 tempfile = { workspace = true }
 hf-test-utils = { workspace = true }
