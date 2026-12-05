@@ -2008,6 +2008,14 @@ pub struct MinimizeOutcome {
     pub after_bytes: u64,
 }
 
+/// The result of seeding or growing a corpus: how many entries the operation
+/// added and how many the corpus holds afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct CorpusChange {
+    pub added: usize,
+    pub total: usize,
+}
+
 /// The result of a seed-survival measurement over one target's corpus: how
 /// many seeds reach past the harness's entry validation, how many die at it,
 /// and how many could not be measured at all.

@@ -770,7 +770,8 @@ async fn corpus_records_keep_the_persisted_rust_target_identity() {
         container
             .corpus_seed(project.path(), "parse_rust")
             .await
-            .unwrap(),
+            .unwrap()
+            .added,
         2
     );
     assert_eq!(store.list_corpus_entries(target.id).await.unwrap().len(), 2);

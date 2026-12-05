@@ -573,12 +573,12 @@ pub async fn corpus_seed(
     project: String,
     target: String,
 ) -> Result<serde_json::Value, String> {
-    let n = state
+    let change = state
         .container
         .corpus_seed(std::path::Path::new(&project), &target)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({"seeded": n}))
+    Ok(serde_json::json!({"seeded": change.added, "entries": change.total}))
 }
 
 #[tauri::command]
@@ -587,12 +587,12 @@ pub async fn corpus_grow(
     project: String,
     target: String,
 ) -> Result<serde_json::Value, String> {
-    let n = state
+    let change = state
         .container
         .corpus_grow(std::path::Path::new(&project), &target)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({"entries": n}))
+    Ok(serde_json::json!({"added": change.added, "entries": change.total}))
 }
 
 #[tauri::command]

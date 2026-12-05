@@ -676,14 +676,20 @@ impl ServiceContainer {
             "corpus" => {
                 let target = arg_str(args, "target")?;
                 let result = match arg_str(args, "op").unwrap_or("list") {
-                    "seed" => format!(
-                        "seeded {} entries",
-                        self.corpus_seed(project, target).await?
-                    ),
-                    "grow" => format!(
-                        "corpus now {} entries",
-                        self.corpus_grow(project, target).await?
-                    ),
+                    "seed" => {
+                        let change = self.corpus_seed(project, target).await?;
+                        format!(
+                            "seeded {} new entries ({} in the corpus)",
+                            change.added, change.total
+                        )
+                    }
+                    "grow" => {
+                        let change = self.corpus_grow(project, target).await?;
+                        format!(
+                            "added {} entries; corpus now {} entries",
+                            change.added, change.total
+                        )
+                    }
                     "prune" => format!(
                         "removed byte duplicates: {} entries remain",
                         self.corpus_prune(project, target).await?.after

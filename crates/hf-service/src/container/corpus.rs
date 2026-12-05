@@ -26,11 +26,35 @@ use super::staging::{
 use super::workspace::workspace_dir;
 use super::{
     ensure_workspace_directory, prepare_configured_workspace_root, resolve_internal_run,
-    run_has_crash_evidence, CorpusCapabilities, CorpusCapability, CorpusImportOutcome,
-    CorpusInventory, MinimizeOutcome, SeedSurvivalReport, ServiceContainer, CORPUS_CMIN_SECS,
-    CORPUS_MINIMIZE_SECS, COVERAGE_PRUNE_COMMAND_SECS, COVERAGE_PRUNE_OPERATION_SECS,
-    SEED_SURVIVAL_COMMAND_SECS, SEED_SURVIVAL_OPERATION_SECS,
+    run_has_crash_evidence, CorpusCapabilities, CorpusCapability, CorpusChange,
+    CorpusImportOutcome, CorpusInventory, MinimizeOutcome, SeedSurvivalReport, ServiceContainer,
+    CORPUS_CMIN_SECS, CORPUS_MINIMIZE_SECS, COVERAGE_PRUNE_COMMAND_SECS,
+    COVERAGE_PRUNE_OPERATION_SECS, SEED_SURVIVAL_COMMAND_SECS, SEED_SURVIVAL_OPERATION_SECS,
 };
+
+/// The files a corpus directory lists now, so a later listing can be told
+/// apart from it.
+fn corpus_paths(corpus_dir: &Path) -> Result<std::collections::HashSet<PathBuf>, ClassifiedError> {
+    Ok(hf_corpus::list(corpus_dir)?
+        .entries
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect())
+}
+
+fn corpus_change(
+    before: &std::collections::HashSet<PathBuf>,
+    after: &hf_core::corpus::Corpus,
+) -> CorpusChange {
+    CorpusChange {
+        added: after
+            .entries
+            .iter()
+            .filter(|entry| !before.contains(&entry.path))
+            .count(),
+        total: after.entries.len(),
+    }
+}
 
 fn corpus_inventory(corpus: &hf_core::corpus::Corpus) -> Result<CorpusInventory, ClassifiedError> {
     let bytes = corpus.entries.iter().try_fold(0_u64, |total, entry| {
@@ -343,7 +367,7 @@ impl ServiceContainer {
         &self,
         project: &Path,
         target: &str,
-    ) -> Result<usize, ClassifiedError> {
+    ) -> Result<CorpusChange, ClassifiedError> {
         let _workspace_operation = self.acquire_workspace_operation().await?;
         self.authorize_recorded(Action::CorpusOp, "corpus_seed", Some(project))
             .await?;
@@ -355,9 +379,10 @@ impl ServiceContainer {
             (b"[1,2,3]".to_vec(), "seed_array".to_owned()),
         ];
         let target_id = self.resolve_target_id_any_language(project, target).await?;
+        let before = corpus_paths(&corpus_dir)?;
         let corpus = hf_corpus::seed(target_id, &corpus_dir, seeds).await?;
         self.persist_corpus(target_id, &corpus).await?;
-        Ok(corpus.entries.len())
+        Ok(corpus_change(&before, &corpus))
     }
 
     /// Grow the corpus from engine output.
@@ -368,7 +393,7 @@ impl ServiceContainer {
         &self,
         project: &Path,
         target: &str,
-    ) -> Result<usize, ClassifiedError> {
+    ) -> Result<CorpusChange, ClassifiedError> {
         let _workspace_operation = self.acquire_workspace_operation().await?;
         self.authorize_recorded(Action::CorpusOp, "corpus_grow", Some(project))
             .await?;
@@ -380,11 +405,12 @@ impl ServiceContainer {
             Some(run) => run_output_dir(&workspace, run)?,
             None => workspace.join("out"),
         };
+        let before = corpus_paths(&corpus_dir)?;
         let mut corpus = hf_corpus::grow(&corpus_dir, &out_dir)?;
         let target_id = self.resolve_target_id_any_language(project, target).await?;
         corpus.target_id = target_id;
         self.persist_corpus(target_id, &corpus).await?;
-        Ok(corpus.entries.len())
+        Ok(corpus_change(&before, &corpus))
     }
 
     /// Remove byte-identical entries from the corpus.

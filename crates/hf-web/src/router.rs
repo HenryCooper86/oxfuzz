@@ -3406,20 +3406,24 @@ async fn corpus(
             Ok(Json(public_file_rows(corpus.entries)?))
         }
         "seed" => {
-            let n = state
+            let change = state
                 .container
                 .corpus_seed(&project, &req.target)
                 .await
                 .map_err(classified_api_error)?;
-            Ok(Json(serde_json::json!({"seeded": n})))
+            Ok(Json(
+                serde_json::json!({"seeded": change.added, "entries": change.total}),
+            ))
         }
         "grow" => {
-            let n = state
+            let change = state
                 .container
                 .corpus_grow(&project, &req.target)
                 .await
                 .map_err(classified_api_error)?;
-            Ok(Json(serde_json::json!({"entries": n})))
+            Ok(Json(
+                serde_json::json!({"added": change.added, "entries": change.total}),
+            ))
         }
         "prune" => {
             let outcome = state

@@ -764,8 +764,11 @@ pub(crate) async fn cmd_corpus(
     let container = crate::approval::bootstrap().await;
     match op {
         CorpusOp::Seed => {
-            let n = container.corpus_seed(&project, target).await?;
-            println!("Seeded {n} entries.");
+            let change = container.corpus_seed(&project, target).await?;
+            println!(
+                "Seeded {} new entries ({} in the corpus).",
+                change.added, change.total
+            );
         }
         CorpusOp::Llmseed => {
             let entries = container
@@ -774,8 +777,11 @@ pub(crate) async fn cmd_corpus(
             println!("Generated {} LLM seed(s).", entries.len());
         }
         CorpusOp::Grow => {
-            let n = container.corpus_grow(&project, target).await?;
-            println!("Corpus now has {n} entries.");
+            let change = container.corpus_grow(&project, target).await?;
+            println!(
+                "Added {} entries; corpus now has {} entries.",
+                change.added, change.total
+            );
         }
         CorpusOp::Prune => {
             let outcome = container.corpus_prune(&project, target).await?;

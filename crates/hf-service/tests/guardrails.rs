@@ -262,7 +262,11 @@ async fn default_policy_allows_corpus_operations_without_prompting() {
     let target = "parse_value";
 
     assert_eq!(
-        container.corpus_seed(project.path(), target).await.unwrap(),
+        container
+            .corpus_seed(project.path(), target)
+            .await
+            .unwrap()
+            .total,
         2
     );
     container.corpus_grow(project.path(), target).await.unwrap();

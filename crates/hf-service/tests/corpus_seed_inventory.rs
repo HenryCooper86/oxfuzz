@@ -47,19 +47,25 @@ async fn seeding_preserves_existing_corpus_inventory() {
 
     assert_eq!(
         container.corpus_seed(project.path(), target).await.unwrap(),
-        2
+        hf_service::CorpusChange { added: 2, total: 2 }
     );
 
     // A campaign-grown entry on disk, as `corpus_grow`/crash absorption would
     // leave it: present in the directory and in the persisted inventory.
     let corpus_dir = hf_service::workspace_dir(project.path(), target).join("corpus");
     std::fs::write(corpus_dir.join("grown_input"), b"campaign-grown").unwrap();
-    container.corpus_grow(project.path(), target).await.unwrap();
+    let grown = container.corpus_grow(project.path(), target).await.unwrap();
+    assert_eq!(grown.total, 3);
+    assert_eq!(
+        grown.added, 0,
+        "growing found nothing new in the engine output"
+    );
 
     let reseeded = container.corpus_seed(project.path(), target).await.unwrap();
     assert_eq!(
-        reseeded, 3,
-        "seeding reports the relisted corpus, not only the newly seeded inputs"
+        reseeded,
+        hf_service::CorpusChange { added: 0, total: 3 },
+        "seeding reports the entries it added and, separately, the relisted corpus"
     );
 
     let persisted = container
