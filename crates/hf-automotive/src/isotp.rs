@@ -199,26 +199,6 @@ impl Reassembler {
     }
 }
 
-/// Reassemble every complete PDU from a sequence of one connection's frames.
-///
-/// Best-effort for offline analysis: an out-of-order or truncated frame resets
-/// the current partial message and reassembly continues with the next frame.
-pub fn reassemble_all<'a, I>(frames: I, addressing: Addressing) -> Vec<Pdu>
-where
-    I: IntoIterator<Item = &'a [u8]>,
-{
-    let mut reassembler = Reassembler::new(addressing);
-    let mut pdus = Vec::new();
-    for frame in frames {
-        match reassembler.push(frame) {
-            Ok(Some(pdu)) => pdus.push(pdu),
-            Ok(None) => {}
-            Err(_) => reassembler.reset(),
-        }
-    }
-    pdus
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,8 +264,11 @@ mod tests {
         // 200 bytes forces well past SN 15, exercising the 15 -> 0 wrap.
         let payload: Vec<u8> = (0..200).map(|i| (i * 7 % 251) as u8).collect();
         let frames = segment(&payload);
-        let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
-        let pdus = reassemble_all(refs, Addressing::Normal);
+        let mut r = Reassembler::new(Addressing::Normal);
+        let pdus: Vec<Pdu> = frames
+            .iter()
+            .filter_map(|frame| r.push(frame).unwrap())
+            .collect();
         assert_eq!(pdus.len(), 1);
         assert_eq!(pdus[0].data, payload);
     }

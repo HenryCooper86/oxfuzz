@@ -314,12 +314,6 @@ impl Database {
         Ok(())
     }
 
-    /// Look up a message by arbitration id and extended flag.
-    #[must_use]
-    pub fn message(&self, id: u32, extended: bool) -> Option<&Message> {
-        self.messages.get(&(id, extended))
-    }
-
     /// Number of messages in the database.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -823,7 +817,7 @@ VAL_ 200 Mode 0 "voltage" 1 "current" ;
     fn parses_messages_and_signals() {
         let db = Database::parse(SAMPLE).expect("valid dbc");
         assert_eq!(db.len(), 2);
-        let engine = db.message(100, false).expect("engine message");
+        let engine = db.messages.get(&(100, false)).expect("engine message");
         assert_eq!(engine.name, "EngineData");
         assert_eq!(engine.dlc, 8);
         assert_eq!(engine.signals.len(), 2);
@@ -989,7 +983,7 @@ CM_ SG_ 201 T \"first\n SG_ prose : x\nBO_ prose \\\" quoted\nVAL_ prose\";\n\
 BO_ 202 F: 8 ECU\n SG_ U : 0|8@1+ (1,0) [0|0] \"\" ECU\n";
         let db = Database::parse(text).expect("valid dbc");
         assert_eq!(db.len(), 2);
-        assert_eq!(db.message(202, false).unwrap().signals.len(), 1);
+        assert_eq!(db.messages.get(&(202, false)).unwrap().signals.len(), 1);
     }
 
     #[test]

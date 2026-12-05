@@ -323,8 +323,9 @@ pub fn diff(first: &[FrameRecord], second: &[FrameRecord]) -> CaptureDiff {
     }
 }
 
-/// ISO 14229 request services above 0x7F: AccessTimingParameter,
-/// SecuredDataTransmission, ControlDTCSetting, ResponseOnEvent, LinkControl.
+/// ISO 14229 request services above 0x7F (0x83 to 0x87): access timing
+/// parameter, secured data transmission, control DTC setting, response on
+/// event, and link control.
 const HIGH_RANGE_SERVICES: std::ops::RangeInclusive<u8> = 0x83..=0x87;
 
 fn classify_uds_state(payload: &[u8]) -> Option<UdsState> {
