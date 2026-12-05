@@ -1386,6 +1386,41 @@ async fn rescanning_does_not_erase_a_retained_ai_report() {
     assert_eq!(rescanned[0].bug_report.as_ref().unwrap().title, report);
 }
 
+/// A second full triage of the same run keeps the report the first drafted:
+/// it is neither erased when drafting is off nor paid for again when it is on.
+#[tokio::test]
+async fn a_second_triage_keeps_the_report_the_first_drafted() {
+    let fixture = triage_fixture("retriage-preserve-report", &["crash-one".to_owned()]).await;
+    let pool = Arc::new(BugReportPool {
+        drafts: AtomicUsize::new(0),
+        fail: false,
+    });
+    let service =
+        ServiceContainer::new(Arc::new(LegacyReplayRuntime::new(true)), Some(pool.clone()))
+            .with_store(fixture.store.clone());
+    let triage =
+        |policy| service.triage_run(&fixture.project, &fixture.symbol, fixture.run_id, policy);
+    let enriched = triage(hf_service::AiPolicy::Require).await.unwrap();
+    let report = enriched[0].bug_report.as_ref().unwrap().title.clone();
+
+    let without_model = triage(hf_service::AiPolicy::Off).await.unwrap();
+    assert_eq!(without_model[0].bug_report.as_ref().unwrap().title, report);
+    let persisted = fixture
+        .store
+        .list_crashes_by_run(fixture.run_id)
+        .await
+        .unwrap();
+    assert_eq!(persisted[0].bug_report.as_ref().unwrap().title, report);
+
+    let with_model = triage(hf_service::AiPolicy::Auto).await.unwrap();
+    assert_eq!(with_model[0].bug_report.as_ref().unwrap().title, report);
+    assert_eq!(
+        pool.drafts.load(Ordering::SeqCst),
+        1,
+        "a retained report is not drafted again"
+    );
+}
+
 #[tokio::test]
 async fn scan_reports_when_artifact_collection_is_limited() {
     let files: Vec<_> = (0..=hf_crash::MAX_CRASH_ARTIFACTS)

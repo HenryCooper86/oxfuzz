@@ -204,9 +204,15 @@ impl ServiceContainer {
                 // A held finding stays held, and its review stays recorded,
                 // until a later control replay of the same crash replaces it.
                 crash.control_replay.clone_from(&retained.control_replay);
+                // A drafted report describes the finding, not the pass that
+                // drafted it: every later pass keeps it, so the early
+                // classification write does not erase it and the drafting
+                // phase skips what is already there.
+                crash.bug_report.clone_from(&retained.bug_report);
                 if self.scan_control.is_some() {
-                    // Classification-only scans must not erase earlier enrichment.
-                    crash.bug_report.clone_from(&retained.bug_report);
+                    // A classification-only scan runs no minimizer, so it also
+                    // keeps the earlier pass's minimization. A full pass
+                    // derives that again from the original input.
                     crash.reproduction.clone_from(&retained.reproduction);
                     crash.minimized = retained.minimized;
                     crash.input_path.clone_from(&retained.input_path);
