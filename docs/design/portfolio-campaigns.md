@@ -42,7 +42,10 @@ archiving a user's database.
 `record_success` advances the target cursor once after a successful campaign
 outcome, adds every completed fuzz iteration to `runs_done`, and adds measured
 wall-clock campaign work to `secs_done`. Failed attempts and skipped fires do not
-consume the success budget. A per-schedule dispatch permit covers reading this
+consume the success budget. Deleting a schedule forgets its state; a run still
+in flight when its schedule is deleted keeps running (deletion does not cancel
+it), and its late result does not re-create the deleted schedule's state.
+A per-schedule dispatch permit covers reading this
 state, executing the campaign, and persisting its result; overlapping fires for
 that schedule skip rather than reuse an uncharged allowance. Different schedules
 still run concurrently under the global cap.
