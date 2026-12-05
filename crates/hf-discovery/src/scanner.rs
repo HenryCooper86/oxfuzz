@@ -323,7 +323,10 @@ fn scan_lexical(
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
-        if !exts.contains(&ext) || skip_file(path) {
+        // The filters judge the path below the project root: the directories
+        // the project itself is checked out under say nothing about it.
+        let relative = path.strip_prefix(root).unwrap_or(path);
+        if !exts.contains(&ext) || skip_file(relative) {
             continue;
         }
         files.push(path.to_path_buf());
@@ -4206,5 +4209,60 @@ mod tests {
         ids.sort();
         rescan_ids.sort();
         assert_eq!(ids, rescan_ids, "ids are deterministic across scans");
+    }
+
+    #[tokio::test]
+    async fn a_project_checked_out_under_a_test_or_vendor_directory_is_still_scanned() {
+        let parent = tempfile::tempdir().unwrap();
+        let cases: [(TargetLanguage, &str, &str); 4] = [
+            (
+                TargetLanguage::Go,
+                "parser.go",
+                "package p
+
+func Parse(data []byte) int { return 0 }
+",
+            ),
+            (
+                TargetLanguage::Python,
+                "parser.py",
+                "def parse(data):\n    return data\n",
+            ),
+            (
+                TargetLanguage::Java,
+                "Frames.java",
+                "public class Frames {\n    public static int parse(byte[] data) { return 0; }\n}\n",
+            ),
+            (
+                TargetLanguage::JavaScript,
+                "parser.js",
+                "function parse(data) { return data; }\nmodule.exports = { parse };\n",
+            ),
+        ];
+        for outer in ["vendor", "test", "tests", "node_modules", "__tests__"] {
+            for (lang, file, src) in cases {
+                let project = parent.path().join(outer).join(lang.as_str());
+                std::fs::create_dir_all(&project).unwrap();
+                std::fs::write(project.join(file), src).unwrap();
+                let inventory = super::discover(&project, lang).await.unwrap();
+                assert!(
+                    !inventory.candidates.is_empty(),
+                    "{} project under `{outer}` yielded no candidates",
+                    lang.as_str()
+                );
+            }
+        }
+        // The filters still apply below the project root.
+        let project = parent.path().join("proj");
+        std::fs::create_dir_all(project.join("vendor")).unwrap();
+        std::fs::write(
+            project.join("vendor/dep.py"),
+            "def parse(data):\n    return data\n",
+        )
+        .unwrap();
+        let inventory = super::discover(&project, TargetLanguage::Python)
+            .await
+            .unwrap();
+        assert!(inventory.candidates.is_empty());
     }
 }
