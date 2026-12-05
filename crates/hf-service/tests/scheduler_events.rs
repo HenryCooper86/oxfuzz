@@ -356,6 +356,8 @@ async fn persisted_event_schedule_loads_on_restart_and_evaluates() {
 /// can be switched to fail the fuzz engine command (for `run.failed`).
 struct CampaignRuntime {
     fail_fuzz: std::sync::atomic::AtomicBool,
+    /// End the libFuzzer campaign command at the sandbox wall-clock cap.
+    time_out_fuzz: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -391,12 +393,18 @@ impl RuntimeAdapter for CampaignRuntime {
                 "engine exploded in test: {cmd:?}"
             )));
         }
+        let capped = self.time_out_fuzz.load(std::sync::atomic::Ordering::SeqCst)
+            && cmd.iter().any(|arg| arg.starts_with("-max_total_time"));
         Ok(CommandResult {
             exit_code: 0,
             stdout: "DONE exec/s: 64".to_owned(),
             stderr: String::new(),
             workspace: cwd.to_path_buf(),
-            termination: CommandTermination::Completed,
+            termination: if capped {
+                CommandTermination::TimedOut
+            } else {
+                CommandTermination::Completed
+            },
         })
     }
 
@@ -489,6 +497,7 @@ async fn campaign_fixture(name: &str) -> CampaignFixture {
     );
     let runtime = Arc::new(CampaignRuntime {
         fail_fuzz: std::sync::atomic::AtomicBool::new(false),
+        time_out_fuzz: std::sync::atomic::AtomicBool::new(false),
     });
     let container = ServiceContainer::new(runtime.clone(), Some(Arc::new(CodeBlockPool)))
         .with_store(Arc::clone(&store));
@@ -656,5 +665,44 @@ async fn run_failed_fires_matching_event_schedule() {
     assert!(
         executions.iter().all(|e| e.schedule_id != on_completed.id),
         "a failed run must not fire run.completed listeners: {executions:?}"
+    );
+}
+
+/// A run the sandbox wall-clock cap stopped keeps its summary but is stored
+/// `Failed`, so it fires `run.failed` listeners, not `run.completed` ones.
+#[tokio::test]
+async fn a_run_stopped_at_the_wall_clock_cap_fires_run_failed() {
+    let fixture = campaign_fixture("run-capped-event").await;
+    let (scheduler, on_completed, on_failed) = start_scheduler_with_listeners(&fixture).await;
+    fixture
+        .runtime
+        .time_out_fuzz
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    // Swallowed: whether the campaign reports the capped run as an error is
+    // not under test; the event it emitted is.
+    let _ = fixture
+        .container
+        .run_campaign(
+            &fixture.project,
+            Some("parse_entry"),
+            EngineKind::LibFuzzer,
+            TargetLanguage::C,
+            1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            1,
+        )
+        .await;
+
+    wait_for_execution(&scheduler, &on_failed.id).await;
+    scheduler.stop().await;
+    let executions = scheduler.recent_executions(20).await.unwrap();
+    assert!(
+        executions.iter().all(|e| e.schedule_id != on_completed.id),
+        "a capped run must not fire run.completed listeners: {executions:?}"
     );
 }

@@ -444,6 +444,24 @@ fn syzkaller_failure_message(exit_code: i32, detail: &str, budget_mb: u64) -> St
     }
 }
 
+/// The status a userspace run that ended with `termination` is stored with,
+/// reported to lifecycle subscribers and announced by its scheduler event.
+///
+/// The sandbox cap is a backstop over the fuzzer's own self-limit, and nothing
+/// enforces that limit but the fuzzer itself, so reaching the cap can mean a
+/// slow shutdown or a wedged harness. The run's evidence is kept either way;
+/// the status keeps the overrun visible rather than reporting a campaign that
+/// never finished as `Done`. A kernel campaign differs: an inner `timeout`
+/// bounds it, so its outer deadline is only a slow teardown
+/// ([`syzkaller_terminal_status`]).
+fn userspace_terminal_status(termination: hf_core::runtime::CommandTermination) -> RunStatus {
+    match termination {
+        hf_core::runtime::CommandTermination::Cancelled => RunStatus::Cancelled,
+        hf_core::runtime::CommandTermination::TimedOut => RunStatus::Failed,
+        hf_core::runtime::CommandTermination::Completed => RunStatus::Done,
+    }
+}
+
 fn syzkaller_terminal_status(termination: hf_core::runtime::CommandTermination) -> RunStatus {
     if termination == hf_core::runtime::CommandTermination::Cancelled {
         RunStatus::Cancelled
@@ -1098,8 +1116,10 @@ impl ServiceContainer {
 
     /// Run a fuzzer to termination and notify event-driven schedules about the
     /// outcome: `run.completed` on success (cancellation included), `run.failed`
-    /// when a started run terminates with a failure. Errors before the run
-    /// becomes durable are rejections, not run failures, and emit nothing.
+    /// when a started run terminates with a failure -- an error, or a run the
+    /// sandbox wall-clock cap stopped, which keeps its summary but is stored
+    /// `Failed`. Errors before the run becomes durable are rejections, not run
+    /// failures, and emit nothing.
     ///
     /// `policy` governs the run's LLM dictionary augmentation (see
     /// [`Self::augment_dictionary_llm`]).
@@ -1147,6 +1167,19 @@ impl ServiceContainer {
             )
             .await;
         match &result {
+            Ok(summary) if userspace_terminal_status(summary.termination) == RunStatus::Failed => {
+                self.emit_scheduler_event(
+                    crate::scheduler::EVENT_RUN_FAILED,
+                    serde_json::json!({
+                        "project": project.display().to_string(),
+                        "target": target,
+                        "run_id": summary.run_id.to_string(),
+                        "engine": engine.as_str(),
+                        "error": "the sandbox wall-clock cap stopped the run before the fuzzer ended it",
+                    }),
+                )
+                .await;
+            }
             Ok(summary) => {
                 self.emit_scheduler_event(
                     crate::scheduler::EVENT_RUN_COMPLETED,
@@ -1793,16 +1826,7 @@ impl ServiceContainer {
         if let Some(stats) = afl_stats {
             watched(FuzzProgress::Stats(stats.to_engine_stats()));
         }
-        let status = match result.termination {
-            hf_core::runtime::CommandTermination::Cancelled => RunStatus::Cancelled,
-            // The sandbox cap is a backstop over the fuzzer's own self-limit, and
-            // nothing enforces that limit but the fuzzer itself, so reaching the
-            // cap can mean a slow shutdown or a wedged harness. The evidence
-            // above is kept either way; the status keeps the overrun visible
-            // rather than reporting a campaign that never finished as `Done`.
-            hf_core::runtime::CommandTermination::TimedOut => RunStatus::Failed,
-            hf_core::runtime::CommandTermination::Completed => RunStatus::Done,
-        };
+        let status = userspace_terminal_status(result.termination);
         let status_update = store
             .set_run_status(run_record.id, status, Some(Utc::now()))
             .await;
@@ -2397,13 +2421,9 @@ impl ServiceContainer {
                     .await;
                 match result {
                     Ok(summary) => {
-                        let status = if summary.termination
-                            == hf_core::runtime::CommandTermination::Cancelled
-                        {
-                            RunLifecycleStatus::Cancelled
-                        } else {
-                            RunLifecycleStatus::Done
-                        };
+                        let status = RunLifecycleStatus::from(userspace_terminal_status(
+                            summary.termination,
+                        ));
                         notify_run_subscriber(|| on_status(summary.run_id, status));
                     }
                     Err(error) => {

@@ -1038,6 +1038,106 @@ async fn a_wall_clock_killed_run_persists_the_coverage_it_measured() {
     let _ = fs::remove_dir_all(&workspace);
 }
 
+/// The lifecycle status a background launch reports for a run killed at the
+/// sandbox wall-clock cap is the status the run is stored with.
+#[tokio::test]
+async fn a_wall_clock_killed_background_run_reports_the_status_it_is_stored_with() {
+    use std::fs;
+    isolate_workspace();
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("timeout_background_proj");
+    fs::create_dir_all(&project).unwrap();
+    let target = "parse_capped";
+    fs::write(
+        project.join("parse.c"),
+        "#include <stddef.h>\nint parse_capped(const unsigned char *data, size_t size) { return size && data[0]; }\n",
+    )
+    .unwrap();
+    let workspace = hf_service::workspace_dir(&project, target);
+    fs::create_dir_all(workspace.join("corpus")).unwrap();
+    fs::write(workspace.join(format!("fuzz_{target}")), b"#!/bin/true").unwrap();
+
+    let store = Arc::new(
+        hf_storage::Store::connect(dir.path().join("t.db"))
+            .await
+            .expect("connect store"),
+    );
+    let container = ServiceContainer::new(
+        Arc::new(TimedOutRuntime),
+        Some(hf_test_utils::approving_harness_review_pool()),
+    )
+    .with_store(Arc::clone(&store));
+    container
+        .harness_compile(
+            "int LLVMFuzzerTestOneInput(const unsigned char *data, unsigned long size) { return size && data[0]; }".to_owned(),
+            &project,
+            hf_core::engine::EngineKind::LibFuzzer,
+            target,
+            hf_core::target::TargetLanguage::C, None,
+            false,
+        )
+        .await
+        .expect("compile harness");
+    container
+        .harness_smoke(
+            &project,
+            target,
+            hf_core::engine::EngineKind::LibFuzzer,
+            hf_core::target::TargetLanguage::C,
+        )
+        .await
+        .expect("smoke harness");
+    container
+        .harness_promote(&project, target, hf_core::engine::EngineKind::LibFuzzer)
+        .await
+        .expect("promote harness");
+
+    let (terminal_tx, terminal_rx) = tokio::sync::oneshot::channel();
+    let terminal_tx = Arc::new(std::sync::Mutex::new(Some(terminal_tx)));
+    let status_sink = Arc::new(
+        move |run_id: uuid::Uuid, status: hf_service::RunLifecycleStatus| {
+            if status != hf_service::RunLifecycleStatus::Running {
+                if let Some(sender) = terminal_tx.lock().unwrap().take() {
+                    let _ = sender.send((run_id, status));
+                }
+            }
+        },
+    );
+    let run_id = container
+        .start_fuzzer(
+            project.clone(),
+            target.to_owned(),
+            hf_core::engine::EngineKind::LibFuzzer,
+            60,
+            None,
+            hf_service::AiPolicy::Auto,
+            Arc::new(|_, _| {}),
+            status_sink,
+        )
+        .await
+        .expect("background run should start");
+
+    let terminal = tokio::time::timeout(std::time::Duration::from_secs(10), terminal_rx)
+        .await
+        .expect("terminal callback should arrive")
+        .expect("terminal sender should remain alive");
+    let stored = store
+        .get_run(run_id)
+        .await
+        .unwrap()
+        .expect("run persisted")
+        .status;
+    assert_eq!(stored, hf_storage::RunStatus::Failed);
+    assert_eq!(
+        terminal,
+        (run_id, hf_service::RunLifecycleStatus::Failed),
+        "the reported status must match the stored one"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
 #[tokio::test]
 async fn background_start_returns_a_durable_cancellable_run_id() {
     use std::fs;

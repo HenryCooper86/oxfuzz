@@ -230,7 +230,7 @@ has today:
 |------------|-----------|----------------|
 | `crash.found` | triage completion with classified crashes (`triage_run_record_inner`) | `project`, `target`, `run_id`, `crashes` |
 | `run.completed` | fuzz-run termination, success or cancellation (`run_fuzzer_with_started`) | `project`, `target`, `run_id`, `engine`, `edges`, `execs`, `crashes`, `termination` |
-| `run.failed` | a *started* fuzz run terminating with a failure | `project`, `target`, `run_id`, `engine`, `error` |
+| `run.failed` | a *started* fuzz run terminating with a failure, including one the sandbox wall-clock cap stopped (stored `Failed` with its evidence kept) | `project`, `target`, `run_id`, `engine`, `error` |
 
 `ServiceContainer` holds a late-bound, clone-shared `Weak<SchedulerManager>`
 slot that `CampaignScheduler::try_start` binds; every surface built from that
