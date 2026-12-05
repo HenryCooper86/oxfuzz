@@ -45,6 +45,9 @@ _OPERATIONS = frozenset(
 )
 
 _CLASSIC_CAN_FRAME_BYTES = 8
+_STANDARD_CAN_ID_MAX = 0x7FF
+_EXTENDED_CAN_ID_MAX = 0x1FFFFFFF
+_NORMAL_FIXED_PHYSICAL_PREFIX = 0x18DA
 
 # Read-only UDS discovery probes: the exact request bytes sent per service id.
 # Only non-actuating, non-security services with fixed safe sub-functions.
@@ -824,6 +827,25 @@ def _classify_uds_response(sid: int, data: bytes) -> tuple[bool, int | None] | N
     return None
 
 
+def _uds_response_id(request_id: int) -> int:
+    """The physical-addressing response id for a UDS request id: +8 inside the
+    11-bit range, target and source swapped for 29-bit normal fixed addressing
+    (0x18DA<target><source>). Any other id has no derivable response."""
+    if 0 <= request_id <= _STANDARD_CAN_ID_MAX:
+        response_id = request_id + 8
+        if response_id <= _STANDARD_CAN_ID_MAX:
+            return response_id
+    elif request_id >> 16 == _NORMAL_FIXED_PHYSICAL_PREFIX and request_id <= _EXTENDED_CAN_ID_MAX:
+        target = (request_id >> 8) & 0xFF
+        source = request_id & 0xFF
+        return (_NORMAL_FIXED_PHYSICAL_PREFIX << 16) | (source << 8) | target
+    raise validation_error(
+        "request id has no derivable UDS response id",
+        field="payload.request_ids",
+        details={"request_id": request_id},
+    )
+
+
 def _int_list(value: Any, field: str) -> list[int]:
     if not isinstance(value, list) or not value:
         raise validation_error(f"{field} must be a non-empty array", field=field)
@@ -948,6 +970,7 @@ def _scan_uds(
                 "request id is not in the approved allowlist",
                 field="payload.request_ids",
             )
+    response_ids = {request_id: _uds_response_id(request_id) for request_id in request_ids}
     for service in services:
         if service not in allowed_services or service not in _UDS_PROBES:
             raise SidecarError(
@@ -963,7 +986,7 @@ def _scan_uds(
     )
     ecus: list[dict[str, Any]] = []
     for request_id in request_ids:
-        response_id = request_id + 8  # 11-bit UDS response convention
+        response_id = response_ids[request_id]
         discovered: list[dict[str, Any]] = []
         for service in services:
             probe = _UDS_PROBES[service]
