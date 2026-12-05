@@ -132,7 +132,10 @@ steps through `hf-runtime` with the pinned image and no network access:
 Each command uses an operation-owned writable directory below the managed
 workspace. The original run inputs and corpus remain read-only. The service
 revalidates retained digests before the first command and the patched binary
-digest before every patched execution.
+digest before every patched execution: the patched replay, each regression
+case, and the follow-up run. A patched binary that no longer has its build's
+digest, or cannot be read, is not executed, and the stage is inconclusive
+(`patched_binary_changed`).
 
 ## 6. Evidence and Result Rules
 

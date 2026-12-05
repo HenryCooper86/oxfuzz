@@ -503,9 +503,15 @@ impl ServiceContainer {
         )
         .await;
 
+        // A passed build always carries the patched digest; every later stage
+        // revalidates the binary against it before each execution.
+        let patched_digest = patched_binary_sha256
+            .as_deref()
+            .filter(|_| passed_stage(&patch_build));
+
         // Stage 3: the same reproducer must no longer crash the patched binary.
-        let patched_replay = if passed_stage(&patch_build) {
-            stage_patched_replay(&runtime, context, &opts).await
+        let patched_replay = if let Some(digest) = patched_digest {
+            stage_patched_replay(&runtime, context, &opts, digest).await
         } else {
             skipped("skipped_upstream")
         };
@@ -519,11 +525,12 @@ impl ServiceContainer {
         .await;
 
         // Stage 4: the retained corpus must not crash the patched binary.
-        let regression = if passed_stage(&patched_replay) {
-            stage_regression(&runtime, context, &opts).await
-        } else {
-            skipped("skipped_upstream")
-        };
+        let regression =
+            if let (true, Some(digest)) = (passed_stage(&patched_replay), patched_digest) {
+                stage_regression(&runtime, context, &opts, digest).await
+            } else {
+                skipped("skipped_upstream")
+            };
         self.advance_after(
             store,
             operation_id,
@@ -535,11 +542,12 @@ impl ServiceContainer {
 
         // Stage 5: a bounded fuzzing pass against the patched binary must not
         // find a new crash.
-        let follow_up_fuzz = if passed_stage(&regression) {
-            stage_follow_up_fuzz(&runtime, context, &opts).await
-        } else {
-            skipped("skipped_upstream")
-        };
+        let follow_up_fuzz =
+            if let (true, Some(digest)) = (passed_stage(&regression), patched_digest) {
+                stage_follow_up_fuzz(&runtime, context, &opts, digest).await
+            } else {
+                skipped("skipped_upstream")
+            };
 
         let binding = &context.binding;
         SandboxVerificationEvidence {
@@ -1253,6 +1261,22 @@ fn step_end(result: Result<CommandResult, ClassifiedError>, step: &str) -> StepE
     }
 }
 
+/// Detail code of a stage that found the patched binary no longer the one
+/// the build produced.
+const PATCHED_BINARY_CHANGED: &str = "patched_binary_changed";
+
+/// Whether the patched binary still has the digest its build recorded. An
+/// unreadable binary has not.
+async fn patched_binary_unchanged(context: &VerificationContext, expected: &str) -> bool {
+    let unchanged = patched_binary_digest(context)
+        .await
+        .is_some_and(|digest| digest == expected);
+    if !unchanged {
+        tracing::error!("the patched binary changed after its build; not executing it");
+    }
+    unchanged
+}
+
 /// The digest of the patched binary, or `None` when it cannot be read.
 async fn patched_binary_digest(context: &VerificationContext) -> Option<String> {
     let patched_path = context.patched_binary();
@@ -1274,6 +1298,7 @@ async fn stage_patched_replay(
     runtime: &Arc<dyn RuntimeAdapter>,
     context: &VerificationContext,
     opts: &SandboxOptions,
+    patched_sha256: &str,
 ) -> VerificationStageEvidence {
     let spec = &context.binding.verification_spec;
     let Some(reproducer) = sandbox_path(&context.run_root, SANDBOX_EVIDENCE, &context.reproducer)
@@ -1281,6 +1306,9 @@ async fn stage_patched_replay(
         tracing::warn!("the reproducer is not retained in the run's evidence");
         return inconclusive("patched_replay_runtime_error", 1);
     };
+    if !patched_binary_unchanged(context, patched_sha256).await {
+        return inconclusive(PATCHED_BINARY_CHANGED, 1);
+    }
     match runtime
         .as_ref()
         .run_command_opts(
@@ -1313,6 +1341,7 @@ async fn stage_regression(
     runtime: &Arc<dyn RuntimeAdapter>,
     context: &VerificationContext,
     opts: &SandboxOptions,
+    patched_sha256: &str,
 ) -> VerificationStageEvidence {
     let spec = &context.binding.verification_spec;
     let entries = list_corpus(&context.corpus_dir, spec.max_regression_cases);
@@ -1328,6 +1357,11 @@ async fn stage_regression(
             inconclusive_run = true;
             continue;
         };
+        // Each replay runs in the build directory and may rewrite the binary
+        // the next one executes.
+        if !patched_binary_unchanged(context, patched_sha256).await {
+            return inconclusive(PATCHED_BINARY_CHANGED, entries.len());
+        }
         match runtime
             .as_ref()
             .run_command_opts(
@@ -1364,6 +1398,7 @@ async fn stage_follow_up_fuzz(
     runtime: &Arc<dyn RuntimeAdapter>,
     context: &VerificationContext,
     opts: &SandboxOptions,
+    patched_sha256: &str,
 ) -> VerificationStageEvidence {
     let spec = &context.binding.verification_spec;
     let Some(retained_corpus) =
@@ -1408,6 +1443,9 @@ async fn stage_follow_up_fuzz(
     let opts = &opts;
     let mut limits = resource_limits(spec, spec.follow_up_fuzz_seconds + FOLLOW_UP_GRACE_SECS);
     limits.env = plan.env;
+    if !patched_binary_unchanged(context, patched_sha256).await {
+        return inconclusive(PATCHED_BINARY_CHANGED, 1);
+    }
     match runtime
         .as_ref()
         .run_command_opts(&plan.command, &context.follow_up_dir, &limits, opts)

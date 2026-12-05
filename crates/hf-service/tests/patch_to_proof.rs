@@ -31,6 +31,9 @@ struct VerificationRuntime {
     original_replay: Option<(i32, &'static str)>,
     /// A program whose run the sandbox does not complete.
     unfinished: Option<(&'static str, Unfinished)>,
+    /// The patched replay overwrites the patched binary in its writable
+    /// working directory, as an input-driven program can.
+    patched_replay_rewrites_binary: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -82,6 +85,11 @@ impl RuntimeAdapter for VerificationRuntime {
                     termination,
                 });
             }
+        }
+        if self.patched_replay_rewrites_binary
+            && cmd == ["/work/fuzz_parse_packet", "/evidence/out/crash-proof"]
+        {
+            std::fs::write(cwd.join("fuzz_parse_packet"), b"rewritten-binary").unwrap();
         }
         if cmd.first().is_some_and(|program| program == "bash") {
             std::fs::write(cwd.join("fuzz_parse_packet"), b"patched-binary").unwrap();
@@ -418,6 +426,38 @@ async fn an_original_replay_the_sandbox_failed_or_killed_does_not_count_as_repro
             "exit {exit_code}: no later stage runs"
         );
     }
+}
+
+/// The patched binary is revalidated before every execution of it. Here the
+/// patched replay rewrites it; the corpus replays and follow-up fuzzing that
+/// came next ran the rewritten file and verified the fix.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_patched_binary_that_changed_after_its_build_is_not_executed_again() {
+    let (container, runtime, _project, run_id, finding_id) = fixture_with(VerificationRuntime {
+        patched_replay_rewrites_binary: true,
+        ..VerificationRuntime::default()
+    })
+    .await;
+    let terminal = verify_to_completion(&container, run_id, finding_id).await;
+    assert_eq!(terminal.status, RemediationOperationStatus::Inconclusive);
+    let evidence = terminal.verification.expect("terminal sandbox evidence");
+    assert_eq!(evidence.patched_replay.detail_code, "patched_replay_clean");
+    assert_eq!(evidence.regression.detail_code, "patched_binary_changed");
+    let calls = runtime.calls();
+    assert!(
+        !calls.contains(&vec![
+            "/work/fuzz_parse_packet".to_owned(),
+            "/evidence/corpus/seed".to_owned()
+        ]),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|command| command
+            .iter()
+            .any(|value| value.starts_with("-max_total_time="))),
+        "{calls:?}"
+    );
 }
 
 /// A patch or build the sandbox did not finish says nothing about the patch.
