@@ -1722,6 +1722,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_health_ping_keeps_a_long_retry_after_freeze() {
+        let pool = ProviderPoolImpl::from_providers(
+            vec![MockProvider::failing("p1", vec!["gen"])],
+            &test_config(),
+        );
+        pool.providers[0]
+            .freeze_manager
+            .freeze("rate limited".into(), Some(Duration::from_hours(1)));
+
+        assert_eq!(pool.thaw_frozen_providers().await, 0);
+
+        let status = &pool.provider_statuses().await[0];
+        assert!(status.is_frozen);
+        let remaining = status.thaw_at.expect("temporary freeze") - chrono::Utc::now();
+        assert!(
+            remaining > chrono::Duration::minutes(59),
+            "a failed ping shortened the freeze to {remaining}"
+        );
+    }
+
+    #[tokio::test]
     async fn thaw_frozen_providers_never_pings_a_provider_that_is_not_frozen() {
         let (provider, recorded_request) = MockProvider::ok_with_recorder("p1", vec!["gen"]);
         let pool = ProviderPoolImpl::from_providers(vec![provider], &test_config());
