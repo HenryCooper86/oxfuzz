@@ -3070,6 +3070,13 @@ fn heuristic_draft(
     if candidate.language == TargetLanguage::JavaScript {
         return javascript_template_draft(candidate, engine, sanitizer, persistent);
     }
+    if candidate.language == TargetLanguage::Rust {
+        return Err(ClassifiedError::Validation(format!(
+            "'{}' is a Rust target and has no model-free harness template: the cargo-fuzz \
+             target needs a model-drafted harness, so configure an LLM provider",
+            candidate.symbol
+        )));
+    }
     let includes = generate_includes(candidate);
     let forward_decl = generate_forward_decl(&candidate.symbol, candidate.signature.as_deref());
     let (support, mut body) = generate_harness_parts(
@@ -3395,14 +3402,11 @@ fn generate_forward_decl(symbol: &str, signature: Option<&str>) -> String {
     if trimmed.is_empty() {
         return format!("int {symbol}();");
     }
-    // If the declarator already has a return type prefix, keep it; otherwise
-    // assume int.
-    let has_return_type = trimmed.split_whitespace().next().is_some_and(|first_word| {
-        // If the first token contains the function name (starts with the
-        // symbol or has no space before the opening paren) there is no
-        // explicit return type in the declarator.
-        !first_word.starts_with(symbol) && first_word != symbol
-    });
+    // The declarator has no return type when the text before its parameter
+    // list is just the symbol.
+    let has_return_type = trimmed
+        .split_once('(')
+        .is_none_or(|(head, _)| head.trim() != symbol);
     if has_return_type {
         format!("{};", without_leading_attribute_macros(trimmed, symbol))
     } else {
@@ -3533,9 +3537,19 @@ fn length_hint(param: &str) -> Option<LengthOf> {
 /// earliest buffer before it that has none yet -- `size` for the input, the
 /// allocated capacity for an output -- or `size` when no buffer precedes it.
 fn parameter_roles(params: &[&str], project_root: Option<&Path>) -> Vec<TemplateParam> {
+    let tokens = |param: &str| -> Vec<String> {
+        param
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let is_const = |param: &str| tokens(param).iter().any(|token| token == "const");
     let byte_pointer = |param: &str| {
         param.matches('*').count() == 1
-            && (param.contains("char") || param.contains("uint8") || param.contains("void"))
+            && tokens(param)
+                .iter()
+                .any(|token| token == "char" || token == "void" || token.starts_with("uint8"))
     };
     let base_of = |param: &str| -> String {
         param[..param.find('*').unwrap_or(param.len())]
@@ -3546,7 +3560,7 @@ fn parameter_roles(params: &[&str], project_root: Option<&Path>) -> Vec<Template
     };
     let input = params
         .iter()
-        .position(|param| byte_pointer(param) && param.contains("const"))
+        .position(|param| byte_pointer(param) && is_const(param))
         .or_else(|| params.iter().position(|param| byte_pointer(param)));
     let mut roles = Vec::with_capacity(params.len());
     // Buffers still waiting for a length, earliest first.
@@ -3560,7 +3574,7 @@ fn parameter_roles(params: &[&str], project_root: Option<&Path>) -> Vec<Template
             TemplateParam::Input
         } else if param.contains('*') && base == "void" {
             TemplateParam::Null
-        } else if byte_pointer(param) && !param.contains("const") {
+        } else if byte_pointer(param) && !is_const(param) {
             awaiting_length.push_back(false);
             output_seen = true;
             TemplateParam::Output(base)
@@ -3908,6 +3922,49 @@ mod heuristic_harness_tests {
         assert_eq!(
             super::generate_forward_decl("parse", Some("BOOL parse(const char *s)")),
             "BOOL parse(const char *s);"
+        );
+    }
+
+    #[test]
+    fn a_rust_target_has_no_model_free_draft() {
+        let error = super::heuristic_draft(
+            &candidate(hf_core::target::TargetLanguage::Rust),
+            hf_core::engine::EngineKind::LibFuzzer,
+            hf_core::target::Sanitizer::Address,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Rust"), "{error}");
+    }
+
+    #[test]
+    fn a_return_type_that_starts_with_the_symbol_name_is_kept() {
+        assert_eq!(
+            super::generate_forward_decl("decode", Some("decode_status decode(const char *s)")),
+            "decode_status decode(const char *s);"
+        );
+        assert_eq!(
+            super::generate_forward_decl("decode", Some("decode(const char *s)")),
+            "int decode(const char *s);"
+        );
+    }
+
+    #[test]
+    fn parameter_roles_match_type_tokens_not_name_substrings() {
+        use super::TemplateParam;
+        let roles = super::parameter_roles(&["struct node *character_count"], None);
+        assert!(
+            !matches!(roles[0], TemplateParam::Input | TemplateParam::Text),
+            "a pointer named character_count is not a byte buffer"
+        );
+        let roles = super::parameter_roles(&["char *first", "char *constraint"], None);
+        assert!(
+            matches!(roles[0], TemplateParam::Input | TemplateParam::Text),
+            "no parameter is const, so the first byte pointer is the input"
+        );
+        assert!(
+            !matches!(roles[1], TemplateParam::Input | TemplateParam::Text),
+            "a parameter named constraint is not const"
         );
     }
 

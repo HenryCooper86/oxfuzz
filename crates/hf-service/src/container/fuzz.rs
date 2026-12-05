@@ -1202,11 +1202,13 @@ fn no_drivable_target_message(
 }
 
 /// Whether a harness for `candidate` can be drafted without a model: always
-/// for C, C++ and Rust (a model or the C template writes any signature), and
-/// for the fixed-template languages when their template accepts it.
+/// for C and C++ (the C template writes any signature), never for Rust (it
+/// has no template; a model writes the cargo-fuzz target), and for the
+/// fixed-template languages when their template accepts it.
 fn template_buildable(candidate: &TargetCandidate, engine: EngineKind) -> bool {
     match candidate.language {
-        TargetLanguage::C | TargetLanguage::Cpp | TargetLanguage::Rust => true,
+        TargetLanguage::C | TargetLanguage::Cpp => true,
+        TargetLanguage::Rust => false,
         TargetLanguage::Go
         | TargetLanguage::Python
         | TargetLanguage::Java
@@ -1387,6 +1389,18 @@ mod template_pick_tests {
         let picked = super::prefer_template_buildable(&drivable, |_| false);
         assert_eq!(picked.unwrap().symbol, "XML.stringToValue");
         assert!(super::prefer_template_buildable::<&TargetCandidate>(&[], |_| true).is_none());
+    }
+
+    #[test]
+    fn a_rust_target_is_not_buildable_from_a_template() {
+        assert!(!super::template_buildable(
+            &in_language(TargetLanguage::Rust),
+            EngineKind::LibFuzzer
+        ));
+        assert!(super::template_buildable(
+            &in_language(TargetLanguage::C),
+            EngineKind::LibFuzzer
+        ));
     }
 
     fn in_language(language: TargetLanguage) -> TargetCandidate {
