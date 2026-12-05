@@ -240,6 +240,8 @@ gate_script_tests() {
     --start-directory scripts/tests \
     --top-level-directory scripts/tests \
     --pattern 'test_*.py'
+  # The unit tests exercise the scanner on fixtures; this runs it on the tree.
+  python3 scripts/check_retired_engine_references.py
   node --test scripts/tests/release_candidate.test.cjs scripts/tests/performance_candidate.test.cjs
 }
 

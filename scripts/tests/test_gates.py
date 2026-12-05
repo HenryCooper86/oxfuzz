@@ -287,6 +287,17 @@ class GateDispatcherTests(unittest.TestCase):
             sorted(features),
         )
 
+    def test_script_tests_gate_scans_the_tree_for_retired_engine_references(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            stub_dir = pathlib.Path(directory)
+            log = stub_dir / "invocations.log"
+            self.make_stub(stub_dir, "python3", f'echo "$*" >> "{log}"\nexit 0')
+            self.make_stub(stub_dir, "node", "exit 0")
+            result = self.run_gates(["script-tests"], stub_dir)
+            recorded = log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("scripts/check_retired_engine_references.py", recorded)
+
     def test_frontend_gate_rejects_advisories_before_running_tests(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             stub_dir = pathlib.Path(directory)
