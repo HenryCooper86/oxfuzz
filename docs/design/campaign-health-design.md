@@ -207,8 +207,9 @@ The configured lookback produces run-ID sets for:
 - `stalled`: campaigns with retained plateau, stale-stats, or explicit
   managed-invocation evidence;
 - `interrupted`: campaign IDs recovered by the run journal; and
-- `unprocessed`: terminal campaigns whose strict closeout view has pending or
-  failed work.
+- `unprocessed`: terminal harness-backed campaigns whose strict closeout view
+  has pending or failed work. A kernel campaign retains no harness, closeout
+  cannot address it, and it is never listed here.
 
 IDs deduplicate within a category and may appear in several categories. The
 pure strict closeout decoder is shared with `campaign-health`; the closeout

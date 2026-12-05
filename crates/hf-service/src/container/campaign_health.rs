@@ -177,12 +177,16 @@ impl ServiceContainer {
             }) {
                 summary.stalled.push(run.id);
             }
-            if matches!(
-                run.status,
-                hf_storage::RunStatus::Done
-                    | hf_storage::RunStatus::Failed
-                    | hf_storage::RunStatus::Cancelled
-            ) && closeout_is_unprocessed(store, run.id).await?
+            // A run without a harness-backed config (a kernel campaign) is
+            // one closeout cannot address, so it never has work to process.
+            if run.config.is_some()
+                && matches!(
+                    run.status,
+                    hf_storage::RunStatus::Done
+                        | hf_storage::RunStatus::Failed
+                        | hf_storage::RunStatus::Cancelled
+                )
+                && closeout_is_unprocessed(store, run.id).await?
             {
                 summary.unprocessed.push(run.id);
             }
@@ -602,13 +606,65 @@ mod tests {
         let mut run = hf_storage::RunRecord::new(
             project.to_string_lossy(),
             hf_core::engine::EngineKind::LibFuzzer,
-            None,
+            Some(harness_run_config()),
             started_at,
         );
         run.id = id;
         run.status = status;
         run.kind = kind;
         store.insert_run(&run).await.unwrap();
+    }
+
+    fn harness_run_config() -> hf_core::engine::FuzzRunConfig {
+        hf_core::engine::FuzzRunConfig {
+            harness_id: Uuid::from_u128(99),
+            engine: hf_core::engine::EngineKind::LibFuzzer,
+            duration: None,
+            max_mem_mb: 512,
+            max_cpus: 1,
+            seed_corpus: None,
+            sanitizer: hf_core::target::Sanitizer::Address,
+            env: Vec::new(),
+            extra_args: Vec::new(),
+            seed: None,
+            replay_of: None,
+            input_manifest_sha256: None,
+            input_timeout: None,
+            resume: false,
+            cmplog: false,
+            stdin_input: false,
+        }
+    }
+
+    /// A kernel campaign fuzzes an image, not a harness, so it retains no
+    /// run config and closeout cannot address it. It has nothing to process.
+    #[tokio::test]
+    async fn a_kernel_campaign_is_never_listed_unprocessed() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(directory.path()).unwrap();
+        let store = Arc::new(
+            hf_storage::Store::connect(directory.path().join("kernel.db"))
+                .await
+                .unwrap(),
+        );
+        let mut kernel = hf_storage::RunRecord::new(
+            project.to_string_lossy(),
+            hf_core::engine::EngineKind::Syzkaller,
+            None,
+            Utc::now() - chrono::Duration::minutes(5),
+        );
+        kernel.status = hf_storage::RunStatus::Done;
+        kernel.kind = hf_storage::RunKind::Campaign;
+        store.insert_run(&kernel).await.unwrap();
+        let container =
+            ServiceContainer::new(Arc::new(hf_runtime::StubRuntime), None).with_store(store);
+
+        let summary = container
+            .morning_health_summary(&project, Utc::now())
+            .await
+            .unwrap();
+
+        assert!(summary.unprocessed.is_empty(), "{:?}", summary.unprocessed);
     }
 
     async fn complete_closeout(store: &hf_storage::Store, run_id: Uuid) {
