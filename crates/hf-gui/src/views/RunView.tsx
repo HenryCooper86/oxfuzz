@@ -157,7 +157,7 @@ export function RunView({
     const harnessState = target
       ? Promise.all([
         getTransport().invoke<{ harness_built: boolean | null }>("artifact_summary", { project: project ?? "", target }),
-        getTransport().invoke<HarnessReviewItem | null>("harness_active_review", { project: project ?? "", target, engine }),
+        getTransport().invoke<HarnessReviewItem | null>("harness_active_review", { project: project ?? "", target }),
       ])
       : Promise.reject(new Error("no target"));
     harnessState

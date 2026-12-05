@@ -322,7 +322,6 @@ export function HarnessView({
         const item = await getTransport().invoke<HarnessReviewItem | null>("harness_active_review", {
           project,
           target: selectedTarget,
-          engine,
         });
         if (cancelled || generation !== draftGeneration.current) return;
         setActiveReview(item);

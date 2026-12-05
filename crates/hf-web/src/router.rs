@@ -3647,14 +3647,18 @@ async fn harness_review_queue(
     Ok(Json(public_value(queue)?))
 }
 
+#[derive(Debug, Deserialize)]
+struct HarnessActiveReviewRequest {
+    project: PathBuf,
+    target: String,
+}
+
+/// The target's active harness, whatever engine it was built for.
 async fn harness_active_review(
     State(state): State<AppState>,
-    Json(req): Json<HarnessQualificationRequest>,
+    Json(req): Json<HarnessActiveReviewRequest>,
 ) -> ApiResult<serde_json::Value> {
     let project = approved_project(&state, &req.project)?;
-    // The page's selected engine is still validated, but the answer is the
-    // target's active harness whatever engine it was built for.
-    parse_engine(&req.engine).map_err(map_err(StatusCode::BAD_REQUEST))?;
     let review = state
         .container
         .harness_active_review(&project, &req.target)
