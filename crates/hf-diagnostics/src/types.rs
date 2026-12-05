@@ -1,4 +1,4 @@
-//! Core diagnostic types for trace, observation, score, and cost storage.
+//! Core diagnostic types for trace, observation, and cost storage.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -254,67 +254,6 @@ impl Observation {
     }
 }
 
-// ─── Score ────────────────────────────────────────────────────
-
-/// Source of a score evaluation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ScoreSource {
-    /// Computed by the system automatically.
-    System,
-    /// Provided by an LLM evaluator.
-    Llm,
-    /// Provided by a human reviewer.
-    Human,
-    /// Provided via user feedback (thumbs up/down, etc.).
-    UserFeedback,
-    /// Imported from an external system (e.g. Langfuse annotations).
-    External,
-}
-
-/// Value of a score — numeric, categorical, or boolean.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ScoreValue {
-    Numeric(f64),
-    Boolean(bool),
-    Categorical(String),
-}
-
-/// A quality / evaluation score attached to a trace or observation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Score {
-    pub id: Uuid,
-    pub trace_id: Uuid,
-    pub observation_id: Option<Uuid>,
-    pub name: String,
-    pub value: ScoreValue,
-    pub source: ScoreSource,
-    pub comment: Option<String>,
-    pub created_at: DateTime<Utc>,
-}
-
-impl Score {
-    /// Create a numeric score.
-    pub fn numeric(
-        trace_id: Uuid,
-        name: impl Into<String>,
-        value: f64,
-        source: ScoreSource,
-    ) -> Self {
-        Self {
-            id: Uuid::new_v4(),
-            trace_id,
-            observation_id: None,
-            name: name.into(),
-            value: ScoreValue::Numeric(value),
-            source,
-            comment: None,
-            created_at: Utc::now(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,14 +309,6 @@ mod tests {
         obs.complete();
         assert_eq!(obs.status, ObservationStatus::Completed);
         assert!(obs.duration_ms().unwrap() >= 0);
-    }
-
-    #[test]
-    fn test_score_creation() {
-        let trace_id = Uuid::new_v4();
-        let score = Score::numeric(trace_id, "accuracy", 0.95, ScoreSource::System);
-        assert_eq!(score.trace_id, trace_id);
-        assert!(matches!(score.value, ScoreValue::Numeric(v) if (v - 0.95).abs() < f64::EPSILON));
     }
 
     // ── Phase 1 tests ─────────────────────────────────────────────
@@ -452,26 +383,5 @@ mod tests {
         obs.status = ObservationStatus::Failed;
         obs.error_message = Some("connection refused".into());
         assert_eq!(obs.error_message.as_deref(), Some("connection refused"));
-    }
-
-    #[test]
-    fn test_boolean_score_creation() {
-        let score = Score {
-            id: Uuid::new_v4(),
-            trace_id: Uuid::new_v4(),
-            observation_id: None,
-            name: "passed".into(),
-            value: ScoreValue::Boolean(true),
-            source: ScoreSource::System,
-            comment: None,
-            created_at: chrono::Utc::now(),
-        };
-        assert!(matches!(score.value, ScoreValue::Boolean(true)));
-    }
-
-    #[test]
-    fn test_user_feedback_source() {
-        let score = Score::numeric(Uuid::new_v4(), "rating", 5.0, ScoreSource::UserFeedback);
-        assert_eq!(score.source, ScoreSource::UserFeedback);
     }
 }
