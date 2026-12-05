@@ -46,8 +46,8 @@ mod corpus;
 pub use binary_assist::{BinaryExplanation, BinarySeedDraft, SeedPreview};
 #[cfg(feature = "binary-only-fuzzing")]
 pub use binary_only::{
-    signal_name as binary_signal_name, BinaryFinding, BinaryFuzzOutcome, BinaryFuzzRequest,
-    BinaryInput, BinaryPersistent, BinaryStage, ElfMachine, MinimizedInput,
+    signal_name as binary_signal_name, BinaryEnd, BinaryFinding, BinaryFuzzOutcome,
+    BinaryFuzzRequest, BinaryInput, BinaryPersistent, BinaryStage, ElfMachine, MinimizedInput,
     MAX_PERSISTENT_ITERATIONS as BINARY_MAX_PERSISTENT_ITERATIONS,
     MESSAGE_SEPARATOR as BINARY_MESSAGE_SEPARATOR,
 };

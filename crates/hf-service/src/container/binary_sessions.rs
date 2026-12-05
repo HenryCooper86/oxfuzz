@@ -453,6 +453,7 @@ mod tests {
             dictionary_tokens: 0,
             compcov: false,
             stopped: false,
+            end: None,
             persistent_entry: None,
             stability_pct: None,
             target_args: Vec::new(),

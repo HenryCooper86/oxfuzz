@@ -199,7 +199,7 @@ pub use container::AnalyzedInventory;
 pub use container::HarnessWorkOrderExportRequest;
 #[cfg(feature = "binary-only-fuzzing")]
 pub use container::{
-    binary_signal_name, parse_binary_dictionary, BinaryExplanation, BinaryFinding,
+    binary_signal_name, parse_binary_dictionary, BinaryEnd, BinaryExplanation, BinaryFinding,
     BinaryFuzzOutcome, BinaryFuzzRequest, BinaryInput, BinaryPersistent, BinaryProfile,
     BinaryProgress, BinarySeedDraft, BinarySessionSummary, BinaryStage, ElfMachine, Linking,
     MinimizedInput, SeedPreview, BINARY_MAX_PERSISTENT_ITERATIONS, BINARY_MESSAGE_SEPARATOR,
