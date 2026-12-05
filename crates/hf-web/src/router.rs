@@ -3518,11 +3518,17 @@ async fn scan_crashes(
     Ok(Json(public_file_rows(crashes)?))
 }
 
+/// Stop a crash scan. A running scan is stopped only for a caller approved
+/// for its project; an id no running scan holds is passed through, so a stop
+/// sent before the scan registers still refuses it.
 async fn cancel_crash_scan(
     State(state): State<AppState>,
     Path(id): Path<uuid::Uuid>,
-) -> Json<hf_service::OperationCancelOutcome> {
-    Json(state.container.cancel_crash_scan(id))
+) -> ApiResult<hf_service::OperationCancelOutcome> {
+    if let Some(project) = state.container.crash_scan_project(id) {
+        approved_project(&state, &project)?;
+    }
+    Ok(Json(state.container.cancel_crash_scan(id)))
 }
 
 #[derive(serde::Deserialize)]

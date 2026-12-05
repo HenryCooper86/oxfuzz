@@ -135,3 +135,92 @@ async fn remediation_routes_reject_a_run_or_crash_outside_approved_roots() {
     )
     .await;
 }
+
+/// Start a crash scan of `project` that stays registered until the returned
+/// sender is dropped: its first progress report blocks the scan.
+async fn held_scan(
+    container: &hf_service::ServiceContainer,
+    project: &std::path::Path,
+) -> (
+    uuid::Uuid,
+    std::sync::mpsc::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let id = uuid::Uuid::new_v4();
+    let (registered, on_registered) = tokio::sync::oneshot::channel::<()>();
+    let (release, on_release) = std::sync::mpsc::channel::<()>();
+    let hold = std::sync::Mutex::new(Some((registered, on_release)));
+    let listener = Arc::new(move |_: hf_service::ScanProgress| {
+        let first = hold.lock().unwrap().take();
+        if let Some((registered, on_release)) = first {
+            // The test is waiting for this signal; it cannot have gone away.
+            registered.send(()).unwrap();
+            // Either a release or the sender being dropped ends the hold.
+            let _released = on_release.recv();
+        }
+    });
+    let scan = {
+        let container = container.clone();
+        let project = project.to_path_buf();
+        tokio::spawn(async move {
+            // The scan finds no run to classify; only its registration matters.
+            let _outcome = container
+                .scan_crashes(&project, "parse", id, listener)
+                .await;
+        })
+    };
+    on_registered.await.unwrap();
+    (id, release, scan)
+}
+
+/// A crash scan is addressed by its id alone; cancelling one must authorize
+/// the project it scans.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crash_scan_cancel_rejects_a_scan_outside_approved_roots() {
+    let approved = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let container = hf_service::ServiceContainer::stubbed();
+    let security =
+        hf_web::WebSecurityConfig::new(None, true, Vec::new(), vec![approved.path().to_path_buf()])
+            .unwrap();
+    let app =
+        hf_web::build_with_state_and_security(hf_web::AppState::new(container.clone()), security);
+    let (outside_scan, outside_release, outside_task) = held_scan(&container, outside.path()).await;
+    let (inside_scan, inside_release, inside_task) = held_scan(&container, approved.path()).await;
+
+    assert_forbidden(
+        &app,
+        Method::POST,
+        &format!("/crashes/scans/{outside_scan}/cancel"),
+        json!({}),
+    )
+    .await;
+    for (id, outcome) in [
+        (inside_scan, "accepted"),
+        (uuid::Uuid::new_v4(), "not_running"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/crashes/scans/{id}/cancel"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            outcome
+        );
+    }
+
+    drop((outside_release, inside_release));
+    outside_task.await.unwrap();
+    inside_task.await.unwrap();
+}
