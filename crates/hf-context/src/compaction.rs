@@ -2,12 +2,8 @@
 //!
 //! Design reference: context-session-design.md §Compaction
 //!
-//! Three strategies are supported:
-//! - **Summarize**: single LLM call summarizes all old messages
-//! - **`SegmentedSummarize`**: divide into segments, summarize each
-//! - **`SelectiveRetain`**: score by importance; keep high-scoring verbatim
-//!
-//! Identifier preservation is enforced post-compaction via configurable policy.
+//! A single LLM call summarizes all old messages; identifiers (URLs, e-mail
+//! addresses, file paths) missing from the summary are logged.
 
 use std::fmt::Write;
 
@@ -18,80 +14,30 @@ use serde::{Deserialize, Serialize};
 // Configuration types
 // ---------------------------------------------------------------------------
 
-/// Compaction strategy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum CompactionStrategy {
-    /// Single LLM call summarizes all old messages.
-    #[default]
-    Summarize,
-    /// Divide into segments, summarize each independently.
-    SegmentedSummarize,
-    /// Score by importance; retain high-scoring, summarize rest.
-    SelectiveRetain,
-}
-
-/// Identifier preservation policy during compaction.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum IdentifierPolicy {
-    /// All identifiers must appear verbatim in summary.
-    #[default]
-    Strict,
-    /// Identifiers may be paraphrased.
-    Relaxed,
-    /// Custom regex patterns specify which to preserve.
-    Custom { patterns: Vec<String> },
-}
-
 /// Compaction configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompactionConfig {
-    /// Strategy to use.
-    #[serde(default)]
-    pub strategy: CompactionStrategy,
-    /// Identifier preservation policy.
-    #[serde(default)]
-    pub identifier_policy: IdentifierPolicy,
     /// Number of recent messages to retain (not compacted).
     #[serde(default = "default_retain_window")]
     pub retain_window: usize,
-    /// Model to use for compaction LLM calls.
-    #[serde(default = "default_compaction_model")]
-    pub model: String,
     /// Maximum retry attempts for LLM calls.
     #[serde(default = "default_max_retries")]
     pub max_retries: u32,
-    /// Number of messages per segment (for `SegmentedSummarize`).
-    #[serde(default = "default_segment_size")]
-    pub segment_size: usize,
 }
 
 fn default_retain_window() -> usize {
     10
 }
 
-fn default_compaction_model() -> String {
-    "gpt-4o-mini".into()
-}
-
 fn default_max_retries() -> u32 {
     3
-}
-
-fn default_segment_size() -> usize {
-    10
 }
 
 impl Default for CompactionConfig {
     fn default() -> Self {
         Self {
-            strategy: CompactionStrategy::default(),
-            identifier_policy: IdentifierPolicy::default(),
             retain_window: default_retain_window(),
-            model: default_compaction_model(),
             max_retries: default_max_retries(),
-            segment_size: default_segment_size(),
         }
     }
 }
@@ -108,9 +54,9 @@ pub struct CompactionResult {
     /// Number of messages compacted.
     pub messages_compacted: usize,
     /// Estimated tokens saved.
-    pub tokens_saved: u32,
+    pub tokens_saved: usize,
     /// Estimated tokens in the summary.
-    pub summary_tokens: u32,
+    pub summary_tokens: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -183,12 +129,9 @@ impl CompactionEngine {
         let compacted = &messages[..to_compact];
 
         // Fallback: simple placeholder summary.
-        let summary = format!(
-            "[Compacted {to_compact} messages using {:?} strategy]",
-            self.config.strategy
-        );
+        let summary = format!("[Compacted {to_compact} messages]");
 
-        let original_tokens: u32 = compacted.iter().map(|m| estimate_tokens(m)).sum();
+        let original_tokens: usize = compacted.iter().map(|m| estimate_tokens(m)).sum();
         let summary_tokens = estimate_tokens(&summary);
 
         CompactionResult {
@@ -197,14 +140,6 @@ impl CompactionEngine {
             tokens_saved: original_tokens.saturating_sub(summary_tokens),
             summary_tokens,
         }
-    }
-
-    /// Compact messages using the configured LLM (async with retry).
-    ///
-    /// Falls back to simple truncation if LLM is unavailable or fails.
-    pub async fn compact_async(&self, messages: &[String]) -> CompactionResult {
-        self.compact_async_with_retain(messages, self.config.retain_window)
-            .await
     }
 
     /// Compact with a custom retain window (async with LLM).
@@ -228,21 +163,13 @@ impl CompactionEngine {
 
         let to_compact = messages.len() - retain_window;
         let compacted = &messages[..to_compact];
-        let original_tokens: u32 = compacted.iter().map(|m| estimate_tokens(m)).sum();
+        let original_tokens: usize = compacted.iter().map(|m| estimate_tokens(m)).sum();
 
         let Some(llm) = &self.llm else {
             return self.compact_with_retain(messages, retain_window);
         };
 
-        let summary = match &self.config.strategy {
-            CompactionStrategy::Summarize => self.summarize_all(llm.as_ref(), compacted).await,
-            CompactionStrategy::SegmentedSummarize => {
-                self.segmented_summarize(llm.as_ref(), compacted).await
-            }
-            CompactionStrategy::SelectiveRetain => {
-                self.selective_retain(llm.as_ref(), compacted).await
-            }
-        };
+        let summary = self.summarize_all(llm.as_ref(), compacted).await;
 
         let summary_tokens = estimate_tokens(&summary);
 
@@ -254,96 +181,11 @@ impl CompactionEngine {
         }
     }
 
-    /// Strategy: Summarize — single LLM call for all messages.
+    /// Single LLM call for all messages.
     async fn summarize_all(&self, llm: &dyn CompactionLlm, messages: &[String]) -> String {
         let prompt = build_summarize_prompt(messages);
         self.call_with_retry_and_validate(llm, &prompt, messages)
             .await
-    }
-
-    /// Strategy: `SegmentedSummarize` — divide into segments, summarize each.
-    async fn segmented_summarize(&self, llm: &dyn CompactionLlm, messages: &[String]) -> String {
-        let segment_size = self.config.segment_size.max(1);
-        let mut segments: Vec<String> = Vec::new();
-
-        for chunk in messages.chunks(segment_size) {
-            let prompt = build_segment_prompt(chunk, segments.len() + 1);
-            let segment_summary = self
-                .call_with_retry(llm, &prompt, chunk)
-                .await
-                .unwrap_or_else(|| truncate_fallback(chunk));
-            segments.push(segment_summary);
-        }
-
-        // Stitch segments together.
-        let mut result = String::new();
-        for (i, seg) in segments.iter().enumerate() {
-            if i > 0 {
-                result.push_str("\n\n");
-            }
-            let _ = write!(result, "[Segment {}] {}", i + 1, seg);
-        }
-
-        // Validate identifiers on the final result.
-        self.validate_identifiers(messages, &result);
-        result
-    }
-
-    /// Strategy: `SelectiveRetain` — score messages, keep important ones verbatim.
-    async fn selective_retain(&self, llm: &dyn CompactionLlm, messages: &[String]) -> String {
-        // Score messages by simple heuristics (length, keywords).
-        let mut sorted: Vec<(usize, f64)> = messages
-            .iter()
-            .enumerate()
-            .map(|(i, m)| (i, score_importance(m)))
-            .collect();
-
-        let threshold_index = (sorted.len() as f64 * 0.3).ceil() as usize;
-        sorted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-        let retain_indices: std::collections::HashSet<usize> = sorted
-            .iter()
-            .take(threshold_index)
-            .map(|(i, _)| *i)
-            .collect();
-
-        let to_summarize: Vec<&String> = messages
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !retain_indices.contains(i))
-            .map(|(_, m)| m)
-            .collect();
-
-        let summary_of_rest = if to_summarize.is_empty() {
-            String::new()
-        } else {
-            let summarize_strs: Vec<String> = to_summarize.iter().map(|s| (*s).clone()).collect();
-            let prompt = build_summarize_prompt(&summarize_strs);
-            self.call_with_retry(llm, &prompt, &summarize_strs)
-                .await
-                .unwrap_or_else(|| truncate_fallback(&summarize_strs))
-        };
-
-        // Build final: retained verbatim + summary of rest.
-        let mut result = String::new();
-        if !summary_of_rest.is_empty() {
-            let _ = write!(
-                result,
-                "[Summary of less important messages] {summary_of_rest}"
-            );
-        }
-
-        for (i, message) in messages.iter().enumerate() {
-            if retain_indices.contains(&i) {
-                if !result.is_empty() {
-                    result.push_str("\n\n");
-                }
-                let _ = write!(result, "[Retained] {message}");
-            }
-        }
-
-        self.validate_identifiers(messages, &result);
-        result
     }
 
     /// Call LLM with retry and identifier validation.
@@ -357,7 +199,7 @@ impl CompactionEngine {
 
         match result {
             Some(summary) => {
-                self.validate_identifiers(original_messages, &summary);
+                Self::validate_identifiers(original_messages, &summary);
                 summary
             }
             // The summarizer failed all retries. Return an EMPTY summary rather
@@ -389,7 +231,7 @@ impl CompactionEngine {
         prompt: &str,
         source: &[String],
     ) -> Option<String> {
-        let source_tokens: u32 = source.iter().map(|m| estimate_tokens(m)).sum();
+        let source_tokens: usize = source.iter().map(|m| estimate_tokens(m)).sum();
 
         for attempt in 0..self.config.max_retries {
             match llm.summarize(prompt).await {
@@ -424,38 +266,19 @@ impl CompactionEngine {
         None
     }
 
-    /// Validate that identifiers from original messages appear in summary.
-    fn validate_identifiers(&self, original_messages: &[String], summary: &str) {
-        match &self.config.identifier_policy {
-            IdentifierPolicy::Strict => {
-                let identifiers = extract_identifiers(original_messages);
-                let missing: Vec<&str> = identifiers
-                    .iter()
-                    .filter(|id| !summary.contains(id.as_str()))
-                    .map(std::string::String::as_str)
-                    .collect();
-                if !missing.is_empty() {
-                    tracing::warn!(
-                        missing_count = missing.len(),
-                        "strict identifier policy: identifiers missing from compaction summary"
-                    );
-                }
-            }
-            IdentifierPolicy::Custom { patterns } => {
-                let original_text: String = original_messages.join("\n");
-                for pattern in patterns {
-                    // Simple substring matching for custom patterns.
-                    if original_text.contains(pattern.as_str())
-                        && !summary.contains(pattern.as_str())
-                    {
-                        tracing::warn!(
-                            pattern,
-                            "custom identifier policy: pattern missing from summary"
-                        );
-                    }
-                }
-            }
-            IdentifierPolicy::Relaxed => {} // No validation needed.
+    /// Log identifiers from the original messages that the summary dropped.
+    fn validate_identifiers(original_messages: &[String], summary: &str) {
+        let identifiers = extract_identifiers(original_messages);
+        let missing: Vec<&str> = identifiers
+            .iter()
+            .filter(|id| !summary.contains(id.as_str()))
+            .map(std::string::String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            tracing::warn!(
+                missing_count = missing.len(),
+                "identifiers missing from compaction summary"
+            );
         }
     }
 }
@@ -470,7 +293,7 @@ impl Default for CompactionEngine {
 // Helpers
 // ---------------------------------------------------------------------------
 
-pub use crate::token_utils::estimate_tokens;
+use crate::token_utils::estimate_tokens;
 
 /// Build a summarization prompt.
 fn build_summarize_prompt(messages: &[String]) -> String {
@@ -483,19 +306,6 @@ fn build_summarize_prompt(messages: &[String]) -> String {
         let _ = writeln!(prompt, "Message {}: {msg}", i + 1);
     }
     prompt.push_str("\nSummary:");
-    prompt
-}
-
-/// Build a segment summarization prompt.
-fn build_segment_prompt(messages: &[String], segment_num: usize) -> String {
-    let mut prompt = format!(
-        "Summarize segment {segment_num} of a conversation. \
-         Preserve key details, identifiers, and decisions:\n\n"
-    );
-    for msg in messages {
-        let _ = writeln!(prompt, "- {msg}");
-    }
-    prompt.push_str("\nSegment summary:");
     prompt
 }
 
@@ -525,49 +335,6 @@ fn extract_identifiers(messages: &[String]) -> Vec<String> {
     identifiers.sort();
     identifiers.dedup();
     identifiers
-}
-
-/// Fallback: truncate messages into a simple summary.
-fn truncate_fallback(messages: &[String]) -> String {
-    format!("[Compacted {} messages — LLM unavailable]", messages.len())
-}
-
-/// Score a message for importance (higher = more important).
-fn score_importance(message: &str) -> f64 {
-    let mut score: f64 = 0.0;
-
-    // Longer messages tend to contain more information.
-    {
-        score += (message.len() as f64).min(500.0) / 500.0;
-    }
-
-    // Messages with code-like content are important.
-    if message.contains("```") || message.contains("fn ") || message.contains("pub ") {
-        score += 0.3;
-    }
-
-    // Messages with file paths are important.
-    if message.contains('/') || message.contains(".rs") || message.contains(".py") {
-        score += 0.2;
-    }
-
-    // Messages with decisions/conclusions.
-    let decision_words = [
-        "decided",
-        "conclusion",
-        "solution",
-        "fix",
-        "resolve",
-        "implement",
-    ];
-    for word in &decision_words {
-        if message.to_lowercase().contains(word) {
-            score += 0.2;
-            break;
-        }
-    }
-
-    score
 }
 
 #[cfg(test)]
@@ -626,78 +393,9 @@ mod tests {
         assert_eq!(result.messages_compacted, 5);
     }
 
-    #[test]
-    fn test_estimate_tokens() {
-        assert_eq!(estimate_tokens(""), 0);
-        assert_eq!(estimate_tokens("1234"), 1);
-        assert_eq!(estimate_tokens("12345"), 2);
-    }
-
-    /// T-P3-01: Summarize strategy produces valid summary.
-    #[tokio::test]
-    async fn test_summarize_strategy_with_llm() {
-        let llm = MockLlm {
-            response: "A conversation about fixing bugs in auth module.".to_string(),
-            should_fail: false,
-        };
-        let engine = CompactionEngine::with_llm(CompactionConfig::default(), Box::new(llm));
-        let messages: Vec<String> = (0..20)
-            .map(|i| format!("message {i} about fixing bugs"))
-            .collect();
-        let result = engine.compact_async(&messages).await;
-        assert_eq!(result.messages_compacted, 10);
-        assert!(result.summary.contains("fixing bugs"));
-    }
-
-    /// T-P3-02: Segmented strategy preserves topic boundaries.
-    #[tokio::test]
-    async fn test_segmented_strategy() {
-        let llm = MockLlm {
-            response: "Segment summary of conversation.".to_string(),
-            should_fail: false,
-        };
-        let config = CompactionConfig {
-            strategy: CompactionStrategy::SegmentedSummarize,
-            segment_size: 5,
-            ..Default::default()
-        };
-        let engine = CompactionEngine::with_llm(config, Box::new(llm));
-
-        let messages: Vec<String> = (0..20)
-            .map(|i| format!("message {i} some content"))
-            .collect();
-        let result = engine.compact_async(&messages).await;
-        assert!(result.messages_compacted > 0);
-        assert!(result.summary.contains("[Segment 1]"));
-        assert!(result.summary.contains("[Segment 2]"));
-    }
-
-    /// T-P3-03: `SelectiveRetain` keeps high-importance messages.
-    #[tokio::test]
-    async fn test_selective_retain_strategy() {
-        let llm = MockLlm {
-            response: "Summary of less important messages.".to_string(),
-            should_fail: false,
-        };
-        let config = CompactionConfig {
-            strategy: CompactionStrategy::SelectiveRetain,
-            ..Default::default()
-        };
-        let engine = CompactionEngine::with_llm(config, Box::new(llm));
-
-        let mut messages: Vec<String> = (0..20).map(|i| format!("message {i} short")).collect();
-        // Add an important message with code.
-        messages[5] = "```rust\nfn main() { /* decided to implement auth */ }\n```".to_string();
-
-        let result = engine.compact_async(&messages).await;
-        assert!(result.messages_compacted > 0);
-        assert!(result.summary.contains("[Retained]"));
-    }
-
     /// T-P3-04: Strict identifier policy validates identifiers.
     #[test]
     fn test_strict_identifier_validation() {
-        let engine = CompactionEngine::new();
         let messages = vec![
             "Check https://example.com for details".to_string(),
             "Email user@test.com about the fix".to_string(),
@@ -709,7 +407,7 @@ mod tests {
         assert!(identifiers.iter().any(|i| i.contains("user@test.com")));
 
         // This should just log warnings, not panic.
-        engine.validate_identifiers(&messages, "A summary without identifiers.");
+        CompactionEngine::validate_identifiers(&messages, "A summary without identifiers.");
     }
 
     /// T-P3-05: LLM failure yields an EMPTY summary so callers keep raw history.
@@ -721,7 +419,9 @@ mod tests {
         };
         let engine = CompactionEngine::with_llm(CompactionConfig::default(), Box::new(llm));
         let messages: Vec<String> = (0..20).map(|i| format!("message {i} content")).collect();
-        let result = engine.compact_async(&messages).await;
+        let result = engine
+            .compact_async_with_retain(&messages, CompactionConfig::default().retain_window)
+            .await;
 
         // When the summarizer is unavailable the summary must be empty, NOT a
         // "[Compacted N messages -- LLM unavailable]" placeholder: callers skip
@@ -836,13 +536,5 @@ mod tests {
             2,
             "a non-shrinking summary must be retried to the bound, not accepted or retried forever"
         );
-    }
-
-    /// Score importance function works.
-    #[test]
-    fn test_score_importance() {
-        let code_msg = "```rust\nfn fix_bug() {}\n```";
-        let short_msg = "ok";
-        assert!(score_importance(code_msg) > score_importance(short_msg));
     }
 }
