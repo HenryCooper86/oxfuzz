@@ -616,9 +616,17 @@ fn extract_java_methods(src: &str, path: &Path, out: &mut Vec<TargetCandidate>) 
             // A top-level type declaration opens or closes the scope the
             // candidates come from.
             let words: Vec<&str> = trimmed.split_whitespace().collect();
-            if let Some(at) = words.iter().position(|word| *word == "class") {
-                let name = words.get(at + 1).map(|word| read_ident(word));
-                in_file_class = name.as_deref() == Some(file_class);
+            let comment = trimmed.starts_with(['/', '*']);
+            if let Some(at) = words.iter().position(|word| {
+                matches!(
+                    word.trim_start_matches('@'),
+                    "class" | "interface" | "enum" | "record"
+                )
+            }) {
+                if !comment {
+                    let name = words.get(at + 1).map(|word| read_ident(word));
+                    in_file_class = name.as_deref() == Some(file_class);
+                }
             }
             continue;
         }
@@ -4353,5 +4361,26 @@ func Parse(data []byte) int { return 0 }
         super::extract_rust_functions(src, Path::new("lib.rs"), &mut out);
         let symbols: Vec<&str> = out.iter().map(|c| c.symbol.as_str()).collect();
         assert_eq!(symbols, ["selfish", "parse"]);
+    }
+
+    #[test]
+    fn java_a_later_top_level_type_does_not_lend_its_methods_to_the_file_class() {
+        let src = "public class Frames {\n\
+                   \x20   public static int parse(byte[] data) { return 0; }\n\
+                   }\n\
+                   \n\
+                   enum Mode {\n\
+                   \x20   A;\n\
+                   \x20   public static Mode of(String text) { return A; }\n\
+                   }\n\
+                   interface Sink {\n\
+                   \x20   public static int drain(byte[] data) { return 0; }\n\
+                   }\n\
+                   record Pair(int a) {\n\
+                   \x20   public static Pair make(byte[] data) { return null; }\n\
+                   }\n";
+        let found = java_candidates("Frames.java", src);
+        let symbols: Vec<&str> = found.iter().map(|c| c.symbol.as_str()).collect();
+        assert_eq!(symbols, ["Frames.parse"]);
     }
 }
