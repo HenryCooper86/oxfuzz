@@ -413,6 +413,32 @@ async fn prune_removes_duplicate_coverage_entries() {
 }
 
 #[tokio::test]
+async fn prune_keeps_the_smallest_input_of_identical_coverage() {
+    let dir = TempDir::new().unwrap();
+    let corpus_root = dir.path().join("corpus");
+    fs::create_dir_all(&corpus_root).unwrap();
+    // `a-big` sorts first but is the largest; `b-same` ties `c-same` on size.
+    fs::write(corpus_root.join("a-big"), b"aaaaaaaaaa").unwrap();
+    fs::write(corpus_root.join("b-same"), b"bb").unwrap();
+    fs::write(corpus_root.join("c-same"), b"cc").unwrap();
+    let mut corpus = list(&corpus_root).unwrap();
+    for entry in &mut corpus.entries {
+        entry.coverage_hash = Some("same-coverage".to_owned());
+    }
+
+    let pruned = prune(corpus).unwrap();
+
+    let names: Vec<_> = pruned
+        .entries
+        .iter()
+        .map(|entry| entry.path.file_name().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["b-same"]);
+    assert!(!corpus_root.join("a-big").exists());
+    assert!(!corpus_root.join("c-same").exists());
+}
+
+#[tokio::test]
 async fn prune_never_deletes_a_path_outside_the_corpus_root() {
     let dir = TempDir::new().unwrap();
     let corpus_root = dir.path().join("corpus");
