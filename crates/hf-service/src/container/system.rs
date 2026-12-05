@@ -280,16 +280,33 @@ impl ServiceContainer {
         // Persist the Markdown under the docs dir, then re-index.
         std::fs::create_dir_all(docs)
             .map_err(|e| ClassifiedError::Internal(format!("mkdir docs: {e}")))?;
-        let stem = Path::new(name)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(name);
-        std::fs::write(docs.join(format!("{stem}.md")), &result.stdout)
+        std::fs::write(docs.join(converted_document_name(name)), &result.stdout)
             .map_err(|e| ClassifiedError::Internal(format!("write doc markdown: {e}")))?;
 
         let config = crate::config::effective_knowledge_config()
             .map_err(|error| ClassifiedError::Validation(format!("oxfuzz.toml: {error}")))?;
         crate::knowledge::index_in_operation(&knowledge, &config)
+    }
+}
+
+/// File name of the Markdown conversion of `name` in the knowledge docs dir.
+/// The source extension is kept, so `notes.md` and `notes.txt` do not
+/// overwrite each other's conversion.
+fn converted_document_name(name: &str) -> String {
+    format!("{name}.md")
+}
+
+#[cfg(test)]
+mod converted_document_name_tests {
+    use super::converted_document_name;
+
+    #[test]
+    fn documents_sharing_a_stem_keep_distinct_conversions() {
+        assert_ne!(
+            converted_document_name("notes.md"),
+            converted_document_name("notes.txt")
+        );
+        assert_eq!(converted_document_name("spec.pdf"), "spec.pdf.md");
     }
 }
 
