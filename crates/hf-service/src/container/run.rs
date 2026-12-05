@@ -1588,12 +1588,12 @@ impl ServiceContainer {
             .await?;
         let run_id = run_record.id;
 
-        // Register a cancellation token so `cancel_run(run_id)` can stop this
+        // Register a cancellation token so `request_run_cancel(run_id)` can stop this
         // run cooperatively. `ActiveRunGuard` removes it again when this scope
         // ends -- crucially, even if the `run_fuzzer` future is dropped/aborted
         // (e.g. wrapped in a `timeout`) rather than returning normally. A plain
         // post-await removal would leak the entry on abort, leaving a phantom
-        // run that `active_run_ids` reports and `cancel_run` can never clear.
+        // run that `active_run_ids` reports and `request_run_cancel` can never clear.
         let (cancel, _active_run_guard) = self.register_active_run(run_id);
         #[cfg(feature = "campaign-health")]
         if !self
@@ -2495,25 +2495,6 @@ impl ServiceContainer {
         Ok(RunCancelOutcome::Accepted)
     }
 
-    /// Cancel an in-flight fuzz run by id.
-    ///
-    /// Fires the run's cancellation token, which cooperatively tears down the
-    /// sandboxed fuzzer (the container is killed) and lets [`Self::run_fuzzer`]
-    /// return with the partial results it collected, marking the run
-    /// `Cancelled`. Returns `true` if a matching active run was found.
-    #[must_use]
-    pub fn cancel_run(&self, run_id: Uuid) -> bool {
-        let Ok(runs) = self.active_runs.lock() else {
-            return false;
-        };
-        if let Some(token) = runs.get(&run_id) {
-            token.cancel();
-            true
-        } else {
-            false
-        }
-    }
-
     /// Cancel every in-flight fuzz run, returning how many were signalled.
     ///
     /// Used for a blanket stop (e.g. a CLI Ctrl-C) where the caller does not
@@ -3137,7 +3118,7 @@ impl ServiceContainer {
         };
 
         // Register the cancellation token so the UI Stop button (which fires
-        // `cancel_all_runs`) and `cancel_run` can tear down a long KVM campaign.
+        // `cancel_all_runs`) and `request_run_cancel` can tear down a long KVM campaign.
         // `ActiveRunGuard` removes it again even if this future is aborted.
         let (cancel, _active_run_guard) = self.register_active_run(run_id);
         #[cfg(feature = "campaign-health")]

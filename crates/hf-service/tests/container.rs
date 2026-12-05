@@ -549,7 +549,7 @@ impl hf_core::runtime::RuntimeAdapter for DiscoveryRuntime {
 }
 
 #[tokio::test]
-async fn cancel_run_stops_an_in_flight_fuzz_run() {
+async fn request_run_cancel_stops_an_in_flight_fuzz_run() {
     use std::fs;
     isolate_workspace();
 
@@ -666,7 +666,11 @@ async fn cancel_run_stops_an_in_flight_fuzz_run() {
             "the immediately ticking monitor must retain a snapshot"
         );
     }
-    assert!(container.cancel_run(run_id), "cancel should find the run");
+    assert_eq!(
+        container.request_run_cancel(run_id).await.unwrap(),
+        hf_service::RunCancelOutcome::Accepted,
+        "cancel should find the run"
+    );
 
     // The run returns promptly and is recorded as cancelled.
     let summary = tokio::time::timeout(std::time::Duration::from_secs(5), runner)
@@ -828,7 +832,10 @@ async fn terminal_status_write_failure_still_awaits_monitor_cleanup() {
     .execute(store.pool())
     .await
     .unwrap();
-    assert!(container.cancel_run(run_id));
+    assert_eq!(
+        container.request_run_cancel(run_id).await.unwrap(),
+        hf_service::RunCancelOutcome::Accepted
+    );
 
     let error = tokio::time::timeout(std::time::Duration::from_secs(5), runner)
         .await

@@ -191,7 +191,11 @@ async fn approved_rust_workspace_completes_userspace_lifecycle() {
         result = &mut runner => panic!("campaign ended before progress: {result:?}"),
     }
     let cancel_started = Instant::now();
-    assert!(service.cancel_run(run_id), "Stop addresses the live run");
+    assert_eq!(
+        service.request_run_cancel(run_id).await.unwrap(),
+        hf_service::RunCancelOutcome::Accepted,
+        "Stop addresses the live run"
+    );
     let summary = tokio::time::timeout(Duration::from_secs(15), runner)
         .await
         .expect("Stop deadline")

@@ -869,7 +869,7 @@ pub struct ServiceContainer {
     pub(crate) semgrep: Arc<crate::semgrep::SemgrepCoordinator>,
     /// Cancellation tokens for in-flight fuzz runs, keyed by run id. A run
     /// registers its token on start and removes it on completion;
-    /// [`Self::cancel_run`] fires the token to stop the run cooperatively.
+    /// [`Self::request_run_cancel`] fires the token to stop the run cooperatively.
     #[cfg(feature = "clang-analysis")]
     pub(crate) clang: Arc<clang_analysis::ClangCoordinator>,
     active_runs: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, CancellationToken>>>,
