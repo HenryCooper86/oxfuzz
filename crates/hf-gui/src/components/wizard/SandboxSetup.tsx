@@ -13,11 +13,13 @@ export function SandboxSetup({ onContinue, allowPrepareReady = false, onBusyChan
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [progress, setProgress] = useState<string | null>(null);
+  const stopProgress = useRef<(() => void) | null>(null);
   const active = useRef(true);
   const preparing = useRef(false);
   const generation = useRef(0);
   const desktop = isTauriEnvironment();
-  useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
+  useEffect(() => { active.current = true; return () => { active.current = false; stopProgress.current?.(); stopProgress.current = null; }; }, []);
   useEffect(() => {
     let current = true;
     const request = generation.current;
@@ -30,16 +32,23 @@ export function SandboxSetup({ onContinue, allowPrepareReady = false, onBusyChan
   async function prepare() {
     if (!desktop || preparing.current) return;
     generation.current += 1;
-    preparing.current = true; setBusy(true); onBusyChange?.(true); setError(null); setReadiness(null);
+    preparing.current = true; setBusy(true); onBusyChange?.(true); setError(null); setReadiness(null); setProgress(null);
     try {
+      // The desktop shell reports each start-up step; the listener lives only while the call is in flight.
+      try {
+        const stop = await getTransport().listen<{ message: string }>("docker:status", event => { if (active.current) setProgress(event.payload.message); });
+        if (active.current) stopProgress.current = stop; else stop();
+      } catch {
+        // Progress text is optional; the final status still arrives.
+      }
       await getTransport().invoke("ensure_docker", { arch: sandboxArch });
       if (active.current) setAttempt(value => value + 1);
     } catch (error) { if (active.current) setError(String(error)); }
-    finally { preparing.current = false; if (active.current) { setBusy(false); onBusyChange?.(false); } }
+    finally { stopProgress.current?.(); stopProgress.current = null; preparing.current = false; if (active.current) { setBusy(false); onBusyChange?.(false); } }
   }
   return <div className="flex flex-col gap-4">
     <p className="m-0 text-sm text-text-secondary">{t("setup.sandboxHint")}</p>
-    {error ? <p role="alert" className="m-0 text-sm break-words">{t("setup.readinessFailed")}: {error}</p> : !readiness ? <p role="status">{t(busy ? "setup.preparing" : "setup.checking")}</p> : <div role="status" className="flex flex-col gap-2">
+    {error ? <p role="alert" className="m-0 text-sm break-words">{t("setup.readinessFailed")}: {error}</p> : !readiness ? <p role="status">{busy && progress ? progress : t(busy ? "setup.preparing" : "setup.checking")}</p> : <div role="status" className="flex flex-col gap-2">
       <p className="m-0 font-medium">{t(readiness.runtime_ready ? "setup.runtimeReady" : "setup.runtimeNotReady")}</p>
       <p className="m-0 text-sm">{t("setup.docker")}: {t(readiness.status.docker ? "setup.available" : "setup.unavailable")}</p>
       <p className="m-0 text-sm">{t("setup.sandboxImage")}: {t(readiness.status.sandbox_image ? "setup.available" : "setup.unavailable")}</p>
