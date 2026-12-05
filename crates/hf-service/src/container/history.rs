@@ -515,19 +515,14 @@ impl ServiceContainer {
             .into());
         }
         self.ensure_run_is_not_qualification(store, id).await?;
+        // The row is what locates the evidence directory, so the directory goes
+        // first: a failure here leaves the row to retry from.
         let evidence_root = self.run_evidence_root_locked(store, &run).await?;
+        remove_run_evidence_roots(evidence_root.into_iter().collect())?;
         store
             .delete_run(run_id)
             .await
             .map_err(|error| crate::RunHistoryError::deleting(&error))?;
-        if let Some(root) = evidence_root {
-            std::fs::remove_dir_all(&root).map_err(|error| {
-                ClassifiedError::Internal(format!(
-                    "remove run evidence {}: {error}",
-                    root.display()
-                ))
-            })?;
-        }
         Ok(())
     }
 
@@ -560,11 +555,11 @@ impl ServiceContainer {
             .collect();
         let evidence_roots = self.run_clear_evidence_roots(store, &runs).await?;
         let run_ids: Vec<_> = runs.iter().map(|run| run.id).collect();
+        remove_run_evidence_roots(evidence_roots)?;
         store
             .clear_runs_by_id(&run_ids)
             .await
             .map_err(|error| crate::RunHistoryError::clearing(&error))?;
-        remove_run_evidence_roots(evidence_roots)?;
         Ok(())
     }
 
@@ -578,11 +573,11 @@ impl ServiceContainer {
             .await
             .map_err(|error| ClassifiedError::Storage(error.to_string()))?;
         let evidence_roots = self.run_clear_evidence_roots(store, &runs).await?;
+        remove_run_evidence_roots(evidence_roots)?;
         store
             .clear_all_runs()
             .await
             .map_err(|error| crate::RunHistoryError::clearing(&error))?;
-        remove_run_evidence_roots(evidence_roots)?;
         Ok(())
     }
 
@@ -928,7 +923,7 @@ impl ServiceContainer {
         let evidence: Vec<_> = scoped_targets
             .iter()
             .map(|target| {
-                let workspace = workspace_dir(&target.project_root, &target.symbol);
+                let workspace = exported_workspace(target);
                 serde_json::json!({
                     "target_id": target.id,
                     "target": target.symbol,
@@ -955,6 +950,22 @@ impl ServiceContainer {
             "runs": runs,
             "evidence": evidence,
         }))
+    }
+}
+
+/// The workspace of an exported target: under its file-qualified selector when
+/// that workspace exists, otherwise under the bare symbol of workspaces made
+/// before targets were file-qualified. Two targets sharing a symbol are told
+/// apart only by the qualified spelling.
+fn exported_workspace(target: &hf_core::target::TargetCandidate) -> PathBuf {
+    let qualified = workspace_dir(
+        &target.project_root,
+        &super::project_identity::qualified_target_selector(target),
+    );
+    if qualified.is_dir() {
+        qualified
+    } else {
+        workspace_dir(&target.project_root, &target.symbol)
     }
 }
 
@@ -987,9 +998,17 @@ async fn delete_corpus_entry_record(
 
 fn remove_run_evidence_roots(roots: Vec<PathBuf>) -> Result<(), ClassifiedError> {
     for root in roots {
-        std::fs::remove_dir_all(&root).map_err(|error| {
-            ClassifiedError::Internal(format!("remove run evidence {}: {error}", root.display()))
-        })?;
+        match std::fs::remove_dir_all(&root) {
+            Ok(()) => {}
+            // A retry after a partial removal finds the directory already gone.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(ClassifiedError::Internal(format!(
+                    "remove run evidence {}: {error}",
+                    root.display()
+                )));
+            }
+        }
     }
     Ok(())
 }
