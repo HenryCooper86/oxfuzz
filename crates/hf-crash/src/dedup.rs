@@ -16,33 +16,34 @@ use hf_core::crash::Crash;
 
 /// Deduplicate crashes, keeping one representative per bug.
 ///
-/// The first crash of each bug is kept, except that a symbolized report
-/// replaces an unsymbolized representative of the same bug, so the finding
-/// that survives names a source line where one is known.
+/// Bugs are grouped exactly as [`bug_keys`] groups them, transitively through
+/// [`identity_keys`]. The first crash of each bug is kept, except that the
+/// first symbolized report replaces an unsymbolized one, so the finding that
+/// survives names a source line where one is known. Groups appear in the order
+/// of their first crash.
 #[must_use]
 pub fn dedup(crashes: Vec<Crash>) -> Vec<Crash> {
-    let mut owner: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut result: Vec<Crash> = Vec::new();
-    for crash in crashes {
-        let keys = identity_keys(&crash);
-        if keys.is_empty() {
-            // No signature or stack (e.g. an AFL++ raw crash): keep all.
-            result.push(crash);
-            continue;
-        }
-        if let Some(&index) = keys.iter().find_map(|key| owner.get(key)) {
-            if !is_symbolized(&result[index]) && is_symbolized(&crash) {
-                for key in &keys {
-                    owner.insert(key.clone(), index);
-                }
-                result[index] = crash;
+    let roots = group_roots(&crashes);
+    let mut representative: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
+    for (index, crash) in crashes.iter().enumerate() {
+        match representative.get(&roots[index]) {
+            None => {
+                representative.insert(roots[index], index);
             }
-            continue;
+            Some(&kept) => {
+                if !is_symbolized(&crashes[kept]) && is_symbolized(crash) {
+                    representative.insert(roots[index], index);
+                }
+            }
         }
-        for key in keys {
-            owner.insert(key, result.len());
+    }
+    let mut slots: Vec<Option<Crash>> = crashes.into_iter().map(Some).collect();
+    let mut result = Vec::with_capacity(representative.len());
+    for root in 0..slots.len() {
+        if let Some(&index) = representative.get(&root) {
+            result.extend(slots[index].take());
         }
-        result.push(crash);
     }
     result
 }
@@ -52,7 +53,13 @@ pub fn dedup(crashes: Vec<Crash>) -> Vec<Crash> {
 /// [`identity_keys`]. A crash with no identity is its own group.
 #[must_use]
 pub fn bug_keys(crashes: &[Crash]) -> Vec<String> {
-    // Union-find over crash positions; identity keys connect positions.
+    let roots = group_roots(crashes);
+    roots.iter().map(|&root| crashes[root].id.to_string()).collect()
+}
+
+/// For each crash, the position of the first crash of its bug. Union-find over
+/// crash positions; identity keys connect positions.
+fn group_roots(crashes: &[Crash]) -> Vec<usize> {
     let mut parent: Vec<usize> = (0..crashes.len()).collect();
     let mut owner: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (index, crash) in crashes.iter().enumerate() {
@@ -60,8 +67,8 @@ pub fn bug_keys(crashes: &[Crash]) -> Vec<String> {
             match owner.get(&key) {
                 Some(&other) => {
                     let (a, b) = (root(&mut parent, index), root(&mut parent, other));
-                    // The earlier position stays the root, so the key is the
-                    // first crash of the bug in input order.
+                    // The earlier position stays the root, so the group is
+                    // named by the first crash of the bug in input order.
                     let (keep, drop) = if a < b { (a, b) } else { (b, a) };
                     parent[drop] = keep;
                 }
@@ -71,9 +78,7 @@ pub fn bug_keys(crashes: &[Crash]) -> Vec<String> {
             }
         }
     }
-    (0..crashes.len())
-        .map(|index| crashes[root(&mut parent, index)].id.to_string())
-        .collect()
+    (0..crashes.len()).map(|index| root(&mut parent, index)).collect()
 }
 
 /// The union-find root of `index`, compressing the path on the way.
@@ -214,6 +219,31 @@ mod tests {
 
         assert_eq!(kept.len(), 1, "{kept:#?}");
         assert_eq!(kept[0].stack_signature, "/work/utf8.c:31:27");
+    }
+
+    /// A and B share nothing, but C shares a signature with A and the top frame
+    /// addresses with B: all three are one bug, as `bug_keys` already says.
+    #[test]
+    fn dedup_groups_transitively_like_bug_keys() {
+        let a = crash(
+            "/work/a.c:1:1",
+            &["    #0 0x1000 in f /work/a.c:1:1", "    #1 0x2000 in g /work/a.c:2:1"],
+        );
+        let b = crash(
+            "/work/b.c:2:2",
+            &["    #0 0x3000 in h /work/b.c:2:2", "    #1 0x4000 in i /work/b.c:3:1"],
+        );
+        let c = crash(
+            "/work/a.c:1:1",
+            &["    #0 0x3000 in h /work/b.c:2:2", "    #1 0x4000 in i /work/b.c:3:1"],
+        );
+        let crashes = vec![a, b, c];
+        let keys = super::bug_keys(&crashes);
+        assert!(keys.iter().all(|key| *key == keys[0]));
+        let first = crashes[0].id;
+        let kept = dedup(crashes);
+        assert_eq!(kept.len(), 1, "{kept:#?}");
+        assert_eq!(kept[0].id, first);
     }
 
     /// Triage groups findings across runs by this key; the two unsymbolized
