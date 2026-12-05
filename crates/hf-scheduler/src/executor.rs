@@ -137,7 +137,11 @@ impl ExecutionStore {
             None
         };
         if let Some((record, may_have_started)) = changed {
-            if may_have_started {
+            if record.status == ExecutionStatus::Skipped {
+                // A start that ends Skipped declined its workflow; persisted
+                // hourly counts exclude skipped rows, so this count does too.
+                self.forget_start(&record);
+            } else if may_have_started {
                 self.remember_start(&record);
             }
             self.enforce_retention(&record.schedule_id);
@@ -164,7 +168,8 @@ impl ExecutionStore {
     }
 
     /// Count executions for `schedule_id` that actually started at or after
-    /// `since`. Policy skips have no `started_at` and do not consume rate limits.
+    /// `since`. Skipped executions do not consume rate limits: policy skips
+    /// never start, and a started execution that ends `Skipped` is released.
     pub fn started_since(&self, schedule_id: &str, since: DateTime<Utc>) -> usize {
         self.recent_starts.get(schedule_id).map_or(0, |starts| {
             starts
@@ -226,6 +231,12 @@ impl ExecutionStore {
             .any(|(execution_id, _)| execution_id == &execution.execution_id)
         {
             starts.push((execution.execution_id.clone(), started_at));
+        }
+    }
+
+    fn forget_start(&mut self, execution: &ScheduleExecution) {
+        if let Some(starts) = self.recent_starts.get_mut(&execution.schedule_id) {
+            starts.retain(|(execution_id, _)| execution_id != &execution.execution_id);
         }
     }
 
@@ -579,6 +590,37 @@ mod tests {
             exec_store.started_since("s1", now - chrono::Duration::hours(1)),
             1
         );
+    }
+
+    #[test]
+    fn hourly_count_releases_a_start_that_ends_skipped() {
+        let mut exec_store = ExecutionStore::new();
+        let now = Utc::now();
+        exec_store.record(ScheduleExecution {
+            execution_id: "declined".to_owned(),
+            schedule_id: "s1".to_owned(),
+            triggered_at: now,
+            started_at: None,
+            completed_at: None,
+            status: ExecutionStatus::Pending,
+            workflow_execution_id: None,
+            request_summary: serde_json::Value::Null,
+            response_summary: serde_json::Value::Null,
+            error_message: None,
+        });
+        exec_store.update("declined", |record| {
+            record.status = ExecutionStatus::Running;
+            record.started_at = Some(now);
+        });
+        let since = now - chrono::Duration::hours(1);
+        assert_eq!(exec_store.started_since("s1", since), 1);
+
+        exec_store.update("declined", |record| {
+            record.status = ExecutionStatus::Skipped;
+            record.completed_at = Some(now);
+        });
+
+        assert_eq!(exec_store.started_since("s1", since), 0);
     }
 
     #[test]

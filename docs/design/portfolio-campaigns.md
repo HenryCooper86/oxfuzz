@@ -184,7 +184,8 @@ enforced before a workflow starts:
   the newer one;
 - `max_executions_per_hour` is a rolling one-hour admission limit over started
   executions plus all live queued reservations, including historical backfill;
-  policy skips do not consume it.
+  policy skips and executions whose dispatcher skipped the workflow do not
+  consume it.
 
 Queued work remains `Pending` until it owns both its per-schedule queue position
 and a global execution slot. Pending/running rows and started rows still needed
