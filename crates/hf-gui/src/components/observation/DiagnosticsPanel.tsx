@@ -71,6 +71,7 @@ export function DiagnosticsPanel() {
         </div>
       ) : (
         <div className="flex-1 overflow-y-auto p-2 flex flex-col gap-3">
+          {error && <div role="alert" className="text-xs" style={{ color: "var(--error)" }}>{t("diag.unavailable")}: <span className="font-mono">{error}</span></div>}
           {/* Session totals */}
           <div className="grid grid-cols-3 gap-2">
             <Stat label={t("diag.cost")} value={formatCost(data.cost_usd, data.input_tokens + data.output_tokens) ?? t("diag.notPriced")} accent />

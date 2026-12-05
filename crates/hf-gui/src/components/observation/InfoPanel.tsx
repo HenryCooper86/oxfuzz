@@ -55,6 +55,7 @@ export function InfoPanel() {
           </div>
           {artifacts ? (
             <div className="surface-card p-2 flex flex-col gap-1">
+              {error && <span role="alert" className="text-xs" style={{ color: "var(--error)" }}>{t("info.artifactsFailed")}: {error}</span>}
               <div className="flex justify-between text-xs">
                 <span className="text-text-muted">{t("info.harness")}</span>
                 <span style={{ color: artifacts.harness_built ? "var(--success)" : "var(--text-muted)" }}>
