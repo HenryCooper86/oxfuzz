@@ -124,6 +124,15 @@ impl SchedulePreview {
             SchedulePreviewState::Scheduled
         };
         let mut next = Some(if due { now } else { first });
+        // The occurrence each displayed opportunity advances the cursor to.
+        // A due interval fire advances it to the latest due occurrence on its
+        // grid, not to the tick time, and later fires count from there.
+        let mut grid_cursor = match (&schedule.trigger, schedule.last_fire) {
+            (TriggerConfig::Interval { interval_secs }, Some(last)) if due => {
+                IntervalSchedule::new(*interval_secs).latest_due(last, now)
+            }
+            _ => None,
+        };
         for _ in 0..3 {
             let Some(at) = next else {
                 break;
@@ -131,9 +140,8 @@ impl SchedulePreview {
             preview.next_fires.push(at.to_rfc3339());
             next = match &schedule.trigger {
                 TriggerConfig::Cron { .. } => cron.as_ref().and_then(|cron| cron.next_fire(at)),
-                TriggerConfig::Interval { interval_secs } => {
-                    IntervalSchedule::new(*interval_secs).next_fire(at)
-                }
+                TriggerConfig::Interval { interval_secs } => IntervalSchedule::new(*interval_secs)
+                    .next_fire(grid_cursor.take().unwrap_or(at)),
                 TriggerConfig::OneTime { .. } | TriggerConfig::Event { .. } => None,
             };
         }
@@ -226,6 +234,25 @@ mod tests {
         cron.created_at = now() - Duration::days(1);
         assert_eq!(preview(&cron).state, SchedulePreviewState::Due);
         assert_eq!(preview(&cron).next_fires[1], "2026-09-11T02:00:00+00:00");
+    }
+
+    #[test]
+    fn an_overdue_interval_projects_its_later_fires_on_the_interval_grid() {
+        // The fire at the next tick advances the cursor to the latest due
+        // occurrence (now - 30s), so the following fires are 30s and 90s
+        // from now, not one and two intervals after the tick.
+        let mut overdue = schedule(TriggerConfig::Interval { interval_secs: 60 });
+        overdue.last_fire = Some(now() - Duration::seconds(150));
+        let result = preview(&overdue);
+        assert_eq!(result.state, SchedulePreviewState::Due);
+        assert_eq!(
+            result.next_fires,
+            vec![
+                now().to_rfc3339(),
+                (now() + Duration::seconds(30)).to_rfc3339(),
+                (now() + Duration::seconds(90)).to_rfc3339(),
+            ]
+        );
     }
 
     #[test]

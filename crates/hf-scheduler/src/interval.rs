@@ -24,11 +24,10 @@ impl IntervalSchedule {
 
     /// The latest occurrence `last_fire + n * interval` (`n >= 1`) at or
     /// before `at`, or `None` when no occurrence after `last_fire` is due yet.
-    pub(crate) fn latest_due(
-        &self,
-        last_fire: DateTime<Utc>,
-        at: DateTime<Utc>,
-    ) -> Option<DateTime<Utc>> {
+    ///
+    /// A live fire advances the cursor to this occurrence, so later fires stay
+    /// on the grid of `last_fire`.
+    pub fn latest_due(&self, last_fire: DateTime<Utc>, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
         let interval = self.duration()?;
         let elapsed = at.signed_duration_since(last_fire);
         if elapsed < interval {
