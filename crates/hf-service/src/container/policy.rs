@@ -189,15 +189,17 @@ impl ServiceContainer {
         let harness = store.get_harness(harness_id).await?.ok_or_else(|| {
             ClassifiedError::Validation("the harness for this run no longer exists".to_owned())
         })?;
-        let symbol = store
+        let target = store
             .list_all_targets()
             .await?
             .into_iter()
             .find(|t| t.id == harness.target_id)
-            .map(|t| t.symbol)
             .ok_or_else(|| {
                 ClassifiedError::Validation("the target for this run no longer exists".to_owned())
             })?;
+        // The run's workspace is the one its corpus names: a symbol defined in
+        // two files is addressed by its file-qualified selector.
+        let selector = super::project_identity::retained_run_target_selector(&run, &target)?;
         let project = std::path::PathBuf::from(&run.project_root);
         if harness.status != HarnessStatus::Promoted {
             return Err(ClassifiedError::Validation(
@@ -219,11 +221,11 @@ impl ServiceContainer {
             ));
         }
 
-        let workspace = workspace_dir(&project, &symbol);
-        let _target_revision = self.acquire_target_revision(&project, &symbol).await?;
+        let workspace = workspace_dir(&project, &selector);
+        let _target_revision = self.acquire_target_revision(&project, &selector).await?;
         if let Some(expected) = expected_current {
             let active = self
-                .active_harness_locked(&project, &symbol, run.engine)
+                .active_harness_locked(&project, &selector, run.engine)
                 .await?;
             let (_, current_source, current_binary) = qualification_evidence(&active)?;
             if active.id != expected.id
@@ -235,11 +237,11 @@ impl ServiceContainer {
                         .to_owned(),
                 ));
             }
-            self.verify_harness_qualification_locked(&project, &symbol, &active)
+            self.verify_harness_qualification_locked(&project, &selector, &active)
                 .await?;
         }
         let source_path = run_source_path(&workspace, &run)?;
-        let binary_path = run_binary_path(&workspace, &run, &symbol)?;
+        let binary_path = run_binary_path(&workspace, &run, &selector)?;
         let source = std::fs::read_to_string(&source_path).map_err(|error| {
             ClassifiedError::Validation(format!(
                 "read historical harness source {}: {error}",
@@ -258,7 +260,7 @@ impl ServiceContainer {
             Some(&project),
         )
         .await?;
-        let active_binary = workspace.join(harness_binary_name(&symbol));
+        let active_binary = workspace.join(harness_binary_name(&selector));
         let backup = workspace.join(format!("harness.restore.{}.backup", Uuid::new_v4()));
         let had_active_binary = is_regular_file(&active_binary);
         if had_active_binary {
@@ -273,7 +275,7 @@ impl ServiceContainer {
         let old_id = std::fs::read(workspace.join("harness.active")).ok();
 
         let activate = (|| -> Result<(), ClassifiedError> {
-            let restored = write_current_harness_binary(&workspace, &symbol, &binary_path)?;
+            let restored = write_current_harness_binary(&workspace, &selector, &binary_path)?;
             if sha256_file(&restored)? != expected_binary {
                 return Err(ClassifiedError::Validation(
                     "restored harness binary failed post-copy digest verification".to_owned(),
@@ -312,12 +314,12 @@ impl ServiceContainer {
         // Swallowed: the backup is single-use; a failed removal leaves one
         // unreferenced file beside the workspace.
         let _ = std::fs::remove_file(&backup);
-        self.verify_harness_qualification_locked(&project, &symbol, &harness)
+        self.verify_harness_qualification_locked(&project, &selector, &harness)
             .await?;
         Ok(CompileOutcome {
             harness_id: harness.id,
             status: HarnessStatus::Promoted,
-            binary_name: harness_binary_name(&symbol),
+            binary_name: harness_binary_name(&selector),
             workspace,
             // Promotion re-qualifies an already-compiled harness; it does not
             // re-lint the source, which passed the gate when it was compiled.
