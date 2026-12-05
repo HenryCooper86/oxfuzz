@@ -1169,60 +1169,103 @@ async fn stage_patch_build(
         "-i".to_owned(),
         "PATCH.diff".to_owned(),
     ];
-    let patch_ok = matches!(
-        runtime
-            .as_ref()
-            .run_command_opts(
-                &patch_cmd,
-                &context.build_dir,
-                &resource_limits(spec, spec.replay_timeout_secs),
-                opts,
-            )
-            .await,
-        Ok(result) if result.termination == CommandTermination::Completed && result.exit_code == 0
-    );
-    if patch_ok {
-        // The harness's own build, rendered against the patched tree: the same
-        // compiler, flags, project units and renamed `main`s as the build
-        // that produced the approved binary.
-        let Some(script) = hf_harness::rebuild_script(
-            &context.harness,
+    let patched = runtime
+        .as_ref()
+        .run_command_opts(
+            &patch_cmd,
             &context.build_dir,
-            &patched_output_name(&context.harness),
-        ) else {
-            return (inconclusive("build_unsupported_language", 1), None);
-        };
-        let build_cmd = ["bash".to_owned(), "-c".to_owned(), script];
-        let build_ok = matches!(
-            runtime
-                .as_ref()
-                .run_command_opts(
-                    &build_cmd,
-                    &context.build_dir,
-                    &resource_limits(spec, spec.replay_timeout_secs * 2 + 30),
-                    opts,
-                )
-                .await,
-            Ok(result) if result.termination == CommandTermination::Completed && result.exit_code == 0
-        );
-        if build_ok {
-            let patched_path = context.patched_binary();
-            match tokio::task::spawn_blocking(move || sha256_file(&patched_path)).await {
-                Ok(Ok(digest)) => (passed("patch_built", 1), Some(digest)),
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "patched binary digest failed");
-                    (inconclusive("patched_binary_unreadable", 1), None)
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "patched binary digest task failed");
-                    (inconclusive("patched_binary_unreadable", 1), None)
-                }
-            }
-        } else {
-            (failed("build_failed", 1, 1), None)
+            &resource_limits(spec, spec.replay_timeout_secs),
+            opts,
+        )
+        .await;
+    match step_end(patched, "patch") {
+        StepEnd::Succeeded => {}
+        StepEnd::Failed => return (failed("patch_failed", 1, 1), None),
+        StepEnd::Unproven(why) => return (inconclusive(&why.detail("patch"), 1), None),
+    }
+    // The harness's own build, rendered against the patched tree: the same
+    // compiler, flags, project units and renamed `main`s as the build that
+    // produced the approved binary.
+    let Some(script) = hf_harness::rebuild_script(
+        &context.harness,
+        &context.build_dir,
+        &patched_output_name(&context.harness),
+    ) else {
+        return (inconclusive("build_unsupported_language", 1), None);
+    };
+    let build_cmd = ["bash".to_owned(), "-c".to_owned(), script];
+    let built = runtime
+        .as_ref()
+        .run_command_opts(
+            &build_cmd,
+            &context.build_dir,
+            &resource_limits(spec, PATCHED_BUILD_TIMEOUT_SECS),
+            opts,
+        )
+        .await;
+    match step_end(built, "build") {
+        StepEnd::Succeeded => {}
+        StepEnd::Failed => return (failed("build_failed", 1, 1), None),
+        StepEnd::Unproven(why) => return (inconclusive(&why.detail("build"), 1), None),
+    }
+    match patched_binary_digest(context).await {
+        Some(digest) => (passed("patch_built", 1), Some(digest)),
+        None => (inconclusive("patched_binary_unreadable", 1), None),
+    }
+}
+
+/// Time the patched build gets: the time the approved C or C++ harness
+/// compile gets (`hf_harness::generator`), since it is the same build.
+const PATCHED_BUILD_TIMEOUT_SECS: u64 = 120;
+
+/// How the patch or build step ended, as evidence about the patch.
+enum StepEnd {
+    Succeeded,
+    /// The tool itself reported failure: the patch did not apply, or the
+    /// build did not compile.
+    Failed,
+    /// The sandbox did not let the step finish; nothing is known about the
+    /// patch.
+    Unproven(Unproven),
+}
+
+/// `patch` and the build shell report their own failures with statuses
+/// 1 to 124. Bash reserves 125 and up for a command that could not run and
+/// for a kill by a signal, and docker uses 125 to 127 for itself.
+fn step_end(result: Result<CommandResult, ClassifiedError>, step: &str) -> StepEnd {
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::warn!(%error, step, "remediation step did not run");
+            return StepEnd::Unproven(Unproven::SandboxFailure);
         }
-    } else {
-        (failed("patch_failed", 1, 1), None)
+    };
+    match (result.termination, result.exit_code) {
+        (CommandTermination::TimedOut | CommandTermination::Cancelled, _) => {
+            StepEnd::Unproven(Unproven::TimedOut)
+        }
+        (CommandTermination::Completed, 0) => StepEnd::Succeeded,
+        (CommandTermination::Completed, 1..=124) => StepEnd::Failed,
+        (CommandTermination::Completed, code) if code >= 128 => {
+            StepEnd::Unproven(Unproven::Unattributed)
+        }
+        (CommandTermination::Completed, _) => StepEnd::Unproven(Unproven::SandboxFailure),
+    }
+}
+
+/// The digest of the patched binary, or `None` when it cannot be read.
+async fn patched_binary_digest(context: &VerificationContext) -> Option<String> {
+    let patched_path = context.patched_binary();
+    match tokio::task::spawn_blocking(move || sha256_file(&patched_path)).await {
+        Ok(Ok(digest)) => Some(digest),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "patched binary digest failed");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "patched binary digest task failed");
+            None
+        }
     }
 }
 
@@ -1672,6 +1715,28 @@ mod replay_outcome_tests {
             replay_outcome(&echoed, Some(name), false),
             ReplayOutcome::Unproven(Unproven::Unattributed)
         );
+    }
+
+    #[test]
+    fn only_the_tools_own_failure_statuses_fail_a_patch_or_build() {
+        let end = |code: i32| step_end(Ok(completed(code, "")), "build");
+        assert!(matches!(end(0), StepEnd::Succeeded));
+        assert!(matches!(end(1), StepEnd::Failed));
+        assert!(matches!(end(2), StepEnd::Failed));
+        for code in [-1, 125, 126, 127] {
+            assert!(
+                matches!(end(code), StepEnd::Unproven(Unproven::SandboxFailure)),
+                "exit {code}"
+            );
+        }
+        assert!(matches!(
+            end(137),
+            StepEnd::Unproven(Unproven::Unattributed)
+        ));
+        assert!(matches!(
+            step_end(Err(ClassifiedError::Sandbox("down".to_owned())), "build"),
+            StepEnd::Unproven(Unproven::SandboxFailure)
+        ));
     }
 
     #[test]

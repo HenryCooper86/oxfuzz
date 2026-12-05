@@ -29,6 +29,16 @@ struct VerificationRuntime {
     /// The exit status and output of the original replay, when it is not the
     /// finding's own sanitizer report.
     original_replay: Option<(i32, &'static str)>,
+    /// A program whose run the sandbox does not complete.
+    unfinished: Option<(&'static str, Unfinished)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Unfinished {
+    TimedOut,
+    RuntimeError,
+    /// Docker could not start the container.
+    DockerFailure,
 }
 
 impl VerificationRuntime {
@@ -53,6 +63,26 @@ impl RuntimeAdapter for VerificationRuntime {
         _limits: &ResourceLimits,
     ) -> Result<CommandResult, ClassifiedError> {
         self.calls.lock().unwrap().push(cmd.to_vec());
+        if let Some((program, unfinished)) = self.unfinished {
+            if cmd.first().is_some_and(|first| first == program) {
+                let (exit_code, termination) = match unfinished {
+                    Unfinished::RuntimeError => {
+                        return Err(ClassifiedError::Sandbox(
+                            "docker daemon unreachable".to_owned(),
+                        ))
+                    }
+                    Unfinished::TimedOut => (-1, CommandTermination::TimedOut),
+                    Unfinished::DockerFailure => (125, CommandTermination::Completed),
+                };
+                return Ok(CommandResult {
+                    exit_code,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    workspace: cwd.to_path_buf(),
+                    termination,
+                });
+            }
+        }
         if cmd.first().is_some_and(|program| program == "bash") {
             std::fs::write(cwd.join("fuzz_parse_packet"), b"patched-binary").unwrap();
         }
@@ -387,6 +417,41 @@ async fn an_original_replay_the_sandbox_failed_or_killed_does_not_count_as_repro
                 .any(|command| command.first().is_some_and(|value| value == "patch")),
             "exit {exit_code}: no later stage runs"
         );
+    }
+}
+
+/// A patch or build the sandbox did not finish says nothing about the patch.
+/// Each of these was recorded as a failed patch or build, which rejected the
+/// candidate.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_patch_or_build_the_sandbox_did_not_finish_is_inconclusive_not_rejected() {
+    for (program, unfinished, detail) in [
+        ("bash", Unfinished::TimedOut, "build_timeout"),
+        ("bash", Unfinished::RuntimeError, "build_runtime_error"),
+        ("bash", Unfinished::DockerFailure, "build_runtime_error"),
+        ("patch", Unfinished::TimedOut, "patch_timeout"),
+        ("patch", Unfinished::RuntimeError, "patch_runtime_error"),
+    ] {
+        let (container, _runtime, _project, run_id, finding_id) =
+            fixture_with(VerificationRuntime {
+                unfinished: Some((program, unfinished)),
+                ..VerificationRuntime::default()
+            })
+            .await;
+        let terminal = verify_to_completion(&container, run_id, finding_id).await;
+        assert_eq!(
+            terminal.status,
+            RemediationOperationStatus::Inconclusive,
+            "{program} {unfinished:?}"
+        );
+        let evidence = terminal.verification.expect("terminal sandbox evidence");
+        assert_eq!(
+            evidence.patch_build.status,
+            hf_crash::remediation::VerificationStageStatus::Inconclusive,
+            "{program} {unfinished:?}"
+        );
+        assert_eq!(evidence.patch_build.detail_code, detail);
     }
 }
 

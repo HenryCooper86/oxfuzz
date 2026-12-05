@@ -110,7 +110,11 @@ steps through `hf-runtime` with the pinned image and no network access:
 2. **Patch and build** -- copy the current staged source snapshot into the
    operation directory, prove that its digest still equals the original source
    revision, apply the reviewed patch with fixed arguments, and compile the
-   approved harness. A patch or build failure rejects the candidate.
+   approved harness. A patch that does not apply or a build that does not
+   compile (the tool's own failure status, 1 to 124) rejects the candidate.
+   A step the sandbox did not let finish -- a timeout, cancellation, sandbox
+   failure, or a kill by a signal -- is inconclusive. The build gets the time
+   the approved harness compile gets.
 3. **Patched replay** -- execute the patched binary with the same reproducer. A
    crash, observed as in step 1, rejects the candidate. Timeout,
    cancellation, sandbox failure, or a failing status without a fault report
