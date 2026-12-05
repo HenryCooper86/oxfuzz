@@ -2815,6 +2815,16 @@ struct RunStartRequest {
     /// 2^53 through JavaScript's float numbers, so the seed travels as a
     /// string exactly like `ReplayReview.seed`.
     seed: Option<String>,
+    /// CPUs to allocate; the configured maximum when omitted.
+    cpus: Option<u32>,
+    /// Per-input timeout in milliseconds; the configured default when omitted.
+    timeout_ms: Option<u64>,
+    /// AFL++: resume from the retained queue.
+    resume: Option<bool>,
+    /// Sanitizer the promoted harness must have been built with.
+    sanitizer: Option<String>,
+    /// AFL++: run the `CmpLog` companion.
+    cmplog: Option<bool>,
     /// AI policy for the run's model-assisted steps (dictionary
     /// augmentation); `auto` when omitted.
     #[serde(default)]
@@ -2834,6 +2844,7 @@ enum CampaignLaunch {
         engine: EngineKind,
         duration_secs: u64,
         seed: Option<u64>,
+        options: hf_service::FuzzRunOptions,
         ai: hf_service::AiPolicy,
     },
     Replay(hf_service::ReplayReview),
@@ -2939,6 +2950,18 @@ async fn run_start(
             engine,
             duration_secs: req.duration_secs,
             seed: parse_seed(req.seed.as_deref()).map_err(map_err(StatusCode::BAD_REQUEST))?,
+            options: hf_service::FuzzRunOptions {
+                cpus: req.cpus,
+                timeout_ms: req.timeout_ms,
+                resume: req.resume,
+                sanitizer: req
+                    .sanitizer
+                    .as_deref()
+                    .map(str::parse)
+                    .transpose()
+                    .map_err(map_err(StatusCode::BAD_REQUEST))?,
+                cmplog: req.cmplog,
+            },
             ai: req.ai,
         },
     )
@@ -2997,6 +3020,7 @@ async fn launch_campaign(
             engine,
             duration_secs,
             seed,
+            options,
             ai,
         } => {
             workflow_container(&state, ExplicitAction::RunFuzzer)
@@ -3006,6 +3030,7 @@ async fn launch_campaign(
                     engine,
                     duration_secs,
                     seed,
+                    options,
                     ai,
                     on_progress,
                     on_status,

@@ -43,9 +43,9 @@ use super::{
     auto_revert_baseline_compatible, auto_revert_decision, ensure_workspace_directory,
     merge_run_discoveries, persist_terminal_run_evidence, resolve_fuzzing_run, syz_kvm_usable,
     syzkaller_manager_command, terminal_run_metrics, AiPolicy, AutoRevertOutcome, CampaignOutcome,
-    CoverageFeedback, LlmProviderBridge, RefineProposal, RunCancelOutcome, RunControlStatus,
-    RunLifecycleStatus, RunSummary, ServiceContainer, SyzkallerRunOpts, SyzkallerSummary,
-    TerminalRunMetrics,
+    CoverageFeedback, FuzzRunOptions, LlmProviderBridge, RefineProposal, RunCancelOutcome,
+    RunControlStatus, RunLifecycleStatus, RunSummary, ServiceContainer, SyzkallerRunOpts,
+    SyzkallerSummary, TerminalRunMetrics,
 };
 
 /// Inputs selected explicitly for a seeded campaign.
@@ -2342,18 +2342,21 @@ impl ServiceContainer {
         engine: EngineKind,
         duration_secs: u64,
         seed: Option<u64>,
+        options: FuzzRunOptions,
         ai: AiPolicy,
         on_progress: Arc<dyn Fn(Uuid, FuzzProgress) + Send + Sync + 'static>,
         on_status: Arc<dyn Fn(Uuid, RunLifecycleStatus) + Send + Sync + 'static>,
     ) -> Result<Uuid, ClassifiedError> {
-        // The web/desktop launch surface carries no per-run timeout, resume,
-        // sanitizer, or CmpLog override; the configured
-        // `fuzzing.default_timeout_ms` / `fuzzing.default_resume` apply, CmpLog
-        // stays off (per-run opt-in only), and the run records the harness's
-        // own sanitizer. A seed arrives as decimal text from the wire callers
-        // so browser clients keep all 64 bits.
-        let resolved =
-            resolve_fuzzing_run(engine, duration_secs, None, None, None, None, None, seed)?;
+        let resolved = resolve_fuzzing_run(
+            engine,
+            duration_secs,
+            options.cpus,
+            options.timeout_ms,
+            options.resume,
+            options.sanitizer,
+            options.cmplog,
+            seed,
+        )?;
         self.start_run_launch(
             RunLaunch {
                 project,

@@ -2532,6 +2532,23 @@ pub struct RunDetailView {
     pub telemetry: Option<RunTelemetryView>,
 }
 
+/// Per-run choices a launch may override. Absent fields keep the configured
+/// `fuzzing.*` defaults, `CmpLog` stays off, and the run records the
+/// harness's own sanitizer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FuzzRunOptions {
+    /// CPUs to allocate, within the configured maximum.
+    pub cpus: Option<u32>,
+    /// Per-input timeout in milliseconds.
+    pub timeout_ms: Option<u64>,
+    /// Resume the AFL++ session from the retained queue.
+    pub resume: Option<bool>,
+    /// Sanitizer the promoted harness must have been built with.
+    pub sanitizer: Option<hf_core::target::Sanitizer>,
+    /// AFL++: run the `CmpLog` companion.
+    pub cmplog: Option<bool>,
+}
+
 /// A fuzz run summary.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RunSummary {

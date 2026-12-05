@@ -210,14 +210,14 @@ pub use container::{
     runtime_from_env, smoke_crash_stop, workspace_dir, workspace_root, AgentInstanceSnapshot,
     AgentPoolSnapshot, ArtifactSummary, CompileOutcome, CorpusCapabilities, CorpusCapability,
     CorpusChange, CorpusImportOutcome, CorpusInventory, CoverageSample, EffectiveAutoRevert,
-    FuzzOutcome, FuzzPrepareRequest, FuzzPrepared, FuzzRequest, FuzzStage, FuzzStageView,
-    HarnessBuildObserver, HarnessStep, MemorySnapshot, MinimizeOutcome, OperationCancelOutcome,
-    PreparedHarnessSource, ProviderSnapshot, QualifiedSmoke, RegressionResult, ReplayInputs,
-    ReplayReview, RunCancelOutcome, RunControlStatus, RunDetailView, RunFunctionCoverage,
-    RunHistoryItem, RunLifecycleStatus, RunOwnerView, RunSummary, RunTelemetryView,
-    SchedulableTarget, SeedEntry, SeedRegenerationOutcome, SeedSurvivalReport, ServiceContainer,
-    SmokeCrashStop, SystemSnapshot, SyzkallerRunOpts, SyzkallerSummary, FUZZ_PIPELINE_REPAIRS,
-    LLM_SEED_COUNT, MAX_PREPARED_HARNESS_SOURCE_BYTES,
+    FuzzOutcome, FuzzPrepareRequest, FuzzPrepared, FuzzRequest, FuzzRunOptions, FuzzStage,
+    FuzzStageView, HarnessBuildObserver, HarnessStep, MemorySnapshot, MinimizeOutcome,
+    OperationCancelOutcome, PreparedHarnessSource, ProviderSnapshot, QualifiedSmoke,
+    RegressionResult, ReplayInputs, ReplayReview, RunCancelOutcome, RunControlStatus,
+    RunDetailView, RunFunctionCoverage, RunHistoryItem, RunLifecycleStatus, RunOwnerView,
+    RunSummary, RunTelemetryView, SchedulableTarget, SeedEntry, SeedRegenerationOutcome,
+    SeedSurvivalReport, ServiceContainer, SmokeCrashStop, SystemSnapshot, SyzkallerRunOpts,
+    SyzkallerSummary, FUZZ_PIPELINE_REPAIRS, LLM_SEED_COUNT, MAX_PREPARED_HARNESS_SOURCE_BYTES,
 };
 pub use container::{AiPolicy, CoverageLineReport, ScanPhase, ScanProgress};
 #[cfg(feature = "crash-bisection")]

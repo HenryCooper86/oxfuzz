@@ -406,8 +406,14 @@ interface RunHistorySnapshot {
   stopped_at_first_crash?: boolean;
 }
 
+/**
+ * `run_fuzzer` carries its per-run choices in a nested `options` object; the
+ * REST request takes them as top-level fields.
+ */
 function runStartArgs(args?: Record<string, unknown>): Record<string, unknown> {
-  const mapped = { ...(args ?? {}) };
+  const { options, ...rest } = args ?? {};
+  const mapped: Record<string, unknown> = { ...rest };
+  if (options !== null && typeof options === "object") Object.assign(mapped, options);
   if ("duration" in mapped) {
     mapped.durationSecs = mapped.duration;
     delete mapped.duration;

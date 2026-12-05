@@ -403,6 +403,7 @@ async fn a_stop_during_the_edge_set_capture_abandons_it() {
             EngineKind::AflPlusPlus,
             1,
             None,
+            hf_service::FuzzRunOptions::default(),
             hf_service::AiPolicy::Auto,
             Arc::new(|_, _| {}),
             status_sink,
