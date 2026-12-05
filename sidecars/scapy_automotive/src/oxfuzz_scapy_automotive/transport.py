@@ -308,7 +308,6 @@ class PythonCanTransport:
         # A bus carries more than the expected reply: other ids are passed over
         # until the deadline rather than ending the replay.
         deadline = time.monotonic() + self._io_timeout
-        other_id = False
         remaining = self._io_timeout
         while True:
             try:
@@ -329,17 +328,10 @@ class PythonCanTransport:
                 break
             if getattr(received, "arbitration_id", None) == frame.arbitration_id:
                 break
-            other_id = True
             received = None
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-        if received is None and other_id:
-            raise SidecarError(
-                "arbitration_id_not_allowed",
-                "received CAN frame did not match the expected arbitration ID",
-                field="arbitration_id",
-            )
         if received is None:
             raise SidecarError(
                 "transport_error",

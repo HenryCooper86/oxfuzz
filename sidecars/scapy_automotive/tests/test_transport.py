@@ -456,6 +456,18 @@ class BusyBusTests(unittest.TestCase):
         transport = self.transport([self.message(0x123), self.message(identifier)])
         self.assertEqual(transport.receive(expected), b"\x01")
 
+    def test_unrelated_frames_without_a_reply_are_a_timeout_not_a_policy_denial(self) -> None:
+        silent = self.transport([])
+        busy = self.transport([self.message(0x123)] * 400)
+        with self.assertRaises(SidecarError) as quiet:
+            silent.receive(self.expected())
+        with patch("time.monotonic", side_effect=[0.0, 0.0, 2.0, 2.0, 2.0]):
+            with self.assertRaises(SidecarError) as loud:
+                busy.receive(self.expected())
+        self.assertEqual(quiet.exception.code, "transport_error")
+        self.assertEqual(loud.exception.code, quiet.exception.code)
+        self.assertTrue(loud.exception.retryable)
+
     def test_a_monitor_keeps_listening_through_a_quiet_spell(self) -> None:
         transport = self.transport([self.message(0x123), None, None, self.message(0x124)])
         identifiers = [frame["arbitration_id"] for frame in transport.sniff(2)]
