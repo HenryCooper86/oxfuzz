@@ -133,6 +133,9 @@ class _IsoTpReceiver:
         return payload
 
 
+_HIGH_RANGE_SERVICES = range(0x83, 0x88)
+
+
 def _uds_state(payload: bytes) -> dict[str, str]:
     """Classify a complete UDS message, as `hf_automotive::analysis` does."""
     service, detail = payload[0], payload[1] if len(payload) > 1 else None
@@ -141,8 +144,10 @@ def _uds_state(payload: bytes) -> dict[str, str]:
         kind, service, detail = "negative_response", payload[1], payload[2]
     elif 0x40 <= service < 0x7F:
         kind, service = "positive_response", service - 0x40
-    elif service < 0x40:
+    elif service < 0x40 or service in _HIGH_RANGE_SERVICES:
         kind = "request"
+    elif service - 0x40 in _HIGH_RANGE_SERVICES:
+        kind, service = "positive_response", service - 0x40
     else:
         detail = None
     state = {"kind": kind, "service": f"0x{service:02x}"}

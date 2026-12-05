@@ -150,6 +150,15 @@ class UdsStateTests(unittest.TestCase):
         self.assertEqual(len(states), 1)
         self.assertEqual(states[0]["service"], "0x22")
 
+    def test_high_range_services_are_requests_and_responses(self) -> None:
+        states = self.states(
+            [(0x7E0, "02850200"), (0x7E8, "02c50200"), (0x7E0, "0188")]
+        )
+        self.assertEqual(
+            [(state["kind"], state["service"]) for state in states],
+            [("request", "0x85"), ("positive_response", "0x85"), ("other", "0x88")],
+        )
+
     def test_repeated_traffic_adds_no_state(self) -> None:
         self.assertEqual(len(self.states([(0x7E0, "021003")] * 5)), 1)
 

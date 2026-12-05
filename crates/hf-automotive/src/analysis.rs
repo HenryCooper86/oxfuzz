@@ -323,6 +323,10 @@ pub fn diff(first: &[FrameRecord], second: &[FrameRecord]) -> CaptureDiff {
     }
 }
 
+/// ISO 14229 request services above 0x7F: AccessTimingParameter,
+/// SecuredDataTransmission, ControlDTCSetting, ResponseOnEvent, LinkControl.
+const HIGH_RANGE_SERVICES: std::ops::RangeInclusive<u8> = 0x83..=0x87;
+
 fn classify_uds_state(payload: &[u8]) -> Option<UdsState> {
     let (&service, rest) = payload.split_first()?;
     if service == 0x7f {
@@ -340,9 +344,15 @@ fn classify_uds_state(payload: &[u8]) -> Option<UdsState> {
             subfunction: rest.first().copied(),
         });
     }
-    if service < 0x40 {
+    if service < 0x40 || HIGH_RANGE_SERVICES.contains(&service) {
         return Some(UdsState::Request {
             service,
+            subfunction: rest.first().copied(),
+        });
+    }
+    if HIGH_RANGE_SERVICES.contains(&(service.wrapping_sub(0x40))) {
+        return Some(UdsState::PositiveResponse {
+            service: service - 0x40,
             subfunction: rest.first().copied(),
         });
     }
@@ -416,6 +426,30 @@ mod tests {
 
     fn frames(candump: &str) -> Vec<FrameRecord> {
         parse(Format::Candump, candump).expect("valid candump")
+    }
+
+    #[test]
+    fn high_range_services_are_requests_and_responses() {
+        // 0x83..=0x87 (AccessTimingParameter .. LinkControl) change ECU state
+        // like the services below 0x40; their positive responses are 0xC3..=0xC7.
+        assert_eq!(
+            classify_uds_state(&[0x85, 0x02]),
+            Some(UdsState::Request {
+                service: 0x85,
+                subfunction: Some(0x02)
+            })
+        );
+        assert_eq!(
+            classify_uds_state(&[0xC5, 0x02]),
+            Some(UdsState::PositiveResponse {
+                service: 0x85,
+                subfunction: Some(0x02)
+            })
+        );
+        assert_eq!(
+            classify_uds_state(&[0x88]),
+            Some(UdsState::Other { service: 0x88 })
+        );
     }
 
     #[test]
