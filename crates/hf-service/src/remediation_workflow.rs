@@ -703,11 +703,38 @@ fn map_status(status: RemediationStatus) -> RemediationOperationStatus {
     }
 }
 
+/// What one sandboxed execution of a harness showed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReplayOutcome {
+    /// The program reported a fault, or a fault signal ended it.
     Crashed,
+    /// The program exited with status 0.
     Clean,
-    Inconclusive,
+    /// Neither: the execution says nothing about the input.
+    Unproven(Unproven),
+}
+
+/// Why an execution showed neither a crash nor a clean run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unproven {
+    /// The sandbox deadline or a cancellation ended it.
+    TimedOut,
+    /// The sandbox could not run it, or reported no exit status.
+    SandboxFailure,
+    /// A failing status without a fault report, or a kill that is not the
+    /// finding's own kind.
+    Unattributed,
+}
+
+impl Unproven {
+    /// The detail code of the inconclusive `stage`.
+    fn detail(self, stage: &str) -> String {
+        match self {
+            Self::TimedOut => format!("{stage}_timeout"),
+            Self::SandboxFailure => format!("{stage}_runtime_error"),
+            Self::Unattributed => format!("{stage}_unattributed_exit"),
+        }
+    }
 }
 
 /// Where the sandbox mounts the working directory of a command.
@@ -741,19 +768,67 @@ fn with_read_only_mounts(opts: &SandboxOptions, mounts: &[(&Path, &str)]) -> San
     opts
 }
 
-/// Exit statuses a shell or container runtime reports when the program could
-/// not be executed at all. They say nothing about the input.
-const EXEC_FAILURE_EXIT_CODES: [i32; 2] = [126, 127];
+/// Exit statuses that report the sandbox rather than the program: docker
+/// could not run the container (125), the program could not be executed
+/// (126) or found (127), or the runtime got no exit status at all (-1). They
+/// say nothing about the input.
+const SANDBOX_FAILURE_EXIT_CODES: [i32; 4] = [-1, 125, 126, 127];
 
-fn replay_outcome(result: &CommandResult) -> ReplayOutcome {
+/// Exit statuses of a program a fault signal ended (128 + SIGILL, SIGTRAP,
+/// SIGABRT, SIGBUS, SIGFPE, SIGSEGV), as the container runtime reports them.
+const FAULT_SIGNAL_EXIT_CODES: [i32; 6] = [132, 133, 134, 135, 136, 139];
+
+/// Exit status of a program SIGKILL ended: the kernel at the sandbox memory
+/// limit, or a supervisor. A fault only when the finding is such a kill.
+const KILLED_EXIT_CODE: i32 = 137;
+
+/// What a sandboxed execution showed. `input` is the file name of the input
+/// it was given, if any; `finding_is_memory_kill` says whether the finding
+/// under remediation is itself a kill at the sandbox memory limit.
+fn replay_outcome(
+    result: &CommandResult,
+    input: Option<&str>,
+    finding_is_memory_kill: bool,
+) -> ReplayOutcome {
     match result.termination {
-        CommandTermination::Completed if EXEC_FAILURE_EXIT_CODES.contains(&result.exit_code) => {
-            ReplayOutcome::Inconclusive
+        CommandTermination::Completed => {}
+        CommandTermination::TimedOut | CommandTermination::Cancelled => {
+            return ReplayOutcome::Unproven(Unproven::TimedOut);
         }
-        CommandTermination::Completed if result.exit_code != 0 => ReplayOutcome::Crashed,
-        CommandTermination::Completed => ReplayOutcome::Clean,
-        CommandTermination::TimedOut | CommandTermination::Cancelled => ReplayOutcome::Inconclusive,
     }
+    match result.exit_code {
+        0 => ReplayOutcome::Clean,
+        code if SANDBOX_FAILURE_EXIT_CODES.contains(&code) => {
+            ReplayOutcome::Unproven(Unproven::SandboxFailure)
+        }
+        _ if reports_fault(result, input) => ReplayOutcome::Crashed,
+        code if FAULT_SIGNAL_EXIT_CODES.contains(&code) => ReplayOutcome::Crashed,
+        KILLED_EXIT_CODE if finding_is_memory_kill => ReplayOutcome::Crashed,
+        _ => ReplayOutcome::Unproven(Unproven::Unattributed),
+    }
+}
+
+/// Whether an execution's output reports a fault. The input's file name is
+/// left out: honggfuzz names a saved input after the signal that ended its
+/// run (`SIGSEGV.PC...`), and a replay driver echoes the path it was given.
+fn reports_fault(result: &CommandResult, input: Option<&str>) -> bool {
+    let log = format!("{}\n{}", result.stdout, result.stderr);
+    match input.filter(|name| !name.is_empty()) {
+        Some(name) => hf_crash::looks_like_crash(&log.replace(name, "")),
+        None => hf_crash::looks_like_crash(&log),
+    }
+}
+
+/// Whether a finding is a kill at the sandbox memory limit: triage records
+/// one, which prints nothing of its own, under the signature of the marker
+/// it appends to the replay log.
+fn is_memory_kill_finding(stack_signature: &str) -> bool {
+    stack_signature == hf_crash::classify(hf_crash::OOM_KILL_MARKER).1
+}
+
+/// The file name of `path`, for leaving it out of a fault check.
+fn input_name(path: &Path) -> Option<&str> {
+    path.file_name().and_then(|name| name.to_str())
 }
 
 fn passed(detail: &str, cases: usize) -> VerificationStageEvidence {
@@ -876,6 +951,9 @@ struct VerificationContext {
     corpus_dir: PathBuf,
     build_dir: PathBuf,
     follow_up_dir: PathBuf,
+    /// The finding is a kill at the sandbox memory limit, so such a kill is
+    /// its crash rather than a sandbox outcome.
+    finding_is_memory_kill: bool,
 }
 
 impl VerificationContext {
@@ -955,6 +1033,7 @@ async fn load_verification_context(
     Ok(VerificationContext {
         binding,
         harness,
+        finding_is_memory_kill: is_memory_kill_finding(&crash.stack_signature),
         original_binary: run_root.join("input").join("harness"),
         reproducer: crash.input_path,
         corpus_dir: run_root.join("corpus"),
@@ -1059,10 +1138,14 @@ async fn stage_original_replay(
         )
         .await
     {
-        Ok(result) => match replay_outcome(&result) {
+        Ok(result) => match replay_outcome(
+            &result,
+            input_name(&context.reproducer),
+            context.finding_is_memory_kill,
+        ) {
             ReplayOutcome::Crashed => passed("original_reproduced", 1),
             ReplayOutcome::Clean => inconclusive("original_not_reproduced", 1),
-            ReplayOutcome::Inconclusive => inconclusive("original_replay_timeout", 1),
+            ReplayOutcome::Unproven(why) => inconclusive(&why.detail("original_replay"), 1),
         },
         Err(error) => {
             tracing::warn!(%error, "original replay command failed");
@@ -1165,10 +1248,14 @@ async fn stage_patched_replay(
         )
         .await
     {
-        Ok(result) => match replay_outcome(&result) {
+        Ok(result) => match replay_outcome(
+            &result,
+            input_name(&context.reproducer),
+            context.finding_is_memory_kill,
+        ) {
             ReplayOutcome::Crashed => failed("patched_replay_crashed", 1, 1),
             ReplayOutcome::Clean => passed("patched_replay_clean", 1),
-            ReplayOutcome::Inconclusive => inconclusive("patched_replay_timeout", 1),
+            ReplayOutcome::Unproven(why) => inconclusive(&why.detail("patched_replay"), 1),
         },
         Err(error) => {
             tracing::warn!(%error, "patched replay command failed");
@@ -1208,11 +1295,13 @@ async fn stage_regression(
             )
             .await
         {
-            Ok(result) => match replay_outcome(&result) {
-                ReplayOutcome::Crashed => crashes += 1,
-                ReplayOutcome::Clean => {}
-                ReplayOutcome::Inconclusive => inconclusive_run = true,
-            },
+            Ok(result) => {
+                match replay_outcome(&result, input_name(entry), context.finding_is_memory_kill) {
+                    ReplayOutcome::Crashed => crashes += 1,
+                    ReplayOutcome::Clean => {}
+                    ReplayOutcome::Unproven(_) => inconclusive_run = true,
+                }
+            }
             Err(_) => inconclusive_run = true,
         }
     }
@@ -1281,14 +1370,15 @@ async fn stage_follow_up_fuzz(
         .run_command_opts(&plan.command, &context.follow_up_dir, &limits, opts)
         .await
     {
-        Ok(result) => match replay_outcome(&result) {
-            ReplayOutcome::Inconclusive => inconclusive("follow_up_inconclusive", 1),
-            outcome => match plan.findings {
+        Ok(result) => {
+            let outcome = replay_outcome(&result, None, context.finding_is_memory_kill);
+            match plan.findings {
                 // libFuzzer stops with a failing status on its first finding.
-                FollowUpFindings::ExitStatus if outcome == ReplayOutcome::Crashed => {
-                    failed("follow_up_crashed", 1, 1)
-                }
-                FollowUpFindings::ExitStatus => passed("follow_up_clean", 1),
+                FollowUpFindings::ExitStatus => match outcome {
+                    ReplayOutcome::Crashed => failed("follow_up_crashed", 1, 1),
+                    ReplayOutcome::Clean => passed("follow_up_clean", 1),
+                    ReplayOutcome::Unproven(_) => inconclusive("follow_up_inconclusive", 1),
+                },
                 // afl-fuzz keeps fuzzing after a finding and saves it; its own
                 // failing status means it did not fuzz.
                 FollowUpFindings::AflCrashDirectory => {
@@ -1305,8 +1395,8 @@ async fn stage_follow_up_fuzz(
                     saved_engine_crashes(engine, &context.follow_up_dir.join(FOLLOW_UP_OUTPUT)),
                     outcome,
                 ),
-            },
-        },
+            }
+        }
         Err(error) => {
             tracing::warn!(%error, "follow-up fuzz command failed");
             inconclusive("follow_up_runtime_error", 1)
@@ -1315,15 +1405,19 @@ async fn stage_follow_up_fuzz(
 }
 
 /// The verdict of an engine that saves its findings and exits cleanly: any
-/// saved finding fails the stage; a pass also needs the engine's own clean
-/// exit, because a failing status means it did not fuzz.
+/// saved finding of a run that ended on its own fails the stage; a pass also
+/// needs the engine's own clean exit, because a failing status means it did
+/// not fuzz. A run the deadline or the sandbox ended proves nothing.
 fn saved_findings_verdict(
     saved: Option<usize>,
     outcome: ReplayOutcome,
 ) -> VerificationStageEvidence {
-    match saved {
-        Some(count) if count > 0 => failed("follow_up_crashed", 1, 1),
-        Some(_) if outcome == ReplayOutcome::Clean => passed("follow_up_clean", 1),
+    match (saved, outcome) {
+        (_, ReplayOutcome::Unproven(Unproven::TimedOut | Unproven::SandboxFailure)) => {
+            inconclusive("follow_up_inconclusive", 1)
+        }
+        (Some(count), _) if count > 0 => failed("follow_up_crashed", 1, 1),
+        (Some(_), ReplayOutcome::Clean) => passed("follow_up_clean", 1),
         _ => inconclusive("follow_up_inconclusive", 1),
     }
 }
@@ -1482,6 +1576,124 @@ fn saved_afl_crashes(crashes: &Path) -> Option<usize> {
             tracing::warn!(path = %crashes.display(), %error, "follow-up crash directory unreadable");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod replay_outcome_tests {
+    use super::*;
+
+    fn completed(exit_code: i32, stderr: &str) -> CommandResult {
+        CommandResult {
+            exit_code,
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+            workspace: PathBuf::from("/work"),
+            termination: CommandTermination::Completed,
+        }
+    }
+
+    const ASAN_REPORT: &str = "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1\n\
+                               SUMMARY: AddressSanitizer: heap-buffer-overflow /work/parser.c:3:5\n";
+
+    #[test]
+    fn the_sandbox_reporting_its_own_failure_is_not_a_crash() {
+        for code in [-1, 125, 126, 127] {
+            assert_eq!(
+                replay_outcome(
+                    &completed(code, "docker: Error response from daemon"),
+                    None,
+                    false
+                ),
+                ReplayOutcome::Unproven(Unproven::SandboxFailure),
+                "exit {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kill_is_a_crash_only_when_the_finding_is_a_memory_limit_kill() {
+        assert_eq!(
+            replay_outcome(&completed(137, ""), None, false),
+            ReplayOutcome::Unproven(Unproven::Unattributed)
+        );
+        assert_eq!(
+            replay_outcome(&completed(137, ""), None, true),
+            ReplayOutcome::Crashed
+        );
+        assert_eq!(
+            replay_outcome(&completed(137, ASAN_REPORT), None, false),
+            ReplayOutcome::Crashed,
+            "a report printed before the kill is the crash"
+        );
+        assert!(is_memory_kill_finding(
+            &hf_crash::classify(hf_crash::OOM_KILL_MARKER).1
+        ));
+        assert!(!is_memory_kill_finding(&"1".repeat(64)));
+    }
+
+    #[test]
+    fn a_crash_is_a_fault_report_or_a_fault_signal() {
+        assert_eq!(
+            replay_outcome(&completed(1, ASAN_REPORT), None, false),
+            ReplayOutcome::Crashed
+        );
+        assert_eq!(
+            replay_outcome(&completed(139, ""), None, false),
+            ReplayOutcome::Crashed
+        );
+        assert_eq!(
+            replay_outcome(&completed(134, ""), None, false),
+            ReplayOutcome::Crashed
+        );
+        assert_eq!(
+            replay_outcome(&completed(1, "usage: parser FILE"), None, false),
+            ReplayOutcome::Unproven(Unproven::Unattributed)
+        );
+        assert_eq!(
+            replay_outcome(&completed(0, ""), None, false),
+            ReplayOutcome::Clean
+        );
+        let mut timed_out = completed(-1, "");
+        timed_out.termination = CommandTermination::TimedOut;
+        assert_eq!(
+            replay_outcome(&timed_out, None, false),
+            ReplayOutcome::Unproven(Unproven::TimedOut)
+        );
+    }
+
+    /// honggfuzz names a saved input after the signal of its run; a driver
+    /// that echoes that name has not reported a fault.
+    #[test]
+    fn the_input_name_is_not_a_fault_report() {
+        let name = "SIGSEGV.PC.aaaa.STACK.1f57aa010.CODE.1.ADDR.0.INSTR.mov.fuzz";
+        let echoed = completed(1, &format!("Running: /evidence/out/{name}\n"));
+        assert_eq!(
+            replay_outcome(&echoed, Some(name), false),
+            ReplayOutcome::Unproven(Unproven::Unattributed)
+        );
+    }
+
+    #[test]
+    fn a_follow_up_the_sandbox_ended_does_not_count_its_saved_findings() {
+        let sandbox = ReplayOutcome::Unproven(Unproven::SandboxFailure);
+        assert_eq!(
+            saved_findings_verdict(Some(1), sandbox).status,
+            VerificationStageStatus::Inconclusive
+        );
+        let unattributed = ReplayOutcome::Unproven(Unproven::Unattributed);
+        assert_eq!(
+            saved_findings_verdict(Some(1), unattributed).status,
+            VerificationStageStatus::Failed
+        );
+        assert_eq!(
+            saved_findings_verdict(Some(0), unattributed).status,
+            VerificationStageStatus::Inconclusive
+        );
+        assert_eq!(
+            saved_findings_verdict(Some(0), ReplayOutcome::Clean).status,
+            VerificationStageStatus::Passed
+        );
     }
 }
 

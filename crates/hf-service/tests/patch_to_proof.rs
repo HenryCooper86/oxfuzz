@@ -26,6 +26,9 @@ use uuid::Uuid;
 #[derive(Default)]
 struct VerificationRuntime {
     calls: Mutex<Vec<Vec<String>>>,
+    /// The exit status and output of the original replay, when it is not the
+    /// finding's own sanitizer report.
+    original_replay: Option<(i32, &'static str)>,
 }
 
 impl VerificationRuntime {
@@ -57,18 +60,19 @@ impl RuntimeAdapter for VerificationRuntime {
         let original_replay = cmd
             .first()
             .is_some_and(|program| program == "/work/input/harness");
+        let (exit_code, stderr) = match (original_replay, self.original_replay) {
+            (true, Some(replay)) => replay,
+            (true, None) => (77, "ERROR: AddressSanitizer: heap-buffer-overflow"),
+            (false, _) => (0, ""),
+        };
         Ok(CommandResult {
-            exit_code: if original_replay { 77 } else { 0 },
+            exit_code,
             stdout: if cmd.iter().any(|arg| arg.starts_with("-max_total_time=")) {
                 "DONE".to_owned()
             } else {
                 String::new()
             },
-            stderr: if original_replay {
-                "ERROR: AddressSanitizer: heap-buffer-overflow".to_owned()
-            } else {
-                String::new()
-            },
+            stderr: stderr.to_owned(),
             workspace: cwd.to_path_buf(),
             termination: CommandTermination::Completed,
         })
@@ -118,6 +122,18 @@ fn workspace_root() -> &'static Path {
 }
 
 async fn fixture() -> (
+    ServiceContainer,
+    Arc<VerificationRuntime>,
+    tempfile::TempDir,
+    Uuid,
+    Uuid,
+) {
+    fixture_with(VerificationRuntime::default()).await
+}
+
+async fn fixture_with(
+    runtime: VerificationRuntime,
+) -> (
     ServiceContainer,
     Arc<VerificationRuntime>,
     tempfile::TempDir,
@@ -274,9 +290,104 @@ async fn fixture() -> (
     };
     store.upsert_crash(&crash).await.unwrap();
 
-    let runtime = Arc::new(VerificationRuntime::default());
+    let runtime = Arc::new(runtime);
     let container = ServiceContainer::new(runtime.clone(), None).with_store(store);
     (container, runtime, project, run.id, crash.id)
+}
+
+/// Draft, approve and verify the fixture's patch, and wait for the terminal
+/// result.
+#[cfg(unix)]
+async fn verify_to_completion(
+    container: &ServiceContainer,
+    run_id: Uuid,
+    finding_id: Uuid,
+) -> hf_service::RemediationOperationView {
+    let draft = container
+        .create_remediation_operation(RemediationDraftRequest {
+            run_id,
+            finding_id,
+            patch: "--- a/parser.c\n+++ b/parser.c\n@@ -1 +1 @@\n-unsafe();\n+safe();\n".to_owned(),
+            follow_up_fuzz_seconds: 1,
+            pricing: CampaignEvidencePricing {
+                compute_usd_per_hour: 0.0,
+                model_cost_usd: 0.0,
+            },
+        })
+        .await
+        .unwrap();
+    container
+        .approve_remediation_operation(draft.operation_id, RemediationApprover::DesktopOperator)
+        .await
+        .unwrap();
+    container
+        .start_remediation_verification(RemediationStartRequest {
+            operation_id: draft.operation_id,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let view = container
+                .remediation_operation(draft.operation_id)
+                .await
+                .unwrap();
+            if matches!(
+                view.status,
+                RemediationOperationStatus::Verified
+                    | RemediationOperationStatus::Rejected
+                    | RemediationOperationStatus::Inconclusive
+            ) {
+                break view;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("verification should finish")
+}
+
+/// The original replay must show the finding's crash before a patch can be
+/// credited with fixing it. Docker's own failure (125) and a SIGKILL of an
+/// input whose finding is a sanitizer report (137) showed no crash: the
+/// stage passed on them, and a patch that fixed nothing was verified.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_original_replay_the_sandbox_failed_or_killed_does_not_count_as_reproduced() {
+    for (exit_code, stderr) in [
+        (
+            125,
+            "docker: Error response from daemon: failed to create task for container",
+        ),
+        (137, ""),
+    ] {
+        let (container, runtime, _project, run_id, finding_id) =
+            fixture_with(VerificationRuntime {
+                original_replay: Some((exit_code, stderr)),
+                ..VerificationRuntime::default()
+            })
+            .await;
+        let terminal = verify_to_completion(&container, run_id, finding_id).await;
+        assert_eq!(
+            terminal.status,
+            RemediationOperationStatus::Inconclusive,
+            "exit {exit_code}"
+        );
+        let evidence = terminal.verification.expect("terminal sandbox evidence");
+        assert_eq!(
+            evidence.original_replay.status,
+            hf_crash::remediation::VerificationStageStatus::Inconclusive,
+            "exit {exit_code}: {}",
+            evidence.original_replay.detail_code
+        );
+        assert!(
+            !runtime
+                .calls()
+                .iter()
+                .any(|command| command.first().is_some_and(|value| value == "patch")),
+            "exit {exit_code}: no later stage runs"
+        );
+    }
 }
 
 #[cfg(unix)]
