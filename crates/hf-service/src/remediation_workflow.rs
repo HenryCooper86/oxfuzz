@@ -1299,7 +1299,7 @@ async fn stage_follow_up_fuzz(
                             .join(AFL_FOLLOW_UP_INSTANCE)
                             .join("crashes"),
                     );
-                    saved_findings_verdict(Some(saved), outcome)
+                    saved_findings_verdict(saved, outcome)
                 }
                 FollowUpFindings::SavedCrashes(engine) => saved_findings_verdict(
                     saved_engine_crashes(engine, &context.follow_up_dir.join(FOLLOW_UP_OUTPUT)),
@@ -1468,13 +1468,21 @@ fn saved_engine_crashes(engine: hf_core::engine::EngineKind, out: &Path) -> Opti
 }
 
 /// Findings afl-fuzz saved in `crashes`: its `id:...` files, not its README.
-fn saved_afl_crashes(crashes: &Path) -> usize {
-    std::fs::read_dir(crashes).map_or(0, |entries| {
-        entries
-            .flatten()
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with("id:"))
-            .count()
-    })
+/// `None` when the directory cannot be read: afl-fuzz creates it when it
+/// starts fuzzing, so a run without it did not fuzz.
+fn saved_afl_crashes(crashes: &Path) -> Option<usize> {
+    match std::fs::read_dir(crashes) {
+        Ok(entries) => Some(
+            entries
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("id:"))
+                .count(),
+        ),
+        Err(error) => {
+            tracing::warn!(path = %crashes.display(), %error, "follow-up crash directory unreadable");
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1665,10 +1673,20 @@ mod follow_up_tests {
     #[test]
     fn only_saved_afl_findings_count_as_crashes() {
         let directory = tempfile::tempdir().unwrap();
-        assert_eq!(saved_afl_crashes(&directory.path().join("missing")), 0);
         std::fs::write(directory.path().join("README.txt"), "").unwrap();
-        assert_eq!(saved_afl_crashes(directory.path()), 0);
+        assert_eq!(saved_afl_crashes(directory.path()), Some(0));
         std::fs::write(directory.path().join("id:000000,sig:06,src:000001"), "x").unwrap();
-        assert_eq!(saved_afl_crashes(directory.path()), 1);
+        assert_eq!(saved_afl_crashes(directory.path()), Some(1));
+    }
+
+    /// afl-fuzz creates its crash directory when it starts fuzzing. Without
+    /// it the run did not fuzz, so a clean exit proves nothing about the patch.
+    #[test]
+    fn a_follow_up_without_an_afl_crash_directory_is_not_clean() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = saved_afl_crashes(&directory.path().join("missing"));
+        assert_eq!(missing, None);
+        let verdict = saved_findings_verdict(missing, ReplayOutcome::Clean);
+        assert_eq!(verdict.status, VerificationStageStatus::Inconclusive);
     }
 }
