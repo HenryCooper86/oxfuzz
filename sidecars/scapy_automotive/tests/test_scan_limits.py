@@ -84,6 +84,34 @@ class ScanLimitsTests(unittest.TestCase):
         self.assertEqual(response["error"]["field"], "limits.max_payload_bytes")
         self.assertEqual(transport.sent, [])
 
+    def test_replies_are_counted_in_the_event_budget_before_first_probe(self) -> None:
+        response, transport, _ = self.run_scan(limits={"max_events": 3})
+        self.assertFalse(response["ok"])
+        self.assertEqual(response["error"]["field"], "limits.max_events")
+        self.assertEqual(transport.sent, [])
+
+    def test_replies_are_counted_in_the_payload_budget_before_first_probe(self) -> None:
+        # Two probes of 2 and 3 bytes plus two replies of up to 8 bytes each.
+        response, transport, _ = self.run_scan(limits={"max_payload_bytes": 20})
+        self.assertFalse(response["ok"])
+        self.assertEqual(response["error"]["field"], "limits.max_payload_bytes")
+        self.assertEqual(transport.sent, [])
+
+    def test_the_wait_for_silent_probes_is_counted_before_first_probe(self) -> None:
+        response, transport, _ = self.run_scan(limits={"max_duration_ms": 2_000})
+        self.assertFalse(response["ok"])
+        self.assertEqual(response["error"]["field"], "limits.max_duration_ms")
+        self.assertEqual(transport.sent, [])
+
+    def test_a_scan_sized_for_its_worst_case_completes(self) -> None:
+        response, transport, events = self.run_scan(
+            limits={"max_events": 4, "max_payload_bytes": 21, "max_duration_ms": 3_000},
+            reply=b"\x02\x50\x01",
+        )
+        self.assertTrue(response["ok"], response.get("error"))
+        self.assertEqual(len(transport.sent), 2)
+        self.assertEqual(len(events), 4)
+
     def test_impossible_paced_duration_is_rejected_before_first_probe(self) -> None:
         response, transport, _ = self.run_scan(
             limits={"max_rate_per_second": 1, "max_duration_ms": 1000}
@@ -98,30 +126,6 @@ class ScanLimitsTests(unittest.TestCase):
         self.assertEqual(transport.times, [100.0, 100.5])
         self.assertEqual([event["offset_micros"] for event in events], [0, 500000])
 
-    def test_reply_consumes_event_budget_before_next_probe(self) -> None:
-        response, transport, events = self.run_scan(limits={"max_events": 2}, reply=b"\x02\x50\x01")
-        self.assertFalse(response["ok"])
-        self.assertEqual(response["error"]["field"], "limits.max_events")
-        self.assertEqual(len(transport.sent), 1)
-        self.assertEqual(events, [])
-
-    def test_reply_consumes_payload_budget_before_next_probe(self) -> None:
-        response, transport, _ = self.run_scan(
-            limits={"max_payload_bytes": 5}, reply=b"\x02\x50\x01"
-        )
-        self.assertFalse(response["ok"])
-        self.assertEqual(response["error"]["field"], "limits.max_payload_bytes")
-        self.assertEqual(len(transport.sent), 1)
-
-    def test_response_cannot_exceed_remaining_payload_budget(self) -> None:
-        response, transport, events = self.run_scan(
-            services=[0x10], limits={"max_payload_bytes": 4}, reply=b"\x02\x50\x01"
-        )
-        self.assertFalse(response["ok"])
-        self.assertEqual(response["error"]["field"], "limits.max_payload_bytes")
-        self.assertEqual(len(transport.sent), 1)
-        self.assertEqual(events, [])
-
     def test_response_cannot_exceed_classic_can_frame_size(self) -> None:
         response, transport, _ = self.run_scan(reply=b"\x02\x50\x01" + b"\x00" * 6)
         self.assertFalse(response["ok"])
@@ -129,21 +133,23 @@ class ScanLimitsTests(unittest.TestCase):
         self.assertEqual(len(transport.sent), 1)
 
     def test_deadline_exceeded_by_probe_stops_further_transmission(self) -> None:
-        response, transport, _ = self.run_scan(limits={"max_duration_ms": 100}, duration=0.2)
+        response, transport, _ = self.run_scan(limits={"max_duration_ms": 5_000}, duration=6.0)
         self.assertFalse(response["ok"])
         self.assertEqual(response["error"]["field"], "limits.max_duration_ms")
         self.assertEqual(len(transport.sent), 1)
 
     def test_final_probe_cannot_report_success_after_deadline(self) -> None:
         response, transport, _ = self.run_scan(
-            services=[0x10], limits={"max_duration_ms": 100}, duration=0.2
+            services=[0x10], limits={"max_duration_ms": 5_000}, duration=6.0
         )
         self.assertFalse(response["ok"])
         self.assertEqual(response["error"]["field"], "limits.max_duration_ms")
         self.assertEqual(len(transport.sent), 1)
 
     def test_sleep_overshoot_is_checked_before_next_probe(self) -> None:
-        response, transport, _ = self.run_scan(limits={"max_duration_ms": 100}, oversleep=0.2)
+        response, transport, _ = self.run_scan(
+            limits={"max_duration_ms": 5_000, "max_rate_per_second": 1}, oversleep=6.0
+        )
         self.assertFalse(response["ok"])
         self.assertEqual(response["error"]["field"], "limits.max_duration_ms")
         self.assertEqual(len(transport.sent), 1)

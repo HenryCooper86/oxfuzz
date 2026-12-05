@@ -28,6 +28,7 @@ from .replay import (
     physical_replay_scope_sha256,
 )
 from .state import uds_state_signatures
+from .transport import MAX_RECEIVE_TIMEOUT_SECONDS
 from .validation import validate_operation_config
 
 _ENVELOPE_KEYS = frozenset({"schema_version", "request_id", "operation", "payload"})
@@ -42,6 +43,8 @@ _OPERATIONS = frozenset(
         "scan_uds",
     }
 )
+
+_CLASSIC_CAN_FRAME_BYTES = 8
 
 # Read-only UDS discovery probes: the exact request bytes sent per service id.
 # Only non-actuating, non-security services with fixed safe sub-functions.
@@ -835,10 +838,17 @@ def _int_list(value: Any, field: str) -> list[int]:
 class _ScanBudget:
     def __init__(self, limits: dict[str, int], probe_count: int, payload_bytes: int) -> None:
         self.limits = limits
-        self._check(probe_count > limits["max_events"], "max_events")
-        self._check(payload_bytes > limits["max_payload_bytes"], "max_payload_bytes")
+        # Every probe logs a transmit and, at worst, a full classic CAN reply,
+        # and a silent probe waits out the transport's receive timeout.
+        wait_ms = min(MAX_RECEIVE_TIMEOUT_SECONDS * 1_000, limits["max_duration_ms"])
+        self._check(2 * probe_count > limits["max_events"], "max_events")
         self._check(
-            (probe_count - 1) * 1_000 >= limits["max_duration_ms"] * limits["max_rate_per_second"],
+            payload_bytes + probe_count * _CLASSIC_CAN_FRAME_BYTES > limits["max_payload_bytes"],
+            "max_payload_bytes",
+        )
+        self._check(
+            probe_count * wait_ms * limits["max_rate_per_second"] + (probe_count - 1) * 1_000
+            >= limits["max_duration_ms"] * limits["max_rate_per_second"],
             "max_duration_ms",
         )
         self.started = time.monotonic()
