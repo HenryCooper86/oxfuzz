@@ -119,6 +119,8 @@ pub(crate) enum Commands {
     /// Export a reproducibility/evidence bundle for hand-off and CI artifacts.
     Export(ExportArgs),
     /// Replay stored crashes against the current harness (regression check).
+    ///
+    /// Exits non-zero when a stored crash still reproduces.
     Regress(RegressArgs),
     /// Ingest a document (PDF/Office/HTML/...) into the project knowledge base.
     Ingest(IngestArgs),
@@ -720,18 +722,38 @@ pub(crate) struct CorpusArgs {
     /// Target symbol.
     #[arg(long)]
     pub(crate) target: String,
-    /// Operation: seed, llmseed, grow, prune, cprune, afl-cmin, survival,
-    /// regen, minimize, absorb, concolic, import, list.
-    #[arg(long)]
-    pub(crate) op: String,
+    /// Operation to run on the corpus.
+    #[arg(long, value_enum)]
+    pub(crate) op: CorpusOp,
     /// Target language the target was discovered under (c, cpp, rust, go,
     /// python, java, javascript). Defaults to c. The LLM seed and regeneration paths discover
     /// and resolve the target in this language.
     #[arg(long, default_value = "c")]
     pub(crate) lang: String,
     /// Source directory for `import` (an external corpus, e.g. OSS-Fuzz).
+    /// Only `--op import` reads it.
     #[arg(long)]
     pub(crate) from: Option<PathBuf>,
+}
+
+/// A corpus operation selectable with `oxfuzz corpus --op`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum CorpusOp {
+    Seed,
+    Llmseed,
+    Grow,
+    Prune,
+    Cprune,
+    AflCmin,
+    Survival,
+    Regen,
+    #[value(alias = "cmin")]
+    Minimize,
+    Absorb,
+    #[cfg(feature = "concolic-enrichment")]
+    Concolic,
+    Import,
+    List,
 }
 
 /// Report line/function/region coverage for a target's corpus.
@@ -1123,6 +1145,8 @@ pub(crate) struct ExportArgs {
 }
 
 /// Replay stored crashes against the current harness (regression check).
+///
+/// Exits non-zero when a stored crash still reproduces, so it can gate CI.
 #[derive(clap::Args)]
 pub(crate) struct RegressArgs {
     /// Project root path.
@@ -1195,6 +1219,9 @@ pub(crate) struct ArmArgs {
 pub(crate) struct TuiArgs {
     /// Project root path.
     pub(crate) project: PathBuf,
+    /// Target language (c, cpp, rust, go, python, java, javascript).
+    #[arg(long, default_value = "c")]
+    pub(crate) lang: hf_service::TargetLanguage,
 }
 
 /// Run one autonomous agent turn over a project (the same agent loop the
@@ -2514,6 +2541,50 @@ mod resume_cli_tests {
             panic!("expected run");
         };
         assert_eq!(lang, "c");
+    }
+}
+
+#[cfg(test)]
+mod corpus_op_and_tui_lang_tests {
+    use clap::Parser as _;
+
+    use super::{Cli, Commands, CorpusOp};
+
+    fn corpus_op(op: &str) -> Result<CorpusOp, clap::Error> {
+        let parsed = Cli::try_parse_from(["oxfuzz", "corpus", "/p", "--target", "t", "--op", op])?;
+        let Commands::Corpus(args) = parsed.command else {
+            panic!("expected corpus");
+        };
+        Ok(args.op)
+    }
+
+    #[test]
+    fn corpus_op_accepts_the_documented_spellings_and_rejects_others() {
+        assert_eq!(corpus_op("afl-cmin").unwrap(), CorpusOp::AflCmin);
+        assert_eq!(corpus_op("minimize").unwrap(), CorpusOp::Minimize);
+        assert_eq!(corpus_op("cmin").unwrap(), CorpusOp::Minimize);
+        assert_eq!(corpus_op("llmseed").unwrap(), CorpusOp::Llmseed);
+        assert!(corpus_op("bogus").is_err());
+    }
+
+    #[test]
+    fn tui_takes_a_language_and_defaults_to_c() {
+        let tui_lang = |argv: &[&str]| {
+            let parsed = Cli::try_parse_from(argv).unwrap();
+            let Commands::Tui(args) = parsed.command else {
+                panic!("expected tui");
+            };
+            args.lang
+        };
+        assert_eq!(
+            tui_lang(&["oxfuzz", "tui", "/p"]),
+            hf_service::TargetLanguage::C
+        );
+        assert_eq!(
+            tui_lang(&["oxfuzz", "tui", "/p", "--lang", "rust"]),
+            hf_service::TargetLanguage::Rust
+        );
+        assert!(Cli::try_parse_from(["oxfuzz", "tui", "/p", "--lang", "cobol"]).is_err());
     }
 }
 

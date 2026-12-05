@@ -2,7 +2,7 @@ use hf_service::{EngineKind, ServiceContainer, TargetLanguage, VerdictLevel};
 use std::path::PathBuf;
 
 use crate::ai_policy::apply_ai_policy;
-use crate::args::AiOption;
+use crate::args::{AiOption, CorpusOp};
 use crate::parse::{parse_duration, parse_engine, parse_lang, parse_sanitizer};
 
 pub(crate) enum HarnessOutput {
@@ -750,52 +750,55 @@ pub(crate) async fn cmd_triage(project: PathBuf, target: &str, ai: AiOption) -> 
 pub(crate) async fn cmd_corpus(
     project: PathBuf,
     target: &str,
-    op: &str,
+    op: CorpusOp,
     lang: &str,
     from: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
+    if from.is_some() && op != CorpusOp::Import {
+        anyhow::bail!("--from is only read by `--op import`; it has no effect on this operation");
+    }
     // The LLM paths discover and resolve the target in this language, so it
     // is parsed once up front (2.14: reject the value at the boundary) even
     // for ops that never use it.
     let lang = parse_lang(lang)?;
     let container = crate::approval::bootstrap().await;
     match op {
-        "seed" => {
+        CorpusOp::Seed => {
             let n = container.corpus_seed(&project, target).await?;
             println!("Seeded {n} entries.");
         }
-        "llmseed" => {
+        CorpusOp::Llmseed => {
             let entries = container
                 .generate_seeds_llm(&project, target, lang, hf_service::LLM_SEED_COUNT)
                 .await?;
             println!("Generated {} LLM seed(s).", entries.len());
         }
-        "grow" => {
+        CorpusOp::Grow => {
             let n = container.corpus_grow(&project, target).await?;
             println!("Corpus now has {n} entries.");
         }
-        "prune" => {
+        CorpusOp::Prune => {
             let outcome = container.corpus_prune(&project, target).await?;
             println!(
                 "Removed byte duplicates: {} -> {} entries ({} -> {} bytes).",
                 outcome.before, outcome.after, outcome.before_bytes, outcome.after_bytes
             );
         }
-        "cprune" => {
+        CorpusOp::Cprune => {
             let outcome = container.corpus_prune_coverage(&project, target).await?;
             println!(
                 "Coverage-pruned {} -> {} entries.",
                 outcome.before, outcome.after
             );
         }
-        "afl-cmin" => {
+        CorpusOp::AflCmin => {
             let outcome = container.corpus_afl_cmin(&project, target).await?;
             println!(
                 "afl-cmin distilled {} -> {} entries ({} -> {} bytes).",
                 outcome.before, outcome.after, outcome.before_bytes, outcome.after_bytes
             );
         }
-        "survival" => {
+        CorpusOp::Survival => {
             let report = container.seed_survival(&project, target).await?;
             let ratio = report.survival_ratio.map_or_else(
                 || "n/a".to_owned(),
@@ -806,7 +809,7 @@ pub(crate) async fn cmd_corpus(
                 report.survives, report.dies_at_entry, report.not_measured, report.total
             );
         }
-        "regen" => {
+        CorpusOp::Regen => {
             let outcome = container
                 .regenerate_dead_seeds(&project, target, lang)
                 .await?;
@@ -820,7 +823,7 @@ pub(crate) async fn cmd_corpus(
                 outcome.replacement_not_measured
             );
         }
-        "import" => {
+        CorpusOp::Import => {
             let source =
                 from.ok_or_else(|| anyhow::anyhow!("corpus import requires --from <directory>"))?;
             let outcome = container.corpus_import(&project, target, source).await?;
@@ -836,16 +839,16 @@ pub(crate) async fn cmd_corpus(
                 outcome.after.bytes
             );
         }
-        "minimize" | "cmin" => {
+        CorpusOp::Minimize => {
             let outcome = container.corpus_minimize(&project, target).await?;
             println!("Minimized {} -> {} entries.", outcome.before, outcome.after);
         }
-        "absorb" => {
+        CorpusOp::Absorb => {
             let n = container.corpus_absorb_crashes(&project, target).await?;
             println!("Absorbed {n} crash reproducer(s) into the corpus.");
         }
         #[cfg(feature = "concolic-enrichment")]
-        "concolic" => {
+        CorpusOp::Concolic => {
             let outcome = container.corpus_concolic(&project, target).await?;
             println!(
                 "Explored {} input(s), skipped {} ({:?}).",
@@ -860,15 +863,9 @@ pub(crate) async fn cmd_corpus(
                 outcome.corpus_size_before, outcome.corpus_size_after
             );
         }
-        "list" => {
+        CorpusOp::List => {
             let corpus = container.corpus_inventory(&project, target).await?;
             println!("{}", serde_json::to_string_pretty(&corpus.entries)?);
-        }
-        other => {
-            anyhow::bail!(
-                "unknown corpus op: {other} \
-                 (use seed|llmseed|grow|prune|cprune|afl-cmin|survival|regen|minimize|absorb|concolic|import|list)"
-            )
         }
     }
     Ok(())
@@ -1025,5 +1022,24 @@ mod promotion_guidance_tests {
         assert!(message.contains("rerunning `oxfuzz harness` creates a new draft"));
         assert!(message.contains("work-order promote --attempt"));
         assert!(!message.contains("rerun this command with --promote"));
+    }
+}
+
+#[cfg(test)]
+mod corpus_from_tests {
+    use crate::args::CorpusOp;
+
+    #[tokio::test]
+    async fn from_is_rejected_for_an_operation_that_ignores_it() {
+        let error = super::cmd_corpus(
+            std::path::PathBuf::from("/p"),
+            "t",
+            CorpusOp::Grow,
+            "c",
+            Some(std::path::Path::new("/seeds")),
+        )
+        .await
+        .expect_err("--from must be rejected for grow");
+        assert!(error.to_string().contains("--from"), "{error}");
     }
 }

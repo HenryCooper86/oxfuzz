@@ -321,7 +321,7 @@ async fn dispatch(command: Commands) -> anyhow::Result<()> {
             op,
             lang,
             from,
-        }) => cmd_corpus(project, &target, &op, &lang, from.as_deref()).await?,
+        }) => cmd_corpus(project, &target, op, &lang, from.as_deref()).await?,
         Commands::Coverage(args) => cmd_coverage(args).await?,
         #[cfg(feature = "campaign-trust")]
         Commands::Trust(args::TrustArgs { run }) => cmd_trust(&run).await?,
@@ -402,8 +402,8 @@ async fn dispatch(command: Commands) -> anyhow::Result<()> {
             axum::serve(listener, app).await?;
         }
         Commands::Arm(args::ArmArgs { url, off, status }) => cmd_arm(&url, off, status).await?,
-        Commands::Tui(args::TuiArgs { project }) => {
-            tui::Tui::run(&project).await?;
+        Commands::Tui(args::TuiArgs { project, lang }) => {
+            tui::Tui::run(&project, lang).await?;
         }
         Commands::Agent(args::AgentArgs {
             message,
