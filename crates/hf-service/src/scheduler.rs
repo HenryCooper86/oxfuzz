@@ -1819,6 +1819,29 @@ impl FuzzCampaignDispatcher {
         });
     }
 
+    /// Why this fire's run would be refused, asked of the run approval while
+    /// the scheduler is disarmed. Armed, the approval grants the run, so
+    /// nothing is asked here; disarmed, the environment gate still decides.
+    async fn disarmed_refusal(&self, params: &CampaignParams) -> Option<String> {
+        if self
+            .manager
+            .upgrade()
+            .is_some_and(|manager| manager.is_armed())
+        {
+            return None;
+        }
+        let action = hf_guardrails::Action::RunFuzzer {
+            engine: params.engine.clone(),
+            duration_secs: params.duration_secs,
+        };
+        self.container
+            .guardrails()
+            .authorize(action)
+            .await
+            .err()
+            .map(|error| format!("scheduler not armed: {error}"))
+    }
+
     /// Persist a successful fire's progress and run the follow-up for the
     /// crashes it found. The follow-up runs even when persistence fails: the
     /// crashes are real whether or not the budget bookkeeping was saved.
@@ -1904,7 +1927,13 @@ impl FuzzCampaignDispatcher {
             return Ok(skip_result(&reason));
         }
 
-        // 2. Concurrency. Full -> skip this fire (never queue: short intervals
+        // 2. Authorization. A refused run is a skip known before any target
+        // work, so the rotation does not move past a target nothing ran.
+        if let Some(reason) = self.disarmed_refusal(&params).await {
+            return Ok(skip_result(&reason));
+        }
+
+        // 3. Concurrency. Full -> skip this fire (never queue: short intervals
         // over long runs would pile up unbounded background work).
         let Some(_permit) = self.gate.try_enter() else {
             return Ok(skip_result(&format!(
@@ -1939,7 +1968,7 @@ impl FuzzCampaignDispatcher {
             Err(error) => return Ok(skip_result(&error.to_string())),
         };
 
-        // 3. Pick the next target in priority rotation (promoted only).
+        // 4. Pick the next target in priority rotation (promoted only).
         let resolved_targets = match &allocation {
             Some(grant) => Ok(vec![SchedulableTarget {
                 target: grant.candidate.dispatch_target.clone(),
@@ -2002,7 +2031,7 @@ impl FuzzCampaignDispatcher {
             targets.len(),
         );
 
-        // 4. Run one promoted target. A successful outcome advances the rotation
+        // 5. Run one promoted target. A successful outcome advances the rotation
         // and charges its actual iterations/measured elapsed time; a failed fire
         // advances the cursor only (no charge) so a target that keeps failing
         // yields to the next instead of pinning the rotation.
