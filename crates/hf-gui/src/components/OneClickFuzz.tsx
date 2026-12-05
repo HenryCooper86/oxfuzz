@@ -191,10 +191,11 @@ function OneClickSession({ onOpen, apiRef }: {
     setPhase({ kind: "started", scope });
     onOpen("run");
     try {
-      const crashes = await runFuzzer({ ...scope, duration: settings.default_duration_secs });
+      const outcome = await runFuzzer({ ...scope, duration: settings.default_duration_secs });
       // The same bookkeeping as a run started from the Run step.
+      if (outcome.cancelled && outcome.crashes === 0) return;
       markDone("run", scope.project);
-      if (crashes === 0) markSkipped("triage", scope.project);
+      if (outcome.crashes === 0) markSkipped("triage", scope.project);
     } catch (error) {
       setPhase({ kind: "error", message: plainInvokeError(error), detail: formatInvokeError(error) });
     }

@@ -194,7 +194,7 @@ export function RunView({
     if (!isSyz && !target) return;
     setActiveProject(project);
     try {
-      const crashes = isSyz
+      const outcome = isSyz
         ? await runSyzkaller({
             project,
             arch: kernelArch ?? sandboxArch,
@@ -212,9 +212,13 @@ export function RunView({
             duration: durationSeconds,
             ...buildRunOptions(runOptions, engine),
           });
+      // A run stopped before it found anything did not finish; leave the
+      // stages as an error would. A stopped run with crashes still has
+      // findings to triage.
+      if (outcome.cancelled && outcome.crashes === 0) return;
       markDone("run", project);
       // If the run found no crashes, there is nothing to triage.
-      if (crashes === 0) markSkipped("triage", project);
+      if (outcome.crashes === 0) markSkipped("triage", project);
     } catch {
       // The error is already surfaced in the run output log.
       // `activeEngine` is cleared centrally in RunOutputContext's run paths.

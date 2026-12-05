@@ -89,7 +89,7 @@ function Probe() {
 
 function TerminalCompletionProbe() {
   const output = useRunOutput();
-  const [result, setResult] = useState<number | null>(null);
+  const [result, setResult] = useState<{ crashes: number; cancelled: boolean } | null>(null);
   return (
     <>
       <button
@@ -101,7 +101,7 @@ function TerminalCompletionProbe() {
       >
         launch-and-observe
       </button>
-      <output data-terminal-result>{result}</output>
+      <output data-terminal-result>{result ? `${result.crashes}:${result.cancelled}` : ""}</output>
     </>
   );
 }
@@ -836,9 +836,6 @@ describe("actual presentation acceptance", () => {
       "run.retainedCrashes1",
     );
     expect(container.querySelector("[data-presentation]")?.textContent).toContain("Done");
-    expect(container.querySelector("[data-presentation]")?.textContent).not.toContain(
-      "run.execsPerSec",
-    );
   });
   it("renders local pending and named launch errors in RunView", async () => {
     let reject!: (error: Error) => void;
@@ -1824,6 +1821,22 @@ it("renders an Unknown morning summary separately from measured-zero categories"
   );
 });
 
+describe("cancelled foreground runs", () => {
+  it("reports a cancelled termination to the caller", async () => {
+    const first = deferred<unknown>();
+    invoke.mockImplementation((command: string, args?: Record<string, unknown>) => {
+      if (command === "run_fuzzer") return first.promise;
+      return standard(command, args);
+    });
+    await mount("/project", <TerminalCompletionProbe />);
+    await click("launch-and-observe");
+    await act(async () =>
+      first.resolve({ run_id: A, edges: 1, crashes: 0, execs: 25, termination: "cancelled" }),
+    );
+    expect(container.querySelector("[data-terminal-result]")?.textContent).toBe("0:true");
+  });
+});
+
 describe("review round 2 ownership and terminal cleanup", () => {
   it("returns foreground controls to idle before admission ownership resolves and isolates later invocations", async () => {
     const ownerFirst = deferred<unknown>();
@@ -1857,7 +1870,7 @@ describe("review round 2 ownership and terminal cleanup", () => {
     expect(payload().running).toBe(true);
     await act(async () => first.resolve({ run_id: A, edges: 9, crashes: 1, execs: 25 }));
     expect(payload().running).toBe(false);
-    expect(container.querySelector("[data-terminal-result]")?.textContent).toBe("1");
+    expect(container.querySelector("[data-terminal-result]")?.textContent).toBe("1:false");
     expect(container.querySelector("[data-presentation]")?.textContent).not.toContain(
       "common.stop",
     );

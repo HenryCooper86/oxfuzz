@@ -13,7 +13,7 @@ vi.mock("../lib", () => ({ getTransport: () => ({ invoke: mocks.invoke, listen: 
 vi.mock("../providers/project", () => ({ useProject: () => ({ activeProject: "/proj" }) }));
 vi.mock("../providers/target", () => ({ useTarget: () => ({ setTarget: vi.fn(), setEngine: vi.fn(), setLang: vi.fn() }) }));
 vi.mock("../providers/pipeline", () => ({ usePipeline: () => ({ markDone: vi.fn(), markSkipped: vi.fn() }) }));
-vi.mock("../providers/runOutput", () => ({ useRunOutput: () => ({ runFuzzer: vi.fn(async () => 0) }) }));
+vi.mock("../providers/runOutput", () => ({ useRunOutput: () => ({ runFuzzer: vi.fn(async () => ({ crashes: 0, cancelled: false })) }) }));
 vi.mock("../hooks/useFuzzingSettings", () => ({ useFuzzingSettings: () => ({ settings: mocks.settings }) }));
 
 let host: HTMLDivElement; let root: Root;

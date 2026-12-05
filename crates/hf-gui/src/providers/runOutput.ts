@@ -31,6 +31,15 @@ export interface RunSummary {
   autoRevert?: AutoRevert | null;
   /** The engine ended the run at its first crash, before the requested budget. */
   stoppedAtFirstCrash?: boolean;
+  /** How the engine process ended; "cancelled" means the user pressed Stop. */
+  termination?: "completed" | "timed_out" | "cancelled" | null;
+}
+
+/** What a foreground launch tells its caller once the run has ended. */
+export interface RunOutcome {
+  crashes: number;
+  /** The user stopped the run; callers must not treat it as a clean finish. */
+  cancelled: boolean;
 }
 
 export interface RunOutputValue {
@@ -62,9 +71,9 @@ export interface RunOutputValue {
     /** RNG seed as decimal text (keeps all 64 bits). */
     seed?: string;
     options?: RunFuzzerOptions;
-  }) => Promise<number>;
-  replayRun: (review: ReplayReview) => Promise<number>;
-  runSyzkaller: (options: Record<string, unknown>) => Promise<number>;
+  }) => Promise<RunOutcome>;
+  replayRun: (review: ReplayReview) => Promise<RunOutcome>;
+  runSyzkaller: (options: Record<string, unknown>) => Promise<RunOutcome>;
   cancelRun: () => Promise<void>;
 }
 
@@ -90,9 +99,9 @@ export function useRunOutput(): RunOutputValue {
       lastEngine: "",
       healthEvents: [],
       loadOlderHealthEvents: async () => {},
-      runFuzzer: async () => 0,
+      runFuzzer: async () => ({ crashes: 0, cancelled: false }),
       replayRun: async () => { throw new Error("Run controller unavailable"); },
-      runSyzkaller: async () => 0,
+      runSyzkaller: async () => ({ crashes: 0, cancelled: false }),
       cancelRun: async () => {},
     }
   );

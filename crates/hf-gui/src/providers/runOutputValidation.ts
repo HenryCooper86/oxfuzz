@@ -145,6 +145,12 @@ export function parseSummary(value: unknown): RunSummary | null {
     stagnation: typeof value.stagnation === "string" ? value.stagnation : null,
     autoRevert: parseAutoRevert(value.auto_revert ?? value.autoRevert),
     stoppedAtFirstCrash: value.stopped_at_first_crash === true,
+    termination:
+      value.termination === "completed" ||
+      value.termination === "timed_out" ||
+      value.termination === "cancelled"
+        ? value.termination
+        : null,
   };
 }
 export function parseHealth(value: unknown, runId: string): HealthItem | null {

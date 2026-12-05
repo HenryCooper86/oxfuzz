@@ -13,7 +13,7 @@ const mocks = vi.hoisted(() => ({
   project: "/proj",
   stage: undefined as undefined | ((payload: unknown) => void),
   log: undefined as undefined | ((payload: unknown) => void),
-  runFuzzer: vi.fn(async () => 0),
+  runFuzzer: vi.fn(async () => ({ crashes: 0, cancelled: false })),
   setTarget: vi.fn(), setEngine: vi.fn(), setLang: vi.fn(), markDone: vi.fn(), markSkipped: vi.fn(),
 }));
 vi.mock("../lib", () => ({
@@ -263,4 +263,27 @@ it("leaves another project's selection alone when an earlier preparation finishe
   expect(mocks.setTarget).not.toHaveBeenCalled();
   expect(mocks.markDone).not.toHaveBeenCalled();
   expect(open).not.toHaveBeenCalled();
+});
+
+it("leaves the Run and Triage stages alone when the run was stopped before finding anything", async () => {
+  mocks.invoke.mockResolvedValue({ target: "parse_number", lang: "C", engine: "libfuzzer", harness_reused: false, repairs_used: 0, smoke_repairs: 0 });
+  mocks.runFuzzer.mockResolvedValueOnce({ crashes: 0, cancelled: true });
+  await act(async () => button("Fuzz this project")!.click());
+  await flush();
+  await act(async () => api!.approved({ project: "/proj", target: "parse_number", engine: "libfuzzer" }));
+  await flush();
+  expect(mocks.runFuzzer).toHaveBeenCalled();
+  expect(mocks.markDone).not.toHaveBeenCalledWith("run", "/proj");
+  expect(mocks.markSkipped).not.toHaveBeenCalledWith("triage", "/proj");
+});
+
+it("still leads on to triage when a stopped run had already found crashes", async () => {
+  mocks.invoke.mockResolvedValue({ target: "parse_number", lang: "C", engine: "libfuzzer", harness_reused: false, repairs_used: 0, smoke_repairs: 0 });
+  mocks.runFuzzer.mockResolvedValueOnce({ crashes: 2, cancelled: true });
+  await act(async () => button("Fuzz this project")!.click());
+  await flush();
+  await act(async () => api!.approved({ project: "/proj", target: "parse_number", engine: "libfuzzer" }));
+  await flush();
+  expect(mocks.markDone).toHaveBeenCalledWith("run", "/proj");
+  expect(mocks.markSkipped).not.toHaveBeenCalledWith("triage", "/proj");
 });
