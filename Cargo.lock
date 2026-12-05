@@ -2582,17 +2582,13 @@ dependencies = [
 name = "hf-knowledge"
 version = "0.9.14"
 dependencies = [
- "async-trait",
- "chrono",
  "hf-core",
  "jieba-rs",
  "serde",
  "serde_json",
  "sha2",
- "thiserror 2.0.19",
  "tokio",
  "tracing",
- "uuid",
 ]
 
 [[package]]
