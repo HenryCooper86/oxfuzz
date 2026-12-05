@@ -849,9 +849,16 @@ impl LlmProvider for AnthropicProvider {
 
                     match state.sse.read_next().await {
                         Ok(true) => {}
+                        // `message_stop` ends the stream before this point, so
+                        // reaching end of input means the reply was cut off.
                         Ok(false) => {
                             state.sse.done = true;
-                            return None;
+                            return Some((
+                                Err(ProviderError::NetworkError {
+                                    message: "stream ended before message_stop".into(),
+                                }),
+                                composite,
+                            ));
                         }
                         Err(e) => {
                             return Some((Err(e), composite));

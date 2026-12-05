@@ -356,17 +356,12 @@ impl LlmProvider for OllamaProvider {
             FinishReason::Unknown
         };
 
-        // Token counts are required: without them the caller's budget
-        // reservation can never be settled.
+        // Ollama omits `prompt_eval_count` when the prompt is served from its
+        // prompt cache, so a missing value is reported as 0 input tokens, as the
+        // streaming path does. `eval_count` is still required: without it the
+        // caller's budget reservation can never be settled.
         let usage = TokenUsage {
-            input_tokens: ollama_response.prompt_eval_count.ok_or_else(|| {
-                ProviderError::Other {
-                    message: "response missing 'prompt_eval_count': without reported \
-                        token counts the caller's budget reservation can never be \
-                        settled"
-                        .into(),
-                }
-            })?,
+            input_tokens: ollama_response.prompt_eval_count.unwrap_or(0),
             output_tokens: ollama_response
                 .eval_count
                 .ok_or_else(|| ProviderError::Other {
@@ -530,7 +525,20 @@ impl LlmProvider for OllamaProvider {
 
                     match state.read_next().await {
                         Ok(true) => {}
-                        Ok(false) => return None,
+                        // A chunk with `done: true` ends the stream before this
+                        // point, so reaching end of input means the reply was cut
+                        // off. A final line sent without its newline is parsed first.
+                        Ok(false) => {
+                            if state.buffer.trim().is_empty() {
+                                return Some((
+                                    Err(ProviderError::NetworkError {
+                                        message: "stream ended before the final chunk".into(),
+                                    }),
+                                    composite,
+                                ));
+                            }
+                            state.buffer.push('\n');
+                        }
                         Err(e) => return Some((Err(e), composite)),
                     }
                 }
