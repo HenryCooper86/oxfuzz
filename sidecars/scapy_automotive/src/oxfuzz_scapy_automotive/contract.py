@@ -28,7 +28,7 @@ from .replay import (
     physical_replay_scope_sha256,
 )
 from .state import uds_state_signatures
-from .transport import MAX_RECEIVE_TIMEOUT_SECONDS
+from .transport import MAX_RECEIVE_TIMEOUT_SECONDS, classify_uds_reply
 from .validation import validate_operation_config
 
 _ENVELOPE_KEYS = frozenset({"schema_version", "request_id", "operation", "payload"})
@@ -802,31 +802,6 @@ def _live_monitor(
     )
 
 
-def _classify_uds_response(sid: int, data: bytes) -> tuple[bool, int | None] | None:
-    """Classify a raw response frame's first ISO-TP data. Returns
-    ``(supported, nrc)`` or ``None`` when it is not a UDS reply. Only the first
-    frame is needed for discovery: a First Frame already carries the response
-    service byte of a multi-frame positive response."""
-    if not data:
-        return None
-    pci_type = data[0] >> 4
-    if pci_type == 0x0:
-        length = data[0] & 0x0F
-        uds = data[1 : 1 + length]
-    elif pci_type == 0x1:
-        uds = data[2:]
-    else:
-        return None
-    if not uds:
-        return None
-    if uds[0] == (sid + 0x40) & 0xFF:
-        return (True, None)
-    if uds[0] == 0x7F:
-        nrc = uds[2] if len(uds) >= 3 else None
-        return (False, nrc)
-    return None
-
-
 def _uds_response_id(request_id: int) -> int:
     """The physical-addressing response id for a UDS request id: +8 inside the
     11-bit range, target and source swapped for 29-bit normal fixed addressing
@@ -1003,7 +978,7 @@ def _scan_uds(
                 )
             response = bytes(response)
             budget.record("receive", response_id, response)
-            classification = _classify_uds_response(service, response)
+            classification = classify_uds_reply(service, response)
             if classification is None:
                 continue
             supported, nrc = classification
