@@ -1687,7 +1687,9 @@ impl Store {
         }
     }
 
-    /// Release an uncompleted claim attempt so a failed filing can be retried.
+    /// Release an uncompleted claim attempt so a filing the tracker did not
+    /// create can be retried at once. A create that may have reached the
+    /// tracker must keep its claim instead.
     ///
     /// Fenced by `attempt_id`: a delayed claimant cannot free a row a newer
     /// claimant now holds.

@@ -735,8 +735,10 @@ mod issue_recovery_tests {
             &key,
             || async { Ok(None) },
             || async {
-                Err(ClassifiedError::Provider(
-                    "response lost after accepting issue body".to_owned(),
+                Err(crate::issue_tracker::CreateIssueError::MaybeCreated(
+                    ClassifiedError::Provider(
+                        "response lost after accepting issue body".to_owned(),
+                    ),
                 ))
             },
         )

@@ -1121,8 +1121,14 @@ returns the recorded issue instead of creating again. `attempt_id` is the
 ownership token: a claim can be completed or released only by the attempt that
 holds it, so a delayed claimant cannot clobber or free a row a newer claimant
 now owns. `issue_json` is NULL only while a claim is held and its remote
-create is in flight; a failed create releases the claim so the filing can be
-retried. Recovery of a stale claim (the holder died before completion) is
+create is in flight. A create the tracker did not perform (the connection was
+never made, or the tracker answered with a 4xx status) releases the claim so
+the filing can be retried at once. A create whose outcome is unknown (the
+request was sent and the answer was lost, was a server error, or could not be
+read) keeps the claim: the issue may exist, so a retry waits for the claim to
+go stale and reconciles. The comment in `0044_filed_issues.sql` says only "a
+failed create releases the claim"; migrations are checksummed, so it is left
+as written. Recovery of a stale claim (the holder died before completion) is
 reconciliation-gated: a later claimant searches the remote tracker and only
 reclaims-and-creates after an empty search, adopting a found issue instead.
 
