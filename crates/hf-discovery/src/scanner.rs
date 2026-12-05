@@ -1195,6 +1195,9 @@ fn extract_rust_functions(src: &str, path: &Path, out: &mut Vec<TargetCandidate>
         if param_count == 0 {
             continue; // no untrusted input to feed
         }
+        if rust_has_self_receiver(&params) {
+            continue; // a method needs an instance a harness cannot name
+        }
         let input_surface = rust_input_surface(&params);
         let kind = if ["parse", "decode", "read", "deserialize", "from_bytes"]
             .iter()
@@ -1757,6 +1760,21 @@ fn brace_body_complexity(s: &str, keywords: &[&str]) -> u32 {
         count += u32::try_from(body.matches(kw).count()).unwrap_or(0);
     }
     count.min(MAX_COMPLEXITY)
+}
+
+/// Whether the first parameter of a Rust parameter list is a `self` receiver
+/// (`self`, `&self`, `&mut self`, `mut self`, `&'a self`, `self: Box<Self>`).
+fn rust_has_self_receiver(params: &str) -> bool {
+    let first = params.split(',').next().unwrap_or_default().trim();
+    let mut rest = first.trim_start_matches('&').trim_start();
+    if let Some(after_lifetime) = rest.strip_prefix('\'') {
+        rest = after_lifetime
+            .trim_start_matches(|c: char| c.is_alphanumeric() || c == '_')
+            .trim_start();
+    }
+    let rest = rest.strip_prefix("mut ").map_or(rest, str::trim_start);
+    rest.strip_prefix("self")
+        .is_some_and(|after| !after.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
 }
 
 /// Rust cyclomatic estimate over the balanced-brace body heuristic.
@@ -4317,5 +4335,23 @@ func Parse(data []byte) int { return 0 }
             &mut rs,
         );
         assert_eq!(rs[0].complexity, 100);
+    }
+
+    #[test]
+    fn rust_methods_with_a_self_receiver_are_not_candidates() {
+        let src = "impl Reader {\n\
+                   \x20   pub fn len(&self) -> usize { 0 }\n\
+                   \x20   pub fn feed(&mut self, data: &[u8]) {}\n\
+                   \x20   pub fn take(self, data: &[u8]) {}\n\
+                   \x20   pub fn take_mut(mut self, data: &[u8]) {}\n\
+                   \x20   pub fn boxed(self: Box<Self>, data: &[u8]) {}\n\
+                   \x20   pub fn scoped(&'a self, data: &[u8]) {}\n\
+                   \x20   pub fn selfish(selfie: &[u8]) {}\n\
+                   }\n\
+                   pub fn parse(data: &[u8]) {}\n";
+        let mut out = Vec::new();
+        super::extract_rust_functions(src, Path::new("lib.rs"), &mut out);
+        let symbols: Vec<&str> = out.iter().map(|c| c.symbol.as_str()).collect();
+        assert_eq!(symbols, ["selfish", "parse"]);
     }
 }
