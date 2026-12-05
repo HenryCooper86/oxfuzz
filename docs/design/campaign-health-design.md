@@ -63,7 +63,10 @@ deduplication key, observation time, and one next action.
   entry and exit update expected/alive together and must not manufacture this
   state. No independent process-liveness claim is made.
 - **`WorkerStatsStale`**: structured progress has not advanced within the
-  configured interval while the managed invocation is active.
+  configured interval while the managed invocation is active. An engine that
+  has reported no progress at all is measured from the start of its managed
+  invocation, so a worker silent from launch is the stalest case, not an
+  unknown one.
 - **`DiskPressure`**: known available workspace bytes are below the configured
   floor.
 - **`RunFailed`**: a campaign reached durable `Failed` status.
