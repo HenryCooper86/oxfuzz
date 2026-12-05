@@ -205,3 +205,55 @@ fn ingest_finds_honggfuzz_crash_artifacts() {
     // The uppercase .TXT report should be picked up for classification.
     assert_eq!(crashes[0].kind, CrashKind::Asan);
 }
+
+#[test]
+fn an_asan_report_after_a_panic_prefixed_stdout_line_is_asan() {
+    let log = "panic: bad state in the C harness\n\
+timeout: waiting for input\n\
+==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000034\n\
+    #0 0x4f2a80 in parse_string src/json.c:14:20\n\
+    #1 0x4f3c10 in parse_value src/json.c:58:12\n";
+    let (kind, noisy_sig, _summary) = classify(log);
+    assert_eq!(kind, CrashKind::Asan);
+    let quiet = log.lines().skip(2).collect::<Vec<_>>().join("\n");
+    let (_, quiet_sig, _) = classify(&quiet);
+    assert_eq!(noisy_sig, quiet_sig, "stdout noise must not split the bug");
+}
+
+#[test]
+fn a_function_named_abort_handler_does_not_make_a_deadly_signal_an_abort() {
+    let log = "==1==ERROR: libFuzzer: deadly signal\n\
+    #0 0x4f2a80 in abort_handler src/sig.c:14:20\n\
+    #1 0x4f3c10 in parse_value src/json.c:58:12\n";
+    let (kind, _sig, _summary) = classify(log);
+    assert_eq!(kind, CrashKind::Other);
+    let (kind, _, _) = classify("==1==ERROR: libFuzzer: deadly signal\n    #0 0x1 in abort\n");
+    assert_eq!(kind, CrashKind::Abort);
+    let (kind, _, _) = classify("==1==ERROR: libFuzzer: deadly signal\nSIGABRT\n");
+    assert_eq!(kind, CrashKind::Abort);
+}
+
+#[test]
+fn libfuzzer_status_lines_are_not_frames() {
+    let log = "#2\tINITED cov: 3 ft: 3 corp: 1/1b exec/s: 0 rss: 25Mb\n\
+#1234\tNEW    cov: 9 ft: 9 corp: 4/9b lim: 4 exec/s: 0 rss: 26Mb L: 3/4 MS: 1 ChangeBit-\n\
+==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000034\n\
+    #0 0x4f2a80 in parse_string src/json.c:14:20\n\
+    #1 0x4f3c10 in parse_value src/json.c:58:12\n";
+    let (_, noisy, _) = classify(log);
+    let (_, quiet, _) = classify(&log.lines().skip(2).collect::<Vec<_>>().join("\n"));
+    assert_eq!(noisy, quiet, "engine status lines must not be hashed");
+    assert!(!noisy.is_empty());
+}
+
+#[test]
+fn a_leak_report_outranks_the_oom_kill_marker() {
+    let log = format!(
+        "{}\n==1==ERROR: LeakSanitizer: detected memory leaks\n\
+Direct leak of 8 bytes in 1 object(s) allocated from:\n    #0 0x4f2a80 in malloc\n    #1 0x4f3c10 in make src/a.c:3:1\n",
+        hf_crash::OOM_KILL_MARKER
+    );
+    let (kind, sig, _) = classify(&log);
+    assert_eq!(kind, CrashKind::Leak);
+    assert_ne!(sig, "out-of-memory-kill");
+}

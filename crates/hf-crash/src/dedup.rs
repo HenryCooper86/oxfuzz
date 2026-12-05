@@ -54,7 +54,10 @@ pub fn dedup(crashes: Vec<Crash>) -> Vec<Crash> {
 #[must_use]
 pub fn bug_keys(crashes: &[Crash]) -> Vec<String> {
     let roots = group_roots(crashes);
-    roots.iter().map(|&root| crashes[root].id.to_string()).collect()
+    roots
+        .iter()
+        .map(|&root| crashes[root].id.to_string())
+        .collect()
 }
 
 /// For each crash, the position of the first crash of its bug. Union-find over
@@ -78,7 +81,9 @@ fn group_roots(crashes: &[Crash]) -> Vec<usize> {
             }
         }
     }
-    (0..crashes.len()).map(|index| root(&mut parent, index)).collect()
+    (0..crashes.len())
+        .map(|index| root(&mut parent, index))
+        .collect()
 }
 
 /// The union-find root of `index`, compressing the path on the way.
@@ -227,15 +232,24 @@ mod tests {
     fn dedup_groups_transitively_like_bug_keys() {
         let a = crash(
             "/work/a.c:1:1",
-            &["    #0 0x1000 in f /work/a.c:1:1", "    #1 0x2000 in g /work/a.c:2:1"],
+            &[
+                "    #0 0x1000 in f /work/a.c:1:1",
+                "    #1 0x2000 in g /work/a.c:2:1",
+            ],
         );
         let b = crash(
             "/work/b.c:2:2",
-            &["    #0 0x3000 in h /work/b.c:2:2", "    #1 0x4000 in i /work/b.c:3:1"],
+            &[
+                "    #0 0x3000 in h /work/b.c:2:2",
+                "    #1 0x4000 in i /work/b.c:3:1",
+            ],
         );
         let c = crash(
             "/work/a.c:1:1",
-            &["    #0 0x3000 in h /work/b.c:2:2", "    #1 0x4000 in i /work/b.c:3:1"],
+            &[
+                "    #0 0x3000 in h /work/b.c:2:2",
+                "    #1 0x4000 in i /work/b.c:3:1",
+            ],
         );
         let crashes = vec![a, b, c];
         let keys = super::bug_keys(&crashes);

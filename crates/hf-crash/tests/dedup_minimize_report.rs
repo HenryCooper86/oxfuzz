@@ -170,7 +170,10 @@ fn afl_tmin_feeds_a_stdin_harness_on_standard_input() {
     };
     assert_eq!(args(false).last().map(String::as_str), Some("@@"));
     // Without `@@` afl-tmin writes the input to the target's stdin.
-    assert_eq!(args(true).last().map(String::as_str), Some("/work/fuzz_bin"));
+    assert_eq!(
+        args(true).last().map(String::as_str),
+        Some("/work/fuzz_bin")
+    );
     assert!(!args(true).iter().any(|a| a == "@@"));
 }
 
