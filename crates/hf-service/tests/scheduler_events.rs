@@ -61,7 +61,7 @@ impl RuntimeAdapter for TriageRuntime {
         Ok(CommandResult {
             exit_code: 1,
             stdout: String::new(),
-            stderr: "ERROR: AddressSanitizer: heap-buffer-overflow\n#0 parse_input".to_owned(),
+            stderr: "ERROR: AddressSanitizer: heap-buffer-overflow\n    #0 0x4f2a80 in parse_input /work/parse.c:1:2".to_owned(),
             workspace: cwd.to_path_buf(),
             termination: CommandTermination::Completed,
         })

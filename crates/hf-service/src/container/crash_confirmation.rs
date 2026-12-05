@@ -803,9 +803,9 @@ mod tests {
     #[test]
     fn unknown_categories_cannot_establish_failure_identity() {
         for log in [
-            "ERROR: AddressSanitizer: unknown-class\n#0 parse_input",
-            "parser.c:1:1: runtime error: unknown category\n#0 parse_input",
-            "parser.c:1:1: runtime error: signed integer overflowing\n#0 parse_input",
+            "ERROR: AddressSanitizer: unknown-class\n    #0 0x4f2a80 in parse_input /work/parse.c:1:2",
+            "parser.c:1:1: runtime error: unknown category\n    #0 0x4f2a80 in parse_input /work/parse.c:1:2",
+            "parser.c:1:1: runtime error: signed integer overflowing\n    #0 0x4f2a80 in parse_input /work/parse.c:1:2",
         ] {
             let observation = CrashReplayObservation {
                 exit_code: Some(1),
