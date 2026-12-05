@@ -165,6 +165,17 @@ pub fn pending_steps(recorded: &[(CloseoutStep, StepOutcome)]) -> Vec<CloseoutSt
         .collect()
 }
 
+/// The step a pass over `recorded` resumes at: the first pending step, when
+/// an earlier pass recorded any outcome. `None` for a first pass and for a
+/// closeout with nothing left to do.
+#[must_use]
+pub fn resume_point(recorded: &[(CloseoutStep, StepOutcome)]) -> Option<CloseoutStep> {
+    if recorded.is_empty() {
+        return None;
+    }
+    pending_steps(recorded).first().copied()
+}
+
 /// The failed step that prevents `step` from running, if any.
 ///
 /// A dependency that has not run yet does not block: the chain is about to
