@@ -290,18 +290,19 @@ impl crate::ServiceContainer {
             fail(evidence, BuildTerminalStatus::ProfileChanged, &error);
             return Err(error);
         }
-        publish_compile_database(root, &profile.compile_database_path, &normalized)?;
-        // Publish the build tree's generated inputs alongside the database:
-        // harness compiles resolve the database's `-I` flags against the
-        // project, and the generated headers and referenced sources only
-        // exist in this staging copy. Fail the build rather than publishing a
-        // database whose includes cannot resolve.
+        // Copy the build tree's generated inputs into the project before the
+        // database: harness compiles resolve the database's `-I` flags against
+        // the project, and the generated headers and referenced sources only
+        // exist in this staging copy. A database is published last so that a
+        // failure here leaves the previous one in place rather than one whose
+        // includes cannot resolve.
         if let Err(error) =
             crate::container::stage_generated_build_inputs(&staging, &artifact, root)
         {
             fail(evidence, BuildTerminalStatus::ArtifactInvalid, &error);
             return Ok(None);
         }
+        publish_compile_database(root, &profile.compile_database_path, &normalized)?;
         evidence.profile_state = BuildProfileState::Ready;
         Ok(Some(context))
     }
