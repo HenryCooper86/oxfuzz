@@ -5248,6 +5248,7 @@ default_duration_secs = 22
             "automotive",
             "build_profiles",
             "campaign_health",
+            "concolic",
             "coverage_stagnation_new_harness_windows",
             "coverage_stagnation_secs",
             "coverage_stagnation_stop_windows",
