@@ -821,10 +821,7 @@ fn replay_outcome(
 /// run (`SIGSEGV.PC...`), and a replay driver echoes the path it was given.
 fn reports_fault(result: &CommandResult, input: Option<&str>) -> bool {
     let log = format!("{}\n{}", result.stdout, result.stderr);
-    match input.filter(|name| !name.is_empty()) {
-        Some(name) => hf_crash::looks_like_crash(&log.replace(name, "")),
-        None => hf_crash::looks_like_crash(&log),
-    }
+    hf_crash::replay_reports_fault(&log, input)
 }
 
 /// Whether a finding is a kill at the sandbox memory limit: triage records

@@ -96,6 +96,40 @@ pub fn classify(log: &str) -> (CrashKind, String, String) {
     (kind, sig, summary)
 }
 
+/// Whether a replay's output reports a fault, judged without the input's own
+/// file name: honggfuzz names a saved input after the signal that ended its
+/// run (`SIGSEGV.PC...`), and a replay driver echoes the path it was given.
+///
+/// The name is left out only where it stands as a whole file name. A corpus
+/// entry may be named `a`, and removing every `a` would erase the report.
+#[must_use]
+pub fn replay_reports_fault(log: &str, input_name: Option<&str>) -> bool {
+    match input_name.filter(|name| !name.is_empty()) {
+        Some(name) => looks_like_crash(&without_file_name(log, name)),
+        None => looks_like_crash(log),
+    }
+}
+
+/// `log` without the occurrences of `name` that are not part of a longer
+/// file name.
+fn without_file_name(log: &str, name: &str) -> String {
+    let in_file_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    let mut kept = String::with_capacity(log.len());
+    let mut copied = 0;
+    for (start, _) in log.match_indices(name) {
+        let end = start + name.len();
+        if log[..start].chars().next_back().is_some_and(in_file_name)
+            || log[end..].chars().next().is_some_and(in_file_name)
+        {
+            continue;
+        }
+        kept.push_str(&log[copied..start]);
+        copied = end;
+    }
+    kept.push_str(&log[copied..]);
+    kept
+}
+
 /// Whether a sandbox replay trace indicates the input still crashes.
 ///
 /// Used by regression rerun ("does this crash still fire?"): a fixed target

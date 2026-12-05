@@ -2474,10 +2474,7 @@ fn reattribute_to_target(crashes: &mut [hf_core::crash::Crash]) {
 }
 
 fn replay_reports_a_fault(log: &str, input: &Path) -> bool {
-    match input.file_name().and_then(|name| name.to_str()) {
-        Some(name) if !name.is_empty() => hf_crash::looks_like_crash(&log.replace(name, "")),
-        _ => hf_crash::looks_like_crash(log),
-    }
+    hf_crash::replay_reports_fault(log, input.file_name().and_then(|name| name.to_str()))
 }
 
 /// The workspace file the source-coverage pipeline writes its export to.

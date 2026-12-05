@@ -266,6 +266,28 @@ fn a_debugger_innermost_frame_without_an_address_is_a_frame() {
 }
 
 #[test]
+fn a_short_input_name_does_not_erase_the_fault_report() {
+    // A replay driver echoes the input path, and honggfuzz names a saved
+    // input after its signal, so the name is left out of the fault check. A
+    // corpus entry may be named anything, including one letter.
+    let report = "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1\n\
+    #0 0x4f2a80 in parse /work/parse.c:3:1\nExecuting /work/corpus/a\n";
+    for name in ["a", "e", "r", "SUMMARY", "parse.c"] {
+        assert!(
+            hf_crash::replay_reports_fault(report, Some(name)),
+            "an input named {name} hid the report"
+        );
+    }
+    // The name alone, wherever a path ends in it, is not a report.
+    let echoed = "Running: /work/out/SIGSEGV.PC.4f2a80.fuzz\nExecuted in 1 ms\n";
+    assert!(!hf_crash::replay_reports_fault(
+        echoed,
+        Some("SIGSEGV.PC.4f2a80.fuzz")
+    ));
+    assert!(hf_crash::replay_reports_fault(echoed, None));
+}
+
+#[test]
 fn a_leak_report_outranks_the_oom_kill_marker() {
     let log = format!(
         "{}\n==1==ERROR: LeakSanitizer: detected memory leaks\n\
