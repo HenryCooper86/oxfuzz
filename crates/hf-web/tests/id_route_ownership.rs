@@ -1,0 +1,150 @@
+//! Routes addressed by run id, crash id or operation id must authorize the
+//! project that owns the record, like the project-addressed routes do.
+#![cfg(any(
+    feature = "proof-carrying",
+    feature = "oracle-studio",
+    feature = "patch-to-proof"
+))]
+
+use std::sync::Arc;
+
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode},
+};
+use hf_service::test_support::{RunRecord, RunStatus, Store};
+use serde_json::json;
+use tower::ServiceExt;
+
+struct Fixture {
+    app: axum::Router,
+    outside_run: uuid::Uuid,
+    outside_crash: uuid::Uuid,
+    _dirs: (tempfile::TempDir, tempfile::TempDir),
+}
+
+async fn fixture() -> Fixture {
+    let approved = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        Store::connect(approved.path().join("records.db"))
+            .await
+            .unwrap(),
+    );
+    let mut run = RunRecord::new(
+        outside.path().to_string_lossy(),
+        hf_service::EngineKind::LibFuzzer,
+        None,
+        chrono::Utc::now(),
+    );
+    run.status = RunStatus::Done;
+    store.insert_run(&run).await.unwrap();
+    let crash: hf_core::crash::Crash = serde_json::from_value(json!({
+        "id": uuid::Uuid::new_v4(),
+        "run_id": run.id,
+        "target_id": uuid::Uuid::new_v4(),
+        "input_path": outside.path().join("crash-1"),
+        "stack_signature": "sig",
+        "kind": "Asan",
+        "summary": "heap-buffer-overflow",
+        "minimized": false,
+        "bug_report": null,
+    }))
+    .unwrap();
+    store
+        .upsert_crashes(std::slice::from_ref(&crash))
+        .await
+        .unwrap();
+    let container = hf_service::ServiceContainer::stubbed().with_store(store);
+    let security =
+        hf_web::WebSecurityConfig::new(None, true, Vec::new(), vec![approved.path().to_path_buf()])
+            .unwrap();
+    let app = hf_web::build_with_state_and_security(hf_web::AppState::new(container), security);
+    Fixture {
+        app,
+        outside_run: run.id,
+        outside_crash: crash.id,
+        _dirs: (approved, outside),
+    }
+}
+
+async fn assert_forbidden(app: &axum::Router, method: Method, uri: &str, body: serde_json::Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+}
+
+#[cfg(feature = "proof-carrying")]
+#[tokio::test]
+async fn run_id_evidence_routes_reject_a_run_outside_approved_roots() {
+    let fx = fixture().await;
+    assert_forbidden(
+        &fx.app,
+        Method::POST,
+        "/campaign/evidence",
+        json!({"run_id": fx.outside_run, "compute_usd_per_hour": 1.0, "model_cost_usd": 0.0}),
+    )
+    .await;
+    assert_forbidden(
+        &fx.app,
+        Method::POST,
+        "/remediation/draft",
+        json!({
+            "run_id": fx.outside_run,
+            "finding_id": fx.outside_crash,
+            "patch": "",
+            "compute_usd_per_hour": 1.0,
+            "model_cost_usd": 0.0,
+        }),
+    )
+    .await;
+}
+
+#[cfg(feature = "oracle-studio")]
+#[tokio::test]
+async fn oracle_violation_rejects_a_crash_outside_approved_roots() {
+    let fx = fixture().await;
+    assert_forbidden(
+        &fx.app,
+        Method::GET,
+        &format!("/findings/{}/oracle-violation", fx.outside_crash),
+        json!({}),
+    )
+    .await;
+}
+
+#[cfg(feature = "patch-to-proof")]
+#[tokio::test]
+async fn remediation_routes_reject_a_run_or_crash_outside_approved_roots() {
+    let fx = fixture().await;
+    assert_forbidden(
+        &fx.app,
+        Method::GET,
+        &format!("/findings/{}/remediation", fx.outside_crash),
+        json!({}),
+    )
+    .await;
+    assert_forbidden(
+        &fx.app,
+        Method::POST,
+        "/remediation/operations",
+        json!({
+            "run_id": fx.outside_run,
+            "finding_id": fx.outside_crash,
+            "patch": "",
+            "follow_up_fuzz_seconds": 0,
+            "pricing": {"compute_usd_per_hour": 1.0, "model_cost_usd": 0.0},
+        }),
+    )
+    .await;
+}

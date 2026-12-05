@@ -1182,7 +1182,7 @@ async fn semgrep_start(
 async fn semgrep_status(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> ApiResult<hf_service::SemgrepOperationView> {
+) -> ApiResult<serde_json::Value> {
     let operation_id = uuid::Uuid::parse_str(&id).map_err(|error| {
         classified_api_error(ClassifiedError::Validation(format!(
             "invalid Semgrep operation id: {error}"
@@ -1201,7 +1201,8 @@ async fn semgrep_status(
                 }),
             )
         })?;
-    Ok(Json(operation))
+    approved_project(&state, std::path::Path::new(&operation.project_root))?;
+    Ok(Json(public_value(operation)?))
 }
 
 #[cfg(feature = "semgrep-enrichment")]
@@ -1214,6 +1215,14 @@ async fn semgrep_cancel(
             "invalid Semgrep operation id: {error}"
         )))
     })?;
+    if let Some(operation) = state
+        .container
+        .semgrep_operation(operation_id)
+        .await
+        .map_err(classified_api_error)?
+    {
+        approved_project(&state, std::path::Path::new(&operation.project_root))?;
+    }
     match state
         .container
         .request_semgrep_cancel(operation_id)
@@ -1295,6 +1304,23 @@ async fn approve_run_owner(state: &AppState, run_id: &str) -> Result<(), ApiErro
         .map_err(classified_api_error)?;
     approved_project(state, &owner)?;
     Ok(())
+}
+
+/// Authorizes the project that owns a persisted crash. An unknown crash id is
+/// left to the service, which reports it.
+#[cfg(any(feature = "oracle-studio", feature = "patch-to-proof"))]
+async fn approve_crash_owner(state: &AppState, crash_id: uuid::Uuid) -> Result<(), ApiError> {
+    let Some(store) = state.container.store() else {
+        return Ok(());
+    };
+    let crash = store
+        .get_crash(crash_id)
+        .await
+        .map_err(|error| classified_api_error(ClassifiedError::Storage(error.to_string())))?;
+    match crash {
+        Some(crash) => approve_run_owner(state, &crash.run_id.to_string()).await,
+        None => Ok(()),
+    }
 }
 
 fn public_value<T: Serialize>(value: T) -> Result<serde_json::Value, ApiError> {
@@ -1379,6 +1405,7 @@ async fn campaign_evidence(
     State(state): State<AppState>,
     Json(request): Json<CampaignEvidenceRequest>,
 ) -> ApiResult<serde_json::Value> {
+    approve_run_owner(&state, &request.run_id.to_string()).await?;
     let evidence = state
         .container
         .campaign_evidence_manifest(
@@ -1408,6 +1435,7 @@ async fn remediation_draft(
     State(state): State<AppState>,
     Json(request): Json<RemediationDraftRequest>,
 ) -> ApiResult<serde_json::Value> {
+    approve_run_owner(&state, &request.run_id.to_string()).await?;
     let handoff = state
         .container
         .remediation_draft(
@@ -1493,6 +1521,7 @@ async fn oracle_violation(
     State(state): State<AppState>,
     Path(id): Path<uuid::Uuid>,
 ) -> ApiResult<serde_json::Value> {
+    approve_crash_owner(&state, id).await?;
     let violation = state
         .container
         .oracle_violation_for_crash(id)
@@ -1684,11 +1713,26 @@ async fn change_publish(
     Ok(Json(public_value(published)?))
 }
 
+/// Authorizes the project that owns the run a remediation operation belongs to.
+#[cfg(feature = "patch-to-proof")]
+async fn approve_remediation_owner(
+    state: &AppState,
+    operation_id: uuid::Uuid,
+) -> Result<(), ApiError> {
+    let operation = state
+        .container
+        .remediation_operation(operation_id)
+        .await
+        .map_err(classified_api_error)?;
+    approve_run_owner(state, &operation.run_id.to_string()).await
+}
+
 #[cfg(feature = "patch-to-proof")]
 async fn remediation_operation_create(
     State(state): State<AppState>,
     Json(request): Json<hf_service::RemediationDraftRequest>,
 ) -> ApiResult<serde_json::Value> {
+    approve_run_owner(&state, &request.run_id.to_string()).await?;
     let view = state
         .container
         .create_remediation_operation(request)
@@ -1710,6 +1754,7 @@ async fn remediation_operation_approve(
     // The body carries no attribution: the shared web token has no identity
     // claims, so the durable approval records the server-side transport label
     // (VULN-009). Unknown body fields stay ignored for client compatibility.
+    approve_remediation_owner(&state, id).await?;
     let view = state
         .container
         .approve_remediation_operation(id, hf_service::RemediationApprover::WebApi)
@@ -1723,6 +1768,7 @@ async fn remediation_operation_verify(
     State(state): State<AppState>,
     Path(id): Path<uuid::Uuid>,
 ) -> ApiResult<serde_json::Value> {
+    approve_remediation_owner(&state, id).await?;
     workflow_container(&state, ExplicitAction::VerifyRemediation)
         .start_remediation_verification(hf_service::RemediationStartRequest { operation_id: id })
         .await
@@ -1737,6 +1783,7 @@ async fn remediation_operation_get(
     State(state): State<AppState>,
     Path(id): Path<uuid::Uuid>,
 ) -> ApiResult<serde_json::Value> {
+    approve_remediation_owner(&state, id).await?;
     let view = state
         .container
         .remediation_operation(id)
@@ -1751,6 +1798,7 @@ async fn remediation_operation_for_finding(
     State(state): State<AppState>,
     Path(id): Path<uuid::Uuid>,
 ) -> ApiResult<serde_json::Value> {
+    approve_crash_owner(&state, id).await?;
     let view = state
         .container
         .latest_remediation_operation_for_finding(id)
