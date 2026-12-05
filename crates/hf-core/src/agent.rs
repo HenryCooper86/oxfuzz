@@ -8,7 +8,7 @@
 //! `y-agent`'s `AgentPool` implements this trait and is injected into
 //! modules that need it (e.g., `y-context`, `y-session`, `y-skills`).
 
-use std::fmt::{self, Write as _};
+use std::fmt;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -158,31 +158,6 @@ impl InheritedConstraints {
             && self.guardrails.is_empty()
             && self.output_format.is_none()
     }
-
-    pub fn to_system_prompt_section(&self) -> String {
-        if self.is_empty() {
-            return String::new();
-        }
-        let mut section = String::from("\n\n## Inherited Constraints\n\n");
-        if !self.scope_boundaries.is_empty() {
-            section.push_str("### Off-Limits (Do NOT modify)\n");
-            for boundary in &self.scope_boundaries {
-                let _ = writeln!(section, "- {boundary}");
-            }
-            section.push('\n');
-        }
-        if !self.guardrails.is_empty() {
-            section.push_str("### Behavioral Guardrails\n");
-            for g in &self.guardrails {
-                let _ = writeln!(section, "- {g}");
-            }
-            section.push('\n');
-        }
-        if let Some(fmt) = &self.output_format {
-            let _ = writeln!(section, "### Output Format\n{fmt}\n");
-        }
-        section
-    }
 }
 
 #[cfg(test)]
@@ -296,30 +271,6 @@ mod tests {
             ..Default::default()
         };
         assert!(!c.is_empty());
-    }
-
-    #[test]
-    fn test_inherited_constraints_to_system_prompt_section_empty() {
-        let c = InheritedConstraints::default();
-        assert_eq!(c.to_system_prompt_section(), "");
-    }
-
-    #[test]
-    fn test_inherited_constraints_to_system_prompt_section_full() {
-        let c = InheritedConstraints {
-            scope_boundaries: vec!["auth/".to_string(), "payments/".to_string()],
-            guardrails: vec!["No inline lint suppression".to_string()],
-            output_format: Some("Report in markdown bullet points".to_string()),
-        };
-        let section = c.to_system_prompt_section();
-        assert!(section.contains("## Inherited Constraints"));
-        assert!(section.contains("### Off-Limits (Do NOT modify)"));
-        assert!(section.contains("- auth/"));
-        assert!(section.contains("- payments/"));
-        assert!(section.contains("### Behavioral Guardrails"));
-        assert!(section.contains("- No inline lint suppression"));
-        assert!(section.contains("### Output Format"));
-        assert!(section.contains("Report in markdown bullet points"));
     }
 
     #[test]

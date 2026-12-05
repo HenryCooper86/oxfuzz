@@ -83,12 +83,6 @@ impl SessionType {
     pub fn is_user_facing(&self) -> bool {
         matches!(self, Self::Main | Self::Branch)
     }
-
-    /// Whether this session type represents an internal orchestration/session-tree node.
-    #[must_use]
-    pub fn is_internal(&self) -> bool {
-        !self.is_user_facing()
-    }
 }
 
 /// Session lifecycle state.
@@ -305,17 +299,6 @@ mod tests {
         assert!(!SessionType::Ephemeral.is_user_facing());
         assert!(!SessionType::SubAgent.is_user_facing());
         assert!(!SessionType::Canonical.is_user_facing());
-    }
-
-    #[test]
-    fn test_session_type_internal_boundary() {
-        assert!(!SessionType::Main.is_internal());
-        assert!(!SessionType::Branch.is_internal());
-
-        assert!(SessionType::Child.is_internal());
-        assert!(SessionType::Ephemeral.is_internal());
-        assert!(SessionType::SubAgent.is_internal());
-        assert!(SessionType::Canonical.is_internal());
     }
 }
 
