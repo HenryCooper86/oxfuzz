@@ -110,6 +110,7 @@ async fn harness_refine_recompiles_from_existing_harness() {
          int parse_entry(const uint8_t *data, size_t size){ return size>0 && data[0]=='A'; }\n",
     )
     .unwrap();
+    std::fs::write(project.join("old.c"), "int old_helper(void){ return 0; }\n").unwrap();
     let target = "parse_entry";
 
     // Pre-existing harness in the workspace (refine requires one), with its
@@ -122,6 +123,9 @@ async fn harness_refine_recompiles_from_existing_harness() {
         "int LLVMFuzzerTestOneInput(const uint8_t*d,size_t n){return 0;}",
     )
     .unwrap();
+    hf_service::copy_project_sources(&project, &workspace);
+    assert!(workspace.join("old.c").is_file());
+    std::fs::remove_file(project.join("old.c")).unwrap();
 
     let store = Arc::new(
         hf_storage::Store::connect(project.join("state.db"))
@@ -175,6 +179,10 @@ async fn harness_refine_recompiles_from_existing_harness() {
     .expect("refinement must not recursively acquire its workspace lease")
     .expect("refine should produce a compiled harness");
     assert_eq!(outcome.status, hf_core::harness::HarnessStatus::Compiled);
+    assert!(
+        !workspace.join("old.c").exists(),
+        "a refinement builds against the project's current sources"
+    );
 }
 
 #[tokio::test]
