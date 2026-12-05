@@ -1152,9 +1152,11 @@ pub struct CampaignParams {
     /// where each promoted harness carries its own).
     #[serde(default)]
     pub engine: String,
-    /// Target language, taken from the promoted harness at schedule time.
-    /// Defaults to C so schedules persisted before this field existed still load
-    /// (they could only ever have been C -- the dispatcher hardcoded it).
+    /// Target language, taken from the promoted harness at schedule time and
+    /// shown in the campaign list; each fire runs in the language of the
+    /// harness it picks. Defaults to C so schedules persisted before this
+    /// field existed still load (they could only ever have been C -- the
+    /// dispatcher hardcoded it).
     #[serde(default = "default_lang")]
     pub lang: String,
     /// Duration of one target's fuzz run.
@@ -1267,7 +1269,20 @@ fn validate_campaign_fuzzing_policy(params: &CampaignParams) -> Result<(), Campa
             "max_total_secs must be at least 1 when a time budget is set".to_owned(),
         ));
     }
+    params
+        .lang
+        .parse::<TargetLanguage>()
+        .map_err(CampaignSchedulerError::Validation)?;
+    let pinned_target = params
+        .target
+        .as_deref()
+        .is_some_and(|target| !target.is_empty());
     let engine = if params.engine.trim().is_empty() {
+        if pinned_target {
+            return Err(CampaignSchedulerError::Validation(
+                "a campaign pinned to one target needs an engine".to_owned(),
+            ));
+        }
         None
     } else {
         Some(
@@ -8190,6 +8205,57 @@ mod tests {
             validate_campaign_fuzzing_policy(&params),
             Err(CampaignSchedulerError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn schedule_creation_rejects_a_pinned_target_without_an_engine() {
+        // The dispatcher parses the engine of a pinned target on every fire;
+        // an empty one would be accepted here and then skip every fire.
+        let mut params = CampaignParams {
+            project: "/p".to_owned(),
+            target: Some("t".to_owned()),
+            engine: " ".to_owned(),
+            lang: "c".to_owned(),
+            duration_secs: 60,
+            ..CampaignParams::default()
+        };
+        let error = validate_campaign_fuzzing_policy(&params).unwrap_err();
+        assert!(
+            matches!(&error, CampaignSchedulerError::Validation(message) if message.contains("engine")),
+            "{error}"
+        );
+        assert!(requested_campaign_engine(&params).is_err());
+
+        // A portfolio campaign runs each promoted harness under its own engine.
+        params.target = None;
+        assert!(validate_campaign_fuzzing_policy(&params).is_ok());
+    }
+
+    #[test]
+    fn schedule_creation_rejects_an_unknown_language() {
+        let mut params = CampaignParams {
+            project: "/p".to_owned(),
+            target: Some("t".to_owned()),
+            engine: "libfuzzer".to_owned(),
+            lang: "klingon".to_owned(),
+            duration_secs: 60,
+            ..CampaignParams::default()
+        };
+        let error = validate_campaign_fuzzing_policy(&params).unwrap_err();
+        assert!(
+            matches!(&error, CampaignSchedulerError::Validation(message) if message.contains("klingon")),
+            "{error}"
+        );
+        params.lang = "C++".to_owned();
+        assert!(validate_campaign_fuzzing_policy(&params).is_ok());
+
+        // Validation guards creation only: a stored schedule keeps loading.
+        let stored: CampaignParams = serde_json::from_value(serde_json::json!({
+            "project": "/p", "target": "t", "engine": "libfuzzer",
+            "lang": "klingon", "duration_secs": 60
+        }))
+        .unwrap();
+        assert_eq!(stored.lang, "klingon");
     }
 
     #[test]

@@ -25,6 +25,8 @@ loads unchanged:
 |-------|---------|
 | `project` | absolute path (canonicalised at creation -- a relative path hashes to the wrong workspace) |
 | `target: Option<String>` | `None` = portfolio (rotate all promoted targets); `Some` = one target. An old bare-string `target` deserialises to `Some`. |
+| `engine` | required for a single-target campaign (creation refuses an empty engine with a pinned target); a portfolio runs each promoted harness under its own engine |
+| `lang` | the promoted harness's language, shown in the campaign list; creation refuses an unknown language. Each fire runs in the language of the harness it picks, so this field never selects how a target is discovered or built. Absent in old schedules, it loads as `c`. |
 | `duration_secs` | one target's fuzz-run length |
 | `max_runs` / `max_total_secs` | budget (either, both, or neither) |
 | `schedule_id` | injected at creation so the headless dispatcher -- handed only the constant workflow kind -- can key per-campaign state |
