@@ -2355,6 +2355,31 @@ struct HarnessDraftRequest {
     /// written before this field keeps its behaviour.
     #[serde(default)]
     ai: hf_service::AiPolicy,
+    #[serde(default)]
+    build: HarnessBuildOptions,
+}
+
+/// Build choices baked into a harness binary; absent fields keep the
+/// configured defaults.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct HarnessBuildOptions {
+    /// `address`, `undefined`, `thread` or `memory`.
+    sanitizer: Option<String>,
+    /// AFL++: also build the `CmpLog` companion binary.
+    cmplog: bool,
+    /// AFL++: draft a persistent-mode harness that owns `main`.
+    persistent: bool,
+}
+
+impl HarnessBuildOptions {
+    fn sanitizer(&self) -> Result<Option<hf_service::Sanitizer>, ApiError> {
+        self.sanitizer
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(map_err(StatusCode::BAD_REQUEST))
+    }
 }
 
 async fn harness_draft(
@@ -2369,10 +2394,15 @@ async fn harness_draft(
     };
     let draft = state
         .container
-        // The REST surface carries no persistent-flavor request; a
-        // persistent-structured source still compiles driver-less through the
-        // source-derived build variant on the compile route.
-        .harness_draft_with_policy(&project, &req.target, engine, lang, req.ai, None, false)
+        .harness_draft_with_policy(
+            &project,
+            &req.target,
+            engine,
+            lang,
+            req.ai,
+            req.build.sanitizer()?,
+            req.build.persistent,
+        )
         .await
         .map_err(classified_api_error)?;
     Ok(Json(serde_json::json!({
@@ -2398,6 +2428,8 @@ struct HarnessCompileRequest {
     engine: String,
     target: String,
     lang: Option<String>,
+    #[serde(default)]
+    build: HarnessBuildOptions,
 }
 
 async fn harness_compile(
@@ -2410,12 +2442,18 @@ async fn harness_compile(
         Some(l) => parse_lang(l).map_err(map_err(StatusCode::BAD_REQUEST))?,
         None => TargetLanguage::C,
     };
+    let sanitizer = req.build.sanitizer()?;
     let out = state
         .container
-        // The REST surface carries no sanitizer or CmpLog request: the
-        // configured `fuzzing.default_sanitizer` applies and no CmpLog
-        // companion is built.
-        .harness_compile(req.source, &project, engine, &req.target, lang, None, false)
+        .harness_compile(
+            req.source,
+            &project,
+            engine,
+            &req.target,
+            lang,
+            sanitizer,
+            req.build.cmplog,
+        )
         .await
         .map_err(classified_api_error)?;
     Ok(Json(serde_json::json!({
