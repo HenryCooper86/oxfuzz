@@ -715,11 +715,15 @@ impl Store {
     }
 
     /// Remove duplicate crash rows, keeping one representative per
-    /// `(run_id, stack_signature)` -- preferring a row that already carries a
-    /// drafted bug report, else the lexicographically smallest id. Rows with an
-    /// empty signature are never collapsed (distinct un-signatured crashes are
-    /// kept). Heals databases that accumulated duplicates before crash ids were
-    /// made deterministic; idempotent thereafter.
+    /// `(run_id, stack_signature)` -- preferring a row that dependent records
+    /// (remediation operations, report/verify drafts, harness repairs) point
+    /// at, then one that already carries a drafted bug report, else the
+    /// lexicographically smallest id. A row that is referenced is never
+    /// deleted, because the foreign keys cascade and would take the operator's
+    /// history with it. Rows with an empty signature are never collapsed
+    /// (distinct un-signatured crashes are kept). Heals databases that
+    /// accumulated duplicates before crash ids were made deterministic;
+    /// idempotent thereafter.
     ///
     /// # Errors
     /// Returns an error on a SQL failure.
@@ -727,11 +731,21 @@ impl Store {
         sqlx::query(
             "DELETE FROM crashes
              WHERE stack_signature <> ''
+               AND id NOT IN (SELECT finding_id FROM remediation_operations)
+               AND id NOT IN (SELECT crash_id FROM crash_report_drafts)
+               AND id NOT IN (SELECT crash_id FROM crash_verify_drafts)
+               AND id NOT IN (SELECT crash_id FROM finding_harness_repairs)
                AND id NOT IN (
                  SELECT id FROM (
                    SELECT id, ROW_NUMBER() OVER (
                      PARTITION BY run_id, stack_signature
-                     ORDER BY (bug_report_json IS NOT NULL) DESC, id ASC
+                     ORDER BY (
+                         id IN (SELECT finding_id FROM remediation_operations)
+                         OR id IN (SELECT crash_id FROM crash_report_drafts)
+                         OR id IN (SELECT crash_id FROM crash_verify_drafts)
+                         OR id IN (SELECT crash_id FROM finding_harness_repairs)
+                       ) DESC,
+                       (bug_report_json IS NOT NULL) DESC, id ASC
                    ) AS rn
                    FROM crashes WHERE stack_signature <> ''
                  ) WHERE rn = 1
