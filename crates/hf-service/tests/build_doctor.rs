@@ -2,7 +2,29 @@
 
 #![cfg(feature = "build-doctor")]
 
-use hf_service::build_doctor::{detect_build_systems, BuildSystem, BuildSystemStatus};
+use hf_service::build_doctor::{BuildSystem, BuildSystemDiagnosis, BuildSystemStatus};
+use std::path::Path;
+use std::sync::Arc;
+
+/// What diagnosing an unconfigured project reports: the build systems its
+/// root markers identify, and whether a compile database it already holds
+/// resolves into usable build context.
+async fn diagnose(project: &Path) -> (Vec<BuildSystemDiagnosis>, bool) {
+    let storage = tempfile::tempdir().unwrap();
+    let store = hf_storage::Store::connect(storage.path().join("store.db"))
+        .await
+        .unwrap();
+    let diagnosis = hf_service::ServiceContainer::stubbed()
+        .with_store(Arc::new(store))
+        .diagnose_build(project)
+        .await
+        .unwrap();
+    (diagnosis.detected, diagnosis.legacy_build_context_available)
+}
+
+async fn detect(project: &Path) -> Vec<BuildSystemDiagnosis> {
+    diagnose(project).await.0
+}
 
 fn project(files: &[&str]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -14,18 +36,18 @@ fn project(files: &[&str]) -> tempfile::TempDir {
     dir
 }
 
-#[test]
-fn a_marker_is_reported_under_its_own_spelling() {
+#[tokio::test]
+async fn a_marker_is_reported_under_its_own_spelling() {
     // On a case-insensitive filesystem (macOS) `makefile` also resolved for
     // lz4's `Makefile`, and the diagnosis listed both.
     let dir = project(&["Makefile"]);
-    let found = detect_build_systems(dir.path());
+    let found = detect(dir.path()).await;
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].markers, vec!["Makefile".to_owned()]);
 }
 
-#[test]
-fn every_marker_file_identifies_its_build_system() {
+#[tokio::test]
+async fn every_marker_file_identifies_its_build_system() {
     for (marker, expected) in [
         ("CMakeLists.txt", BuildSystem::CMake),
         ("meson.build", BuildSystem::Meson),
@@ -42,7 +64,7 @@ fn every_marker_file_identifies_its_build_system() {
         ("Cargo.toml", BuildSystem::Cargo),
     ] {
         let dir = project(&[marker]);
-        let found = detect_build_systems(dir.path());
+        let found = detect(dir.path()).await;
         assert_eq!(
             found
                 .iter()
@@ -58,46 +80,70 @@ fn every_marker_file_identifies_its_build_system() {
     }
 }
 
-#[test]
-fn a_bazel_project_is_supported_only_with_its_module_file() {
-    let found = detect_build_systems(project(&["MODULE.bazel", "BUILD.bazel"]).path());
+#[tokio::test]
+async fn a_bazel_project_is_supported_only_with_its_module_file() {
+    let found = detect(project(&["MODULE.bazel", "BUILD.bazel"]).path()).await;
     assert_eq!(found[0].build_system, BuildSystem::Bazel);
     assert_eq!(found[0].status, BuildSystemStatus::Supported);
 
-    let found = detect_build_systems(project(&["WORKSPACE", "BUILD.bazel"]).path());
+    let found = detect(project(&["WORKSPACE", "BUILD.bazel"]).path()).await;
     assert_eq!(found[0].build_system, BuildSystem::Bazel);
     assert_eq!(found[0].status, BuildSystemStatus::UnsupportedInImage);
 }
 
-#[test]
-fn a_project_with_no_marker_is_unknown_and_never_guessed() {
+#[tokio::test]
+async fn a_project_with_no_marker_is_unknown_and_never_guessed() {
     let dir = project(&["parser.c", "README.md"]);
-    let found = detect_build_systems(dir.path());
+    let found = detect(dir.path()).await;
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].build_system, BuildSystem::Unknown);
     assert_eq!(found[0].status, BuildSystemStatus::Unknown);
 }
 
-#[test]
-fn malformed_or_empty_compile_database_is_not_reported_as_ready() {
-    for contents in ["{not json", "[]"] {
-        let dir = project(&["CMakeLists.txt"]);
-        std::fs::write(dir.path().join("compile_commands.json"), contents).unwrap();
+/// A database that cannot be read is named as the failure; it is never
+/// passed over as "no database".
+#[tokio::test]
+async fn a_malformed_compile_database_fails_the_diagnosis_by_name() {
+    let dir = project(&["CMakeLists.txt"]);
+    std::fs::write(dir.path().join("compile_commands.json"), "{not json").unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let store = hf_storage::Store::connect(storage.path().join("store.db"))
+        .await
+        .unwrap();
 
-        let found = detect_build_systems(dir.path());
+    let error = hf_service::ServiceContainer::stubbed()
+        .with_store(Arc::new(store))
+        .diagnose_build(dir.path())
+        .await
+        .unwrap_err();
 
-        assert_eq!(found[0].status, BuildSystemStatus::Supported);
-    }
+    assert!(
+        error.to_string().contains("compile database is malformed"),
+        "{error}"
+    );
 }
 
-#[test]
-fn validated_build_doctor_database_is_reported_as_ready() {
+#[tokio::test]
+async fn an_empty_compile_database_is_not_usable_context() {
     let dir = project(&["CMakeLists.txt"]);
-    let owned = dir.path().join(".oxfuzz-build");
+    std::fs::write(dir.path().join("compile_commands.json"), "[]").unwrap();
+
+    let (found, usable) = diagnose(dir.path()).await;
+
+    assert_eq!(found[0].status, BuildSystemStatus::Supported);
+    assert!(!usable);
+}
+
+#[tokio::test]
+async fn validated_build_doctor_database_is_reported_as_usable_context() {
+    let dir = project(&["CMakeLists.txt"]);
+    // The service resolves the project root; entries name paths under it.
+    let project_root = dir.path().canonicalize().unwrap();
+    let owned = project_root.join(".oxfuzz-build");
     std::fs::create_dir(&owned).unwrap();
-    let root = dir.path().to_string_lossy().into_owned();
-    let source = dir.path().join("a.c").to_string_lossy().into_owned();
-    let include = format!("-I{}", dir.path().join("include").to_string_lossy());
+    let root = project_root.to_string_lossy().into_owned();
+    let source = project_root.join("a.c").to_string_lossy().into_owned();
+    let include = format!("-I{}", project_root.join("include").to_string_lossy());
     std::fs::write(
         owned.join("compile_commands.json"),
         serde_json::to_vec(&serde_json::json!([{
@@ -109,9 +155,7 @@ fn validated_build_doctor_database_is_reported_as_ready() {
     )
     .unwrap();
 
-    let found = detect_build_systems(dir.path());
-
-    assert_eq!(found[0].status, BuildSystemStatus::Ready);
+    assert!(diagnose(dir.path()).await.1);
 }
 
 mod profile_service {
@@ -364,59 +408,56 @@ mod profile_service {
     }
 }
 
-#[test]
-fn a_marker_in_a_subdirectory_belongs_to_a_component_not_the_project() {
+#[tokio::test]
+async fn a_marker_in_a_subdirectory_belongs_to_a_component_not_the_project() {
     let dir = project(&["parser.c", "third_party/zlib/CMakeLists.txt"]);
     assert_eq!(
-        detect_build_systems(dir.path())[0].build_system,
+        detect(dir.path()).await[0].build_system,
         BuildSystem::Unknown
     );
 }
-#[test]
-fn several_markers_report_several_systems_in_specificity_order() {
+#[tokio::test]
+async fn several_markers_report_several_systems_in_specificity_order() {
     let dir = project(&["CMakeLists.txt", "Makefile"]);
-    let found = detect_build_systems(dir.path());
+    let found = detect(dir.path()).await;
     assert_eq!(found[0].build_system, BuildSystem::CMake);
     assert_eq!(found[1].build_system, BuildSystem::Make);
 }
-#[test]
-fn configured_build_systems_are_supported() {
+#[tokio::test]
+async fn configured_build_systems_are_supported() {
     for marker in ["CMakeLists.txt", "Makefile", "meson.build", "configure.ac"] {
         let dir = project(&[marker]);
         assert_eq!(
-            detect_build_systems(dir.path())[0].status,
+            detect(dir.path()).await[0].status,
             BuildSystemStatus::Supported,
             "marker {marker}"
         );
     }
 }
-#[test]
-fn unsupported_systems_do_not_claim_a_tool_is_missing_without_a_probe() {
+#[tokio::test]
+async fn unsupported_systems_do_not_claim_a_tool_is_missing_without_a_probe() {
     {
         let marker = "WORKSPACE";
         let dir = project(&[marker]);
-        let found = detect_build_systems(dir.path());
+        let found = detect(dir.path()).await;
         assert_eq!(found[0].status, BuildSystemStatus::UnsupportedInImage);
         assert!(found[0].missing_tool.is_none());
     }
 }
-#[test]
-fn a_rust_project_needs_no_compile_database() {
+#[tokio::test]
+async fn a_rust_project_needs_no_compile_database() {
     let dir = project(&["Cargo.toml"]);
     assert_eq!(
-        detect_build_systems(dir.path())[0].status,
+        detect(dir.path()).await[0].status,
         BuildSystemStatus::NotNeeded
     );
 }
-#[test]
-fn a_project_that_already_ships_a_database_is_ready() {
+#[tokio::test]
+async fn a_project_that_already_ships_a_database_has_usable_context() {
     let dir = project(&["CMakeLists.txt"]);
     let db = serde_json::json!([{"directory": dir.path(), "file":"a.c", "arguments":["cc", "-DREADY=1", "-c", "a.c"]}]);
     std::fs::write(dir.path().join("compile_commands.json"), db.to_string()).unwrap();
-    assert_eq!(
-        detect_build_systems(dir.path())[0].status,
-        BuildSystemStatus::Ready
-    );
+    assert!(diagnose(dir.path()).await.1);
 }
 
 #[tokio::test]
