@@ -1819,6 +1819,30 @@ impl FuzzCampaignDispatcher {
         });
     }
 
+    /// Persist a successful fire's progress and run the follow-up for the
+    /// crashes it found. The follow-up runs even when persistence fails: the
+    /// crashes are real whether or not the budget bookkeeping was saved.
+    async fn record_successful_fire(
+        &self,
+        params: &CampaignParams,
+        target: &str,
+        crashes: usize,
+        iterations: usize,
+        elapsed: Duration,
+    ) -> Result<CampaignRuntimeState, DispatchError> {
+        let recorded = self
+            .state
+            .record_success(&params.schedule_id, iterations, elapsed);
+        if crashes > 0 {
+            self.on_crashes(params, target, crashes).await;
+        }
+        recorded.map_err(|error| {
+            DispatchError::Internal(format!(
+                "campaign completed but progress could not be persisted: {error}"
+            ))
+        })
+    }
+
     /// Advance the target-rotation cursor after a failed fire, best-effort.
     ///
     /// A persistence failure here is logged rather than masking the original
@@ -2048,17 +2072,14 @@ impl FuzzCampaignDispatcher {
             }
             Ok(outcome) => {
                 let advanced = self
-                    .state
-                    .record_success(&params.schedule_id, outcome.iterations, elapsed)
-                    .map_err(|error| {
-                        DispatchError::Internal(format!(
-                            "campaign completed but progress could not be persisted: {error}"
-                        ))
-                    })?;
-                if outcome.crashes > 0 {
-                    self.on_crashes(&params, &outcome.target, outcome.crashes)
-                        .await;
-                }
+                    .record_successful_fire(
+                        &params,
+                        &outcome.target,
+                        outcome.crashes,
+                        outcome.iterations,
+                        elapsed,
+                    )
+                    .await?;
                 let budget = budget_note(&advanced, &params);
                 Ok(DispatchResult {
                     success: true,
@@ -9202,5 +9223,55 @@ mod skip_and_target_matching_tests {
         }
         assert!(scheduler.manager.list_schedules().await.is_empty());
         scheduler.stop().await;
+    }
+}
+
+#[cfg(test)]
+mod fire_outcome_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn found_crashes_are_followed_up_when_progress_cannot_be_persisted() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        std::fs::create_dir(&state_dir).unwrap();
+        let state =
+            Arc::new(CampaignStateStore::try_load(state_dir.join("campaign_state.json")).unwrap());
+        // Replace the sidecar's directory with a file so every write fails.
+        std::fs::remove_dir(&state_dir).unwrap();
+        std::fs::write(&state_dir, "file").unwrap();
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&notices);
+        let notifier: CampaignNotifier = Arc::new(move |notice: CampaignNotice| {
+            sink.lock().unwrap().push(notice);
+        });
+        let dispatcher = FuzzCampaignDispatcher {
+            container: ServiceContainer::stubbed(),
+            state: Arc::clone(&state),
+            gate: Arc::new(ConcurrencyGate::new(1)),
+            notifier: Arc::new(Mutex::new(Some(notifier))),
+            schedules: Arc::new(ScheduleFileStore::new(root.path().join("schedules.json"))),
+            manager: Weak::new(),
+        };
+        let params = CampaignParams {
+            project: root.path().display().to_string(),
+            schedule_id: "crashing".to_owned(),
+            duration_secs: 60,
+            ..CampaignParams::default()
+        };
+
+        let error = dispatcher
+            .record_successful_fire(&params, "parse", 2, 1, Duration::from_secs(5))
+            .await
+            .expect_err("progress persistence fails");
+
+        assert!(
+            error.to_string().contains("could not be persisted"),
+            "{error}"
+        );
+        let notices = notices.lock().unwrap();
+        assert_eq!(notices.len(), 1, "the crash follow-up must still run");
+        assert_eq!(notices[0].crashes, 2);
+        assert_eq!(state.snapshot("crashing"), CampaignRuntimeState::default());
     }
 }
