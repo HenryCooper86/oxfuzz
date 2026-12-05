@@ -75,6 +75,7 @@ pub async fn campaign_health_presentation_fixture(
 ///
 /// # Errors
 /// Returns an error when the container has no store or the insert fails.
+#[cfg(feature = "campaign-health")]
 pub async fn insert_finished_harness_run(
     container: &ServiceContainer,
     project: &Path,
