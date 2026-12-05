@@ -155,7 +155,6 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
   allocation_propose: { method: "POST", path: "/campaign/allocation/propose" },
   allocation_review: { method: "POST", path: "/campaign/allocation/review" },
   campaign_evidence: { method: "POST", path: "/campaign/evidence" },
-  remediation_draft: { method: "POST", path: "/remediation/draft" },
   create_remediation_operation: { method: "POST", path: "/remediation/operations" },
   approve_remediation_operation: {
     method: "POST",
@@ -246,10 +245,8 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
   workbench_dashboard: { method: "POST", path: "/workbench/dashboard" },
   harness_review_queue: { method: "POST", path: "/workbench/harnesses" },
   harness_active_review: { method: "POST", path: "/harness/active-review" },
-  gitlab_issue_export: { method: "POST", path: "/gitlab/issue" },
   issue_export: { method: "POST", path: "/issues/export" },
   file_issue: { method: "POST", path: "/issues/file" },
-  issue_tracker_configured: { method: "GET", path: "/issues/configured" },
   sarif_document: { method: "POST", path: "/sarif" },
   fuzz_prepare: { method: "POST", path: "/fuzz/prepare" },
   issue_tracker_test_connection: { method: "GET", path: "/issues/test" },
@@ -269,7 +266,6 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
     path: "/schedule/recovery/{occurrenceId}/acknowledge",
   },
   schedule_targets: { method: "POST", path: "/schedule/targets" },
-  schedule_concurrency_get: { method: "GET", path: "/schedule/concurrency" },
   schedule_runtime: { method: "GET", path: "/schedule/runtime" },
   schedule_arm: { method: "POST", path: "/schedule/arm", emptyBody: true },
   schedule_disarm: { method: "DELETE", path: "/schedule/arm" },
@@ -277,7 +273,6 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
   schedule_concurrency_set: { method: "POST", path: "/schedule/concurrency" },
   schedule_delete: { method: "DELETE", path: "/schedule/{id}" },
   schedule_set_enabled: { method: "POST", path: "/schedule/{id}/enabled" },
-  system_status: { method: "GET", path: "/system/status" },
   system_status_cmd: { method: "GET", path: "/system/status" },
   select_project: { method: "POST", path: "/projects/select" },
   ensure_docker: { method: "GET", path: "/system/status" },
@@ -287,7 +282,6 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
   agent_info: { method: "GET", path: "/agents/info" },
   agent_tools: { method: "GET", path: "/agents/tools" },
   list_agents: { method: "GET", path: "/agents" },
-  get_agent: { method: "POST", path: "/agents/read" },
   save_agent: { method: "POST", path: "/agents/save" },
   delete_agent: { method: "POST", path: "/agents/delete" },
   list_skills: { method: "GET", path: "/skills" },
@@ -303,7 +297,6 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
   chat_branch: { method: "POST", path: "/chat/branch" },
   chat_branches: { method: "POST", path: "/chat/branches" },
   list_models: { method: "GET", path: "/config/models" },
-  list_configs: { method: "GET", path: "/config/sections" },
   read_config: { method: "POST", path: "/config/read" },
   write_config: { method: "POST", path: "/config/write" },
   model_budget_view: { method: "GET", path: "/model-budget" },
@@ -331,7 +324,6 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
   patch_defectdojo_config: { method: "PATCH", path: "/config/defectdojo" },
   get_issue_tracker_config: { method: "GET", path: "/config/issue-tracker" },
   patch_issue_tracker_config: { method: "PATCH", path: "/config/issue-tracker" },
-  provider_statuses: { method: "GET", path: "/providers/status" },
   diagnostics_cost_summary: { method: "GET", path: "/diagnostics/cost" },
   app_paths: { method: "GET", path: "/system/paths" },
   host_arch: { method: "GET", path: "/system/arch" },
@@ -456,12 +448,10 @@ function finiteMetric(value: number | null | undefined): number | null {
 
 /**
  * Commands the browser answers without a `COMMAND_MAP` route: run lifecycle
- * handled by the transport itself, window lifecycle no-ops, and files saved
- * as browser downloads.
+ * handled by the transport itself and files saved as browser downloads.
  */
 const BROWSER_HANDLED_COMMANDS: ReadonlySet<string> = new Set([
   "run_fuzzer", "replay_run", "cancel_run", "semgrep_enrich", "semgrep_cancel", "run_syzkaller",
-  "show_window", "heartbeat_pong", "toggle_devtools",
   "save_text_file", "export_coverage_line_report",
 ]);
 
@@ -737,10 +727,6 @@ export function createHttpTransport(options: HttpTransportOptions = {}): Transpo
       }
       const endpoint = COMMAND_MAP[command];
       if (!endpoint) {
-        // Window lifecycle commands have no browser-side work to perform.
-        if (["show_window", "heartbeat_pong", "toggle_devtools"].includes(command)) {
-          return undefined as T;
-        }
         // Fail loudly for commands without an HTTP equivalent so callers can
         // present an accurate unsupported/offline state.
         throw new Error(`Unsupported command in web mode: ${command}`);

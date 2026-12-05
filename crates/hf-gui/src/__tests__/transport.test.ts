@@ -1,7 +1,9 @@
 import { describe, it, expect } from "vitest";
 import { isTauriEnvironment } from "../lib/transport";
 import { createHttpTransport } from "../lib/httpTransport";
-import type { FuzzerRunResult, RunProgressEvent } from "../lib/transport";
+import type { FuzzerRunResult } from "../lib/transport";
+
+type RunProgressEvent = { run_id: string; type: string; data: unknown };
 
 describe("transport", () => {
   it("sends scan identity separately from report generation and cancels that scan", async () => {
@@ -309,7 +311,7 @@ describe("transport", () => {
 
     try {
       const transport = createHttpTransport({ token: "browser-secret" });
-      await transport.invoke("system_status");
+      await transport.invoke("system_status_cmd");
       expect(new Headers(calls[0].headers).get("authorization")).toBe(
         "Bearer browser-secret",
       );
@@ -1129,17 +1131,9 @@ describe("transport", () => {
         computeUsdPerHour: 2,
         modelCostUsd: 0.5,
       });
-      await transport.invoke("remediation_draft", {
-        runId: "run-1",
-        findingId: "finding-1",
-        patch: "--- a/x\n+++ b/x\n",
-        computeUsdPerHour: 2,
-        modelCostUsd: 0.5,
-      });
 
       expect(calls.map((call) => call.url)).toEqual([
         "http://localhost:8081/campaign/evidence",
-        "http://localhost:8081/remediation/draft",
       ]);
       expect(JSON.parse(String(calls[0].init.body))).toEqual({
         run_id: "run-1",
@@ -1190,7 +1184,7 @@ describe("transport", () => {
     try {
       const transport = createHttpTransport();
       await transport.invoke("ensure_docker", { arch: "linux/arm64" });
-      await transport.invoke("system_status");
+      await transport.invoke("system_status_cmd");
 
       // A GET carries its args as a query string (the handler ignores the ones
       // it does not declare); a body would be dropped on the floor.

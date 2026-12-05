@@ -39,13 +39,6 @@ export interface RunControlStatus {
   ended_at: string | null;
 }
 
-/** Run-attributed progress shape produced by the web SSE adapter. */
-export interface RunProgressEvent {
-  run_id: string;
-  type: string;
-  data: unknown;
-}
-
 /** Run-attributed lifecycle event delivered by web SSE. */
 export interface RunStatusEvent {
   run_id: string;
