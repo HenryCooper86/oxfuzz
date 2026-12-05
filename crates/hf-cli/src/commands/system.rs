@@ -269,14 +269,7 @@ pub(crate) fn cmd_knowledge(op: KnowledgeOp) -> anyhow::Result<()> {
             query,
             limit,
         } => {
-            // The BM25 index is process-local (in-memory), so a fresh CLI
-            // process must build it before searching -- a `knowledge index` run
-            // in a separate process left no on-disk index to reuse.
-            if !hf_service::knowledge::is_indexed(&project) {
-                hf_service::knowledge::index_project(&project)
-                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            }
-            let hits = hf_service::knowledge::search_project(&project, &query, limit);
+            let hits = hf_service::knowledge::search_project_ensured(&project, &query, limit)?;
             if hits.is_empty() {
                 println!("No results.");
             }
