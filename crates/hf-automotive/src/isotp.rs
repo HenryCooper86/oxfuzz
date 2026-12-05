@@ -47,6 +47,10 @@ pub enum IsoTpError {
     },
 }
 
+/// Bytes in a full classic CAN frame; shorter first frames and the single-frame
+/// length escape on frames of this size or less are invalid.
+const MAX_CLASSIC_FRAME_LEN: usize = 8;
+
 /// Streaming ISO-TP receiver reassembler for one connection.
 #[derive(Debug, Clone)]
 pub struct Reassembler {
@@ -101,8 +105,8 @@ impl Reassembler {
             return Err(IsoTpError::Truncated);
         };
         match first >> 4 {
-            0x0 => self.single_frame(pci),
-            0x1 => self.first_frame(pci),
+            0x0 => self.single_frame(pci, frame.len()),
+            0x1 => self.first_frame(pci, frame.len()),
             0x2 => self.consecutive_frame(pci),
             // Flow control (0x3) and reserved types are not part of receiver
             // reassembly; ignore them.
@@ -110,13 +114,17 @@ impl Reassembler {
         }
     }
 
-    fn single_frame(&mut self, pci: &[u8]) -> Result<Option<Pdu>, IsoTpError> {
+    fn single_frame(&mut self, pci: &[u8], frame_len: usize) -> Result<Option<Pdu>, IsoTpError> {
         self.reset();
         let low = pci[0] & 0x0F;
         let (len, start) = if low != 0 {
             (low as usize, 1)
         } else {
-            // CAN-FD escape: SF_DL == 0 means the real length is in the next byte.
+            // CAN-FD escape: SF_DL == 0 means the real length is in the next
+            // byte, and only exists for frames longer than 8 bytes.
+            if frame_len <= MAX_CLASSIC_FRAME_LEN {
+                return Err(IsoTpError::Truncated);
+            }
             (*pci.get(1).ok_or(IsoTpError::Truncated)? as usize, 2)
         };
         if len == 0 {
@@ -129,8 +137,12 @@ impl Reassembler {
         Ok(Some(Pdu { data }))
     }
 
-    fn first_frame(&mut self, pci: &[u8]) -> Result<Option<Pdu>, IsoTpError> {
+    fn first_frame(&mut self, pci: &[u8], frame_len: usize) -> Result<Option<Pdu>, IsoTpError> {
         self.reset();
+        // A first frame always fills at least a classic CAN frame.
+        if frame_len < MAX_CLASSIC_FRAME_LEN {
+            return Err(IsoTpError::Truncated);
+        }
         let high = usize::from(pci[0] & 0x0F);
         let low = usize::from(*pci.get(1).ok_or(IsoTpError::Truncated)?);
         let (len, payload_start) = if high == 0 && low == 0 {
@@ -341,6 +353,48 @@ mod tests {
     fn flow_control_frame_is_ignored() {
         let mut r = Reassembler::new(Addressing::Normal);
         assert!(r.push(&[0x30, 0x00, 0x00]).unwrap().is_none());
+    }
+
+    /// Vectors shared with `IsoTpEdgeCaseTests` in the Python sidecar.
+    fn pdus(frames: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
+        let mut r = Reassembler::new(Addressing::Normal);
+        frames
+            .iter()
+            .map(|frame| r.push(frame).ok().flatten().map(|pdu| pdu.data))
+            .collect()
+    }
+
+    #[test]
+    fn first_frame_shorter_than_eight_bytes_starts_no_message() {
+        let short: &[u8] = &[0x10, 0x0A, 1, 2, 3];
+        let mut r = Reassembler::new(Addressing::Normal);
+        assert_eq!(r.push(short), Err(IsoTpError::Truncated));
+        assert_eq!(
+            pdus(&[short, &[0x21, 4, 5, 6, 7, 8, 9, 10]]),
+            vec![None, None]
+        );
+    }
+
+    #[test]
+    fn consecutive_frame_without_data_aborts_the_message() {
+        assert_eq!(
+            pdus(&[
+                &[0x10, 0x10, 0, 1, 2, 3, 4, 5],
+                &[0x21],
+                &[0x21, 6, 7, 8, 9, 10, 11, 12],
+                &[0x22, 13, 14, 15],
+            ]),
+            vec![None, None, None, None]
+        );
+    }
+
+    #[test]
+    fn single_frame_length_escape_needs_a_frame_longer_than_eight_bytes() {
+        assert_eq!(pdus(&[&[0x00, 0x05, 1, 2, 3, 4, 5, 0]]), vec![None]);
+        assert_eq!(
+            pdus(&[&[0x00, 0x09, 1, 2, 3, 4, 5, 6, 7, 8, 9]]),
+            vec![Some(vec![1, 2, 3, 4, 5, 6, 7, 8, 9])]
+        );
     }
 
     #[test]
