@@ -59,31 +59,20 @@ bench = false
 
 /// Extract the `[package] name` from a crate's `Cargo.toml`.
 ///
-/// A minimal line scanner sufficient for the common `name = "..."` form; it does
-/// not evaluate full TOML (e.g. `name` set via inline tables or workspace
-/// inheritance is not resolved). Returns `None` when no `[package] name` is found.
+/// Returns `None` when the manifest is not valid TOML, has no string
+/// `[package] name` (a workspace-inherited or table value is not resolved), or
+/// the name is not a valid crate name: it is written into the generated
+/// `fuzz/Cargo.toml`.
 #[must_use]
 pub fn crate_name_from_cargo_toml(cargo_toml: &str) -> Option<String> {
-    let mut in_package = false;
-    for line in cargo_toml.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix('[') {
-            // A new table header: we are in `[package]` only for that section.
-            in_package = rest.trim_end_matches(']').trim() == "package";
-            continue;
-        }
-        if in_package {
-            if let Some(rest) = trimmed.strip_prefix("name") {
-                if let Some(val) = rest.trim_start().strip_prefix('=') {
-                    let name = val.trim().trim_matches('"');
-                    if !name.is_empty() {
-                        return Some(name.to_owned());
-                    }
-                }
-            }
-        }
-    }
-    None
+    let manifest: toml::Table = cargo_toml.parse().ok()?;
+    let name = manifest.get("package")?.get("name")?.as_str()?;
+    let mut chars = name.chars();
+    let valid = chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    valid.then(|| name.to_owned())
 }
 
 /// Normalize a name to a valid cargo target / Rust binary name: keep ASCII
@@ -178,6 +167,25 @@ mod tests {
         // package name.
         let cargo = "[dependencies]\nname = \"nope\"\n\n[package]\nname = \"real\"\n";
         assert_eq!(crate_name_from_cargo_toml(cargo).as_deref(), Some("real"));
+    }
+
+    #[test]
+    fn package_name_tolerates_comments_and_single_quotes() {
+        for cargo in [
+            "[package]\nname = \"foo\" # lib\n",
+            "[package]\nname = 'foo'\n",
+            "[package] # the crate\nname=\"foo\"\nversion = \"1\"\n",
+        ] {
+            assert_eq!(crate_name_from_cargo_toml(cargo).as_deref(), Some("foo"));
+        }
+    }
+
+    #[test]
+    fn a_package_name_that_is_not_a_crate_name_is_refused() {
+        for name in ["foo bar", "foo\\\"x", "a/b", "-x", "1abc"] {
+            let cargo = format!("[package]\nname = \"{name}\"\n");
+            assert_eq!(crate_name_from_cargo_toml(&cargo), None, "{name}");
+        }
     }
 
     #[test]
