@@ -350,25 +350,31 @@ impl RunJournal {
 /// Repeating this operation leaves already failed rows untouched. An unclosed
 /// entry is not evidence that a terminal database row completed its journal
 /// close, so it is also downgraded on the first reconciliation.
+///
+/// An entry with an invalid id or without a row (the run was deleted, or
+/// belongs to another database) has nothing to repair and is skipped; it stays
+/// in the recovery list for the operator to dismiss.
 pub async fn reconcile_interrupted_run_statuses(
     store: &Store,
     journal: &RunJournal,
 ) -> Result<usize, ClassifiedError> {
     let mut repaired = 0;
     for run in journal.interrupted() {
-        let id = run.run_id.parse::<Uuid>().map_err(|error| {
-            ClassifiedError::Storage(format!(
-                "interrupted run has invalid id {}: {error}",
-                run.run_id
-            ))
-        })?;
-        let retained = store
+        let id = match run.run_id.parse::<Uuid>() {
+            Ok(id) => id,
+            Err(error) => {
+                tracing::warn!(run_id = %run.run_id, %error, "interrupted run has an invalid id");
+                continue;
+            }
+        };
+        let Some(retained) = store
             .get_run(id)
             .await
             .map_err(|error| ClassifiedError::Storage(error.to_string()))?
-            .ok_or_else(|| {
-                ClassifiedError::Storage(format!("interrupted run {id} has no retained row"))
-            })?;
+        else {
+            tracing::warn!(%id, "interrupted run has no retained row");
+            continue;
+        };
         if retained.status == RunStatus::Failed {
             continue;
         }
