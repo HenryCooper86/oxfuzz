@@ -107,6 +107,17 @@ async fn triage_fixture_for(
     engine: EngineKind,
     crash_files: &[String],
 ) -> TriageFixture {
+    triage_fixture_with(name, engine, crash_files, None).await
+}
+
+/// [`triage_fixture_for`] whose run retained `run_source` as its harness while
+/// the workspace's current harness has since become `workspace_source`.
+async fn triage_fixture_with(
+    name: &str,
+    engine: EngineKind,
+    crash_files: &[String],
+    sources: Option<(&str, &str)>,
+) -> TriageFixture {
     common::install_managed_workspace("oxfuzz_crash_triage_paths");
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join(format!("{name}-{}", Uuid::new_v4()));
@@ -190,6 +201,11 @@ async fn triage_fixture_for(
     std::fs::create_dir_all(&input_dir).unwrap();
     std::fs::create_dir_all(&out_dir).unwrap();
     std::fs::write(input_dir.join("harness"), RUN_BINARY).unwrap();
+    if let Some((run_source, workspace_source)) = sources {
+        std::fs::write(input_dir.join("harness.source"), run_source).unwrap();
+        run.harness_rev = Some(format!("{:x}", Sha256::digest(run_source.as_bytes())));
+        std::fs::write(workspace.join("harness.source"), workspace_source).unwrap();
+    }
     for file in crash_files {
         std::fs::write(out_dir.join(file), format!("input for {file}").as_bytes()).unwrap();
     }
@@ -637,6 +653,179 @@ impl RuntimeAdapter for LegacyReplayRuntime {
         }
         Ok(completed(0, "", "", cwd))
     }
+}
+
+/// CASR is unavailable and no replay completes, so each reproduction is
+/// attempted and fails.
+struct UnrunnableReplayRuntime {
+    reproduce_calls: AtomicUsize,
+    replay_commands: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+#[async_trait]
+impl RuntimeAdapter for UnrunnableReplayRuntime {
+    async fn resolve_image_reference(
+        &self,
+        _image: &str,
+    ) -> Result<Option<hf_core::runtime::ImmutableImageReference>, ClassifiedError> {
+        Ok(Some(hf_test_utils::immutable_test_image()?))
+    }
+
+    async fn run_command(
+        &self,
+        cmd: &[String],
+        cwd: &Path,
+        limits: &ResourceLimits,
+    ) -> Result<CommandResult, ClassifiedError> {
+        self.run_command_opts(cmd, cwd, limits, &SandboxOptions::default())
+            .await
+    }
+
+    async fn write_file(&self, _path: &Path, _content: &str) -> Result<(), ClassifiedError> {
+        Ok(())
+    }
+
+    async fn read_file(&self, _path: &Path) -> Result<String, ClassifiedError> {
+        Ok(String::new())
+    }
+
+    async fn run_command_opts(
+        &self,
+        cmd: &[String],
+        cwd: &Path,
+        _limits: &ResourceLimits,
+        _opts: &SandboxOptions,
+    ) -> Result<CommandResult, ClassifiedError> {
+        if is_casr(cmd) {
+            return Err(ClassifiedError::Sandbox(
+                "CASR unavailable in test".to_owned(),
+            ));
+        }
+        if is_minimize(cmd) {
+            return Ok(timed_out(cwd));
+        }
+        self.reproduce_calls.fetch_add(1, Ordering::SeqCst);
+        self.replay_commands.lock().unwrap().push(cmd.to_vec());
+        Ok(timed_out(cwd))
+    }
+}
+
+impl UnrunnableReplayRuntime {
+    fn new() -> Self {
+        Self {
+            reproduce_calls: AtomicUsize::new(0),
+            replay_commands: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn replays_that_could_not_run_do_not_count_as_a_saturated_signature_set() {
+    // A replay that never completed says nothing about the signature set, so
+    // forty of them in a row must not end the pass early.
+    let crash_files: Vec<String> = (0..50).map(|i| format!("crash-{i:04}")).collect();
+    let fixture = triage_fixture("legacy-unrunnable", &crash_files).await;
+    let runtime = Arc::new(UnrunnableReplayRuntime::new());
+    let container =
+        ServiceContainer::new(runtime.clone(), None).with_store(Arc::clone(&fixture.store));
+
+    container
+        .triage_run(
+            &fixture.project,
+            &fixture.symbol,
+            fixture.run_id,
+            hf_service::AiPolicy::Off,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        runtime.reproduce_calls.load(Ordering::SeqCst),
+        50,
+        "every input is attempted although none replayed"
+    );
+}
+
+#[tokio::test]
+async fn a_run_owned_binary_is_replayed_the_way_its_own_harness_reads_input() {
+    // The workspace's harness was edited to read standard input after the run
+    // was built from a libFuzzer entry point; the run's binary still takes
+    // its input as an argument.
+    const RUN_SOURCE: &str =
+        "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return n && d[0]; }";
+    const EDITED_SOURCE: &str = "int main(void) { while (__AFL_LOOP(1000)) { } return 0; }";
+    let fixture = triage_fixture_with(
+        "legacy-replay-delivery",
+        EngineKind::LibFuzzer,
+        &["crash-0001".to_owned()],
+        Some((RUN_SOURCE, EDITED_SOURCE)),
+    )
+    .await;
+    let runtime = Arc::new(UnrunnableReplayRuntime::new());
+    let container =
+        ServiceContainer::new(runtime.clone(), None).with_store(Arc::clone(&fixture.store));
+
+    container
+        .triage_run(
+            &fixture.project,
+            &fixture.symbol,
+            fixture.run_id,
+            hf_service::AiPolicy::Off,
+        )
+        .await
+        .unwrap();
+
+    let commands = runtime.replay_commands.lock().unwrap();
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    assert_eq!(
+        commands[0].len(),
+        2,
+        "the libFuzzer binary is run on the input, not fed through a shell: {:?}",
+        commands[0]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_run_whose_evidence_cannot_be_removed_stays_deletable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = triage_fixture("delete-retry", &["crash-0001".to_owned()]).await;
+    let container = ServiceContainer::new(Arc::new(UnrunnableReplayRuntime::new()), None)
+        .with_store(Arc::clone(&fixture.store));
+    let workspace = hf_service::workspace_dir(&fixture.project, &fixture.symbol);
+    let locked = workspace
+        .join("runs")
+        .join(fixture.run_id.to_string())
+        .join("out")
+        .join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("file"), b"x").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let first = container.delete_run(&fixture.run_id.to_string()).await;
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(first.is_err(), "the evidence could not be removed");
+    assert!(
+        fixture
+            .store
+            .get_run(fixture.run_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "the row that locates the evidence survives a failed removal"
+    );
+    container
+        .delete_run(&fixture.run_id.to_string())
+        .await
+        .expect("the retry removes the evidence and the row");
+    assert!(fixture
+        .store
+        .get_run(fixture.run_id)
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]

@@ -330,6 +330,14 @@ impl ServiceContainer {
         } else {
             None
         };
+        // The run's binary is replayed the way the harness it was built from
+        // reads input; the workspace's harness may have been edited since. A run
+        // without retained source predates revisions and uses the workspace's.
+        let run_replay = if run.harness_rev.is_some() {
+            CrashReplay::of_source(source_context.as_deref())
+        } else {
+            CrashReplay::of_workspace(&workspace)
+        };
 
         // Prefer CASR: it reproduces each crash, classifies exploitability and
         // severity, and clusters/deduplicates -- all in the sandbox. Fall back to
@@ -356,6 +364,7 @@ impl ServiceContainer {
                     engine,
                     run_id,
                     target_id,
+                    run_replay,
                 )
                 .await?
             }
@@ -893,12 +902,12 @@ impl ServiceContainer {
         workspace: &Path,
         binary_host: &Path,
         input_host_path: &Path,
+        replay: CrashReplay,
     ) -> Option<String> {
         if !binary_host.is_file() {
             return None;
         }
         let binary = container_input_path(workspace, binary_host);
-        let replay = CrashReplay::of_workspace(workspace);
         let go_replay = go_failing_input(workspace, input_host_path);
         let (cmd, workdir) = match go_replay {
             // A Go failing input is replayed by name from the directory that
@@ -1278,6 +1287,7 @@ impl ServiceContainer {
         engine: EngineKind,
         run_id: Uuid,
         target_id: Uuid,
+        replay: CrashReplay,
     ) -> Result<
         (
             Vec<hf_core::crash::Crash>,
@@ -1322,7 +1332,7 @@ impl ServiceContainer {
                 break;
             }
             let log = self
-                .reproduce_crash_locked(workspace, binary_host, &crash.input_path)
+                .reproduce_crash_locked(workspace, binary_host, &crash.input_path, replay)
                 .await;
             if self.scan_cancelled() {
                 break;
@@ -1333,11 +1343,16 @@ impl ServiceContainer {
             // short over-read replays cleanly through the standalone driver.
             // Classifying that output would replace the engine's description
             // with whatever the clean exit happened to print.
+            let replay_ran = log.is_some();
             let log = log.filter(|value| {
                 crash.summary.is_empty() || replay_reports_a_fault(value, &crash.input_path)
             });
             if log.as_deref().is_none_or(|value| value.trim().is_empty()) {
-                since_new_signature += 1;
+                // A replay that did not run says nothing about the signature
+                // set, so only one that ran and reported no fault counts.
+                if replay_ran {
+                    since_new_signature += 1;
+                }
             } else if let Some(log) = log.as_deref() {
                 let (kind, sig, summary) = hf_crash::classify(log);
                 crash.kind = kind;
@@ -1824,8 +1839,13 @@ impl ServiceContainer {
                     .await
                 }
                 None => {
-                    self.reproduce_crash_locked(&workspace, &binary, &input)
-                        .await
+                    self.reproduce_crash_locked(
+                        &workspace,
+                        &binary,
+                        &input,
+                        CrashReplay::of_workspace(&workspace),
+                    )
+                    .await
                 }
             };
             let verified = trace.is_some();
@@ -1956,22 +1976,18 @@ impl ServiceContainer {
         if let Some(reason) = self.coverage_unmeasured_reason(project, target).await {
             return Err(ClassifiedError::Validation(reason));
         }
-        let workspace = workspace_dir(project, target);
-        if !has_measurable_harness(&workspace) {
-            return Ok(None);
-        }
-        // The key and signature mirror `coverage_export_json_cached_locked`;
-        // this peek deliberately skips its compute-on-miss half.
-        let cache_key = format!("{}::{target}", project.display());
-        let signature = coverage_signature(&workspace);
-        // A poisoned cache lock reads as "not measured": the measuring path
-        // reports the failure, and a reader has nothing better to show.
-        let json = export_cache().lock().ok().and_then(|map| {
-            map.get(&cache_key)
-                .filter(|(cached, _)| *cached == signature)
-                .map(|(_, json)| json.clone())
-        });
-        Ok(json.and_then(|json| hf_coverage::parse_llvm_cov_summary(&json)))
+        Ok(cached_coverage_export(project, target)
+            .and_then(|json| hf_coverage::parse_llvm_cov_summary(&json)))
+    }
+
+    /// The functions covered by a measurement of `target`'s current corpus and
+    /// harness that is already held, and none otherwise. It never measures, so
+    /// no approval is requested; [`Self::coverage_functions`] is the measuring
+    /// twin.
+    #[must_use]
+    pub fn coverage_functions_cached(&self, project: &Path, target: &str) -> Vec<String> {
+        cached_coverage_export(project, target)
+            .map_or_else(Vec::new, |json| parse_covered_functions(&json))
     }
 
     /// Why the active harness of `target` has no source coverage: `Some` for
@@ -2172,6 +2188,25 @@ impl ServiceContainer {
     }
 }
 
+/// The held export for `target`'s current corpus and harness, if any. The key
+/// and signature mirror `coverage_export_json_cached_locked`; this peek
+/// deliberately skips its compute-on-miss half.
+fn cached_coverage_export(project: &Path, target: &str) -> Option<String> {
+    let workspace = workspace_dir(project, target);
+    if !has_measurable_harness(&workspace) {
+        return None;
+    }
+    let cache_key = format!("{}::{target}", project.display());
+    let signature = coverage_signature(&workspace);
+    // A poisoned cache lock reads as "not measured": the measuring path
+    // reports the failure, and a reader has nothing better to show.
+    export_cache().lock().ok().and_then(|map| {
+        map.get(&cache_key)
+            .filter(|(cached, _)| *cached == signature)
+            .map(|(_, json)| json.clone())
+    })
+}
+
 /// Whether a replay's output reports a fault. The input's own file name is
 /// left out of the check: honggfuzz names a crash file after the signal that
 /// ended the run (`SIGABRT.PC...`), and its standalone driver echoes the path
@@ -2179,7 +2214,7 @@ impl ServiceContainer {
 /// The log of one sandbox replay: its output, plus the memory-limit marker
 /// when the kernel killed it (exit 137) before any sanitizer reported, since a
 /// cgroup kill prints nothing of its own.
-fn replay_log(stdout: &str, stderr: &str, exit_code: i32) -> String {
+pub(super) fn replay_log(stdout: &str, stderr: &str, exit_code: i32) -> String {
     let mut log = format!("{stdout}\n{stderr}");
     if exit_code == 137 && !hf_crash::looks_like_crash(&log) {
         log.push('\n');

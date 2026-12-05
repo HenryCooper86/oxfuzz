@@ -299,6 +299,20 @@ async fn resolve_commit(project: &Path, revision: &str) -> Result<String, Classi
     }
 }
 
+/// What `git merge-base --is-ancestor` exit status `code` says: 0 is an
+/// ancestor, 1 is not, and any other status (128 for an unknown object) or a
+/// signal death is git failing to answer.
+fn is_ancestor(code: Option<i32>) -> Result<bool, ClassifiedError> {
+    match code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        other => Err(invalid(format!(
+            "git could not compare the two revisions (exit status {})",
+            other.map_or_else(|| "none".to_owned(), |code| code.to_string())
+        ))),
+    }
+}
+
 /// The commits after `good` up to and including `bad` on the first-parent
 /// path, oldest first.
 async fn candidate_commits(
@@ -314,7 +328,7 @@ async fn candidate_commits(
         .await
         .map_err(|_| invalid("git timed out comparing the two revisions"))?
         .map_err(|error| invalid(format!("git could not compare the two revisions: {error}")))?;
-    if !ancestor.success() {
+    if !is_ancestor(ancestor.code())? {
         return Err(invalid(
             "the good revision is not an ancestor of the bad revision, so there is no \
              history between them to bisect",
@@ -616,12 +630,20 @@ impl SandboxTester<'_> {
                 "the replay did not complete within its limits".to_owned(),
             ));
         }
-        let output = format!("{}\n{}", result.stdout, result.stderr);
-        if hf_crash::looks_like_crash(&output) {
-            Ok((BisectVerdict::Bad, String::new()))
-        } else {
-            Ok((BisectVerdict::Good, String::new()))
-        }
+        Ok((
+            replay_verdict(&result.stdout, &result.stderr, result.exit_code),
+            String::new(),
+        ))
+    }
+}
+
+/// A completed replay is bad when it reports a fault, including the memory
+/// limit kill that prints nothing of its own.
+fn replay_verdict(stdout: &str, stderr: &str, exit_code: i32) -> BisectVerdict {
+    if hf_crash::looks_like_crash(&super::triage::replay_log(stdout, stderr, exit_code)) {
+        BisectVerdict::Bad
+    } else {
+        BisectVerdict::Good
     }
 }
 
@@ -958,6 +980,24 @@ mod tests {
                 .to_string();
             assert!(error.contains(expected), "{error}");
         }
+    }
+
+    #[test]
+    fn a_replay_killed_at_the_memory_limit_is_a_bad_revision() {
+        assert_eq!(replay_verdict("", "", 137), BisectVerdict::Bad);
+        assert_eq!(replay_verdict("ok", "", 0), BisectVerdict::Good);
+        assert_eq!(
+            replay_verdict("", "==1==ERROR: AddressSanitizer: heap-buffer-overflow", 1),
+            BisectVerdict::Bad
+        );
+    }
+
+    #[test]
+    fn only_exit_status_one_means_not_an_ancestor() {
+        assert!(is_ancestor(Some(0)).unwrap());
+        assert!(!is_ancestor(Some(1)).unwrap());
+        assert!(is_ancestor(Some(128)).is_err());
+        assert!(is_ancestor(None).is_err());
     }
 
     #[test]

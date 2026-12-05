@@ -89,6 +89,20 @@ pub(super) fn coverage_signature(workspace: &Path) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     corpus_metadata.hash(&mut hasher);
     read_current_harness_source(workspace).hash(&mut hasher);
+    // The coverage build compiles the active revision's staged project units;
+    // restaging them (a new revision, or the unit list changing) must not
+    // serve the previous measurement.
+    super::harness_workspace::read_current_harness_id(workspace).hash(&mut hasher);
+    if let Ok(units) =
+        std::fs::read_to_string(workspace.join(hf_harness::project_sources::LINK_UNITS_FILE))
+    {
+        units.hash(&mut hasher);
+        for unit in units.lines().map(str::trim).filter(|unit| !unit.is_empty()) {
+            if let Ok(meta) = std::fs::metadata(workspace.join(unit)) {
+                (unit, meta.len(), modified_nanos(&meta)).hash(&mut hasher);
+            }
+        }
+    }
     hasher.finish()
 }
 
@@ -186,7 +200,7 @@ pub(super) fn covered_function_count(json: &str) -> usize {
 /// The function name as the source spells it, without LLVM's `file:` prefix
 /// for internal linkage and without C++ mangling. A Rust name keeps its `::`
 /// path because only a file prefix holds a `.`.
-fn source_function_name(name: &str) -> &str {
+pub(super) fn source_function_name(name: &str) -> &str {
     let name = match name.rsplit_once(':') {
         Some((file, function)) if !file.ends_with(':') && file.contains('.') => function,
         _ => name,
@@ -423,6 +437,31 @@ mod coverage_tests {
         std::os::unix::fs::symlink(root.path().join("secret.txt"), workspace.join("link.c"))
             .unwrap();
         assert_eq!(staged_report_source(&workspace, "/work/link.c"), None);
+    }
+
+    #[test]
+    fn coverage_signature_changes_when_staged_project_sources_change() {
+        use super::coverage_signature;
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::write(ws.join("harness.c"), "x").unwrap();
+        std::fs::write(ws.join("harness.units"), "lib/a.c\n").unwrap();
+        std::fs::create_dir_all(ws.join("lib")).unwrap();
+        std::fs::write(ws.join("lib/a.c"), "int a(void){return 1;}").unwrap();
+        let before = coverage_signature(ws);
+        std::fs::write(ws.join("lib/a.c"), "int a(void){return 22;}").unwrap();
+        assert_ne!(before, coverage_signature(ws), "an edited unit");
+        let edited = coverage_signature(ws);
+        std::fs::write(
+            ws.join("harness.active"),
+            "5f0e1c1a-0000-4000-8000-000000000001",
+        )
+        .unwrap();
+        assert_ne!(
+            edited,
+            coverage_signature(ws),
+            "a different active revision"
+        );
     }
 
     #[test]

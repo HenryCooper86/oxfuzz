@@ -55,7 +55,7 @@ impl ServiceContainer {
             // The covered set is unioned across every target of the project,
             // not just the one being asked about: a function covered by a
             // harness retired two runs ago has still been reached.
-            let covered = self.coverage_functions(project, &candidate.symbol).await;
+            let covered = self.coverage_functions_cached(project, &candidate.symbol);
             if !covered.is_empty() {
                 measurements += 1;
                 covered_functions.extend(covered);
@@ -150,7 +150,7 @@ impl ServiceContainer {
             // The covered set is unioned across every target of the project,
             // matching `unreached_surface`: a function covered by a harness
             // retired two runs ago has still been reached.
-            let covered = self.coverage_functions(project, &candidate.symbol).await;
+            let covered = self.coverage_functions_cached(project, &candidate.symbol);
             if !covered.is_empty() {
                 measurements += 1;
                 covered_functions.extend(covered);
