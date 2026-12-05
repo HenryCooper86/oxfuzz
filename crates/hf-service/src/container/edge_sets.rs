@@ -365,10 +365,20 @@ impl ServiceContainer {
     /// No new guardrail action is taken: the replay is part of the run's own
     /// already-authorized sandboxed execution, exactly like terminal function
     /// coverage collection.
-    pub(in crate::container) async fn close_run_edge_set(&self, run: &RunRecord, target: &str) {
+    ///
+    /// A run stopped through `cancel` does not start the replay, and a stop
+    /// that arrives during it drops the replay (and with it the sandboxed
+    /// command), so a Stop never waits up to
+    /// [`EDGE_SET_CAPTURE_OPERATION_SECS`] for a measurement closeout can take.
+    pub(in crate::container) async fn close_run_edge_set(
+        &self,
+        run: &RunRecord,
+        target: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) {
         // Only AFL++ binaries produce an AFL map for afl-showmap; the run
         // record at this point always carries its digests and config.
-        if run.engine != EngineKind::AflPlusPlus {
+        if run.engine != EngineKind::AflPlusPlus || cancel.is_cancelled() {
             return;
         }
         let Some(store) = self.store().cloned() else {
@@ -377,7 +387,10 @@ impl ServiceContainer {
         let result = async {
             let resolved =
                 resolve_internal_run(EngineKind::AflPlusPlus, EDGE_SET_CAPTURE_OPERATION_SECS)?;
-            let record = self.measure_run_edge_set(run, target, &resolved).await?;
+            let record = tokio::select! {
+                measured = self.measure_run_edge_set(run, target, &resolved) => measured?,
+                () = cancel.cancelled() => return Err(ClassifiedError::Cancelled),
+            };
             store
                 .record_run_edge_set(&record)
                 .await

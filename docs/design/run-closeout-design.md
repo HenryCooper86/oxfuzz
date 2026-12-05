@@ -120,7 +120,10 @@ target leases.
   execution is a different thing and stays at run end: the edge-set replay and
   the terminal function-coverage export run under the run's own sandbox
   profile and approval scope, best-effort, and are journaled rather than
-  failing the run.
+  failing the run. A run the operator stopped does not start the edge-set
+  replay, and a Stop that arrives during it abandons it, so the Stop is not
+  held up by a replay of up to ten minutes; the closeout `EdgeSet` step
+  measures that run later.
 - **Adding new analysis inside closeout** -- closeout composes; any new analysis
   is its own subsystem with its own design.
 - **A single combined result document** -- each step already persists its own

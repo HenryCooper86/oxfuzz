@@ -1788,7 +1788,7 @@ impl ServiceContainer {
         // Best-effort edge-set capture for AFL++ runs: journaled on failure,
         // never fails the run; closeout or `runs capture-edges` can retry.
         #[cfg(feature = "run-closeout")]
-        self.close_run_edge_set(&run_record, target).await;
+        self.close_run_edge_set(&run_record, target, &cancel).await;
 
         // Summarize from the parsed events. Live streaming already forwarded
         // them to `on_progress`, so do not re-emit here.
