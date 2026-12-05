@@ -144,6 +144,24 @@ async fn semgrep_rest_transport_preserves_service_contract_and_status_mapping() 
         .expect("the complete Semgrep REST lifecycle must remain bounded");
 }
 
+/// The public form of the service's operation view: a candidate's file is
+/// named relative to the project the request authorized, not by its host
+/// path.
+fn public_form(mut view: serde_json::Value) -> serde_json::Value {
+    let prefix = format!("{}/", view["project_root"].as_str().unwrap());
+    let candidates = view["result"]["candidates"].as_array_mut().unwrap();
+    assert!(!candidates.is_empty());
+    for candidate in candidates {
+        let file = candidate["location"]["file"].as_str().unwrap();
+        let relative = file
+            .strip_prefix(&prefix)
+            .expect("the service names a candidate's file under the project root")
+            .to_owned();
+        candidate["location"]["file"] = serde_json::Value::String(relative);
+    }
+    view
+}
+
 async fn exercise_semgrep_rest_contract() {
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -277,7 +295,12 @@ async fn exercise_semgrep_rest_contract() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(completed, serde_json::to_value(expected).unwrap());
+    let expected = public_form(serde_json::to_value(expected).unwrap());
+    assert_eq!(completed, expected);
+    assert_eq!(
+        completed["result"]["candidates"][0]["location"]["file"],
+        "parser.c"
+    );
     assert_eq!(completed["result"]["scan_id"], operation_id);
     assert_eq!(
         completed["project_root"],
