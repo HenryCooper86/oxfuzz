@@ -135,6 +135,7 @@ async fn exact_run_reads_authorize_the_durable_owner() {
 async fn owner_health_hydration_and_morning_summary_are_project_scoped() {
     let (_directory, project, run_id, container) = fixture().await;
     let security = WebSecurityConfig::new(None, true, Vec::new(), vec![project.clone()]).unwrap();
+    let summary_container = container.clone();
     let app = build_with_state_and_security(AppState::new(container), security);
 
     for uri in [
@@ -192,6 +193,12 @@ async fn owner_health_hydration_and_morning_summary_are_project_scoped() {
     assert_eq!(telemetry["throughput_sample_sum"], 5.0);
     assert_eq!(telemetry["mean_execs"], 5.0);
 
+    // The fixture's run retains no harness, so closeout cannot address it; a
+    // finished harness-backed run is the one with closeout work outstanding.
+    let finished =
+        hf_service::test_support::insert_finished_harness_run(&summary_container, &project)
+            .await
+            .unwrap();
     let body = serde_json::json!({ "project": project });
     let response = request(
         &app,
@@ -206,7 +213,7 @@ async fn owner_health_hydration_and_morning_summary_are_project_scoped() {
         .unwrap();
     let summary: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(summary["failed"], serde_json::json!([run_id]));
-    assert_eq!(summary["unprocessed"], serde_json::json!([run_id]));
+    assert_eq!(summary["unprocessed"], serde_json::json!([finished]));
     // The browser keys run output and health by the project it opened, so the
     // approved project root comes back as sent rather than as a redaction marker.
     assert_eq!(summary["project_root"], serde_json::json!(project));

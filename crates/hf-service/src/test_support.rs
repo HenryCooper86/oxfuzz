@@ -68,6 +68,46 @@ pub async fn campaign_health_presentation_fixture(
     Ok((directory, project, run.id, container))
 }
 
+/// Adds a finished harness-backed run of `project` to the store of
+/// `container` and returns its id. Unlike the run of
+/// [`campaign_health_presentation_fixture`], closeout can address it, so it
+/// has closeout work to process.
+///
+/// # Errors
+/// Returns an error when the container has no store or the insert fails.
+pub async fn insert_finished_harness_run(
+    container: &ServiceContainer,
+    project: &Path,
+) -> Result<uuid::Uuid, Box<dyn Error + Send + Sync>> {
+    let store = container.store().ok_or("the container has no store")?;
+    let mut run = hf_storage::RunRecord::new(
+        project.to_string_lossy(),
+        crate::EngineKind::LibFuzzer,
+        Some(hf_core::engine::FuzzRunConfig {
+            harness_id: uuid::Uuid::new_v4(),
+            engine: crate::EngineKind::LibFuzzer,
+            duration: None,
+            max_mem_mb: 512,
+            max_cpus: 1,
+            seed_corpus: None,
+            sanitizer: hf_core::target::Sanitizer::Address,
+            env: Vec::new(),
+            extra_args: Vec::new(),
+            seed: None,
+            replay_of: None,
+            input_manifest_sha256: None,
+            input_timeout: None,
+            resume: false,
+            cmplog: false,
+            stdin_input: false,
+        }),
+        chrono::Utc::now().trunc_subsecs(0),
+    );
+    run.status = hf_storage::RunStatus::Done;
+    store.insert_run(&run).await?;
+    Ok(run.id)
+}
+
 /// Builds a successful provider response for controlled presentation tests.
 #[must_use]
 pub fn test_chat_response(content: &str) -> ChatResponse {
