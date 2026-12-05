@@ -123,23 +123,6 @@ pub enum OccurrenceValidationError {
     UnknownState(String),
 }
 
-/// Return whether a state transition belongs to the approved one-time graph.
-#[must_use]
-pub fn transition_allowed(from: OneTimeOccurrenceState, to: OneTimeOccurrenceState) -> bool {
-    matches!(
-        (from, to),
-        (
-            OneTimeOccurrenceState::Reserved,
-            OneTimeOccurrenceState::Running | OneTimeOccurrenceState::Cancelled
-        ) | (
-            OneTimeOccurrenceState::Running,
-            OneTimeOccurrenceState::Completed
-                | OneTimeOccurrenceState::Failed
-                | OneTimeOccurrenceState::Cancelled
-        )
-    )
-}
-
 impl OneTimeOccurrence {
     /// Return whether this occurrence can no longer transition.
     #[must_use]
@@ -214,20 +197,6 @@ mod tests {
             lease_expires_at: (!terminal).then(|| Utc::now() + chrono::Duration::seconds(60)),
             recovery_detail: None,
         }
-    }
-
-    #[test]
-    fn transition_table_allows_only_the_approved_edges() {
-        use OneTimeOccurrenceState::{Cancelled, Completed, Failed, Reserved, Running};
-
-        assert!(transition_allowed(Reserved, Running));
-        assert!(transition_allowed(Reserved, Cancelled));
-        assert!(transition_allowed(Running, Completed));
-        assert!(transition_allowed(Running, Failed));
-        assert!(transition_allowed(Running, Cancelled));
-        assert!(!transition_allowed(Reserved, Completed));
-        assert!(!transition_allowed(Completed, Running));
-        assert!(!transition_allowed(Cancelled, Running));
     }
 
     #[test]

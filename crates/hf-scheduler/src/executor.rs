@@ -6,7 +6,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::store::{Schedule, ScheduleStore};
+use crate::store::Schedule;
 
 /// Execution status for a schedule run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,21 +56,6 @@ pub struct ScheduleExecution {
     pub response_summary: serde_json::Value,
     /// Human-readable error/cancellation message for non-successful runs.
     pub error_message: Option<String>,
-}
-
-/// Context injected into scheduled workflow executions.
-#[derive(Debug, Clone, Serialize)]
-pub struct ScheduleContext {
-    /// Originating schedule ID.
-    pub schedule_id: String,
-    /// When the trigger fired.
-    pub trigger_time: DateTime<Utc>,
-    /// Trigger type name.
-    pub trigger_type: String,
-    /// Incrementing counter for this schedule.
-    pub execution_sequence: u64,
-    /// Resolved parameter values.
-    pub resolved_parameters: serde_json::Value,
 }
 
 // ---------------------------------------------------------------------------
@@ -318,23 +303,6 @@ impl ScheduleExecutor {
         }
     }
 
-    /// Record an instant-completion execution for a fired schedule (the
-    /// dispatcher-less fallback path).
-    ///
-    /// Records the execution in the provided `ExecutionStore` and returns the
-    /// execution ID.
-    pub fn trigger_execution(
-        &mut self,
-        schedule: &Schedule,
-        store: &mut ScheduleStore,
-        execution_store: &mut ExecutionStore,
-    ) -> String {
-        let now = Utc::now();
-        let execution = self.trigger_execution_at(schedule, execution_store, now);
-        store.update_last_fire(&schedule.id, now);
-        execution.execution_id
-    }
-
     /// Record an instant-completion execution at `now`; the caller advances
     /// the schedule's cursor.
     pub(crate) fn trigger_execution_at(
@@ -410,7 +378,6 @@ mod tests {
     #[test]
     fn test_executor_trigger_execution() {
         let mut executor = ScheduleExecutor::new();
-        let mut store = ScheduleStore::new();
         let mut exec_store = ExecutionStore::new();
 
         let schedule = Schedule::new(
@@ -421,15 +388,12 @@ mod tests {
             },
             "cleanup-wf",
         );
-        store.register(schedule.clone());
 
-        let exec_id = executor.trigger_execution(&schedule, &mut store, &mut exec_store);
+        let exec_id = executor
+            .trigger_execution_at(&schedule, &mut exec_store, Utc::now())
+            .execution_id;
         assert!(exec_id.starts_with("exec-daily-cleanup-"));
         assert_eq!(exec_store.len(), 1);
-
-        // Verify last_fire updated.
-        let s = store.get("daily-cleanup").unwrap();
-        assert!(s.last_fire.is_some());
 
         // Verify request/response summaries captured.
         let record = exec_store.get(&exec_id).unwrap();
@@ -442,7 +406,6 @@ mod tests {
     #[test]
     fn test_executor_history() {
         let mut executor = ScheduleExecutor::new();
-        let mut store = ScheduleStore::new();
         let mut exec_store = ExecutionStore::new();
 
         let schedule = Schedule::new(
@@ -451,10 +414,9 @@ mod tests {
             TriggerConfig::Interval { interval_secs: 60 },
             "wf",
         );
-        store.register(schedule.clone());
 
-        executor.trigger_execution(&schedule, &mut store, &mut exec_store);
-        executor.trigger_execution(&schedule, &mut store, &mut exec_store);
+        executor.trigger_execution_at(&schedule, &mut exec_store, Utc::now());
+        executor.trigger_execution_at(&schedule, &mut exec_store, Utc::now());
 
         let history = exec_store.get_history("test");
         assert_eq!(history.len(), 2);

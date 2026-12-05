@@ -1,8 +1,8 @@
-//! Event bridge: connects external event producers to `EventSchedule` triggers.
+//! Event bridge: connects external event producers to event-driven schedules.
 //!
 //! The `EventBridge` receives events (e.g., from file watchers, webhooks) and
-//! matches them against registered `EventSchedule` triggers, applying debounce
-//! and optional payload filtering before enqueueing trigger events.
+//! matches them against registered `TriggerConfig::Event` schedules, applying
+//! debounce and optional payload filtering before enqueueing trigger events.
 
 use std::collections::HashMap;
 

@@ -673,12 +673,6 @@ impl SchedulerManager {
         store.list().to_vec()
     }
 
-    /// Get total execution count.
-    pub async fn execution_count(&self) -> usize {
-        let exec_store = self.execution_store.lock().await;
-        exec_store.len()
-    }
-
     /// Get execution history for a schedule (most recent first).
     pub async fn execution_history(&self, schedule_id: &str) -> Vec<ScheduleExecution> {
         let exec_store = self.execution_store.lock().await;
@@ -756,21 +750,11 @@ impl SchedulerManager {
         info!("WorkflowDispatcher injected into SchedulerManager");
     }
 
-    /// Return a clone of the dispatcher, if one has been injected.
-    pub async fn dispatcher(&self) -> Option<Arc<dyn WorkflowDispatcher>> {
-        self.dispatcher.lock().await.clone()
-    }
-
     /// Inject the persistence adapter used to mirror runtime state to storage.
     pub async fn set_persistence(&self, persistence: Arc<dyn SchedulerPersistence>) {
         let mut guard = self.persistence.lock().await;
         *guard = Some(persistence);
         info!("Scheduler persistence injected into SchedulerManager");
-    }
-
-    /// Return a clone of the persistence adapter, if one has been injected.
-    pub async fn persistence(&self) -> Option<Arc<dyn SchedulerPersistence>> {
-        self.persistence.lock().await.clone()
     }
 
     /// Start the scheduler — spawns the trigger evaluation loop and executor loop.
@@ -4145,7 +4129,7 @@ mod tests {
         mgr.arm();
         mgr.start(Duration::from_mins(1)).await;
         tokio::time::timeout(Duration::from_secs(2), async {
-            while mgr.execution_count().await == 0 {
+            while mgr.execution_store().lock().await.is_empty() {
                 tokio::task::yield_now().await;
             }
         })
@@ -4309,7 +4293,7 @@ mod tests {
         mgr.stop().await;
 
         // Should have fired at least once.
-        let count = mgr.execution_count().await;
+        let count = mgr.execution_store().lock().await.len();
         assert!(count >= 1, "Expected at least 1 execution, got {count}");
     }
 
@@ -5905,21 +5889,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_manager_dispatcher_none_by_default() {
-        let mgr = SchedulerManager::with_defaults();
-        assert!(mgr.dispatcher().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_manager_set_dispatcher() {
-        let mgr = SchedulerManager::with_defaults();
-        assert!(mgr.dispatcher().await.is_none());
-
-        mgr.set_dispatcher(Arc::new(AlwaysOkDispatcher)).await;
-        assert!(mgr.dispatcher().await.is_some());
-    }
-
-    #[tokio::test]
     async fn test_manager_persists_interval_execution() {
         let mgr = SchedulerManager::with_defaults();
         let persistence = Arc::new(RecordingPersistence::default());
@@ -6005,7 +5974,7 @@ mod tests {
         mgr.stop().await;
 
         assert_eq!(
-            mgr.execution_count().await,
+            mgr.execution_store().lock().await.len(),
             0,
             "Skip must move the recovery cursor instead of firing on the first tick"
         );
@@ -7373,7 +7342,7 @@ mod tests {
             .emit_event(incoming("crash.found", serde_json::json!({"target": "t"})))
             .await;
         assert!(matched.is_empty());
-        assert_eq!(mgr.execution_count().await, 0);
+        assert_eq!(mgr.execution_store().lock().await.len(), 0);
     }
 
     /// Persistence double that can park the executor inside

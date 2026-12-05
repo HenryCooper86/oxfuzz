@@ -145,23 +145,10 @@ impl Schedule {
     }
 
     /// Builder: set policies.
+    #[cfg(test)]
     #[must_use]
-    pub fn with_policies(mut self, policies: SchedulePolicies) -> Self {
+    pub(crate) fn with_policies(mut self, policies: SchedulePolicies) -> Self {
         self.policies = policies;
-        self
-    }
-
-    /// Builder: set description.
-    #[must_use]
-    pub fn with_description(mut self, desc: impl Into<String>) -> Self {
-        self.description = desc.into();
-        self
-    }
-
-    /// Builder: set tags.
-    #[must_use]
-    pub fn with_tags(mut self, tags: Vec<String>) -> Self {
-        self.tags = tags;
         self
     }
 }
@@ -232,14 +219,6 @@ impl ScheduleStore {
     /// List enabled schedules.
     pub fn list_enabled(&self) -> Vec<&Schedule> {
         self.schedules.iter().filter(|s| s.enabled).collect()
-    }
-
-    /// Filter schedules by tag.
-    pub fn list_by_tag(&self, tag: &str) -> Vec<&Schedule> {
-        self.schedules
-            .iter()
-            .filter(|s| s.tags.iter().any(|t| t == tag))
-            .collect()
     }
 
     /// Enable or disable a schedule.
@@ -334,7 +313,6 @@ impl Default for ScheduleStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ConcurrencyPolicy, MissedPolicy};
 
     fn make_schedule(id: &str) -> Schedule {
         Schedule::new(
@@ -345,7 +323,6 @@ mod tests {
             },
             "test-wf",
         )
-        .with_tags(vec!["maintenance".into()])
     }
 
     #[test]
@@ -513,32 +490,6 @@ mod tests {
     }
 
     #[test]
-    fn test_schedule_with_policies() {
-        let schedule = Schedule::new(
-            "s1",
-            "Test",
-            TriggerConfig::Interval { interval_secs: 60 },
-            "wf",
-        )
-        .with_policies(SchedulePolicies {
-            missed_policy: Some(MissedPolicy::CatchUp),
-            concurrency_policy: Some(ConcurrencyPolicy::Queue),
-            max_executions_per_hour: 5,
-        })
-        .with_description("A test schedule")
-        .with_tags(vec!["test".into(), "daily".into()]);
-
-        assert_eq!(schedule.policies.missed_policy, Some(MissedPolicy::CatchUp));
-        assert_eq!(
-            schedule.policies.concurrency_policy,
-            Some(ConcurrencyPolicy::Queue)
-        );
-        assert_eq!(schedule.policies.max_executions_per_hour, 5);
-        assert_eq!(schedule.description, "A test schedule");
-        assert_eq!(schedule.tags.len(), 2);
-    }
-
-    #[test]
     fn test_store_update() {
         let mut store = ScheduleStore::new();
         store.register(make_schedule("s1"));
@@ -546,19 +497,5 @@ mod tests {
         updated.name = "Updated Name".into();
         assert!(store.update(updated));
         assert_eq!(store.get("s1").unwrap().name, "Updated Name");
-    }
-
-    #[test]
-    fn test_store_list_by_tag() {
-        let mut store = ScheduleStore::new();
-        store.register(make_schedule("s1")); // has "maintenance" tag
-        store.register(Schedule::new(
-            "s2",
-            "No tag",
-            TriggerConfig::Interval { interval_secs: 60 },
-            "wf",
-        ));
-        assert_eq!(store.list_by_tag("maintenance").len(), 1);
-        assert_eq!(store.list_by_tag("nonexistent").len(), 0);
     }
 }
