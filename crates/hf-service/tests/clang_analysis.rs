@@ -87,10 +87,12 @@ async fn denied_analysis_cannot_reach_the_runtime_or_create_an_operation() {
 
 /// A runtime whose sandbox image can be rebuilt between two calls, and which
 /// refuses to execute anything.
+#[cfg(feature = "build-doctor")]
 struct RebuiltImageRuntime {
     digit: std::sync::Mutex<&'static str>,
 }
 
+#[cfg(feature = "build-doctor")]
 #[async_trait::async_trait]
 impl hf_core::runtime::RuntimeAdapter for RebuiltImageRuntime {
     async fn resolve_image_reference(

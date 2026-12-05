@@ -18,7 +18,9 @@ use tower::ServiceExt;
 
 struct Fixture {
     app: axum::Router,
+    #[cfg(feature = "proof-carrying")]
     outside_run: uuid::Uuid,
+    #[cfg(any(feature = "oracle-studio", feature = "patch-to-proof"))]
     outside_crash: uuid::Uuid,
     _dirs: (tempfile::TempDir, tempfile::TempDir),
 }
@@ -62,7 +64,9 @@ async fn fixture() -> Fixture {
     let app = hf_web::build_with_state_and_security(hf_web::AppState::new(container), security);
     Fixture {
         app,
+        #[cfg(feature = "proof-carrying")]
         outside_run: run.id,
+        #[cfg(any(feature = "oracle-studio", feature = "patch-to-proof"))]
         outside_crash: crash.id,
         _dirs: (approved, outside),
     }
