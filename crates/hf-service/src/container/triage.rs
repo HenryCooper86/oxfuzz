@@ -617,7 +617,7 @@ impl ServiceContainer {
         // The run's retained per-input budget is the one the crash reproduced
         // under; the minimizer must judge executions by the same clock.
         let input_timeout = run.config.as_ref().and_then(|config| config.input_timeout);
-        let stdin_input = CrashReplay::of_workspace(workspace).afl_delivery()
+        let stdin_input = CrashReplay::of_run(workspace, run)?.afl_delivery()
             == hf_engine::afl::AflDelivery::StdinAndFile;
         for crash in crashes.iter_mut().take(MAX_CRASH_MINIMIZATIONS) {
             if enrichment_window(deadline, tokio::time::Instant::now()).is_none() {
@@ -2409,6 +2409,28 @@ impl CrashReplay {
         Self::of_source(super::harness_workspace::read_current_harness_source(workspace).as_deref())
     }
 
+    /// For the binary `run` owns: it reads input the way the harness it was
+    /// built from does, whatever the workspace's harness has become since. A
+    /// run from before sources were retained uses the workspace's.
+    ///
+    /// # Errors
+    /// Returns an error when the run's retained source is missing or does not
+    /// match the digest recorded with the run.
+    pub(super) fn of_run(
+        workspace: &Path,
+        run: &hf_storage::RunRecord,
+    ) -> Result<Self, ClassifiedError> {
+        if run.harness_rev.is_none() {
+            return Ok(Self::of_workspace(workspace));
+        }
+        let source = run_source_path(workspace, run)?;
+        // An unreadable source leaves the argument delivery every harness
+        // accepts unless it was built to read standard input.
+        Ok(Self::of_source(
+            std::fs::read_to_string(source).ok().as_deref(),
+        ))
+    }
+
     pub(super) fn command(self, binary: &str, input: &str) -> Vec<String> {
         if self.persistent {
             persistent_replay_command(binary, input)
@@ -2670,6 +2692,46 @@ mod replay_command_tests {
         assert_eq!(
             super::persistent_replay_env()["ASAN_OPTIONS"],
             "handle_abort=1"
+        );
+    }
+
+    /// A run's binary keeps reading input the way it was built to after the
+    /// workspace's harness is rewritten to read it another way.
+    #[test]
+    fn a_run_is_replayed_by_its_own_retained_source() {
+        use sha2::{Digest as _, Sha256};
+        const RUN_SOURCE: &str =
+            "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }";
+        const EDITED_SOURCE: &str = "int main(void) { while (__AFL_LOOP(1000)) {} return 0; }";
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("harness.source"), EDITED_SOURCE).unwrap();
+        let mut run = hf_storage::RunRecord::new(
+            "/project",
+            hf_core::engine::EngineKind::AflPlusPlus,
+            None,
+            chrono::Utc::now(),
+        );
+        let retained = workspace
+            .path()
+            .join("runs")
+            .join(run.id.to_string())
+            .join("input");
+        std::fs::create_dir_all(&retained).unwrap();
+        std::fs::write(retained.join("harness.source"), RUN_SOURCE).unwrap();
+
+        // A run from before sources were retained falls back to the workspace.
+        assert_eq!(
+            super::CrashReplay::of_run(workspace.path(), &run)
+                .unwrap()
+                .afl_delivery(),
+            hf_engine::afl::AflDelivery::StdinAndFile
+        );
+        run.harness_rev = Some(format!("{:x}", Sha256::digest(RUN_SOURCE.as_bytes())));
+        assert_eq!(
+            super::CrashReplay::of_run(workspace.path(), &run)
+                .unwrap()
+                .afl_delivery(),
+            hf_engine::afl::AflDelivery::File
         );
     }
 
