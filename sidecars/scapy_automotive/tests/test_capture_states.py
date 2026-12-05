@@ -8,7 +8,7 @@ from typing import Any
 
 from oxfuzz_scapy_automotive.errors import SidecarError
 from oxfuzz_scapy_automotive.pcap import capture_events, decode_pcap
-from oxfuzz_scapy_automotive.state import uds_state_signatures
+from oxfuzz_scapy_automotive.state import _IsoTpReceiver, uds_state_signatures
 
 LIMITS = {"max_events": 64, "max_payload_bytes": 64 * 1_024}
 
@@ -150,6 +150,15 @@ class UdsStateTests(unittest.TestCase):
         self.assertEqual(len(states), 1)
         self.assertEqual(states[0]["service"], "0x22")
 
+    def test_high_range_services_are_requests_and_responses(self) -> None:
+        states = self.states(
+            [(0x7E0, "02850200"), (0x7E8, "02c50200"), (0x7E0, "0188")]
+        )
+        self.assertEqual(
+            [(state["kind"], state["service"]) for state in states],
+            [("request", "0x85"), ("positive_response", "0x85"), ("other", "0x88")],
+        )
+
     def test_repeated_traffic_adds_no_state(self) -> None:
         self.assertEqual(len(self.states([(0x7E0, "021003")] * 5)), 1)
 
@@ -162,6 +171,39 @@ class UdsStateTests(unittest.TestCase):
 
     def test_only_uds_has_a_state_model(self) -> None:
         self.assertEqual(self.states([(0x7E0, "021003")], protocol="can"), [])
+
+
+class IsoTpEdgeCaseTests(unittest.TestCase):
+    """The same vectors run against `Reassembler` in crates/hf-automotive/src/isotp.rs."""
+
+    def pushes(self, frames: list[list[int]]) -> list[bytes | None]:
+        receiver = _IsoTpReceiver()
+        return [receiver.push(bytes(frame)) for frame in frames]
+
+    def test_a_first_frame_shorter_than_eight_bytes_starts_no_message(self) -> None:
+        self.assertEqual(
+            self.pushes([[0x10, 0x0A, 1, 2, 3], [0x21, 4, 5, 6, 7, 8, 9, 10]]), [None, None]
+        )
+
+    def test_a_consecutive_frame_without_data_aborts_the_message(self) -> None:
+        self.assertEqual(
+            self.pushes(
+                [
+                    [0x10, 0x10, 0, 1, 2, 3, 4, 5],
+                    [0x21],
+                    [0x21, 6, 7, 8, 9, 10, 11, 12],
+                    [0x22, 13, 14, 15],
+                ]
+            ),
+            [None, None, None, None],
+        )
+
+    def test_the_single_frame_length_escape_needs_a_frame_longer_than_eight_bytes(self) -> None:
+        self.assertEqual(self.pushes([[0x00, 0x05, 1, 2, 3, 4, 5, 0]]), [None])
+        self.assertEqual(
+            self.pushes([[0x00, 0x09, 1, 2, 3, 4, 5, 6, 7, 8, 9]]),
+            [bytes([1, 2, 3, 4, 5, 6, 7, 8, 9])],
+        )
 
 
 if __name__ == "__main__":

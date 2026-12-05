@@ -206,9 +206,11 @@ pub(super) fn retain_run_context(run: &mut RunRecord, context: RunContextDigests
 /// `copy_project_sources` plus the corpus. Symlinks and unexpectedly large
 /// trees fail closed so an untrusted workspace cannot turn regression
 /// bookkeeping into an unbounded host traversal.
-/// Directories under the workspace that hold something other than staged build
-/// input: the corpus and the Rust crate tree have their own passes, and the
-/// rest is run output or a generated scaffold rather than project source.
+/// Directories directly under the workspace root that hold something other
+/// than staged build input: the corpus and the Rust crate tree have their own
+/// passes, and the rest is run output or a generated scaffold rather than
+/// project source. A project directory of the same name deeper in the tree
+/// (`lib/fuzz`, `lib/src`) is build input: the harness links it.
 const NON_BUILD_INPUT_DIRS: [&str; 6] = ["corpus", "src", "out", "runs", "fuzz", "target"];
 
 /// Collect staged C/C++ build inputs and Rust crate manifests anywhere under
@@ -252,9 +254,10 @@ fn collect_build_inputs(
         }
         let name = entry.file_name();
         if kind.is_dir() {
-            if NON_BUILD_INPUT_DIRS
-                .iter()
-                .any(|skipped| std::ffi::OsStr::new(skipped) == name)
+            if directory == root
+                && NON_BUILD_INPUT_DIRS
+                    .iter()
+                    .any(|skipped| std::ffi::OsStr::new(skipped) == name)
             {
                 continue;
             }
@@ -1458,6 +1461,43 @@ mod staging_tests {
         verify_run_artifacts,
     };
     use crate::container::workspace::workspace_relative_record;
+
+    /// The harness links a project directory named like one of the
+    /// workspace's own (`lib/fuzz`, `lib/out`) when it is not at the root, so
+    /// the run's source digest has to cover it too.
+    #[test]
+    fn build_inputs_skip_the_workspace_directories_only_at_the_root() {
+        let workspace = tempfile::tempdir().unwrap();
+        for file in [
+            "parse.c",
+            "lib/fuzz/support.c",
+            "lib/out/table.c",
+            "lib/src/inner.c",
+            "out/crash.c",
+            "runs/old/input/copy.c",
+            "fuzz/scaffold.c",
+        ] {
+            let path = workspace.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "int x;").unwrap();
+        }
+        let mut paths = Vec::new();
+        super::collect_build_inputs(workspace.path(), workspace.path(), &mut paths).unwrap();
+        let mut found: Vec<String> = paths
+            .iter()
+            .map(|path| hf_core::runtime::posix_relative(path))
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "lib/fuzz/support.c",
+                "lib/out/table.c",
+                "lib/src/inner.c",
+                "parse.c"
+            ]
+        );
+    }
 
     #[test]
     fn afl_tree_has_session_requires_stats_and_a_queue() {

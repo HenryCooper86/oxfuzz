@@ -181,6 +181,9 @@ fn seconds_to_micros(text: &str) -> Option<u64> {
 }
 
 /// Split a candump `id#data` frame body.
+/// Payload sizes a CAN-FD frame can carry (the data length codes 0 to 15).
+const CAN_FD_PAYLOAD_SIZES: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64];
+
 fn parse_candump_frame(frame: &str) -> Option<(u32, bool, bool, FrameKind, Vec<u8>)> {
     let (id_str, rest) = frame.split_once('#')?;
     // candump writes exactly three digits for an 11-bit id and eight for a
@@ -201,7 +204,7 @@ fn parse_candump_frame(frame: &str) -> Option<(u32, bool, bool, FrameKind, Vec<u
         hex_nibble(*fd_rest.as_bytes().first()?)?;
         let payload = fd_rest.get(1..)?;
         let data = hex_bytes(payload)?;
-        if data.len() > 64 {
+        if !CAN_FD_PAYLOAD_SIZES.contains(&data.len()) {
             return None;
         }
         return Some((id, extended, true, FrameKind::Data, data));
@@ -598,6 +601,17 @@ mod tests {
         assert!(parse(Format::Candump, "(1.0) can0 123#000102030405060708\n").is_err());
         assert!(parse(Format::Candump, "(1.0) can0 123##Z0011\n").is_err());
         assert!(parse(Format::Candump, "(1.0) can0 123#R9\n").is_err());
+    }
+
+    #[test]
+    fn candump_rejects_impossible_fd_payload_sizes() {
+        let line = |len: usize| format!("(1.0) can0 123##0{}\n", "AA".repeat(len));
+        for len in (0..=8).chain([12, 16, 20, 24, 32, 48, 64]) {
+            assert!(parse(Format::Candump, &line(len)).is_ok(), "length {len}");
+        }
+        for len in [9, 10, 11, 13, 15, 17, 25, 33, 49, 63, 65] {
+            assert!(parse(Format::Candump, &line(len)).is_err(), "length {len}");
+        }
     }
 
     #[test]

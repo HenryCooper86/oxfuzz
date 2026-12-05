@@ -770,7 +770,45 @@ pub(crate) async fn cmd_regress(project: PathBuf, target: &str) -> anyhow::Resul
         };
         println!("  [{tag}] {id} {} -- {}", r.input, r.summary);
     }
+    regression_verdict(&results)
+}
+
+/// A regression check gates CI: a stored crash that still reproduces fails it.
+/// Inconclusive replays do not, since they prove neither outcome.
+fn regression_verdict(results: &[hf_service::RegressionResult]) -> anyhow::Result<()> {
+    let still = results.iter().filter(|r| r.still_crashes).count();
+    if still > 0 {
+        anyhow::bail!("{still} stored crash(es) still reproduce");
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod regression_verdict_tests {
+    use hf_service::RegressionResult;
+
+    fn result(still_crashes: bool, verified: bool) -> RegressionResult {
+        RegressionResult {
+            crash_id: String::new(),
+            input: "crash-1".to_owned(),
+            still_crashes,
+            verified,
+            summary: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_reproducing_crash_fails_the_check() {
+        let error = super::regression_verdict(&[result(false, true), result(true, true)])
+            .expect_err("a reproducing crash must fail");
+        assert!(error.to_string().contains("1 stored crash"), "{error}");
+    }
+
+    #[test]
+    fn fixed_and_inconclusive_replays_pass() {
+        super::regression_verdict(&[result(false, true), result(false, false)]).unwrap();
+        super::regression_verdict(&[]).unwrap();
+    }
 }
 
 pub(crate) async fn cmd_campaign(

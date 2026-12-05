@@ -124,63 +124,6 @@ fn isolate_workspace() {
     });
 }
 
-/// A provider pool that answers every chat with a fixed reply, so chat tests
-/// don't depend on provider routing.
-struct ChatPool;
-
-#[async_trait::async_trait]
-impl hf_core::provider::ProviderPool for ChatPool {
-    async fn chat_completion(
-        &self,
-        _request: &hf_core::provider::ChatRequest,
-        _route: &hf_core::provider::RouteRequest,
-    ) -> Result<hf_core::provider::ChatResponse, hf_core::provider::ProviderError> {
-        Ok(hf_core::provider::ChatResponse {
-            id: uuid::Uuid::new_v4().to_string(),
-            model: "mock-model".to_owned(),
-            content: Some("ok".to_owned()),
-            reasoning_content: None,
-            tool_calls: Vec::new(),
-            usage: hf_core::types::TokenUsage::default(),
-            finish_reason: hf_core::provider::FinishReason::Stop,
-            raw_request: None,
-            raw_response: None,
-            provider_id: None,
-            generated_images: Vec::new(),
-        })
-    }
-
-    async fn chat_completion_stream(
-        &self,
-        _request: &hf_core::provider::ChatRequest,
-        _route: &hf_core::provider::RouteRequest,
-    ) -> Result<hf_core::provider::ChatStreamResponse, hf_core::provider::ProviderError> {
-        Err(hf_core::provider::ProviderError::Other {
-            message: "streaming not used by chat_send".to_owned(),
-        })
-    }
-
-    fn report_error(
-        &self,
-        _provider_id: &hf_core::types::ProviderId,
-        _error: &hf_core::provider::ProviderError,
-    ) {
-    }
-
-    async fn provider_statuses(&self) -> Vec<hf_core::provider::ProviderStatus> {
-        Vec::new()
-    }
-
-    async fn freeze(&self, _provider_id: &hf_core::types::ProviderId, _reason: String) {}
-
-    async fn thaw(
-        &self,
-        _provider_id: &hf_core::types::ProviderId,
-    ) -> Result<(), hf_core::provider::ProviderError> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn default_policy_allows_discover_without_prompting() {
     let (container, gate) = default_container(None);
@@ -262,7 +205,11 @@ async fn default_policy_allows_corpus_operations_without_prompting() {
     let target = "parse_value";
 
     assert_eq!(
-        container.corpus_seed(project.path(), target).await.unwrap(),
+        container
+            .corpus_seed(project.path(), target)
+            .await
+            .unwrap()
+            .total,
         2
     );
     container.corpus_grow(project.path(), target).await.unwrap();
@@ -365,28 +312,6 @@ async fn strict_policy_denies_corpus_concolic() {
 }
 
 #[tokio::test]
-async fn default_policy_allows_chat_send_without_prompting() {
-    let (container, gate) = default_container(Some(Arc::new(ChatPool)));
-
-    let reply = container.chat_send("hello").await.unwrap();
-
-    assert_eq!(reply, "ok");
-    assert!(
-        gate.consulted.lock().unwrap().is_empty(),
-        "chat is auto-allowed under the default policy"
-    );
-}
-
-#[tokio::test]
-async fn strict_policy_denies_chat_send() {
-    let (container, _gate) = strict_container(None);
-
-    let error = container.chat_send("hello").await.unwrap_err();
-
-    assert_guardrail_denied(&error, "chat turn");
-}
-
-#[tokio::test]
 async fn strict_policy_denies_external_finding_publication_before_integration_io() {
     let (container, _gate) = strict_container(None);
     let project = fixture_project();
@@ -447,15 +372,17 @@ async fn strict_policy_records_the_denial_and_the_operation_still_fails() {
 }
 
 #[tokio::test]
-async fn chat_send_succeeds_when_the_decision_store_is_broken() {
-    let (container, _gate) = default_container(Some(Arc::new(ChatPool)));
+async fn an_allowed_operation_succeeds_when_the_decision_store_is_broken() {
+    let (container, _gate) = default_container(None);
     let (container, _dir) = with_temp_store(container).await;
     container.store().unwrap().pool().close().await;
+    let project = fixture_project();
 
-    let reply = container.chat_send("hello").await.unwrap();
+    let language = container.project_language(project.path()).await.unwrap();
 
     assert_eq!(
-        reply, "ok",
+        language,
+        Some(TargetLanguage::C),
         "a broken decision store must not change the outcome"
     );
 }

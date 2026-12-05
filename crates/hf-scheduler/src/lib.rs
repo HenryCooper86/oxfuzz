@@ -5,7 +5,7 @@
 //! - [`CronSchedule`] — cron expression-based triggers (full 5-field support via `croner`)
 //! - [`IntervalSchedule`] — fixed-interval triggers
 //! - [`OneTimeSchedule`] — one-time delayed triggers
-//! - [`EventSchedule`] — event-driven triggers from external event producers
+//! - [`EventFilter`] — payload filters for event-driven triggers
 //! - [`ScheduleStore`] — schedule registry with CRUD operations
 //! - [`ScheduleExecutor`] — trigger-to-workflow execution translation
 //! - [`SchedulerManager`] — top-level async service that runs the trigger loop
@@ -37,21 +37,18 @@ pub mod trigger;
 pub use config::{ConcurrencyPolicy, MissedPolicy, SchedulerConfig};
 pub use cron::CronSchedule;
 pub use dispatcher::{DispatchError, DispatchResult, WorkflowDispatcher};
-pub use event::{EventFilter, EventSchedule};
+pub use event::EventFilter;
 pub use event_bridge::{EventBridge, IncomingEvent};
-pub use executor::{
-    ExecutionStatus, ExecutionStore, ScheduleContext, ScheduleExecution, ScheduleExecutor,
-};
+pub use executor::{ExecutionStatus, ExecutionStore, ScheduleExecution, ScheduleExecutor};
 pub use interval::IntervalSchedule;
 pub use manager::{
     OccurrenceMetrics, OccurrenceMetricsSnapshot, PersistenceError, SchedulerManager,
     SchedulerPersistence,
 };
 pub use occurrence::{
-    bounded_recovery_detail, transition_allowed, OccurrenceValidationError, OneTimeAcknowledgement,
-    OneTimeOccurrence, OneTimeOccurrenceState, OneTimeOccurrenceTransition, OneTimeReservation,
-    OneTimeRuntimeStatus, OneTimeTransitionResult, MAX_RECOVERY_DETAIL_BYTES, ONE_TIME_HEARTBEAT,
-    ONE_TIME_LEASE,
+    bounded_recovery_detail, OccurrenceValidationError, OneTimeAcknowledgement, OneTimeOccurrence,
+    OneTimeOccurrenceState, OneTimeOccurrenceTransition, OneTimeReservation, OneTimeRuntimeStatus,
+    OneTimeTransitionResult, MAX_RECOVERY_DETAIL_BYTES, ONE_TIME_HEARTBEAT, ONE_TIME_LEASE,
 };
 pub use onetime::OneTimeSchedule;
 pub use params::{resolve_parameters, ResolutionContext, ResolveError};

@@ -61,6 +61,7 @@ async fn panicking_subscribers_do_not_hang_start_or_prevent_durable_cancellation
             EngineKind::LibFuzzer,
             60,
             None,
+            hf_service::FuzzRunOptions::default(),
             hf_service::AiPolicy::Auto,
             Arc::new(|_, _| panic!("progress subscriber failed")),
             Arc::new(|_, _| panic!("status subscriber failed")),
@@ -69,7 +70,10 @@ async fn panicking_subscribers_do_not_hang_start_or_prevent_durable_cancellation
     .await
     .expect("startup resolves despite subscriber panic")
     .unwrap();
-    assert!(fixture.service.cancel_run(run_id));
+    assert_eq!(
+        fixture.service.request_run_cancel(run_id).await.unwrap(),
+        hf_service::RunCancelOutcome::Accepted
+    );
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if fixture
@@ -102,6 +106,7 @@ async fn unexpected_background_panic_closes_startup_acknowledgement() {
             EngineKind::LibFuzzer,
             60,
             None,
+            hf_service::FuzzRunOptions::default(),
             hf_service::AiPolicy::Auto,
             Arc::new(|_, _| {}),
             Arc::new(|_, _| {}),

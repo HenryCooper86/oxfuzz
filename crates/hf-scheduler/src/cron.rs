@@ -40,6 +40,8 @@ impl CronSchedule {
 
     /// Parse the cron expression into a `Cron` instance.
     fn parsed(&self) -> Option<Cron> {
+        #[cfg(test)]
+        EVALUATIONS.with(|counts| counts.set((counts.get().0 + 1, counts.get().1)));
         // Seconds stay disallowed: croner 2.x rejected 6-field patterns by
         // default, and this type's contract is standard 5-field expressions.
         // croner 3.x's `FromStr` default would silently accept a sixth field.
@@ -70,28 +72,23 @@ impl CronSchedule {
     /// UTC. Returns `None` if the expression is invalid or has no future
     /// occurrence.
     pub fn next_fire(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.parse()?.next_fire(after)
+    }
+
+    /// Parse the expression and resolve the timezone once, for computations
+    /// that search many occurrences.
+    pub(crate) fn parse(&self) -> Option<ParsedCron> {
         let cron = self.parsed()?;
-        match self.tz() {
-            Some(tz) => cron
-                .find_next_occurrence(&after.with_timezone(&tz), false)
-                .ok()
-                .map(|next| next.with_timezone(&Utc)),
-            None => cron.find_next_occurrence(&after, false).ok(),
-        }
+        Some(ParsedCron {
+            cron,
+            tz: self.tz(),
+        })
     }
 
     /// Check whether a given `DateTime` matches the cron expression, evaluated
     /// in the schedule's timezone.
     pub fn matches(&self, time: &DateTime<Utc>) -> bool {
-        let Some(cron) = self.parsed() else {
-            return false;
-        };
-        match self.tz() {
-            Some(tz) => cron
-                .is_time_matching(&time.with_timezone(&tz))
-                .unwrap_or(false),
-            None => cron.is_time_matching(time).unwrap_or(false),
-        }
+        self.parse().is_some_and(|cron| cron.matches(time))
     }
 
     /// Parse `timezone` into a `chrono_tz::Tz`. `None` means UTC (either the
@@ -109,6 +106,75 @@ impl CronSchedule {
             Some,
         )
     }
+}
+
+/// A [`CronSchedule`] with its expression parsed and its timezone resolved.
+pub(crate) struct ParsedCron {
+    cron: Cron,
+    /// `None` evaluates in UTC, as [`CronSchedule::next_fire`] documents.
+    tz: Option<chrono_tz::Tz>,
+}
+
+impl ParsedCron {
+    /// The first occurrence strictly after `after`.
+    pub(crate) fn next_fire(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        Self::count_search();
+        match self.tz {
+            Some(tz) => self
+                .cron
+                .find_next_occurrence(&after.with_timezone(&tz), false)
+                .ok()
+                .map(|next| next.with_timezone(&Utc)),
+            None => self.cron.find_next_occurrence(&after, false).ok(),
+        }
+    }
+
+    /// Whether `time` is an occurrence.
+    pub(crate) fn matches(&self, time: &DateTime<Utc>) -> bool {
+        // A matching error means the time cannot be an occurrence.
+        match self.tz {
+            Some(tz) => self
+                .cron
+                .is_time_matching(&time.with_timezone(&tz))
+                .unwrap_or(false),
+            None => self.cron.is_time_matching(time).unwrap_or(false),
+        }
+    }
+
+    /// The latest occurrence at or before `at`.
+    pub(crate) fn latest_at_or_before(&self, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        Self::count_search();
+        match self.tz {
+            Some(tz) => self
+                .cron
+                .find_previous_occurrence(&at.with_timezone(&tz), true)
+                .ok()
+                .map(|previous| previous.with_timezone(&Utc)),
+            None => self.cron.find_previous_occurrence(&at, true).ok(),
+        }
+    }
+
+    fn count_search() {
+        #[cfg(test)]
+        EVALUATIONS.with(|counts| counts.set((counts.get().0, counts.get().1 + 1)));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Expression parses and occurrence searches on this thread.
+    static EVALUATIONS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_evaluation_counts() {
+    EVALUATIONS.with(|counts| counts.set((0, 0)));
+}
+
+/// Expression parses and occurrence searches on this thread since the last reset.
+#[cfg(test)]
+pub(crate) fn evaluation_counts() -> (usize, usize) {
+    EVALUATIONS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]

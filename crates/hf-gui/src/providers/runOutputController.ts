@@ -2,7 +2,7 @@ import { RunHealthPages } from "./runHealthPages";
 import { onProjectDeleted } from "./projectDeletion";
 import type { Transport, RunOwner, CoverageSample } from "../lib/transport";
 import type { ToastContextValue } from "../components/ui/toastContext";
-import type { RunOutputValue } from "./runOutput";
+import type { RunOutcome, RunOutputValue } from "./runOutput";
 import {
   emptyRun,
   errorMessage,
@@ -553,7 +553,7 @@ export class RunOutputController {
     command: string,
     args: Record<string, unknown>,
     engine: string,
-  ): Promise<number> {
+  ): Promise<RunOutcome> {
     if (this.state.requestState !== "idle") throw new Error("A foreground run is already active");
     const generation = ++this.invocation;
     this.cancelOnAdmission = false;
@@ -593,7 +593,7 @@ export class RunOutputController {
           this.refreshTelemetry(result.run_id);
         }
       }
-      return summary.crashes;
+      return { crashes: summary.crashes, cancelled: summary.termination === "cancelled" };
     } catch (error) {
       if (this.mounted && generation === this.invocation) {
         this.state = { ...this.state, requestError: errorMessage(error) };

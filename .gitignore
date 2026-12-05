@@ -108,3 +108,6 @@ oxfuzz_VULNHUNT_RESULTS_*/
 
 ### Vendored example library checkouts (examples/honggfuzz_upstream/fetch-libs.sh)
 examples/honggfuzz_upstream/third_party/
+
+# Default output of `oxfuzz ci`
+oxfuzz.sarif

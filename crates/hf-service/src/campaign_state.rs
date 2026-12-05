@@ -39,6 +39,11 @@ struct Persisted {
     max_concurrent: usize,
     #[serde(default)]
     states: HashMap<String, CampaignRuntimeState>,
+    /// Campaigns forgotten in this process. Their in-flight runs may still
+    /// report; those results must not bring the state back. Schedule ids are
+    /// never reused, so the set only needs to last as long as such a run.
+    #[serde(skip)]
+    forgotten: HashSet<String>,
 }
 
 impl Default for Persisted {
@@ -48,6 +53,7 @@ impl Default for Persisted {
         Self {
             max_concurrent: DEFAULT_MAX_CONCURRENT,
             states: HashMap::new(),
+            forgotten: HashSet::new(),
         }
     }
 }
@@ -202,7 +208,8 @@ impl CampaignStateStore {
     ///
     /// One campaign fire advances the target cursor once, while `iterations`
     /// charges every completed fuzz iteration and `elapsed` charges measured
-    /// wall-clock work. Failed campaign attempts never call this method.
+    /// wall-clock work. Failed campaign attempts never call this method. The
+    /// result of a forgotten campaign is returned but not kept.
     ///
     /// # Errors
     /// Returns an error without changing in-memory state if persistence fails.
@@ -212,14 +219,31 @@ impl CampaignStateStore {
         iterations: usize,
         elapsed: Duration,
     ) -> Result<CampaignRuntimeState, StateFileError> {
+        self.update(id, |state| {
+            state.cursor = state.cursor.wrapping_add(1);
+            state.runs_done = state
+                .runs_done
+                .saturating_add(u32::try_from(iterations).unwrap_or(u32::MAX));
+            state.secs_done = state.secs_done.saturating_add(elapsed.as_secs());
+        })
+    }
+
+    /// Apply `change` to one campaign's state and persist it, unless the
+    /// campaign was forgotten.
+    fn update(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut CampaignRuntimeState),
+    ) -> Result<CampaignRuntimeState, StateFileError> {
         let mut guard = self.lock();
+        if guard.forgotten.contains(id) {
+            let mut state = CampaignRuntimeState::default();
+            change(&mut state);
+            return Ok(state);
+        }
         let mut candidate = guard.clone();
         let state = candidate.states.entry(id.to_owned()).or_default();
-        state.cursor = state.cursor.wrapping_add(1);
-        state.runs_done = state
-            .runs_done
-            .saturating_add(u32::try_from(iterations).unwrap_or(u32::MAX));
-        state.secs_done = state.secs_done.saturating_add(elapsed.as_secs());
+        change(state);
         let result = *state;
         atomic_write_json(&self.path, &candidate)?;
         *guard = candidate;
@@ -237,17 +261,11 @@ impl CampaignStateStore {
     /// # Errors
     /// Returns an error without changing in-memory state if persistence fails.
     pub fn advance_cursor(&self, id: &str) -> Result<CampaignRuntimeState, StateFileError> {
-        let mut guard = self.lock();
-        let mut candidate = guard.clone();
-        let state = candidate.states.entry(id.to_owned()).or_default();
-        state.cursor = state.cursor.wrapping_add(1);
-        let result = *state;
-        atomic_write_json(&self.path, &candidate)?;
-        *guard = candidate;
-        Ok(result)
+        self.update(id, |state| state.cursor = state.cursor.wrapping_add(1))
     }
 
-    /// Drop a campaign's state transactionally.
+    /// Drop a campaign's state transactionally. Results its in-flight runs
+    /// report afterwards are not recorded.
     ///
     /// # Errors
     /// Returns an error without changing in-memory state if persistence fails.
@@ -256,8 +274,9 @@ impl CampaignStateStore {
         let mut candidate = guard.clone();
         if candidate.states.remove(id).is_some() {
             atomic_write_json(&self.path, &candidate)?;
-            *guard = candidate;
         }
+        candidate.forgotten.insert(id.to_owned());
+        *guard = candidate;
         Ok(())
     }
 
@@ -429,6 +448,39 @@ mod tests {
             .unwrap();
         store.try_forget("s").unwrap();
         assert_eq!(store.snapshot("s"), CampaignRuntimeState::default());
+    }
+
+    #[test]
+    fn results_after_forget_do_not_recreate_the_campaign_state() {
+        // A schedule deleted while its run is in flight is forgotten before
+        // that run reports; the late result must not bring its state back.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let store = CampaignStateStore::try_load(path.clone()).unwrap();
+        store
+            .record_success("ran-before", 1, Duration::from_secs(30))
+            .unwrap();
+        for id in ["ran-before", "never-ran"] {
+            store.try_forget(id).unwrap();
+            store
+                .record_success(id, 2, Duration::from_secs(10))
+                .unwrap();
+            store.advance_cursor(id).unwrap();
+            assert_eq!(store.snapshot(id), CampaignRuntimeState::default(), "{id}");
+        }
+        let reloaded = CampaignStateStore::try_load(path).unwrap();
+        for id in ["ran-before", "never-ran"] {
+            assert_eq!(
+                reloaded.snapshot(id),
+                CampaignRuntimeState::default(),
+                "{id}"
+            );
+        }
+        // Other campaigns keep recording.
+        store
+            .record_success("other", 1, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(store.snapshot("other").runs_done, 1);
     }
 
     #[test]

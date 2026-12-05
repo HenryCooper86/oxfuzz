@@ -1476,6 +1476,30 @@ fn install_prior_database(f: &Fixture) -> (PathBuf, String) {
     (path, raw)
 }
 
+/// The database is published only once the generated inputs its entries name
+/// have been staged; a build whose generated source cannot be staged leaves
+/// the project's previous database in place.
+#[tokio::test]
+async fn a_build_whose_generated_inputs_cannot_be_staged_does_not_replace_the_prior_database() {
+    let mut runtime = BuildRuntime::new();
+    // The entry names a generated source under the build directory that the
+    // build did not produce.
+    runtime.artifact = Some(
+        serde_json::json!([{
+            "directory":"/work/build/parser",
+            "file":"/work/build/parser/generated.c",
+            "arguments":["cc", "-DNEW=1", "-c", "generated.c"],
+        }])
+        .to_string(),
+    );
+    let f = fixture(runtime, ProfileBuildSystem::CMake).await;
+    let (path, previous) = install_prior_database(&f);
+    let outcome = f.service.run_build_plan(f.request()).await.unwrap();
+    assert_eq!(outcome.status, BuildTerminalStatus::ArtifactInvalid);
+    assert!(outcome.build_context.is_none());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), previous);
+}
+
 #[tokio::test]
 async fn normalized_database_over_reader_limit_is_retained_invalid_without_replacing_prior_output()
 {

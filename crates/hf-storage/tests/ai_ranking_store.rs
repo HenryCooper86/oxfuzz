@@ -84,7 +84,13 @@ async fn recovery_preserves_the_published_scan() {
         .publish_ai_scan(ranking, "retained scan", 1)
         .await
         .unwrap();
-    assert_eq!(store.interrupt_active_ai_discoveries().await.unwrap(), 2);
+    assert_eq!(
+        store
+            .interrupt_active_ai_discoveries_where(|_| true)
+            .await
+            .unwrap(),
+        2
+    );
     assert_eq!(
         store
             .get_ai_discovery(scanning)

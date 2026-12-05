@@ -12,6 +12,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
+# clang-analysis is deliberately absent: it needs a built LLVM image and a
+# clang-analysis CLI, so it runs only when named (.github/workflows/ci.yml).
 ALL_GATES=(fmt clippy check check-no-default-features check-feature-matrix test feature-behavior doc deny coverage performance script-tests translation-pairing sidecar-tests frontend-test frontend-lint)
 
 # Keep the two package groups separate so each instrumented test run has an
@@ -27,7 +29,8 @@ COVERAGE_INFRASTRUCTURE_CRATES=(
 
 # Each product subsystem is independently selectable in hf-cli and forwards to
 # hf-web and hf-service. Checking them one at a time catches undeclared feature
-# coupling that default and all-feature builds both hide.
+# coupling that default and all-feature builds both hide. The list must name
+# every non-default feature of crates/hf-cli/Cargo.toml; test_gates.py enforces it.
 PRODUCT_FEATURES=(
   managed-mutators
   model-budgets
@@ -54,6 +57,15 @@ PRODUCT_FEATURES=(
   semgrep-enrichment
   triage-disposition
   unreached-surface
+  binary-only-fuzzing
+  crash-alerts
+  crash-bisection
+  go-native-fuzzing
+  jvm-jazzer
+  js-jazzer
+  python-atheris
+  control-replay
+  finding-repair
 )
 
 # Output noise that hides real results in a workspace this size.
@@ -230,6 +242,8 @@ gate_script_tests() {
     --start-directory scripts/tests \
     --top-level-directory scripts/tests \
     --pattern 'test_*.py'
+  # The unit tests exercise the scanner on fixtures; this runs it on the tree.
+  python3 scripts/check_retired_engine_references.py
   node --test scripts/tests/release_candidate.test.cjs scripts/tests/performance_candidate.test.cjs
 }
 

@@ -3,6 +3,7 @@
 
 import os
 import pathlib
+import re
 import stat
 import subprocess
 import tempfile
@@ -39,6 +40,14 @@ class GateDispatcherTests(unittest.TestCase):
         path = directory / name
         path.write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8")
         path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    @staticmethod
+    def cli_product_features() -> "list[str]":
+        """Every non-default feature declared by crates/hf-cli/Cargo.toml."""
+        text = (REPOSITORY_ROOT / "crates/hf-cli/Cargo.toml").read_text(encoding="utf-8")
+        section = text.split("[features]", 1)[1].split("\n[", 1)[0]
+        names = re.findall(r"^([a-z0-9-]+)\s*=", section, flags=re.MULTILINE)
+        return [name for name in names if name != "default"]
 
     def run_gates(
         self, arguments: list[str], stub_dir: pathlib.Path, timeout: float = 30.0,
@@ -269,41 +278,25 @@ class GateDispatcherTests(unittest.TestCase):
             result = self.run_gates(["check-feature-matrix"], stub_dir)
             recorded = log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(result.returncode, 0, result.stderr)
-        features = [
-            "managed-mutators",
-            "model-budgets",
-            "harness-behavior",
-            "clang-analysis",
-            "ai-target-ranking",
-            "campaign-allocation",
-            "automotive-lab",
-            "automotive-scapy",
-            "campaign-health",
-            "build-context",
-            "concolic-enrichment",
-            "build-doctor",
-            "campaign-trust",
-            "change-aware",
-            "coverage-blockers",
-            "harness-tournament",
-            "harness-work-order",
-            "native-analysis",
-            "oracle-studio",
-            "patch-to-proof",
-            "proof-carrying",
-            "run-closeout",
-            "semgrep-enrichment",
-            "triage-disposition",
-            "unreached-surface",
-        ]
+        features = self.cli_product_features()
         self.assertEqual(
-            recorded,
-            [
-                "clippy --workspace --all-targets --no-default-features "
-                f"--features hf-cli/{feature} -- -D warnings"
-                for feature in features
-            ],
+            sorted(
+                line.split("--features hf-cli/")[1].split(" ")[0]
+                for line in recorded
+            ),
+            sorted(features),
         )
+
+    def test_script_tests_gate_scans_the_tree_for_retired_engine_references(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            stub_dir = pathlib.Path(directory)
+            log = stub_dir / "invocations.log"
+            self.make_stub(stub_dir, "python3", f'echo "$*" >> "{log}"\nexit 0')
+            self.make_stub(stub_dir, "node", "exit 0")
+            result = self.run_gates(["script-tests"], stub_dir)
+            recorded = log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("scripts/check_retired_engine_references.py", recorded)
 
     def test_frontend_gate_rejects_advisories_before_running_tests(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -10,7 +10,7 @@ manual re-entry.
 
 `workbench::gitlab_issue_export` guessed the repo by running `git -C <project>
 remote get-url origin`. When the fuzzed project is not its own git repo (e.g.
-`tests/fixtures/vuln_c` inside the oxfuzz checkout), `git -C` walks up to the
+`tests/fixtures/sample_c` inside the oxfuzz checkout), `git -C` walks up to the
 enclosing repo and returns **oxfuzz's** remote -- so crash issues were filed
 against oxfuzz. There was also no GitHub support and no way to set the repo
 or credentials. This integration makes all of that explicit config.

@@ -216,7 +216,6 @@ async fn service_assembles_a_manifest_from_durable_run_and_approval_evidence() {
     use hf_core::target::{
         InputSurface, Sanitizer, SourceLocation, TargetCandidate, TargetKind, TargetLanguage,
     };
-    use hf_crash::remediation::RemediationStatus;
     use hf_service::evidence::CampaignEvidencePricing;
     use hf_service::ServiceContainer;
     use hf_storage::{HarnessApprovalKind, RunRecord, RunStatus, Store};
@@ -414,21 +413,6 @@ async fn service_assembles_a_manifest_from_durable_run_and_approval_evidence() {
     std::fs::write(&harness_crash.input_path, b"harness crash").unwrap();
     store.upsert_crash(&harness_crash).await.unwrap();
 
-    let patch = "--- a/parser.c\n+++ b/parser.c\n@@ -1 +1 @@\n-old\n+fixed\n";
-    let error = container
-        .remediation_draft(
-            run.id,
-            crash.id,
-            patch,
-            CampaignEvidencePricing {
-                compute_usd_per_hour: 3.0,
-                model_cost_usd: 0.25,
-            },
-        )
-        .await
-        .expect_err("non-minimized reproducers must not create remediation drafts");
-    assert!(error.to_string().contains("minimized"));
-
     crash.minimized = true;
     store.upsert_crash(&crash).await.unwrap();
     let manifest = container
@@ -458,34 +442,6 @@ async fn service_assembles_a_manifest_from_durable_run_and_approval_evidence() {
             delta_edges: None,
         }
     );
-
-    let bundle = directory.path().join("remediation-bundle");
-    let handoff = container
-        .export_remediation_draft(
-            run.id,
-            crash.id,
-            patch,
-            &bundle,
-            CampaignEvidencePricing {
-                compute_usd_per_hour: 3.0,
-                model_cost_usd: 0.25,
-            },
-        )
-        .await
-        .expect("atomic draft handoff");
-    assert_eq!(handoff.status, RemediationStatus::Draft);
-    assert_eq!(
-        handoff.binding.evidence_manifest_sha256,
-        manifest.manifest_sha256
-    );
-    assert_eq!(
-        handoff.binding.sandbox_image_sha256,
-        manifest.body.sandbox_image_sha256
-    );
-    assert!(bundle.join("remediation.json").is_file());
-    assert!(bundle.join("PATCH.diff").is_file());
-    assert_eq!(std::fs::read(bundle.join("reproducer")).unwrap(), b"crash");
-    assert!(bundle.join("REMEDIATION.md").is_file());
 
     drop(container);
     drop(store);

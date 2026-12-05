@@ -159,3 +159,42 @@ fn default_retrieval_strategy() -> String {
 const fn default_weight() -> f64 {
     1.0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::KnowledgeConfig;
+
+    /// A configuration that names no chunk limits gets the same ones as
+    /// `Default`: the two are written separately and must not drift apart.
+    #[test]
+    fn an_empty_configuration_takes_the_default_chunk_limits() {
+        let parsed: KnowledgeConfig = serde_json::from_str("{}").unwrap();
+        let default = KnowledgeConfig::default();
+        assert_eq!(parsed.l0_max_tokens, 200);
+        assert_eq!(parsed.l1_max_tokens, 500);
+        assert_eq!(parsed.l0_max_tokens, default.l0_max_tokens);
+        assert_eq!(parsed.l1_max_tokens, default.l1_max_tokens);
+        assert_eq!(parsed.l2_max_tokens, default.l2_max_tokens);
+    }
+
+    #[test]
+    fn the_embedding_window_caps_a_chunk_only_when_embedding_is_enabled() {
+        let mut config = KnowledgeConfig {
+            l2_max_tokens: 450,
+            embedding_max_tokens: 128,
+            ..KnowledgeConfig::default()
+        };
+        assert_eq!(config.effective_l2_max_tokens(), 450);
+
+        config.embedding_enabled = true;
+        assert_eq!(config.effective_l2_max_tokens(), 128);
+
+        // A window larger than the chunk limit does not raise it.
+        config.embedding_max_tokens = 9000;
+        assert_eq!(config.effective_l2_max_tokens(), 450);
+
+        // Zero means the model's window is unknown.
+        config.embedding_max_tokens = 0;
+        assert_eq!(config.effective_l2_max_tokens(), 450);
+    }
+}

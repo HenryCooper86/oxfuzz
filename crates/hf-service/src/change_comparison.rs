@@ -142,7 +142,12 @@ impl ServiceContainer {
             ClassifiedError::Storage("change comparison requires persistent storage".to_owned())
         })?;
         let diff_text = match (req.diff, req.revisions) {
-            (Some(diff), _) => diff,
+            (Some(_), Some(_)) => {
+                return Err(ClassifiedError::Validation(
+                    "a change is either a unified diff or a revision range, not both".to_owned(),
+                ))
+            }
+            (Some(diff), None) => diff,
             (None, Some(range)) => git_diff(&req.project, &range).await?,
             (None, None) => {
                 return Err(ClassifiedError::Validation(
@@ -184,7 +189,7 @@ impl ServiceContainer {
                 reason_code: entry.reason_code.clone(),
                 baseline_run_id: self
                     .latest_baseline_run(store, &runs, entry.target_id)
-                    .await,
+                    .await?,
             });
         }
 
@@ -202,12 +207,18 @@ impl ServiceContainer {
     /// failed condition and carries no findings or coverage verdict.
     ///
     /// # Errors
-    /// Returns a classified error when persistent storage is unavailable or
-    /// either run is missing.
+    /// Returns a classified error when the regression threshold is negative
+    /// or not finite, persistent storage is unavailable, or either run is
+    /// missing.
     pub async fn compare_revisions(
         &self,
         req: RevisionComparisonRequest,
     ) -> Result<RevisionComparisonView, ClassifiedError> {
+        if !req.regression_threshold_pct.is_finite() || req.regression_threshold_pct < 0.0 {
+            return Err(ClassifiedError::Validation(
+                "the regression threshold must be a percentage of zero or more".to_owned(),
+            ));
+        }
         let store = self.store().ok_or_else(|| {
             ClassifiedError::Storage("change comparison requires persistent storage".to_owned())
         })?;
@@ -476,37 +487,29 @@ impl ServiceContainer {
             .map_err(|error| ClassifiedError::Storage(error.to_string()))
     }
 
-    /// Resolve a run's target through its persisted harness.
-    async fn run_target(&self, store: &Store, run: &RunRecord) -> Option<Uuid> {
-        let config = run.config.as_ref()?;
-        store
-            .get_harness(config.harness_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|harness| harness.target_id)
-    }
-
     /// Latest terminal campaign run for this target, as an advisory baseline.
+    ///
+    /// A storage failure is an error rather than "no baseline", which would
+    /// read as a target that was never fuzzed.
     async fn latest_baseline_run(
         &self,
         store: &Store,
         runs: &[RunRecord],
         target_id: Uuid,
-    ) -> Option<Uuid> {
+    ) -> Result<Option<Uuid>, ClassifiedError> {
         let mut best: Option<&RunRecord> = None;
         for run in runs {
             if run.status != RunStatus::Done || run.kind != RunKind::Campaign {
                 continue;
             }
-            if self.run_target(store, run).await != Some(target_id) {
+            if self.comparison_target(store, run).await? != Some(target_id) {
                 continue;
             }
             if best.is_none_or(|current| run.started_at > current.started_at) {
                 best = Some(run);
             }
         }
-        best.map(|run| run.id)
+        Ok(best.map(|run| run.id))
     }
 }
 
@@ -732,8 +735,10 @@ mod issue_recovery_tests {
             &key,
             || async { Ok(None) },
             || async {
-                Err(ClassifiedError::Provider(
-                    "response lost after accepting issue body".to_owned(),
+                Err(crate::issue_tracker::CreateIssueError::MaybeCreated(
+                    ClassifiedError::Provider(
+                        "response lost after accepting issue body".to_owned(),
+                    ),
                 ))
             },
         )

@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hf_guardrails::{Action, ApprovalGate};
 use serde::Serialize;
@@ -82,24 +82,61 @@ pub trait ApprovalNotifier: Send + Sync {
     fn closed(&self, closed: &PermissionClosed);
 }
 
+/// One request waiting for an answer: where the answer goes, and the prompt
+/// that announced it, kept so a client that missed the announcement can show it.
+struct Waiting {
+    answer: oneshot::Sender<bool>,
+    request: PermissionRequest,
+    registered: Instant,
+}
+
+impl Waiting {
+    /// The announced prompt with the seconds left before auto-denial.
+    fn listed(&self) -> PermissionRequest {
+        let left = Duration::from_secs(self.request.timeout_secs)
+            .saturating_sub(self.registered.elapsed());
+        PermissionRequest {
+            timeout_secs: left.as_secs(),
+            ..self.request.clone()
+        }
+    }
+}
+
 /// Registry of approval requests waiting for an answer.
 #[derive(Default)]
 pub struct PendingApprovals {
-    inner: std::sync::Mutex<HashMap<Uuid, oneshot::Sender<bool>>>,
+    inner: std::sync::Mutex<HashMap<Uuid, Waiting>>,
 }
 
 impl PendingApprovals {
-    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, oneshot::Sender<bool>>> {
-        // The map holds only senders; a panic while it was held cannot leave a
-        // half-updated entry, so the poisoned guard is still consistent.
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Waiting>> {
+        // Entries are inserted and removed whole; a panic while the map was
+        // held cannot leave a half-updated entry, so the poisoned guard is
+        // still consistent.
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn register(&self, id: Uuid) -> oneshot::Receiver<bool> {
-        let (sender, receiver) = oneshot::channel();
-        self.entries().insert(id, sender);
+    fn register(&self, id: Uuid, request: PermissionRequest) -> oneshot::Receiver<bool> {
+        self.register_at(id, request, Instant::now())
+    }
+
+    fn register_at(
+        &self,
+        id: Uuid,
+        request: PermissionRequest,
+        registered: Instant,
+    ) -> oneshot::Receiver<bool> {
+        let (answer, receiver) = oneshot::channel();
+        self.entries().insert(
+            id,
+            Waiting {
+                answer,
+                request,
+                registered,
+            },
+        );
         receiver
     }
 
@@ -110,12 +147,23 @@ impl PendingApprovals {
     /// Answer a pending request. Returns `false` when no request with `id` is
     /// waiting (already answered, timed out, or withdrawn).
     pub fn resolve(&self, id: Uuid, approved: bool) -> bool {
-        let Some(sender) = self.entries().remove(&id) else {
+        let Some(waiting) = self.entries().remove(&id) else {
             return false;
         };
         // A send fails only when the waiter was dropped between the removal
         // above and this send; the request is then already withdrawn.
-        sender.send(approved).is_ok()
+        waiting.answer.send(approved).is_ok()
+    }
+
+    /// The requests still waiting, oldest first, each as its prompt announced
+    /// it but with the seconds left before auto-denial. Reading the list
+    /// answers nothing.
+    #[must_use]
+    pub fn pending(&self) -> Vec<PermissionRequest> {
+        let entries = self.entries();
+        let mut waiting: Vec<&Waiting> = entries.values().collect();
+        waiting.sort_by_key(|waiting| waiting.registered);
+        waiting.into_iter().map(Waiting::listed).collect()
     }
 
     /// Number of requests currently waiting.
@@ -171,11 +219,10 @@ impl Drop for OpenRequest<'_> {
 impl ApprovalGate for InteractiveApprovalGate {
     async fn request_approval(&self, action: &Action, reason: &str) -> bool {
         let id = Uuid::new_v4();
-        let receiver = self.pending.register(id);
+        let request = PermissionRequest::new(id, action, reason, self.timeout);
+        let receiver = self.pending.register(id, request.clone());
         let _open = OpenRequest { gate: self, id };
-        let delivery =
-            self.notifier
-                .requested(&PermissionRequest::new(id, action, reason, self.timeout));
+        let delivery = self.notifier.requested(&request);
         if let Delivery::Undelivered(why) = delivery {
             tracing::warn!(
                 action = %action.label(),
@@ -279,6 +326,64 @@ mod tests {
         assert_eq!(pending.pending_count(), 0);
         assert_eq!(*recorder.closed.lock().unwrap(), vec![id.to_string()]);
         assert!(!pending.resolve(id, true), "an answered request is gone");
+    }
+
+    #[tokio::test]
+    async fn a_waiting_request_is_listed_as_announced_until_it_is_answered() {
+        let (gate, pending, recorder) = gate(Duration::from_secs(10));
+        assert!(pending.pending().is_empty());
+        let waiting = {
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move { gate.request_approval(&action(), "why").await })
+        };
+        let id = first_request(&recorder).await;
+        let announced = recorder.requested.lock().unwrap()[0].clone();
+
+        let listed = pending.pending();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].timeout_secs <= announced.timeout_secs);
+        assert_eq!(
+            listed[0],
+            PermissionRequest {
+                timeout_secs: listed[0].timeout_secs,
+                ..announced
+            }
+        );
+
+        assert!(pending.resolve(id, false));
+        assert!(!waiting.await.unwrap());
+        assert!(pending.pending().is_empty(), "an answered request is gone");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_timed_out_is_no_longer_listed() {
+        let (gate, pending, recorder) = gate(Duration::from_millis(200));
+        let waiting = {
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move { gate.request_approval(&action(), "why").await })
+        };
+        first_request(&recorder).await;
+        assert_eq!(pending.pending().len(), 1);
+
+        assert!(!waiting.await.unwrap());
+        assert!(pending.pending().is_empty());
+    }
+
+    #[test]
+    fn a_listed_request_reports_the_seconds_left_before_auto_denial() {
+        let pending = PendingApprovals::default();
+        let id = Uuid::new_v4();
+        let request = PermissionRequest::new(id, &action(), "why", Duration::from_secs(30));
+        let _receiver = pending.register_at(
+            id,
+            request,
+            Instant::now()
+                .checked_sub(Duration::from_secs(12))
+                .expect("the clock is past its first 12 seconds"),
+        );
+
+        // Rounded down: a prompt never shows more time than the gate allows.
+        assert_eq!(pending.pending()[0].timeout_secs, 17);
     }
 
     #[tokio::test]

@@ -22,23 +22,6 @@ pub use hf_storage::{
     DetectedBuildSystem as BuildSystem,
 };
 
-/// Inspect root markers and legacy context without preparing a runnable plan.
-#[must_use]
-pub fn detect_build_systems(project: &Path) -> Vec<BuildSystemDiagnosis> {
-    let mut detected = diagnosis::detected(project, ".");
-    if has_usable_build_context(project) {
-        for system in &mut detected {
-            if !matches!(
-                system.build_system,
-                BuildSystem::Cargo | BuildSystem::Unknown
-            ) {
-                system.status = BuildSystemStatus::Ready;
-            }
-        }
-    }
-    detected
-}
-
 /// Whether a regular file with this exact name sits at the project root.
 /// The name must match a directory entry exactly: a case-insensitive
 /// filesystem (macOS) also resolves `makefile` for a `Makefile`.
@@ -46,15 +29,6 @@ fn is_root_file(project: &Path, name: &str) -> bool {
     let path = project.join(name);
     path.symlink_metadata().is_ok_and(|meta| meta.is_file())
         && crate::build_profiles::spelled_exactly(&path).unwrap_or(false)
-}
-
-/// Whether the first compile database selected by the service resolves into
-/// usable, allowlisted build context.
-fn has_usable_build_context(project: &Path) -> bool {
-    matches!(
-        crate::container::build_context::resolve_project_build_context(project),
-        Ok(Some(_))
-    )
 }
 
 /// Execute the saved profile the operator actually reviewed.
@@ -425,20 +399,6 @@ fn publish_compile_database(
     })?;
     Ok(())
 }
-/// Stable lowercase identifier, matching the serde wire form.
-#[must_use]
-pub const fn build_system_id(build_system: BuildSystem) -> &'static str {
-    match build_system {
-        BuildSystem::CMake => "cmake",
-        BuildSystem::Meson => "meson",
-        BuildSystem::Autotools => "autotools",
-        BuildSystem::Make => "make",
-        BuildSystem::Bazel => "bazel",
-        BuildSystem::Cargo => "cargo",
-        BuildSystem::Unknown => "unknown",
-    }
-}
-
 #[cfg(all(test, unix))]
 mod snapshot_tests {
     use super::stage_project_snapshot;

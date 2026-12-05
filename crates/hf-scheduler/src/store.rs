@@ -145,23 +145,10 @@ impl Schedule {
     }
 
     /// Builder: set policies.
+    #[cfg(test)]
     #[must_use]
-    pub fn with_policies(mut self, policies: SchedulePolicies) -> Self {
+    pub(crate) fn with_policies(mut self, policies: SchedulePolicies) -> Self {
         self.policies = policies;
-        self
-    }
-
-    /// Builder: set description.
-    #[must_use]
-    pub fn with_description(mut self, desc: impl Into<String>) -> Self {
-        self.description = desc.into();
-        self
-    }
-
-    /// Builder: set tags.
-    #[must_use]
-    pub fn with_tags(mut self, tags: Vec<String>) -> Self {
-        self.tags = tags;
         self
     }
 }
@@ -174,6 +161,9 @@ impl Schedule {
 /// schedule store.
 pub struct ScheduleStore {
     schedules: Vec<Schedule>,
+    /// Bumped when a schedule is registered, replaced, enabled, disabled or
+    /// removed, so work held for a paused schedule can wait without polling.
+    changes: tokio::sync::watch::Sender<u64>,
 }
 
 impl ScheduleStore {
@@ -181,19 +171,35 @@ impl ScheduleStore {
     pub fn new() -> Self {
         Self {
             schedules: Vec::new(),
+            changes: tokio::sync::watch::Sender::new(0),
         }
+    }
+
+    /// Subscribe to schedule registration, enablement and removal changes.
+    ///
+    /// Subscribe while holding the store, before reading the state to wait
+    /// on: a change made after that read is then always observed.
+    pub(crate) fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn notify_change(&self) {
+        self.changes
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     /// Register a schedule (inserts or replaces by ID).
     pub fn register(&mut self, schedule: Schedule) {
         self.schedules.retain(|s| s.id != schedule.id);
         self.schedules.push(schedule);
+        self.notify_change();
     }
 
     /// Update an existing schedule. Returns `false` if not found.
     pub fn update(&mut self, schedule: Schedule) -> bool {
         if let Some(existing) = self.schedules.iter_mut().find(|s| s.id == schedule.id) {
             *existing = schedule;
+            self.notify_change();
             true
         } else {
             false
@@ -215,23 +221,32 @@ impl ScheduleStore {
         self.schedules.iter().filter(|s| s.enabled).collect()
     }
 
-    /// Filter schedules by tag.
-    pub fn list_by_tag(&self, tag: &str) -> Vec<&Schedule> {
-        self.schedules
-            .iter()
-            .filter(|s| s.tags.iter().any(|t| t == tag))
-            .collect()
-    }
-
     /// Enable or disable a schedule.
+    ///
+    /// Re-enabling never replays the disabled period: a cron cursor moves to
+    /// activation time, and an interval cursor that missed occurrences moves
+    /// to the latest of them, keeping its grid. An interval that never fired
+    /// keeps its immediate first fire.
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> bool {
         if let Some(s) = self.schedules.iter_mut().find(|s| s.id == id) {
             let now = Utc::now();
-            if enabled && !s.enabled && matches!(s.trigger, TriggerConfig::Cron { .. }) {
-                s.last_fire = Some(now);
+            if enabled && !s.enabled {
+                match s.trigger {
+                    TriggerConfig::Cron { .. } => s.last_fire = Some(now),
+                    TriggerConfig::Interval { interval_secs } => {
+                        if let Some(missed) = s.last_fire.and_then(|last| {
+                            crate::interval::IntervalSchedule::new(interval_secs)
+                                .latest_due(last, now)
+                        }) {
+                            s.last_fire = Some(missed);
+                        }
+                    }
+                    TriggerConfig::Event { .. } | TriggerConfig::OneTime { .. } => {}
+                }
             }
             s.enabled = enabled;
             s.updated_at = now;
+            self.notify_change();
             true
         } else {
             false
@@ -242,7 +257,31 @@ impl ScheduleStore {
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.schedules.len();
         self.schedules.retain(|s| s.id != id);
-        self.schedules.len() < before
+        let removed = self.schedules.len() < before;
+        if removed {
+            self.notify_change();
+        }
+        removed
+    }
+
+    /// Wait until schedule `id` is enabled. Returns `false` once it is removed.
+    pub(crate) async fn wait_until_enabled(store: &tokio::sync::Mutex<Self>, id: &str) -> bool {
+        loop {
+            let mut changes = {
+                let store = store.lock().await;
+                match store.get(id).map(|schedule| schedule.enabled) {
+                    Some(true) => return true,
+                    None => return false,
+                    Some(false) => store.subscribe_changes(),
+                }
+            };
+            if changes.changed().await.is_err() {
+                // The sender lives in the store borrowed above, so it cannot
+                // close while this waits; treating closure as removal fails
+                // closed rather than spinning.
+                return false;
+            }
+        }
     }
 
     /// Update last fire time.
@@ -274,7 +313,6 @@ impl Default for ScheduleStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ConcurrencyPolicy, MissedPolicy};
 
     fn make_schedule(id: &str) -> Schedule {
         Schedule::new(
@@ -285,7 +323,6 @@ mod tests {
             },
             "test-wf",
         )
-        .with_tags(vec!["maintenance".into()])
     }
 
     #[test]
@@ -308,6 +345,53 @@ mod tests {
         let schedule = store.get("cron").unwrap();
         assert!(schedule.last_fire.unwrap() >= before);
         assert!(crate::trigger::evaluate_trigger(schedule, Utc::now()).is_none());
+    }
+
+    fn paused_interval(id: &str, last_fire: Option<DateTime<Utc>>) -> Schedule {
+        let mut schedule =
+            Schedule::new(id, id, TriggerConfig::Interval { interval_secs: 60 }, "wf");
+        schedule.enabled = false;
+        schedule.last_fire = last_fire;
+        schedule
+    }
+
+    #[test]
+    fn reenabled_interval_does_not_fire_a_missed_occurrence() {
+        let mut store = ScheduleStore::new();
+        let last_fire = Utc::now() - chrono::Duration::seconds(150);
+        store.register(paused_interval("interval", Some(last_fire)));
+
+        assert!(store.set_enabled("interval", true));
+
+        let schedule = store.get("interval").unwrap();
+        assert_eq!(
+            schedule.last_fire,
+            Some(last_fire + chrono::Duration::seconds(120)),
+            "cursor moves to the latest missed occurrence on the interval grid"
+        );
+        assert!(crate::trigger::evaluate_trigger(schedule, Utc::now()).is_none());
+    }
+
+    #[test]
+    fn reenabled_interval_keeps_a_cursor_that_missed_nothing() {
+        let mut store = ScheduleStore::new();
+        let last_fire = Utc::now() - chrono::Duration::seconds(10);
+        store.register(paused_interval("interval", Some(last_fire)));
+
+        assert!(store.set_enabled("interval", true));
+
+        assert_eq!(store.get("interval").unwrap().last_fire, Some(last_fire));
+    }
+
+    #[test]
+    fn reenabled_interval_that_never_fired_keeps_its_immediate_first_fire() {
+        let mut store = ScheduleStore::new();
+        store.register(paused_interval("interval", None));
+
+        assert!(store.set_enabled("interval", true));
+
+        let schedule = store.get("interval").unwrap();
+        assert!(crate::trigger::evaluate_trigger(schedule, Utc::now()).is_some());
     }
 
     #[test]
@@ -406,32 +490,6 @@ mod tests {
     }
 
     #[test]
-    fn test_schedule_with_policies() {
-        let schedule = Schedule::new(
-            "s1",
-            "Test",
-            TriggerConfig::Interval { interval_secs: 60 },
-            "wf",
-        )
-        .with_policies(SchedulePolicies {
-            missed_policy: Some(MissedPolicy::CatchUp),
-            concurrency_policy: Some(ConcurrencyPolicy::Queue),
-            max_executions_per_hour: 5,
-        })
-        .with_description("A test schedule")
-        .with_tags(vec!["test".into(), "daily".into()]);
-
-        assert_eq!(schedule.policies.missed_policy, Some(MissedPolicy::CatchUp));
-        assert_eq!(
-            schedule.policies.concurrency_policy,
-            Some(ConcurrencyPolicy::Queue)
-        );
-        assert_eq!(schedule.policies.max_executions_per_hour, 5);
-        assert_eq!(schedule.description, "A test schedule");
-        assert_eq!(schedule.tags.len(), 2);
-    }
-
-    #[test]
     fn test_store_update() {
         let mut store = ScheduleStore::new();
         store.register(make_schedule("s1"));
@@ -439,19 +497,5 @@ mod tests {
         updated.name = "Updated Name".into();
         assert!(store.update(updated));
         assert_eq!(store.get("s1").unwrap().name, "Updated Name");
-    }
-
-    #[test]
-    fn test_store_list_by_tag() {
-        let mut store = ScheduleStore::new();
-        store.register(make_schedule("s1")); // has "maintenance" tag
-        store.register(Schedule::new(
-            "s2",
-            "No tag",
-            TriggerConfig::Interval { interval_secs: 60 },
-            "wf",
-        ));
-        assert_eq!(store.list_by_tag("maintenance").len(), 1);
-        assert_eq!(store.list_by_tag("nonexistent").len(), 0);
     }
 }

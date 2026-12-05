@@ -132,8 +132,9 @@ async fn qualify_engine(container: Arc<ServiceContainer>, root: &Path, engine: E
         }
     }
     let cancel_started = Instant::now();
-    assert!(
-        container.cancel_run(run_id),
+    assert_eq!(
+        container.request_run_cancel(run_id).await.unwrap(),
+        hf_service::RunCancelOutcome::Accepted,
         "Stop addresses the exact live run"
     );
     let summary = tokio::time::timeout(Duration::from_secs(15), runner)

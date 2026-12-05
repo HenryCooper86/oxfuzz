@@ -842,6 +842,11 @@ The table is evidence-only and has no API that promotes a retired schedule.
 
 ## 3. Conversation and session tables
 
+Legacy and unused: migration `0002` created `sessions` and `messages`, and no
+code reads or writes them. Conversation transcripts live in `hf-session` files.
+The tables stay so existing databases keep their rows and checksums; no
+migration drops them.
+
 ### `sessions`
 
 | column | SQLite declaration |
@@ -935,6 +940,12 @@ messages also retain the locale and instruction in their metadata so branches
 and rollback preserve the successful turn's evidence.
 
 ## 4. Diagnostics tables
+
+Every model call writes one `diag_traces` row and one `diag_observations` row.
+They are read back only for the cost summary of the session that wrote them.
+At start-up the service deletes traces that started more than 90 days ago
+(`hf_service::diagnostics::TRACE_RETENTION_DAYS`); their observations go with
+them through the foreign key.
 
 ### `diag_traces`
 
@@ -1110,8 +1121,14 @@ returns the recorded issue instead of creating again. `attempt_id` is the
 ownership token: a claim can be completed or released only by the attempt that
 holds it, so a delayed claimant cannot clobber or free a row a newer claimant
 now owns. `issue_json` is NULL only while a claim is held and its remote
-create is in flight; a failed create releases the claim so the filing can be
-retried. Recovery of a stale claim (the holder died before completion) is
+create is in flight. A create the tracker did not perform (the connection was
+never made, or the tracker answered with a 4xx status) releases the claim so
+the filing can be retried at once. A create whose outcome is unknown (the
+request was sent and the answer was lost, was a server error, or could not be
+read) keeps the claim: the issue may exist, so a retry waits for the claim to
+go stale and reconciles. The comment in `0044_filed_issues.sql` says only "a
+failed create releases the claim"; migrations are checksummed, so it is left
+as written. Recovery of a stale claim (the holder died before completion) is
 reconciliation-gated: a later claimant searches the remote tracker and only
 reclaims-and-creates after an empty search, adopting a found issue instead.
 
@@ -1204,7 +1221,7 @@ These typed storage records are always compiled, including when the service's
 `build-doctor` feature is disabled. Storage methods are
 `set_project_build_profile`, `project_build_profile`,
 `clear_project_build_profile`, `append_build_diagnosis`,
-`build_diagnosis_history`, `set_harness_build_inputs`, `harness_build_inputs`,
+`build_diagnosis_history`, `harness_build_inputs`,
 `upsert_harness_with_build_inputs`, and
 `promote_harness_with_approval_and_build_identity`. Profile normalization,
 readiness, and digest composition belong to `hf-service`; durable decoding in

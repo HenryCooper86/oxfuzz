@@ -588,7 +588,7 @@ pub(super) fn container_input_path(workspace: &Path, host_path: &Path) -> String
 /// `Cargo.lock`, and the `src/` tree -- so the cargo-fuzz project's path
 /// dependency on the crate resolves inside the sandbox.
 pub fn copy_project_sources(project: &Path, workspace: &Path) {
-    let mut staged = 0_usize;
+    let mut staged = Staged::default();
     stage_tree(
         project,
         project,
@@ -605,6 +605,7 @@ pub fn copy_project_sources(project: &Path, workspace: &Path) {
     stage_python_modules(project, workspace, &mut staged);
     stage_java_sources(project, workspace, &mut staged);
     stage_javascript_project(project, workspace, &mut staged);
+    prune_stale_staged(workspace, &staged);
 }
 
 /// Source and header extensions staged for a C/C++ build. Headers are only
@@ -662,7 +663,7 @@ pub fn stage_generated_build_inputs(
             workspace.join(build_rel).display()
         ))
     })?;
-    let mut staged = 0_usize;
+    let mut tree = Staged::default();
     stage_tree(
         build_dir,
         build_dir,
@@ -672,8 +673,9 @@ pub fn stage_generated_build_inputs(
                 .and_then(|extension| extension.to_str())
                 .is_some_and(|extension| GENERATED_HEADER_EXTENSIONS.contains(&extension))
         },
-        &mut staged,
+        &mut tree,
     );
+    let mut staged = tree.count;
     for entry in &entries {
         let Some(file) = database_file_in_project(&entry.file, project) else {
             continue;
@@ -768,6 +770,130 @@ fn stage_one_generated_source(
     Ok(())
 }
 
+/// The project files one staging pass copied into a workspace.
+#[derive(Default)]
+struct Staged {
+    count: usize,
+    /// Project-relative paths of the copied files.
+    files: Vec<PathBuf>,
+    /// A file or directory could not be read or copied, or a cap stopped the
+    /// walk: the set of files is not the whole project.
+    incomplete: bool,
+}
+
+impl Staged {
+    fn record(&mut self, relative: &Path) {
+        self.count += 1;
+        self.files.push(relative.to_owned());
+    }
+
+    /// Take the files of a separately counted dependency tree.
+    fn absorb(&mut self, other: Self) {
+        self.files.extend(other.files);
+        self.incomplete |= other.incomplete;
+    }
+}
+
+/// Workspace file listing the project files the last staging pass copied, one
+/// relative path per line. The next pass removes the entries the project no
+/// longer has; files the workspace owns (harness sources, corpus, build
+/// output) are never listed and so never removed.
+const STAGED_MANIFEST: &str = ".oxfuzz-staged-sources";
+
+/// Cap on the manifest bytes read back.
+const MAX_STAGED_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Remove staged files the project no longer has, then record `staged` as the
+/// manifest. A pass that did not see the whole project removes nothing and
+/// keeps the earlier entries.
+fn prune_stale_staged(workspace: &Path, staged: &Staged) {
+    use std::io::Read as _;
+
+    let current: std::collections::BTreeSet<String> = staged
+        .files
+        .iter()
+        .map(|file| hf_core::runtime::posix_relative(file))
+        .collect();
+    let manifest = workspace.join(STAGED_MANIFEST);
+    let previous: Vec<String> = if is_regular_file(&manifest) {
+        let mut text = String::new();
+        // An unreadable or oversized manifest means no stale entries are known;
+        // the pass then only rewrites it.
+        let read = std::fs::File::open(&manifest).and_then(|file| {
+            file.take(MAX_STAGED_MANIFEST_BYTES)
+                .read_to_string(&mut text)
+        });
+        if read.is_ok() {
+            text.lines().map(str::to_owned).collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let mut keep = current;
+    for entry in previous {
+        if keep.contains(&entry) {
+            continue;
+        }
+        if staged.incomplete || !remove_staged_file(workspace, &entry) {
+            keep.insert(entry);
+        }
+    }
+    let text: String = keep.iter().flat_map(|line| [line.as_str(), "\n"]).collect();
+    if let Err(error) = replace_workspace_file(
+        workspace,
+        Path::new(STAGED_MANIFEST),
+        std::io::Cursor::new(text),
+        None,
+    ) {
+        tracing::warn!("failed to record the staged file list: {error}");
+    }
+}
+
+/// Remove one manifest entry from the workspace. Returns `false` when the
+/// entry is not a plain relative path or a link left by the sandbox lies on
+/// its path, in which case nothing is touched.
+fn remove_staged_file(workspace: &Path, entry: &str) -> bool {
+    let relative = Path::new(entry);
+    let plain = !entry.is_empty()
+        && relative
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)));
+    if !plain {
+        return false;
+    }
+    let mut path = workspace.to_path_buf();
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        path.push(component);
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            // Already gone.
+            return true;
+        };
+        if components.peek().is_some() {
+            if !metadata.file_type().is_dir() {
+                return false;
+            }
+        } else if metadata.file_type().is_dir() {
+            return false;
+        }
+    }
+    if std::fs::remove_file(&path).is_err() {
+        return false;
+    }
+    // Drop directories the removal emptied; a directory that still holds
+    // files is left alone.
+    let mut parent = path.parent();
+    while let Some(directory) = parent {
+        if directory == workspace || std::fs::remove_dir(directory).is_err() {
+            break;
+        }
+        parent = directory.parent();
+    }
+    true
+}
+
 /// Directory names never staged: version control, build output, and fetched
 /// dependencies. Compiling a stale copy out of `build/` is worse than not
 /// finding the source at all, because the resulting crash points at code the
@@ -790,12 +916,13 @@ fn stage_tree(
     directory: &Path,
     workspace: &Path,
     accept: &dyn Fn(&Path) -> bool,
-    staged: &mut usize,
+    staged: &mut Staged,
 ) -> bool {
     let Ok(entries) = std::fs::read_dir(directory) else {
         // An unreadable directory is not fatal on its own, but a missing source
         // surfaces later as a confusing compile error -- surface it here.
         tracing::warn!("failed to read project directory {}", directory.display());
+        staged.incomplete = true;
         return true;
     };
     let mut entries: Vec<_> = entries.flatten().collect();
@@ -803,11 +930,12 @@ fn stage_tree(
     // which keeps the file cap deterministic about what it drops.
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
-        if *staged >= MAX_STAGED_FILES {
+        if staged.count >= MAX_STAGED_FILES {
             tracing::warn!(
                 "stopped staging {} at the {MAX_STAGED_FILES} file limit",
                 root.display()
             );
+            staged.incomplete = true;
             return false;
         }
         let path = entry.path();
@@ -839,7 +967,7 @@ fn stage_tree(
 
 /// Copy one staged file, recreating its project-relative directories under
 /// `workspace`.
-fn stage_file(root: &Path, path: &Path, workspace: &Path, staged: &mut usize) {
+fn stage_file(root: &Path, path: &Path, workspace: &Path, staged: &mut Staged) {
     let Ok(relative) = path.strip_prefix(root) else {
         // `stage_tree` only ever descends from `root`, so this cannot happen;
         // skipping is still the safe response to a path outside the project.
@@ -853,6 +981,7 @@ fn stage_file(root: &Path, path: &Path, workspace: &Path, staged: &mut usize) {
                 "failed to open source {} for staging: {error}",
                 path.display()
             );
+            staged.incomplete = true;
             return;
         }
     };
@@ -863,6 +992,7 @@ fn stage_file(root: &Path, path: &Path, workspace: &Path, staged: &mut usize) {
                 "failed to inspect source {} for staging: {error}",
                 path.display()
             );
+            staged.incomplete = true;
             return;
         }
     };
@@ -871,9 +1001,10 @@ fn stage_file(root: &Path, path: &Path, workspace: &Path, staged: &mut usize) {
             "failed to copy source {} into workspace: {e}",
             path.display()
         );
+        staged.incomplete = true;
         return;
     }
-    *staged += 1;
+    staged.record(relative);
 }
 
 /// Whether `path` is part of a Go module's build: the module files, Go and
@@ -899,7 +1030,7 @@ fn is_go_module_input(path: &Path) -> bool {
 /// dependency tree when the project has one -- so `go test -c` builds offline
 /// inside the sandbox. A no-op when the project root has no `go.mod` (the
 /// project root must be the module root).
-fn stage_go_module(project: &Path, workspace: &Path, staged: &mut usize) {
+fn stage_go_module(project: &Path, workspace: &Path, staged: &mut Staged) {
     if !project.join("go.mod").is_file() {
         return;
     }
@@ -911,7 +1042,7 @@ fn stage_go_module(project: &Path, workspace: &Path, staged: &mut usize) {
 /// carries under `vendor/python` as they are: a package reads the data files
 /// it ships, so that tree is not filtered by extension. The generated
 /// harness script is written by the build, never taken from the project.
-fn stage_python_modules(project: &Path, workspace: &Path, staged: &mut usize) {
+fn stage_python_modules(project: &Path, workspace: &Path, staged: &mut Staged) {
     let vendored = project.join(hf_harness::python_atheris::VENDORED_PACKAGES_DIR);
     stage_tree(
         project,
@@ -928,8 +1059,11 @@ fn stage_python_modules(project: &Path, workspace: &Path, staged: &mut usize) {
     let is_directory =
         std::fs::symlink_metadata(&vendored).is_ok_and(|metadata| metadata.file_type().is_dir());
     if is_directory {
-        let mut carried = 0;
-        if !stage_whole_tree(project, &vendored, workspace, &mut carried) {
+        let mut carried = Staged::default();
+        let complete = stage_whole_tree(project, &vendored, workspace, &mut carried);
+        staged.absorb(carried);
+        if !complete {
+            staged.incomplete = true;
             tracing::warn!(
                 "stopped staging {} at the {MAX_VENDORED_FILES} file limit; a module that \
                  imports a package past it will fail to import",
@@ -943,7 +1077,7 @@ fn stage_python_modules(project: &Path, workspace: &Path, staged: &mut usize) {
 /// `libs` directory, at their project-relative paths. The build decides
 /// which sources it compiles (it leaves test directories out); the generated
 /// harness class is written by the build, never taken from the project.
-fn stage_java_sources(project: &Path, workspace: &Path, staged: &mut usize) {
+fn stage_java_sources(project: &Path, workspace: &Path, staged: &mut Staged) {
     stage_tree(
         project,
         project,
@@ -1003,7 +1137,7 @@ fn manifest_declares_packages(manifest: &Path) -> bool {
 /// modules load offline inside the sandbox. A no-op when the project root
 /// has no `package.json` (the project root must be the package root). The
 /// generated harness is written by the build, never taken from the project.
-fn stage_javascript_project(project: &Path, workspace: &Path, staged: &mut usize) {
+fn stage_javascript_project(project: &Path, workspace: &Path, staged: &mut Staged) {
     let manifest = project.join(hf_harness::js_jazzer::MANIFEST_FILE);
     if !is_regular_file(&manifest) {
         return;
@@ -1028,8 +1162,11 @@ fn stage_javascript_project(project: &Path, workspace: &Path, staged: &mut usize
     let is_directory =
         std::fs::symlink_metadata(&packages).is_ok_and(|metadata| metadata.file_type().is_dir());
     if is_directory && manifest_declares_packages(&manifest) {
-        let mut carried = 0;
-        if !stage_whole_tree(project, &packages, workspace, &mut carried) {
+        let mut carried = Staged::default();
+        let complete = stage_whole_tree(project, &packages, workspace, &mut carried);
+        staged.absorb(carried);
+        if !complete {
+            staged.incomplete = true;
             tracing::warn!(
                 "stopped staging {} at the {MAX_VENDORED_FILES} file limit; a module that \
                  loads a package past it will fail to load",
@@ -1050,7 +1187,7 @@ const MAX_VENDORED_FILES: usize = 100_000;
 /// project's `vendor/` tree when it has one, so its crates.io dependencies
 /// do too. A no-op when the project has no `Cargo.toml` (i.e. is not a Rust
 /// crate).
-fn stage_rust_crate(project: &Path, workspace: &Path, staged: &mut usize) {
+fn stage_rust_crate(project: &Path, workspace: &Path, staged: &mut Staged) {
     if !project.join("Cargo.toml").is_file() {
         return;
     }
@@ -1071,8 +1208,11 @@ fn stage_rust_crate(project: &Path, workspace: &Path, staged: &mut usize) {
     let is_directory =
         std::fs::symlink_metadata(&vendor).is_ok_and(|metadata| metadata.file_type().is_dir());
     if is_directory {
-        let mut vendored = 0;
-        if !stage_whole_tree(project, &vendor, workspace, &mut vendored) {
+        let mut vendored = Staged::default();
+        let complete = stage_whole_tree(project, &vendor, workspace, &mut vendored);
+        staged.absorb(vendored);
+        if !complete {
+            staged.incomplete = true;
             tracing::warn!(
                 "stopped staging {} at the {MAX_VENDORED_FILES} file limit; the build \
                  will reject the incomplete crates",
@@ -1088,15 +1228,16 @@ fn stage_rust_crate(project: &Path, workspace: &Path, staged: &mut usize) {
 /// name-based skips of [`stage_tree`] would break a crate or a package that
 /// has a `build` or `target` directory. Symlinks are refused here too.
 /// Returns `false` when [`MAX_VENDORED_FILES`] stopped the walk.
-fn stage_whole_tree(root: &Path, directory: &Path, workspace: &Path, staged: &mut usize) -> bool {
+fn stage_whole_tree(root: &Path, directory: &Path, workspace: &Path, staged: &mut Staged) -> bool {
     let Ok(entries) = std::fs::read_dir(directory) else {
         tracing::warn!("failed to read vendored directory {}", directory.display());
+        staged.incomplete = true;
         return true;
     };
     let mut entries: Vec<_> = entries.flatten().collect();
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
-        if *staged >= MAX_VENDORED_FILES {
+        if staged.count >= MAX_VENDORED_FILES {
             return false;
         }
         let path = entry.path();
@@ -2116,5 +2257,62 @@ mod target_seed_tests {
                 "{target}: {seeds:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod stale_staging_tests {
+    use super::copy_project_sources;
+
+    #[test]
+    fn restaging_drops_files_the_project_no_longer_has() {
+        let project = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join("lib")).unwrap();
+        std::fs::write(project.path().join("keep.c"), "int keep(void){return 0;}").unwrap();
+        std::fs::write(project.path().join("old.c"), "int main(void){return 0;}").unwrap();
+        std::fs::write(project.path().join("lib/old.h"), "int old(void);").unwrap();
+        copy_project_sources(project.path(), workspace.path());
+        assert!(workspace.path().join("old.c").is_file());
+
+        std::fs::create_dir(workspace.path().join("corpus")).unwrap();
+        std::fs::write(workspace.path().join("corpus/seed"), "x").unwrap();
+        std::fs::write(workspace.path().join("harness.c"), "h").unwrap();
+        std::fs::write(workspace.path().join("harness.source"), "h").unwrap();
+
+        std::fs::remove_file(project.path().join("old.c")).unwrap();
+        std::fs::remove_file(project.path().join("lib/old.h")).unwrap();
+        std::fs::write(project.path().join("new.c"), "int fresh(void){return 1;}").unwrap();
+        copy_project_sources(project.path(), workspace.path());
+
+        assert!(!workspace.path().join("old.c").exists());
+        assert!(!workspace.path().join("lib").exists(), "emptied directory");
+        assert!(workspace.path().join("keep.c").is_file());
+        assert!(workspace.path().join("new.c").is_file());
+        for owned in ["corpus/seed", "harness.c", "harness.source"] {
+            assert!(workspace.path().join(owned).is_file(), "{owned} is kept");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restaging_never_follows_a_link_out_of_the_workspace() {
+        let project = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join("sub")).unwrap();
+        std::fs::write(project.path().join("sub/gone.c"), "int g(void){return 0;}").unwrap();
+        copy_project_sources(project.path(), workspace.path());
+
+        std::fs::write(outside.path().join("gone.c"), "precious").unwrap();
+        std::fs::remove_dir_all(workspace.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), workspace.path().join("sub")).unwrap();
+        std::fs::remove_file(project.path().join("sub/gone.c")).unwrap();
+        copy_project_sources(project.path(), workspace.path());
+
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("gone.c")).unwrap(),
+            "precious"
+        );
     }
 }

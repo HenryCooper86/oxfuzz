@@ -1137,21 +1137,24 @@ fn render_workflow(
         });
         let mut completed = 0_usize;
         let mut failed = 0_usize;
+        // Partial and cancelled operations are not failures (the metrics and
+        // the executive summary count them separately) but still need attention.
+        let mut unfinished = 0_usize;
         for entry in matching {
             match entry.status {
                 AutomotiveOperationStatus::Done if entry.result_complete != Some(false) => {
                     completed += 1;
                 }
-                AutomotiveOperationStatus::Done => failed += 1,
-                AutomotiveOperationStatus::Failed | AutomotiveOperationStatus::Cancelled => {
-                    failed += 1;
+                AutomotiveOperationStatus::Done | AutomotiveOperationStatus::Cancelled => {
+                    unfinished += 1;
                 }
+                AutomotiveOperationStatus::Failed => failed += 1,
                 AutomotiveOperationStatus::Running => {}
             }
         }
         let status = if completed > 0 {
             labels.workflow_complete
-        } else if failed > 0 {
+        } else if failed + unfinished > 0 {
             labels.workflow_attention
         } else {
             labels.workflow_not_recorded

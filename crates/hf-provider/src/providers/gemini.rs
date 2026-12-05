@@ -447,10 +447,18 @@ impl LlmProvider for GeminiProvider {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(60u64);
-            return Err(ProviderError::RateLimited {
-                provider: self.metadata.id.to_string(),
-                retry_after_secs: retry_after,
-            });
+            // An unreadable or oversized body only loses the quota signal; the 429 and
+            // its Retry-After still stand, so it stays a rate limit.
+            let error_body = crate::response_body::read_text(response, self.response_body_limits)
+                .await
+                .unwrap_or_default();
+            return Err(
+                crate::error_classifier::rate_limit_failure_to_provider_error(
+                    &self.metadata.id.to_string(),
+                    retry_after,
+                    &error_body,
+                ),
+            );
         }
 
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
@@ -535,10 +543,13 @@ impl LlmProvider for GeminiProvider {
             let error_body =
                 crate::response_body::read_text(response, self.response_body_limits).await?;
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                return Err(ProviderError::RateLimited {
-                    provider: self.metadata.id.to_string(),
-                    retry_after_secs: retry_after,
-                });
+                return Err(
+                    crate::error_classifier::rate_limit_failure_to_provider_error(
+                        &self.metadata.id.to_string(),
+                        retry_after,
+                        &error_body,
+                    ),
+                );
             }
             if status == reqwest::StatusCode::UNAUTHORIZED
                 || status == reqwest::StatusCode::FORBIDDEN

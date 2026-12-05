@@ -14,6 +14,7 @@ use crate::config::{ConcurrencyPolicy, MissedPolicy, SchedulerConfig};
 use crate::dispatcher::WorkflowDispatcher;
 use crate::event_bridge::{EventBridge, IncomingEvent};
 use crate::executor::{ExecutionStatus, ExecutionStore, ScheduleExecution, ScheduleExecutor};
+use crate::interval::IntervalSchedule;
 use crate::occurrence::{
     OneTimeAcknowledgement, OneTimeOccurrence, OneTimeOccurrenceState, OneTimeOccurrenceTransition,
     OneTimeReservation, OneTimeRuntimeStatus, OneTimeTransitionResult, ONE_TIME_HEARTBEAT,
@@ -21,8 +22,8 @@ use crate::occurrence::{
 };
 use crate::queue::{trigger_queue, TriggerReceiver, TriggerSender};
 use crate::recovery;
-use crate::store::{Schedule, ScheduleStore};
-use crate::trigger::{evaluate_all, FiredTrigger};
+use crate::store::{Schedule, ScheduleStore, TriggerConfig};
+use crate::trigger::{evaluate_all, FiredTrigger, TriggerType};
 
 /// Persistence errors emitted by scheduler state adapters.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -453,6 +454,47 @@ impl SchedulerManager {
         }
     }
 
+    /// Advance a schedule's cursor past the occurrence `fired` handled.
+    ///
+    /// A live interval fire advances to the occurrence it stands for rather
+    /// than to the handling time `now`, so handling latency never pushes the
+    /// next occurrence past the evaluation tick that should find it due.
+    fn advance_cursor(
+        store: &mut ScheduleStore,
+        schedule_id: &str,
+        fired: &FiredTrigger,
+        now: DateTime<Utc>,
+    ) {
+        let cursor = store
+            .get(schedule_id)
+            .and_then(|schedule| Self::interval_occurrence(schedule, fired))
+            .unwrap_or_else(|| Self::cursor_time(fired, now));
+        store.update_last_fire(schedule_id, cursor);
+    }
+
+    /// The interval occurrence a live interval fire stands for: the latest
+    /// one due at evaluation, or the evaluation time for a first fire. `None`
+    /// for other fires and for an interval fire evaluated before anything was
+    /// due.
+    fn interval_occurrence(schedule: &Schedule, fired: &FiredTrigger) -> Option<DateTime<Utc>> {
+        let TriggerConfig::Interval { interval_secs } = schedule.trigger else {
+            return None;
+        };
+        if fired.is_recovery || fired.trigger_type != TriggerType::Interval {
+            return None;
+        }
+        // The evaluator starts from the later of the cursor and the fires a
+        // pending recovery batch covers; the due occurrence is on that grid.
+        let covered = schedule
+            .recovery_pending
+            .as_ref()
+            .map(recovery::RecoveryCheckpoint::latest_fire);
+        match schedule.last_fire.max(covered) {
+            Some(last) => IntervalSchedule::new(interval_secs).latest_due(last, fired.fired_at),
+            None => Some(fired.fired_at),
+        }
+    }
+
     /// Create a new scheduler manager with the given configuration.
     pub fn new(config: SchedulerConfig) -> Self {
         let execution_slots = Arc::new(Semaphore::new(config.max_concurrent_executions.max(1)));
@@ -631,12 +673,6 @@ impl SchedulerManager {
         store.list().to_vec()
     }
 
-    /// Get total execution count.
-    pub async fn execution_count(&self) -> usize {
-        let exec_store = self.execution_store.lock().await;
-        exec_store.len()
-    }
-
     /// Get execution history for a schedule (most recent first).
     pub async fn execution_history(&self, schedule_id: &str) -> Vec<ScheduleExecution> {
         let exec_store = self.execution_store.lock().await;
@@ -714,21 +750,11 @@ impl SchedulerManager {
         info!("WorkflowDispatcher injected into SchedulerManager");
     }
 
-    /// Return a clone of the dispatcher, if one has been injected.
-    pub async fn dispatcher(&self) -> Option<Arc<dyn WorkflowDispatcher>> {
-        self.dispatcher.lock().await.clone()
-    }
-
     /// Inject the persistence adapter used to mirror runtime state to storage.
     pub async fn set_persistence(&self, persistence: Arc<dyn SchedulerPersistence>) {
         let mut guard = self.persistence.lock().await;
         *guard = Some(persistence);
         info!("Scheduler persistence injected into SchedulerManager");
-    }
-
-    /// Return a clone of the persistence adapter, if one has been injected.
-    pub async fn persistence(&self) -> Option<Arc<dyn SchedulerPersistence>> {
-        self.persistence.lock().await.clone()
     }
 
     /// Start the scheduler — spawns the trigger evaluation loop and executor loop.
@@ -1078,20 +1104,20 @@ impl SchedulerManager {
                     () = context.shutdown.notified() => return,
                     () = context.arm.wait_until_armed() => {},
                 }
-                let schedule = context
-                    .store
-                    .lock()
-                    .await
-                    .get(&advance.schedule_id)
-                    .cloned();
-                match schedule {
-                    Some(schedule) if schedule.enabled && context.arm.is_armed() => break,
-                    Some(_) => {}
-                    None => return,
-                }
-                tokio::select! {
+                let enabled = tokio::select! {
                     () = context.shutdown.notified() => return,
-                    () = tokio::time::sleep(Duration::from_millis(10)) => {},
+                    enabled = ScheduleStore::wait_until_enabled(
+                        &context.store,
+                        &advance.schedule_id,
+                    ) => enabled,
+                };
+                if !enabled {
+                    return;
+                }
+                // Disarming while the schedule was paused sends this back to
+                // wait for arming.
+                if context.arm.is_armed() {
+                    break;
                 }
             }
             let dispatcher = context.dispatcher.lock().await.clone();
@@ -1549,7 +1575,7 @@ impl SchedulerManager {
         execution_store.lock().await.record(record.clone());
         let updated_schedule = {
             let mut schedules = store.lock().await;
-            schedules.update_last_fire(&schedule.id, Self::cursor_time(fired, now));
+            Self::advance_cursor(&mut schedules, &schedule.id, fired, now);
             schedules.get(&schedule.id).cloned()
         };
         if let Some(updated_schedule) = &updated_schedule {
@@ -1597,7 +1623,7 @@ impl SchedulerManager {
         execution_store.lock().await.record(record.clone());
         let updated_schedule = {
             let mut schedules = store.lock().await;
-            schedules.update_last_fire(&schedule.id, Self::cursor_time(fired, now));
+            Self::advance_cursor(&mut schedules, &schedule.id, fired, now);
             schedules.get(&schedule.id).cloned()
         };
         if let Some(updated_schedule) = &updated_schedule {
@@ -2462,21 +2488,9 @@ impl SchedulerManager {
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {
         loop {
             if let Some(failed) = recovery_failed {
-                let enabled = store
-                    .lock()
-                    .await
-                    .get(schedule_id)
-                    .map(|schedule| schedule.enabled);
-                match enabled {
-                    Some(true) => {}
-                    Some(false) => {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                        continue;
-                    }
-                    None => {
-                        failed.store(true, Ordering::SeqCst);
-                        return None;
-                    }
+                if !ScheduleStore::wait_until_enabled(store, schedule_id).await {
+                    failed.store(true, Ordering::SeqCst);
+                    return None;
                 }
             }
             let permit = slots
@@ -2754,7 +2768,7 @@ impl SchedulerManager {
             // the durable cursor backwards while they drain.
             let updated_schedule = {
                 let mut store_guard = store.lock().await;
-                store_guard.update_last_fire(&schedule.id, Self::cursor_time(&fired, now));
+                Self::advance_cursor(&mut store_guard, &schedule.id, &fired, now);
                 store_guard.get(&schedule.id).cloned()
             };
             if let Some(updated_schedule) = &updated_schedule {
@@ -2995,12 +3009,13 @@ impl SchedulerManager {
         let mut store_guard = store.lock().await;
         let mut exec_guard = executor.lock().await;
         let mut exec_store_guard = execution_store.lock().await;
+        let now = Utc::now();
         let mut persisted = exec_guard.trigger_execution_at(
             schedule,
-            &mut store_guard,
             &mut exec_store_guard,
-            Self::cursor_time(fired, Utc::now()),
+            Self::cursor_time(fired, now),
         );
+        Self::advance_cursor(&mut store_guard, &schedule.id, fired, now);
         persisted.request_summary["cascade_depth"] = serde_json::json!(fired.cascade_depth);
         persisted.request_summary["is_recovery"] = serde_json::json!(fired.is_recovery);
         exec_store_guard.update(&persisted.execution_id, |record| {
@@ -3768,6 +3783,86 @@ mod tests {
         assert_eq!(snapshot.corrupt_journal_blocks, 1);
     }
 
+    /// Drive one interval schedule through evaluation ticks at `tick` spacing,
+    /// handling each fire `handling_delay` after its tick, and count fires.
+    fn count_interval_fires(
+        interval_secs: u64,
+        tick: TimeDelta,
+        ticks: i32,
+        handling_delay: TimeDelta,
+    ) -> usize {
+        let start = Utc::now();
+        let mut store = ScheduleStore::new();
+        store.register(Schedule::new(
+            "interval",
+            "interval",
+            TriggerConfig::Interval { interval_secs },
+            "wf",
+        ));
+        let mut fires = 0;
+        for index in 0..ticks {
+            let at = start + tick * index;
+            let schedule = store.get("interval").unwrap().clone();
+            if let Some(fired) = crate::trigger::evaluate_trigger(&schedule, at) {
+                fires += 1;
+                SchedulerManager::advance_cursor(
+                    &mut store,
+                    "interval",
+                    &fired,
+                    at + handling_delay,
+                );
+            }
+        }
+        fires
+    }
+
+    #[test]
+    fn interval_cadence_matches_its_interval_under_late_handling() {
+        // Ten intervals of 60 s, ticked every 30 s: one fire at start and one
+        // per interval, even though every fire is handled after its tick.
+        assert_eq!(
+            count_interval_fires(60, TimeDelta::seconds(30), 21, TimeDelta::milliseconds(5)),
+            11
+        );
+        assert_eq!(
+            count_interval_fires(
+                3600,
+                TimeDelta::seconds(30),
+                10 * 120 + 1,
+                TimeDelta::milliseconds(5)
+            ),
+            11
+        );
+    }
+
+    #[test]
+    fn a_late_interval_fire_advances_to_the_latest_due_occurrence() {
+        let start = Utc::now();
+        let mut store = ScheduleStore::new();
+        let mut schedule = Schedule::new(
+            "interval",
+            "interval",
+            TriggerConfig::Interval { interval_secs: 60 },
+            "wf",
+        );
+        schedule.last_fire = Some(start);
+        store.register(schedule);
+        let at = start + TimeDelta::seconds(200);
+        let fired = crate::trigger::evaluate_trigger(store.get("interval").unwrap(), at).unwrap();
+
+        SchedulerManager::advance_cursor(
+            &mut store,
+            "interval",
+            &fired,
+            at + TimeDelta::seconds(1),
+        );
+
+        assert_eq!(
+            store.get("interval").unwrap().last_fire,
+            Some(start + TimeDelta::seconds(180))
+        );
+    }
+
     #[tokio::test]
     async fn test_manager_register_and_get() {
         let mgr = SchedulerManager::with_defaults();
@@ -4034,7 +4129,7 @@ mod tests {
         mgr.arm();
         mgr.start(Duration::from_mins(1)).await;
         tokio::time::timeout(Duration::from_secs(2), async {
-            while mgr.execution_count().await == 0 {
+            while mgr.execution_store().lock().await.is_empty() {
                 tokio::task::yield_now().await;
             }
         })
@@ -4198,7 +4293,7 @@ mod tests {
         mgr.stop().await;
 
         // Should have fired at least once.
-        let count = mgr.execution_count().await;
+        let count = mgr.execution_store().lock().await.len();
         assert!(count >= 1, "Expected at least 1 execution, got {count}");
     }
 
@@ -5794,21 +5889,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_manager_dispatcher_none_by_default() {
-        let mgr = SchedulerManager::with_defaults();
-        assert!(mgr.dispatcher().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_manager_set_dispatcher() {
-        let mgr = SchedulerManager::with_defaults();
-        assert!(mgr.dispatcher().await.is_none());
-
-        mgr.set_dispatcher(Arc::new(AlwaysOkDispatcher)).await;
-        assert!(mgr.dispatcher().await.is_some());
-    }
-
-    #[tokio::test]
     async fn test_manager_persists_interval_execution() {
         let mgr = SchedulerManager::with_defaults();
         let persistence = Arc::new(RecordingPersistence::default());
@@ -5894,7 +5974,7 @@ mod tests {
         mgr.stop().await;
 
         assert_eq!(
-            mgr.execution_count().await,
+            mgr.execution_store().lock().await.len(),
             0,
             "Skip must move the recovery cursor instead of firing on the first tick"
         );
@@ -5953,6 +6033,76 @@ mod tests {
         assert!(delivered.is_ok(), "missed work was lost before arming");
     }
 
+    /// A restarted, armed manager whose only schedule is paused with a held
+    /// recovery batch.
+    async fn restarted_with_paused_recovery() -> (SchedulerManager, Arc<CountingDispatcher>) {
+        let initial = SchedulerManager::with_defaults();
+        let mut schedule = Schedule::new(
+            "paused-recovery",
+            "paused-recovery",
+            TriggerConfig::Interval {
+                interval_secs: 3600,
+            },
+            "wf",
+        )
+        .with_policies(SchedulePolicies {
+            missed_policy: Some(MissedPolicy::CatchUp),
+            ..SchedulePolicies::default()
+        });
+        schedule.last_fire = Some(Utc::now() - TimeDelta::hours(2));
+        initial.register(schedule).await;
+        initial.start(Duration::from_mins(1)).await;
+        assert!(initial.pause("paused-recovery").await);
+        let saved = initial.get_schedule("paused-recovery").await.unwrap();
+        initial.stop().await;
+
+        let restarted = SchedulerManager::with_defaults();
+        let dispatcher = Arc::new(CountingDispatcher::default());
+        restarted.set_dispatcher(dispatcher.clone()).await;
+        restarted.register(saved).await;
+        restarted.start(Duration::from_mins(1)).await;
+        restarted.arm();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        (restarted, dispatcher)
+    }
+
+    #[tokio::test]
+    async fn stop_ends_recovery_held_for_a_paused_schedule() {
+        let (mgr, dispatcher) = restarted_with_paused_recovery().await;
+
+        tokio::time::timeout(Duration::from_secs(2), mgr.stop())
+            .await
+            .expect("stop waited on recovery held for a paused schedule");
+
+        assert_eq!(dispatcher.total_calls().await, 0);
+        assert_eq!(mgr.runtime_status(), SchedulerRuntimeStatus::Stopped);
+    }
+
+    #[tokio::test]
+    async fn removing_a_paused_schedule_ends_its_held_recovery() {
+        let (mgr, dispatcher) = restarted_with_paused_recovery().await;
+        let recovery = mgr
+            .runtime
+            .lock()
+            .unwrap()
+            .recovery_handle
+            .as_ref()
+            .unwrap()
+            .abort_handle();
+
+        assert!(mgr.remove("paused-recovery").await);
+        let ended = tokio::time::timeout(Duration::from_secs(2), async {
+            while !recovery.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        mgr.stop().await;
+
+        assert!(ended.is_ok(), "removal left recovery waiting");
+        assert_eq!(dispatcher.total_calls().await, 0);
+    }
+
     #[tokio::test]
     async fn paused_checkpoint_resumes_recovery_after_restart() {
         let mgr = SchedulerManager::with_defaults();
@@ -5998,6 +6148,103 @@ mod tests {
             resumed.is_ok(),
             "pending recovery was stranded after resume"
         );
+    }
+
+    /// Counts how often the wrapped future is polled.
+    struct CountPolls<F> {
+        inner: std::pin::Pin<Box<F>>,
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl<F: std::future::Future> std::future::Future for CountPolls<F> {
+        type Output = F::Output;
+
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<F::Output> {
+            let this = self.get_mut();
+            this.polls.fetch_add(1, Ordering::SeqCst);
+            this.inner.as_mut().poll(cx)
+        }
+    }
+
+    fn store_with_paused(id: &str) -> Arc<Mutex<ScheduleStore>> {
+        let mut store = ScheduleStore::new();
+        let mut schedule = Schedule::new(
+            id,
+            id,
+            TriggerConfig::Interval {
+                interval_secs: 3600,
+            },
+            "wf",
+        );
+        schedule.enabled = false;
+        store.register(schedule);
+        Arc::new(Mutex::new(store))
+    }
+
+    /// Start a recovery dispatch waiting for its paused schedule; return its
+    /// task, its poll count, and its recovery failure flag.
+    async fn paused_permit_waiter(
+        store: &Arc<Mutex<ScheduleStore>>,
+    ) -> (
+        JoinHandle<Option<tokio::sync::OwnedSemaphorePermit>>,
+        Arc<AtomicUsize>,
+        Arc<AtomicBool>,
+    ) {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let slots = Arc::new(Semaphore::new(1));
+        let waiter = {
+            let store = Arc::clone(store);
+            let failed = Arc::clone(&failed);
+            async move {
+                SchedulerManager::acquire_execution_permit(&slots, &store, "paused", Some(&failed))
+                    .await
+            }
+        };
+        let handle = tokio::spawn(CountPolls {
+            inner: Box::pin(waiter),
+            polls: Arc::clone(&polls),
+        });
+        // Paused time advances through every timer the waiter sets.
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        (handle, polls, failed)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_recovery_permit_waits_for_resume_without_polling() {
+        let store = store_with_paused("paused");
+        let (handle, polls, failed) = paused_permit_waiter(&store).await;
+        assert!(!handle.is_finished());
+        assert!(
+            polls.load(Ordering::SeqCst) <= 3,
+            "{} polls while paused",
+            polls.load(Ordering::SeqCst)
+        );
+
+        assert!(store.lock().await.set_enabled("paused", true));
+        let permit = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("resume did not wake the waiter")
+            .unwrap();
+        assert!(permit.is_some());
+        assert!(!failed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_recovery_permit_ends_when_its_schedule_is_removed() {
+        let store = store_with_paused("paused");
+        let (handle, _, failed) = paused_permit_waiter(&store).await;
+
+        assert!(store.lock().await.remove("paused"));
+        let permit = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("removal did not wake the waiter")
+            .unwrap();
+        assert!(permit.is_none());
+        assert!(failed.load(Ordering::SeqCst));
     }
 
     struct SlotGateDispatcher {
@@ -7095,7 +7342,7 @@ mod tests {
             .emit_event(incoming("crash.found", serde_json::json!({"target": "t"})))
             .await;
         assert!(matched.is_empty());
-        assert_eq!(mgr.execution_count().await, 0);
+        assert_eq!(mgr.execution_store().lock().await.len(), 0);
     }
 
     /// Persistence double that can park the executor inside

@@ -327,7 +327,7 @@ them.
 | Module | Methods |
 | --- | --- |
 | `container/lifecycle.rs` | `new`, `stubbed`, `with_store`, `with_store_path`, `with_guardrails`, `with_provider_pool`, `bootstrap`, `provider_pool`, `store`, `guardrails`, `diagnostics`, `checkpoint_manager`, `session_manager`, `session_turn_lock`, `reload_providers`, `track_agent`, `clear_workspace`, `delete_project`, `clear_knowledge` |
-| `container/chat.rs` | `chat_send`, `chat_history`, `create_chat_session`, `delete_chat_session`, `chat_branch`, `chat_branches`, `chat_checkpoints`, `chat_create_checkpoint`, `chat_rollback_last`, `chat_rollback_to` |
+| `container/chat.rs` | `chat_history`, `create_chat_session`, `delete_chat_session`, `chat_branch`, `chat_branches`, `chat_checkpoints`, `chat_rollback_last`, `chat_rollback_to` |
 | `container/discovery.rs` | `discover`, `rank`, `schedulable_targets` |
 | `container/harness.rs` | `harness_draft`, `harness_compile`, `harness_generate`, `harness_refine`, `harness_smoke`, `harness_promote`, `harness_promote_with_findings`, `harness_review_queue`, `generate_seeds`, `generate_seeds_llm` |
 | `container/run.rs` | `run_campaign`, `start_fuzzer`, `run_fuzzer`, `replay_run`, `run_syzkaller`, `run_control_status`, `request_run_cancel`, `cancel_run`, `cancel_all_runs`, `active_run_ids` |

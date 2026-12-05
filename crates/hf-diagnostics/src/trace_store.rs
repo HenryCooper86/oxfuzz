@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::types::{Observation, Score, Trace, TraceStatus};
+use crate::types::{Observation, Trace, TraceStatus};
 
 /// Errors from trace storage operations.
 #[derive(Debug, thiserror::Error)]
@@ -52,23 +52,17 @@ pub trait TraceStore: Send + Sync {
     /// Get all observations for a trace (flat list).
     async fn get_observations(&self, trace_id: Uuid) -> Result<Vec<Observation>, TraceStoreError>;
 
-    /// Insert a score.
-    async fn insert_score(&self, score: Score) -> Result<(), TraceStoreError>;
-
-    /// Get scores for a trace.
-    async fn get_scores(&self, trace_id: Uuid) -> Result<Vec<Score>, TraceStoreError>;
-
     /// Delete traces older than a given date (retention cleanup).
     async fn delete_before(&self, before: DateTime<Utc>) -> Result<u64, TraceStoreError>;
 
     /// Delete all traces belonging to a specific session.
     ///
-    /// Implementations must also remove related observations and scores.
+    /// Implementations must also remove related observations.
     async fn delete_traces_by_session(&self, session_id: &str) -> Result<u64, TraceStoreError>;
 
     /// Delete every diagnostics trace.
     ///
-    /// Implementations must also remove related observations and scores.
+    /// Implementations must also remove related observations.
     async fn delete_all_traces(&self) -> Result<u64, TraceStoreError>;
 
     /// List traces belonging to a specific session.
@@ -128,12 +122,6 @@ impl<T: TraceStore + ?Sized> TraceStore for std::sync::Arc<T> {
     async fn get_observations(&self, trace_id: Uuid) -> Result<Vec<Observation>, TraceStoreError> {
         (**self).get_observations(trace_id).await
     }
-    async fn insert_score(&self, score: Score) -> Result<(), TraceStoreError> {
-        (**self).insert_score(score).await
-    }
-    async fn get_scores(&self, trace_id: Uuid) -> Result<Vec<Score>, TraceStoreError> {
-        (**self).get_scores(trace_id).await
-    }
     async fn delete_before(&self, before: DateTime<Utc>) -> Result<u64, TraceStoreError> {
         (**self).delete_before(before).await
     }
@@ -163,7 +151,6 @@ impl<T: TraceStore + ?Sized> TraceStore for std::sync::Arc<T> {
 pub struct InMemoryTraceStore {
     traces: RwLock<HashMap<Uuid, Trace>>,
     observations: RwLock<HashMap<Uuid, Vec<Observation>>>,
-    scores: RwLock<HashMap<Uuid, Vec<Score>>>,
 }
 
 impl InMemoryTraceStore {
@@ -260,26 +247,6 @@ impl TraceStore for InMemoryTraceStore {
             .unwrap_or_default())
     }
 
-    async fn insert_score(&self, score: Score) -> Result<(), TraceStoreError> {
-        self.scores
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(score.trace_id)
-            .or_default()
-            .push(score);
-        Ok(())
-    }
-
-    async fn get_scores(&self, trace_id: Uuid) -> Result<Vec<Score>, TraceStoreError> {
-        Ok(self
-            .scores
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&trace_id)
-            .cloned()
-            .unwrap_or_default())
-    }
-
     async fn delete_before(&self, before: DateTime<Utc>) -> Result<u64, TraceStoreError> {
         let mut traces = self
             .traces
@@ -296,14 +263,9 @@ impl TraceStore for InMemoryTraceStore {
             .observations
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut score_map = self
-            .scores
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for id in &ids_to_remove {
             traces.remove(id);
             obs_map.remove(id);
-            score_map.remove(id);
         }
 
         Ok(count)
@@ -330,14 +292,9 @@ impl TraceStore for InMemoryTraceStore {
             .observations
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut score_map = self
-            .scores
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for id in &ids_to_remove {
             traces.remove(id);
             obs_map.remove(id);
-            score_map.remove(id);
         }
 
         Ok(count)
@@ -351,10 +308,6 @@ impl TraceStore for InMemoryTraceStore {
         let count = traces.len() as u64;
         traces.clear();
         self.observations
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        self.scores
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -508,11 +461,7 @@ mod tests {
         store.insert_trace(other_trace.clone()).await.unwrap();
 
         let observation = Observation::new(trace.id, ObservationType::Generation, "target");
-        let observation_id = observation.id;
         store.insert_observation(observation).await.unwrap();
-        let mut quality_score = Score::numeric(trace.id, "quality", 1.0, ScoreSource::System);
-        quality_score.observation_id = Some(observation_id);
-        store.insert_score(quality_score).await.unwrap();
 
         let other_observation =
             Observation::new(other_trace.id, ObservationType::Generation, "other");
@@ -526,7 +475,6 @@ mod tests {
         assert_eq!(deleted, 1);
         assert!(store.get_trace(trace.id).await.is_err());
         assert!(store.get_observations(trace.id).await.unwrap().is_empty());
-        assert!(store.get_scores(trace.id).await.unwrap().is_empty());
         assert!(store.get_trace(other_trace.id).await.is_ok());
         assert_eq!(
             store.get_observations(other_trace.id).await.unwrap().len(),

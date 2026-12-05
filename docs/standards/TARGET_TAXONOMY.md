@@ -59,13 +59,48 @@ pub enum Sanitizer { None, Address, Undefined, Memory, Thread }
 
 ## 5. Complexity
 
-A coarse score 0..=100 approximating cyclomatic complexity, derived from
-Tree-sitter node counts (branches + loops + operators).
+A coarse score 1..=100 approximating cyclomatic complexity: one plus the
+branches, loops and operators of the function body, capped at 100
+(`MAX_COMPLEXITY` in the scanner). C and C++ count Tree-sitter nodes; the
+Rust, Go, Python, Java and JavaScript scanners count control-flow keywords
+lexically.
 
 ## 6. Fit Score
 
-A 0.0..=1.0 score combining: input surface, complexity, sanitizer
-applicability, absence of existing harness, and LLM rationale.
+A 0.0..=1.0 heuristic score computed from the candidate's own signature and
+body, then adjusted by project-level bonuses and penalties. It reads no
+sanitizer, harness-existence or LLM input; the optional LLM ranking runs
+afterwards and is a separate step.
+
+Base score (`compute_fit_score`, weights sum to 0.77):
+
+| Input | Contribution |
+| --- | --- |
+| Has parameters | 0.15 |
+| Kind is `Parser` (parser-like name) | +0.25 |
+| Input surface `Bytes` | +0.15 |
+| Input surface `Structured` | +0.05 |
+| Input surface `File` or `Stdin` | +0.00 |
+| Byte buffer paired with an integer length | +0.10 |
+| Complexity | complexity / 100 * 0.10 |
+| Two or more parameters | +0.02 |
+
+Adjustments, applied in this order (C and C++ only for the first two):
+
+- Reachability bonus: up to +0.15, logarithmic in the complexity reachable
+  from the target through project-defined calls, saturating at 2000.
+- Public-entry bonus: +0.08 for a function declared in a header that sits
+  nearer the project root than its definition, or under `include`, `inc`,
+  `api` or `public`. A `Function` so declared becomes `ApiEntry`. For C++
+  the `.h` and `.hxx` headers are read for declarations only.
+- Auxiliary-directory penalty: -0.30 when the file lies under a directory
+  such as `test`, `examples`, `bench`, `fuzz`, `demo`, `support` or `docs`
+  below the project root.
+- Path-input penalty: -0.20 when the first parameter is a path or file
+  system rather than data.
+
+The result is clamped to 0.0..=1.0. A shipped fuzz harness
+(`ShippedHarness`) carries the fixed score 0.4.
 
 ## 7. Persistence Identity
 

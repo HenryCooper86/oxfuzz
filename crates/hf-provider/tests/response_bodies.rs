@@ -146,12 +146,9 @@ async fn every_backend_bounds_http_errors_and_stream_handshake_errors() {
                     "{backend}/{status}: {error}"
                 );
             }
-            let calls = if status == 429 && backend != "ollama" {
-                4
-            } else {
-                2
-            };
-            assert_eq!(fixture.calls.load(Ordering::SeqCst), calls);
+            // A 429 without a Retry-After header defaults to 60 s, which exceeds
+            // the in-call retry cap, so it is not retried in place.
+            assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
             assert_eq!(pool.provider_statuses().await[0].active_requests, 0);
         }
     }

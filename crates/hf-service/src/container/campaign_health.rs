@@ -177,12 +177,16 @@ impl ServiceContainer {
             }) {
                 summary.stalled.push(run.id);
             }
-            if matches!(
-                run.status,
-                hf_storage::RunStatus::Done
-                    | hf_storage::RunStatus::Failed
-                    | hf_storage::RunStatus::Cancelled
-            ) && closeout_is_unprocessed(store, run.id).await?
+            // A run without a harness-backed config (a kernel campaign) is
+            // one closeout cannot address, so it never has work to process.
+            if run.config.is_some()
+                && matches!(
+                    run.status,
+                    hf_storage::RunStatus::Done
+                        | hf_storage::RunStatus::Failed
+                        | hf_storage::RunStatus::Cancelled
+                )
+                && closeout_is_unprocessed(store, run.id).await?
             {
                 summary.unprocessed.push(run.id);
             }
@@ -409,7 +413,14 @@ impl ServiceContainer {
                 managed_invocations_alive: live.managed_invocations_alive,
                 free_disk_bytes,
             };
-            let input = input_from_telemetry(&run, &telemetry)?;
+            let mut input = input_from_telemetry(&run, &telemetry)?;
+            if live.last_progress_at.is_none() {
+                // An engine that has reported nothing has been silent since
+                // its invocation began.
+                input.progress_stale_secs = live
+                    .invocation_started_at
+                    .and_then(|started| seconds_since(observed_at, started));
+            }
             return Ok(GatheredHealth {
                 input,
                 telemetry: Some(telemetry),
@@ -602,13 +613,65 @@ mod tests {
         let mut run = hf_storage::RunRecord::new(
             project.to_string_lossy(),
             hf_core::engine::EngineKind::LibFuzzer,
-            None,
+            Some(harness_run_config()),
             started_at,
         );
         run.id = id;
         run.status = status;
         run.kind = kind;
         store.insert_run(&run).await.unwrap();
+    }
+
+    fn harness_run_config() -> hf_core::engine::FuzzRunConfig {
+        hf_core::engine::FuzzRunConfig {
+            harness_id: Uuid::from_u128(99),
+            engine: hf_core::engine::EngineKind::LibFuzzer,
+            duration: None,
+            max_mem_mb: 512,
+            max_cpus: 1,
+            seed_corpus: None,
+            sanitizer: hf_core::target::Sanitizer::Address,
+            env: Vec::new(),
+            extra_args: Vec::new(),
+            seed: None,
+            replay_of: None,
+            input_manifest_sha256: None,
+            input_timeout: None,
+            resume: false,
+            cmplog: false,
+            stdin_input: false,
+        }
+    }
+
+    /// A kernel campaign fuzzes an image, not a harness, so it retains no
+    /// run config and closeout cannot address it. It has nothing to process.
+    #[tokio::test]
+    async fn a_kernel_campaign_is_never_listed_unprocessed() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(directory.path()).unwrap();
+        let store = Arc::new(
+            hf_storage::Store::connect(directory.path().join("kernel.db"))
+                .await
+                .unwrap(),
+        );
+        let mut kernel = hf_storage::RunRecord::new(
+            project.to_string_lossy(),
+            hf_core::engine::EngineKind::Syzkaller,
+            None,
+            Utc::now() - chrono::Duration::minutes(5),
+        );
+        kernel.status = hf_storage::RunStatus::Done;
+        kernel.kind = hf_storage::RunKind::Campaign;
+        store.insert_run(&kernel).await.unwrap();
+        let container =
+            ServiceContainer::new(Arc::new(hf_runtime::StubRuntime), None).with_store(store);
+
+        let summary = container
+            .morning_health_summary(&project, Utc::now())
+            .await
+            .unwrap();
+
+        assert!(summary.unprocessed.is_empty(), "{:?}", summary.unprocessed);
     }
 
     async fn complete_closeout(store: &hf_storage::Store, run_id: Uuid) {
@@ -734,5 +797,50 @@ mod tests {
         assert!(summary.stalled.is_empty());
         assert_eq!(summary.interrupted, vec![interrupted]);
         assert_eq!(summary.unprocessed, vec![blocked_closeout]);
+    }
+
+    /// An engine that has run past the stale interval without reporting any
+    /// progress at all is the stalest worker there is.
+    #[tokio::test]
+    async fn a_worker_that_never_reported_progress_goes_stale() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            hf_storage::Store::connect(directory.path().join("stale.db"))
+                .await
+                .unwrap(),
+        );
+        let run_id = Uuid::new_v4();
+        insert_summary_run(
+            &store,
+            run_id,
+            directory.path(),
+            hf_storage::RunStatus::Running,
+            hf_storage::RunKind::Campaign,
+            Utc::now(),
+        )
+        .await;
+        let container =
+            ServiceContainer::new(Arc::new(hf_runtime::StubRuntime), None).with_store(store);
+        assert!(container.campaign_telemetry.prepare_with_limit(run_id, 16));
+        let _invocation = container
+            .campaign_telemetry
+            .register_invocation(run_id)
+            .unwrap();
+        let settings = CampaignHealthSettings::default();
+        let later = Utc::now()
+            + chrono::Duration::seconds(i64::try_from(settings.stale_progress_secs).unwrap() + 60);
+
+        let gathered = container
+            .gather_campaign_health(run_id, later)
+            .await
+            .unwrap();
+        let report = assess_campaign_health(&gathered.input, &settings);
+
+        assert!(
+            report.events.iter().any(|event| event.condition
+                == crate::campaign_health::HealthCondition::WorkerStatsStale),
+            "{:?}",
+            report.events
+        );
     }
 }

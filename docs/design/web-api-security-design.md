@@ -29,7 +29,11 @@ the same single-principal model as the desktop shell. An open-access server
 any other local process, which could read the prompt and approve its own turn,
 so it keeps the environment gate: a gated action is denied with guidance unless
 `HF_AUTO_APPROVE` is set, no prompt is published, and `POST /chat/permission`
-returns `403`. A prompt that reaches no connected `/events` client (or fails
+returns `403`. `GET /chat/permission/pending` lists the prompts still waiting,
+as they were announced but with the seconds left, so a browser whose event
+stream lagged or reconnected shows a prompt it missed; it answers nothing, needs
+the token, and returns `403` on an open-access server like the answer route.
+A prompt that reaches no connected `/events` client (or fails
 the SSE size limit) is denied at once with a logged reason instead of waiting
 for the five-minute approval timeout, so a headless caller of `/chat/agent`
 gets its answer immediately.

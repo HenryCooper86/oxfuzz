@@ -138,26 +138,26 @@ impl RuntimeAdapter for MinimizeRuntime {
             exit_code: i32::from(!clean),
             stdout: String::new(),
             stderr: if matches!(self.outcome, MinimizeOutcome::LeakPids) {
-                format!("=={count}==ERROR: LeakSanitizer: detected memory leaks\n#0 parse_input")
+                format!("=={count}==ERROR: LeakSanitizer: detected memory leaks\n    #0 0x4f2a80 in parse_input /work/parse.c:1:2")
             } else if matches!(
                 self.outcome,
                 MinimizeOutcome::UbsanAddresses | MinimizeOutcome::DifferentUbsanClass
             ) {
                 if minimized_replay && matches!(self.outcome, MinimizeOutcome::DifferentUbsanClass)
                 {
-                    "parse.c:1:2: runtime error: signed integer overflow: 1 + 2 cannot be represented\n#0 parse_input".to_owned()
+                    "parse.c:1:2: runtime error: signed integer overflow: 1 + 2 cannot be represented\n    #0 0x4f2a80 in parse_input /work/parse.c:1:2".to_owned()
                 } else {
-                    format!("parse.c:1:2: runtime error: load of misaligned address 0x{count:08x} for type 'int'\n#0 parse_input")
+                    format!("parse.c:1:2: runtime error: load of misaligned address 0x{count:08x} for type 'int'\n    #0 0x4f2a80 in parse_input /work/parse.c:1:2")
                 }
             } else if clean {
                 String::new()
             } else if different_class {
-                "ERROR: AddressSanitizer: heap-use-after-free\n#0 parse_input".to_owned()
+                "ERROR: AddressSanitizer: heap-use-after-free\n    #0 0x4f2a80 in parse_input /work/parse.c:1:2".to_owned()
             } else if different {
-                "ERROR: AddressSanitizer: heap-buffer-overflow\n#0 different_failure".to_owned()
+                "ERROR: AddressSanitizer: heap-buffer-overflow\n    #0 0x4f2b10 in different_failure /work/parse.c:9:2".to_owned()
             } else {
                 format!(
-                    "ERROR: AddressSanitizer: heap-buffer-overflow\n#0 parse_input\n{}",
+                    "ERROR: AddressSanitizer: heap-buffer-overflow\n    #0 0x4f2a80 in parse_input /work/parse.c:1:2\n{}",
                     if minimized_replay {
                         "candidate replay"
                     } else {

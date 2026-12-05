@@ -23,7 +23,7 @@ pub struct IntraTurnPruningReport {
     /// Number of messages removed from working history.
     pub messages_removed: usize,
     /// Estimated tokens saved.
-    pub tokens_saved: u32,
+    pub tokens_saved: usize,
     /// Whether pruning was skipped (below threshold or iteration gate).
     pub skipped: bool,
 }
@@ -45,7 +45,7 @@ impl IntraTurnPruningReport {
 pub struct IntraTurnPruner {
     enabled: bool,
     min_iteration: u32,
-    token_threshold: u32,
+    token_threshold: usize,
     extra_patterns: Vec<String>,
 }
 
@@ -55,7 +55,7 @@ impl IntraTurnPruner {
         Self {
             enabled: config.enabled,
             min_iteration: config.min_iteration,
-            token_threshold: config.token_threshold,
+            token_threshold: usize::try_from(config.token_threshold).unwrap_or(usize::MAX),
             extra_patterns: Vec::new(),
         }
     }
@@ -80,7 +80,7 @@ impl IntraTurnPruner {
 
         // Collect message IDs to remove and their token costs.
         let mut remove_ids: HashSet<String> = HashSet::new();
-        let mut candidate_tokens: u32 = 0;
+        let mut candidate_tokens: usize = 0;
 
         // Find the index of the last assistant+tool boundary to protect it.
         let last_assistant_idx = Self::find_last_assistant_tool_boundary(working_history);
@@ -119,7 +119,7 @@ impl IntraTurnPruner {
         Self::ensure_structural_integrity(working_history, &mut remove_ids);
 
         // Recalculate tokens after structural integrity adjustments.
-        let tokens_saved: u32 = working_history
+        let tokens_saved: usize = working_history
             .iter()
             .filter(|m| remove_ids.contains(&m.message_id))
             .map(|m| estimate_tokens(&m.content))
@@ -171,7 +171,7 @@ impl IntraTurnPruner {
         messages: &[Message],
         last_boundary: Option<usize>,
         remove_ids: &mut HashSet<String>,
-        candidate_tokens: &mut u32,
+        candidate_tokens: &mut usize,
     ) {
         for (i, msg) in messages.iter().enumerate() {
             if msg.role != Role::Tool {
@@ -221,7 +221,7 @@ impl IntraTurnPruner {
         messages: &[Message],
         last_boundary: Option<usize>,
         remove_ids: &mut HashSet<String>,
-        candidate_tokens: &mut u32,
+        candidate_tokens: &mut usize,
     ) {
         let assistant_msgs: Vec<(usize, &Message)> = messages
             .iter()
@@ -296,7 +296,7 @@ impl IntraTurnPruner {
         messages: &[Message],
         last_boundary: Option<usize>,
         remove_ids: &mut HashSet<String>,
-        candidate_tokens: &mut u32,
+        candidate_tokens: &mut usize,
     ) {
         for (i, msg) in messages.iter().enumerate() {
             if msg.role != Role::Tool {

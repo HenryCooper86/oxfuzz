@@ -3,6 +3,7 @@
 use hf_core::error::ClassifiedError;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -30,9 +31,16 @@ const EARLY_CANCEL_TTL: Duration = Duration::from_secs(30);
 /// Upper bound on remembered early cancels; the oldest is evicted first.
 const EARLY_CANCEL_CAPACITY: usize = 64;
 
+/// One running operation: its stop signal and, when it works on one, the
+/// project it belongs to.
+struct Operation {
+    cancel: CancellationToken,
+    project: Option<PathBuf>,
+}
+
 #[derive(Default)]
 struct RegistryState {
-    operations: HashMap<Uuid, CancellationToken>,
+    operations: HashMap<Uuid, Operation>,
     /// Cancels that arrived before their operation registered, with arrival time.
     early_cancels: HashMap<Uuid, Instant>,
 }
@@ -86,12 +94,34 @@ impl OperationRegistry {
     /// never reach two operations, and an id cancelled before it registered
     /// ([`ClassifiedError::Cancelled`]).
     pub(crate) fn register(&self, id: Uuid) -> Result<OperationRegistration, ClassifiedError> {
-        self.register_at(id, Instant::now())
+        self.register_at(id, None, Instant::now())
+    }
+
+    /// [`Self::register`] for an operation on `project`, which
+    /// [`Self::project`] reports while the operation runs.
+    ///
+    /// # Errors
+    /// As [`Self::register`].
+    pub(crate) fn register_for(
+        &self,
+        id: Uuid,
+        project: &Path,
+    ) -> Result<OperationRegistration, ClassifiedError> {
+        self.register_at(id, Some(project.to_path_buf()), Instant::now())
+    }
+
+    /// The project of a running operation registered with one.
+    pub(crate) fn project(&self, id: Uuid) -> Option<PathBuf> {
+        self.state()
+            .operations
+            .get(&id)
+            .and_then(|operation| operation.project.clone())
     }
 
     fn register_at(
         &self,
         id: Uuid,
+        project: Option<PathBuf>,
         now: Instant,
     ) -> Result<OperationRegistration, ClassifiedError> {
         let mut state = self.state();
@@ -105,7 +135,13 @@ impl OperationRegistry {
             )));
         }
         let cancel = CancellationToken::new();
-        state.operations.insert(id, cancel.clone());
+        state.operations.insert(
+            id,
+            Operation {
+                cancel: cancel.clone(),
+                project,
+            },
+        );
         Ok(OperationRegistration {
             registry: self.clone(),
             id,
@@ -120,8 +156,8 @@ impl OperationRegistry {
 
     fn cancel_at(&self, id: Uuid, now: Instant) -> OperationCancelOutcome {
         let mut state = self.state();
-        if let Some(cancel) = state.operations.get(&id) {
-            cancel.cancel();
+        if let Some(operation) = state.operations.get(&id) {
+            operation.cancel.cancel();
             return OperationCancelOutcome::Accepted;
         }
         // Not registered: it may still be in its request prelude. Remember the
@@ -210,7 +246,7 @@ mod tests {
         let stale = Uuid::new_v4();
         registry.cancel_at(stale, start);
         let later = start + EARLY_CANCEL_TTL + Duration::from_secs(1);
-        assert!(registry.register_at(stale, later).is_ok(), "expired");
+        assert!(registry.register_at(stale, None, later).is_ok(), "expired");
 
         let first = Uuid::new_v4();
         registry.cancel_at(first, start);
@@ -219,9 +255,29 @@ mod tests {
         }
         assert_eq!(registry.state().early_cancels.len(), EARLY_CANCEL_CAPACITY);
         assert!(
-            registry.register_at(first, start).is_ok(),
+            registry.register_at(first, None, start).is_ok(),
             "the oldest was evicted"
         );
+    }
+
+    #[test]
+    fn an_operation_reports_its_project_only_while_it_runs() {
+        let registry = OperationRegistry::default();
+        let (committed, dropped, plain) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut first = registry
+            .register_for(committed, Path::new("/work/a"))
+            .unwrap();
+        let second = registry
+            .register_for(dropped, Path::new("/work/b"))
+            .unwrap();
+        let _third = registry.register(plain).unwrap();
+
+        assert_eq!(registry.project(committed), Some(PathBuf::from("/work/a")));
+        assert_eq!(registry.project(plain), None);
+        first.commit();
+        drop(second);
+        assert_eq!(registry.project(committed), None);
+        assert_eq!(registry.project(dropped), None);
     }
 
     #[test]

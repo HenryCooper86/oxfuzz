@@ -1128,3 +1128,28 @@ fn the_absent_error_case_is_not_marked_as_system_text() {
         "the Chinese fallback must not be marked as system text:\n{zh}"
     );
 }
+
+#[test]
+fn workflow_failed_column_counts_only_failed_operations() {
+    let data = mixed_data();
+    let report = render_automotive_report(&data, &AutomotiveLabels::english());
+
+    let failed_column: usize = report
+        .lines()
+        .skip_while(|line| *line != "## Campaign Workflow")
+        .skip(4)
+        .take(5)
+        .map(|row| {
+            row.trim_end_matches('|')
+                .rsplit('|')
+                .next()
+                .unwrap()
+                .trim()
+                .parse::<usize>()
+                .unwrap()
+        })
+        .sum();
+
+    assert_eq!(failed_column, data.metrics().failed_operation_count);
+    assert!(report.contains("| Deterministic mutation generation | Attention | 0 | 0 |"));
+}

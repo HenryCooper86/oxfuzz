@@ -100,10 +100,12 @@ impl DisplayTranscriptStore for JsonlDisplayTranscriptStore {
                 message: format!("write to display transcript: {e}"),
             })?;
 
-        file.flush()
+        // Rollback requires the display transcript to hold at least as many
+        // messages as the context transcript, which syncs each append.
+        file.sync_all()
             .await
             .map_err(|e| SessionError::TranscriptError {
-                message: format!("flush display transcript: {e}"),
+                message: format!("sync display transcript: {e}"),
             })?;
 
         Ok(())

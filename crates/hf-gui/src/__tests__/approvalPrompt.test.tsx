@@ -10,7 +10,9 @@ import { I18nProvider } from "../i18n";
 const transport = vi.hoisted(() => ({
   emit: undefined as undefined | ((payload: unknown) => void),
   close: undefined as undefined | ((payload: unknown) => void),
-  invoke: vi.fn(async () => true),
+  streams: {} as Record<string, () => void>,
+  pending: [] as unknown[],
+  invoke: vi.fn(async (...args: unknown[]) => (args[0] === "chat_pending_permissions" ? transport.pending : true)),
 }));
 vi.mock("../lib", () => ({
   getTransport: () => ({
@@ -23,6 +25,10 @@ vi.mock("../lib", () => ({
       if (event === "chat:permission_closed") {
         transport.close = payload => handler({ payload });
         return () => { transport.close = undefined; };
+      }
+      if (event === "stream:connected" || event === "stream:lagged") {
+        transport.streams[event] = () => handler({ payload: undefined });
+        return () => { delete transport.streams[event]; };
       }
       return () => {};
     },
@@ -39,7 +45,7 @@ const button = (label: string) => [...host.querySelectorAll("button")].find(b =>
 beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.useFakeTimers();
-  transport.invoke.mockClear(); toast.mockClear();
+  transport.invoke.mockClear(); toast.mockClear(); transport.pending = [];
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
   await act(async () => root.render(<I18nProvider><ApprovalPrompt /></I18nProvider>));
 });
@@ -101,4 +107,39 @@ it("withdraws a prompt the backend closed, such as one of a stopped chat turn", 
   await act(async () => transport.close!({ id: "b" }));
   expect(dialog()).toBeNull();
   expect(transport.invoke).not.toHaveBeenCalled();
+});
+
+// In web mode a prompt event can be lost: the SSE stream lagged and dropped
+// events, or the connection was down when the prompt was announced. The
+// backend keeps the waiting prompts; the dialog reads them on reconnect and
+// on lag, and only shows them.
+it("shows a prompt missed while the event stream was down once it reconnects, without answering it", async () => {
+  transport.pending = [request("a", "run libfuzzer for 60s")];
+  await act(async () => transport.streams["stream:connected"]());
+  expect(transport.invoke).toHaveBeenCalledWith("chat_pending_permissions");
+  expect(host.textContent).toContain("run libfuzzer for 60s");
+  expect(transport.invoke.mock.calls.map(([command]) => command)).toEqual(["chat_pending_permissions"]);
+});
+
+it("adds only the prompts not already shown when the stream lags", async () => {
+  await act(async () => transport.emit!(request("a", "run libfuzzer for 60s")));
+  transport.pending = [request("a", "run libfuzzer for 60s"), request("b", "write host file: /tmp/x")];
+  await act(async () => transport.streams["stream:lagged"]());
+  await act(async () => transport.streams["stream:lagged"]());
+  expect(host.textContent).toContain("1 more waiting");
+  await act(async () => button("Deny").click());
+  expect(host.textContent).toContain("write host file: /tmp/x");
+  expect(host.textContent).not.toContain("more waiting");
+  await act(async () => button("Deny").click());
+  expect(dialog()).toBeNull();
+});
+
+it("does not bring back a prompt answered or withdrawn before a stale list arrived", async () => {
+  await act(async () => transport.emit!(request("a", "run libfuzzer for 60s")));
+  await act(async () => transport.emit!(request("b", "write host file: /tmp/x")));
+  await act(async () => button("Deny").click());
+  await act(async () => transport.close!({ id: "b" }));
+  transport.pending = [request("a", "run libfuzzer for 60s"), request("b", "write host file: /tmp/x")];
+  await act(async () => transport.streams["stream:lagged"]());
+  expect(dialog()).toBeNull();
 });

@@ -21,6 +21,7 @@ _CLASSIC_CAN_PAYLOAD_BYTES = 8
 _CAN_FD_PAYLOAD_BYTES = 64
 _STANDARD_CAN_ID_MAX = 0x7FF
 _EXTENDED_CAN_ID_MAX = 0x1FFFFFFF
+_SINGLE_FRAME_MAX_PAYLOAD_BYTES = 7
 _VCAN_NAME = re.compile(r"vcan[0-9]{1,3}\Z")
 
 CommandRunner = Callable[[tuple[str, ...]], int]
@@ -35,6 +36,31 @@ class _FrameSpec:
     is_fd: bool
     bitrate_switch: bool
     error_state_indicator: bool
+
+
+def classify_uds_reply(service: int, data: bytes) -> tuple[bool, int | None] | None:
+    """Classify the first ISO-TP data of a reply to the UDS request ``service``.
+
+    Returns ``(supported, nrc)``, or ``None`` when the frame is not that
+    request's answer: a positive response must be ``service + 0x40`` and a
+    negative response must name ``service``. A First Frame already carries the
+    response service byte of a multi-frame positive response."""
+    if not data:
+        return None
+    pci_type = data[0] >> 4
+    if pci_type == 0x0:
+        uds = data[1 : 1 + (data[0] & 0x0F)]
+    elif pci_type == 0x1:
+        uds = data[2:]
+    else:
+        return None
+    if not uds:
+        return None
+    if uds[0] == (service + 0x40) & 0xFF:
+        return (True, None)
+    if uds[0] == 0x7F and len(uds) >= 2 and uds[1] == service:
+        return (False, uds[2] if len(uds) >= 3 else None)
+    return None
 
 
 def run_fixed_command(argv: tuple[str, ...]) -> int:
@@ -308,7 +334,6 @@ class PythonCanTransport:
         # A bus carries more than the expected reply: other ids are passed over
         # until the deadline rather than ending the replay.
         deadline = time.monotonic() + self._io_timeout
-        other_id = False
         remaining = self._io_timeout
         while True:
             try:
@@ -329,17 +354,10 @@ class PythonCanTransport:
                 break
             if getattr(received, "arbitration_id", None) == frame.arbitration_id:
                 break
-            other_id = True
             received = None
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-        if received is None and other_id:
-            raise SidecarError(
-                "arbitration_id_not_allowed",
-                "received CAN frame did not match the expected arbitration ID",
-                field="arbitration_id",
-            )
         if received is None:
             raise SidecarError(
                 "transport_error",
@@ -446,13 +464,20 @@ class PythonCanTransport:
 
     def probe(self, request_id: int, response_id: int, payload: bytes) -> bytes | None:
         """Send one short UDS request as an ISO-TP single frame and return the
-        first CAN frame received on ``response_id`` within the timeout, or
-        ``None`` if the ECU stays silent. Read-only in intent: the caller only
-        ever supplies allowlisted read-only diagnostic requests."""
+        first CAN frame on ``response_id`` that answers it within the timeout,
+        or ``None`` if the ECU stays silent. Read-only in intent: the caller
+        only ever supplies allowlisted read-only diagnostic requests."""
+        if not 1 <= len(payload) <= _SINGLE_FRAME_MAX_PAYLOAD_BYTES:
+            raise validation_error(
+                "a UDS probe must fit one ISO-TP single frame",
+                field="payload",
+                details={"maximum_bytes": _SINGLE_FRAME_MAX_PAYLOAD_BYTES},
+            )
         can_module = self._load_can_module()
         bus = self._open_bus()
+        self._drain(bus)
         # ISO-TP single frame: PCI byte (length in low nibble) then the payload.
-        frame = bytes([len(payload) & 0x0F]) + payload
+        frame = bytes([len(payload)]) + payload
         try:
             outbound = can_module.Message(
                 arbitration_id=request_id,
@@ -469,9 +494,9 @@ class PythonCanTransport:
                 details={"exception_type": type(error).__name__},
             ) from error
         deadline = time.monotonic() + self._io_timeout
-        while time.monotonic() < deadline:
+        while (remaining := deadline - time.monotonic()) > 0:
             try:
-                received = bus.recv(timeout=self._io_timeout)
+                received = bus.recv(timeout=remaining)
             except Exception as error:
                 raise SidecarError(
                     "transport_error",
@@ -491,8 +516,26 @@ class PythonCanTransport:
                     field="interface",
                 )
             data = getattr(received, "data", b"")
-            return bytes(data) if isinstance(data, bytes | bytearray) else b""
+            reply = bytes(data) if isinstance(data, bytes | bytearray) else b""
+            if classify_uds_reply(payload[0], reply) is None:
+                continue
+            return reply
         return None
+
+    def _drain(self, bus: Any) -> None:
+        """Discard frames already queued so a late reply to an earlier request
+        cannot be taken for the answer to the next one."""
+        deadline = time.monotonic() + self._io_timeout
+        try:
+            while time.monotonic() < deadline and bus.recv(timeout=0) is not None:
+                pass
+        except Exception as error:
+            raise SidecarError(
+                "transport_error",
+                "UDS probe receive failed",
+                retryable=False,
+                details={"exception_type": type(error).__name__},
+            ) from error
 
 
 def create_configured_transport(
@@ -516,6 +559,7 @@ __all__ = [
     "IP_BINARY",
     "MAX_RECEIVE_TIMEOUT_SECONDS",
     "PythonCanTransport",
+    "classify_uds_reply",
     "create_configured_transport",
     "run_fixed_command",
 ]

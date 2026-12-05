@@ -6,7 +6,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::store::{Schedule, ScheduleStore};
+use crate::store::Schedule;
 
 /// Execution status for a schedule run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,21 +56,6 @@ pub struct ScheduleExecution {
     pub response_summary: serde_json::Value,
     /// Human-readable error/cancellation message for non-successful runs.
     pub error_message: Option<String>,
-}
-
-/// Context injected into scheduled workflow executions.
-#[derive(Debug, Clone, Serialize)]
-pub struct ScheduleContext {
-    /// Originating schedule ID.
-    pub schedule_id: String,
-    /// When the trigger fired.
-    pub trigger_time: DateTime<Utc>,
-    /// Trigger type name.
-    pub trigger_type: String,
-    /// Incrementing counter for this schedule.
-    pub execution_sequence: u64,
-    /// Resolved parameter values.
-    pub resolved_parameters: serde_json::Value,
 }
 
 // ---------------------------------------------------------------------------
@@ -137,7 +122,11 @@ impl ExecutionStore {
             None
         };
         if let Some((record, may_have_started)) = changed {
-            if may_have_started {
+            if record.status == ExecutionStatus::Skipped {
+                // A start that ends Skipped declined its workflow; persisted
+                // hourly counts exclude skipped rows, so this count does too.
+                self.forget_start(&record);
+            } else if may_have_started {
                 self.remember_start(&record);
             }
             self.enforce_retention(&record.schedule_id);
@@ -164,7 +153,8 @@ impl ExecutionStore {
     }
 
     /// Count executions for `schedule_id` that actually started at or after
-    /// `since`. Policy skips have no `started_at` and do not consume rate limits.
+    /// `since`. Skipped executions do not consume rate limits: policy skips
+    /// never start, and a started execution that ends `Skipped` is released.
     pub fn started_since(&self, schedule_id: &str, since: DateTime<Utc>) -> usize {
         self.recent_starts.get(schedule_id).map_or(0, |starts| {
             starts
@@ -226,6 +216,12 @@ impl ExecutionStore {
             .any(|(execution_id, _)| execution_id == &execution.execution_id)
         {
             starts.push((execution.execution_id.clone(), started_at));
+        }
+    }
+
+    fn forget_start(&mut self, execution: &ScheduleExecution) {
+        if let Some(starts) = self.recent_starts.get_mut(&execution.schedule_id) {
+            starts.retain(|(execution_id, _)| execution_id != &execution.execution_id);
         }
     }
 
@@ -307,25 +303,11 @@ impl ScheduleExecutor {
         }
     }
 
-    /// Record an instant-completion execution for a fired schedule (the
-    /// dispatcher-less fallback path).
-    ///
-    /// Records the execution in the provided `ExecutionStore` and returns the
-    /// execution ID.
-    pub fn trigger_execution(
-        &mut self,
-        schedule: &Schedule,
-        store: &mut ScheduleStore,
-        execution_store: &mut ExecutionStore,
-    ) -> String {
-        self.trigger_execution_at(schedule, store, execution_store, Utc::now())
-            .execution_id
-    }
-
+    /// Record an instant-completion execution at `now`; the caller advances
+    /// the schedule's cursor.
     pub(crate) fn trigger_execution_at(
         &mut self,
         schedule: &Schedule,
-        store: &mut ScheduleStore,
         execution_store: &mut ExecutionStore,
         now: DateTime<Utc>,
     ) -> ScheduleExecution {
@@ -367,9 +349,6 @@ impl ScheduleExecutor {
 
         execution_store.record(execution.clone());
 
-        // Update last-fire time in schedule store.
-        store.update_last_fire(&schedule.id, now);
-
         execution
     }
 
@@ -399,7 +378,6 @@ mod tests {
     #[test]
     fn test_executor_trigger_execution() {
         let mut executor = ScheduleExecutor::new();
-        let mut store = ScheduleStore::new();
         let mut exec_store = ExecutionStore::new();
 
         let schedule = Schedule::new(
@@ -410,15 +388,12 @@ mod tests {
             },
             "cleanup-wf",
         );
-        store.register(schedule.clone());
 
-        let exec_id = executor.trigger_execution(&schedule, &mut store, &mut exec_store);
+        let exec_id = executor
+            .trigger_execution_at(&schedule, &mut exec_store, Utc::now())
+            .execution_id;
         assert!(exec_id.starts_with("exec-daily-cleanup-"));
         assert_eq!(exec_store.len(), 1);
-
-        // Verify last_fire updated.
-        let s = store.get("daily-cleanup").unwrap();
-        assert!(s.last_fire.is_some());
 
         // Verify request/response summaries captured.
         let record = exec_store.get(&exec_id).unwrap();
@@ -431,7 +406,6 @@ mod tests {
     #[test]
     fn test_executor_history() {
         let mut executor = ScheduleExecutor::new();
-        let mut store = ScheduleStore::new();
         let mut exec_store = ExecutionStore::new();
 
         let schedule = Schedule::new(
@@ -440,10 +414,9 @@ mod tests {
             TriggerConfig::Interval { interval_secs: 60 },
             "wf",
         );
-        store.register(schedule.clone());
 
-        executor.trigger_execution(&schedule, &mut store, &mut exec_store);
-        executor.trigger_execution(&schedule, &mut store, &mut exec_store);
+        executor.trigger_execution_at(&schedule, &mut exec_store, Utc::now());
+        executor.trigger_execution_at(&schedule, &mut exec_store, Utc::now());
 
         let history = exec_store.get_history("test");
         assert_eq!(history.len(), 2);
@@ -579,6 +552,37 @@ mod tests {
             exec_store.started_since("s1", now - chrono::Duration::hours(1)),
             1
         );
+    }
+
+    #[test]
+    fn hourly_count_releases_a_start_that_ends_skipped() {
+        let mut exec_store = ExecutionStore::new();
+        let now = Utc::now();
+        exec_store.record(ScheduleExecution {
+            execution_id: "declined".to_owned(),
+            schedule_id: "s1".to_owned(),
+            triggered_at: now,
+            started_at: None,
+            completed_at: None,
+            status: ExecutionStatus::Pending,
+            workflow_execution_id: None,
+            request_summary: serde_json::Value::Null,
+            response_summary: serde_json::Value::Null,
+            error_message: None,
+        });
+        exec_store.update("declined", |record| {
+            record.status = ExecutionStatus::Running;
+            record.started_at = Some(now);
+        });
+        let since = now - chrono::Duration::hours(1);
+        assert_eq!(exec_store.started_since("s1", since), 1);
+
+        exec_store.update("declined", |record| {
+            record.status = ExecutionStatus::Skipped;
+            record.completed_at = Some(now);
+        });
+
+        assert_eq!(exec_store.started_since("s1", since), 0);
     }
 
     #[test]

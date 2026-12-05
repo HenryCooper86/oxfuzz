@@ -456,10 +456,78 @@ class BusyBusTests(unittest.TestCase):
         transport = self.transport([self.message(0x123), self.message(identifier)])
         self.assertEqual(transport.receive(expected), b"\x01")
 
+    def test_unrelated_frames_without_a_reply_are_a_timeout_not_a_policy_denial(self) -> None:
+        silent = self.transport([])
+        busy = self.transport([self.message(0x123)] * 400)
+        with self.assertRaises(SidecarError) as quiet:
+            silent.receive(self.expected())
+        with patch("time.monotonic", side_effect=[0.0, 0.0, 2.0, 2.0, 2.0]):
+            with self.assertRaises(SidecarError) as loud:
+                busy.receive(self.expected())
+        self.assertEqual(quiet.exception.code, "transport_error")
+        self.assertEqual(loud.exception.code, quiet.exception.code)
+        self.assertTrue(loud.exception.retryable)
+
     def test_a_monitor_keeps_listening_through_a_quiet_spell(self) -> None:
         transport = self.transport([self.message(0x123), None, None, self.message(0x124)])
         identifiers = [frame["arbitration_id"] for frame in transport.sniff(2)]
         self.assertEqual(identifiers, [0x123, 0x124])
+
+
+class ProbeTests(unittest.TestCase):
+    """probe() sends one UDS request and keeps only the reply to that request."""
+
+    REQUEST_ID = 0x7E0
+    RESPONSE_ID = 0x7E8
+
+    def setUp(self) -> None:
+        self.queue: list[FakeCanMessage] = []
+        self.bus = FakeBus()
+        self.bus.recv = lambda timeout: self.queue.pop(0) if self.queue else None  # type: ignore[method-assign]
+        self.after_send: list[FakeCanMessage] = []
+        real_send = self.bus.send
+
+        def send(message: FakeCanMessage, timeout: float) -> None:
+            real_send(message, timeout)
+            self.queue.extend(self.after_send)
+
+        self.bus.send = send  # type: ignore[method-assign]
+        self.transport = PythonCanTransport(
+            validate_operation_config(virtual_config()),
+            can_loader=lambda: FakeCanModule(self.bus),
+            command_runner=lambda argv: 0,
+        )
+
+    def frame(self, data: bytes) -> FakeCanMessage:
+        return FakeCanMessage(arbitration_id=self.RESPONSE_ID, data=data, is_extended_id=False)
+
+    def probe(self, payload: bytes) -> bytes | None:
+        return self.transport.probe(self.REQUEST_ID, self.RESPONSE_ID, payload)
+
+    def test_a_negative_response_naming_another_service_is_ignored(self) -> None:
+        other = self.frame(bytes([0x03, 0x7F, 0x22, 0x31]))
+        mine = self.frame(bytes([0x03, 0x7F, 0x10, 0x12]))
+        self.after_send = [other, mine]
+        self.assertEqual(self.probe(bytes([0x10, 0x01])), mine.data)
+
+    def test_a_reply_to_another_service_is_ignored_until_the_deadline(self) -> None:
+        self.after_send = [self.frame(bytes([0x04, 0x62, 0xF1, 0x90, 0x00]))]
+        self.assertIsNone(self.probe(bytes([0x10, 0x01])))
+
+    def test_a_positive_response_is_the_probed_service_plus_0x40(self) -> None:
+        self.after_send = [self.frame(bytes([0x02, 0x50, 0x01]))]
+        self.assertEqual(self.probe(bytes([0x10, 0x01])), bytes([0x02, 0x50, 0x01]))
+
+    def test_stale_frames_are_drained_before_each_probe(self) -> None:
+        self.queue.append(self.frame(bytes([0x02, 0x50, 0x01])))
+        self.assertIsNone(self.probe(bytes([0x10, 0x01])))
+
+    def test_a_payload_longer_than_a_single_frame_is_refused_unsent(self) -> None:
+        with self.assertRaises(SidecarError):
+            self.probe(bytes([0x22]) + b"\x00" * 7)
+        self.assertEqual(self.bus.sent, [])
+        self.assertIsNone(self.probe(bytes([0x22]) + b"\x00" * 6))
+        self.assertEqual(len(self.bus.sent), 1)
 
 
 if __name__ == "__main__":

@@ -35,8 +35,8 @@ All captured, mutation, planning, and replay evidence remains subject to service
 |---|---|---:|---:|
 | Adapter capability inspection | Not recorded | 0 | 0 |
 | Immutable capture analysis | Not recorded | 0 | 0 |
-| Deterministic mutation generation | Attention | 0 | 1 |
-| Typed replay-plan construction | Attention | 0 | 1 |
+| Deterministic mutation generation | Attention | 0 | 0 |
+| Typed replay-plan construction | Attention | 0 | 0 |
 | Supervised virtual replay | Attention | 0 | 1 |
 
 Physical-bench validation is intentionally excluded from campaign-completeness scoring. It remains a separately approved activity after the exact plan and budgets are known.

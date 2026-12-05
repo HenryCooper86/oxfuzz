@@ -37,6 +37,16 @@ fn text_frame(backend: &str) -> &'static str {
     }
 }
 
+/// The provider's terminal event: a stream that ends without it is truncated.
+fn end_frame(backend: &str) -> &'static str {
+    match backend {
+        "anthropic" => "event: message_stop\ndata: {}\n\n",
+        "gemini" => "",
+        "ollama" => "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n",
+        _ => "data: [DONE]\n\n",
+    }
+}
+
 #[tokio::test]
 async fn malformed_anthropic_deltas_fail_without_flushing_later_frames() {
     for data in [
@@ -98,14 +108,19 @@ fn stream_config_accepts_finite_budgets_and_rejects_invalid_fields() {
 #[tokio::test]
 async fn every_pool_adapter_enforces_each_stream_budget_at_the_receiver() {
     for backend in ["openai", "anthropic", "azure", "gemini", "ollama"] {
+        let complete = format!("{}{}", text_frame(backend), end_frame(backend));
+        let complete = complete.as_bytes();
+        let ok_fixture = server(200, vec![complete[..17].to_vec(), complete[17..].to_vec()]).await;
+        // The budget cases truncate nothing: the frame alone must trip the limit
+        // before any text is delivered, so they serve it without the end frame.
         let body = text_frame(backend).as_bytes();
         let fixture = server(200, vec![body[..17].to_vec(), body[17..].to_vec()]).await;
         let pool = ProviderPoolImpl::from_config(&config(
-            &fixture.url,
+            &ok_fixture.url,
             backend,
-            body.len(),
-            body.len(),
-            body.len(),
+            complete.len(),
+            complete.len(),
+            complete.len(),
         ))
         .unwrap();
         let chunks: Vec<_> = pool
@@ -115,11 +130,12 @@ async fn every_pool_adapter_enforces_each_stream_budget_at_the_receiver() {
             .stream
             .collect()
             .await;
-        assert_eq!(chunks.len(), 1, "{backend}");
         assert_eq!(
             chunks[0].as_ref().unwrap().delta_content.as_deref(),
-            Some("hello")
+            Some("hello"),
+            "{backend}"
         );
+        assert!(chunks.iter().all(Result::is_ok), "{backend}");
         for (wire, decoded, frame) in [
             (body.len() - 1, body.len(), body.len()),
             (body.len(), body.len() - 1, body.len()),
@@ -155,9 +171,10 @@ async fn every_pool_adapter_enforces_each_stream_budget_at_the_receiver() {
             drop(response);
             assert_eq!(pool.provider_statuses().await[0].active_requests, 0);
         }
+        assert_eq!(ok_fixture.calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             fixture.calls.load(Ordering::SeqCst),
-            7,
+            6,
             "stream failures do not retry"
         );
     }
@@ -167,7 +184,7 @@ async fn every_pool_adapter_enforces_each_stream_budget_at_the_receiver() {
 async fn coalesced_frames_have_independent_frame_limits_and_cumulative_stream_limits() {
     for backend in ["openai", "anthropic", "azure", "gemini", "ollama"] {
         let frame = text_frame(backend);
-        let body = frame.repeat(10);
+        let body = format!("{}{}", frame.repeat(10), end_frame(backend));
         let fixture = server(200, vec![body.as_bytes().to_vec()]).await;
         let pool = ProviderPoolImpl::from_config(&config(
             &fixture.url,
@@ -184,10 +201,11 @@ async fn coalesced_frames_have_independent_frame_limits_and_cumulative_stream_li
             .stream
             .collect()
             .await;
-        assert_eq!(chunks.len(), 10, "{backend}");
-        assert!(chunks
+        let texts = chunks
             .into_iter()
-            .all(|chunk| chunk.unwrap().delta_content.as_deref() == Some("hello")));
+            .filter_map(|chunk| chunk.unwrap().delta_content)
+            .collect::<Vec<_>>();
+        assert_eq!(texts, vec!["hello"; 10], "{backend}");
         let pool = ProviderPoolImpl::from_config(&config(
             &fixture.url,
             backend,
@@ -210,7 +228,8 @@ async fn coalesced_frames_have_independent_frame_limits_and_cumulative_stream_li
 
 #[tokio::test]
 async fn clean_eof_releases_pool_permits_even_when_stream_is_retained() {
-    let fixture = server(200, vec![text_frame("openai").as_bytes().to_vec()]).await;
+    let body = format!("{}{}", text_frame("openai"), end_frame("openai"));
+    let fixture = server(200, vec![body.into_bytes()]).await;
     let pool =
         ProviderPoolImpl::from_config(&config(&fixture.url, "openai", 1024, 1024, 1024)).unwrap();
     let mut stream = pool

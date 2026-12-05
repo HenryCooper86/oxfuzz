@@ -12,7 +12,9 @@ identity class, and artifact checksums in the release evidence.
 - Record the candidate with `git rev-parse HEAD`.
 - Confirm the version agrees across `Cargo.toml`,
   `crates/hf-gui/package.json`, and
-  `crates/hf-gui/src-tauri/tauri.conf.json`.
+  `crates/hf-gui/src-tauri/tauri.conf.json`. `scripts/bump-version.sh X.Y.Z`
+  sets all of them, plus the lockfiles, `website/release.mjs`, the sandbox kit
+  README heading, the bug-report placeholder and the example workflow pin.
 - Review user-facing changes, known limitations, dependency/license changes,
   migrations, and configuration compatibility. `CHANGELOG.md`'s Unreleased
   section is where these accumulate as they land; move it under the new version

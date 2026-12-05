@@ -218,6 +218,12 @@ must end at least 10 seconds before the sandbox deadline.
 
 ### UDS discovery scan budgets
 
+A capture is refused by the service before staging when it exceeds the
+smaller of `max_input_bytes` and `max_payload_bytes`, the latter being the
+size the sidecar applies to a PCAP file. Arbitration ids in a replay plan are
+written as plain decimal or `0x` hexadecimal; other integer spellings the
+sidecar's parser would read differently are refused.
+
 A UDS scan applies the injected operation limits inside the sidecar executor.
 Before its first probe, it rejects an outbound request count, aggregate request
 payload, or minimum paced schedule that cannot fit the configured budgets. Each

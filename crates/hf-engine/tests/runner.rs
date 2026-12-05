@@ -1035,6 +1035,32 @@ async fn runner_accepts_a_sanitizer_summary_line_on_an_unlisted_exit() {
 }
 
 #[tokio::test]
+async fn a_killed_or_unstarted_exit_is_never_a_clean_completion() {
+    // A sanitizer line echoed by a surviving fork-mode child must not turn a
+    // container kill (137), a launch failure (125-127) or a fatal signal
+    // (128+n) into a finished run.
+    for code in [125, 126, 127, 134, 137, 139] {
+        let rt = MockRuntime {
+            exit_code: code,
+            stdout: "SUMMARY: AddressSanitizer: heap-buffer-overflow\n".to_owned(),
+            termination: CommandTermination::Completed,
+        };
+        let result = EngineRunner::new()
+            .run(
+                EngineKind::LibFuzzer,
+                &run_config(EngineKind::LibFuzzer, 60),
+                "/work/fuzz_bin",
+                "/work/corpus",
+                "/work/out",
+                &rt,
+                &PathBuf::from("/work"),
+            )
+            .await;
+        assert!(result.is_err(), "exit {code} must fail the run");
+    }
+}
+
+#[tokio::test]
 async fn runner_returns_error_on_nonzero_exit() {
     let rt = MockRuntime {
         exit_code: 1,

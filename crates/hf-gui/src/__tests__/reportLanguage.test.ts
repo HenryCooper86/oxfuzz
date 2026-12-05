@@ -92,7 +92,6 @@ describe("report draft titles follow the interface language", () => {
     for (const key of [
       "reports.targetDraftTitle",
       "reports.triageDraftTitle",
-      "reports.unknownTarget",
       "reports.untitledDraftTitle",
     ]) {
       // Once in the English block, once in the Chinese one. `t` resolves
@@ -105,7 +104,6 @@ describe("report draft titles follow the interface language", () => {
     // And the Chinese values are actually Chinese, not copied English.
     expect(extra).toContain('"reports.targetDraftTitle": "{target} 模糊测试报告"');
     expect(extra).toContain('"reports.triageDraftTitle": "分类定级报告 — {target}"');
-    expect(extra).toContain('"reports.unknownTarget": "目标"');
     expect(extra).toContain('"reports.untitledDraftTitle": "未命名模糊测试报告"');
   });
 });

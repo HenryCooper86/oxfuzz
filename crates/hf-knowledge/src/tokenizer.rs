@@ -222,4 +222,15 @@ mod tests {
         assert!(!contains_cjk("Hello World"));
         assert!(!contains_cjk("123 abc"));
     }
+
+    /// Japanese kana and the ideograph blocks outside the main one select the
+    /// CJK tokenizer too.
+    #[test]
+    fn test_contains_cjk_outside_the_unified_block() {
+        assert!(contains_cjk("\u{3072}\u{3089}"), "hiragana");
+        assert!(contains_cjk("\u{30AB}\u{30BF}"), "katakana");
+        assert!(contains_cjk("\u{F900}"), "compatibility ideograph");
+        assert!(contains_cjk("\u{20000}"), "extension B");
+        assert!(!contains_cjk("\u{0E01}\u{0E02}"), "Thai is not CJK");
+    }
 }

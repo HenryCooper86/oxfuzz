@@ -41,6 +41,8 @@ pub struct RunTelemetryObservation {
     pub run_id: Uuid,
     /// Latest valid structured edge or throughput observation.
     pub last_progress_at: Option<DateTime<Utc>>,
+    /// When the managed engine invocation began, if it has.
+    pub invocation_started_at: Option<DateTime<Utc>>,
     /// Bounded paired edge/throughput series, oldest first.
     pub coverage_series: Vec<CoverageSample>,
     /// Latest finite throughput report.
@@ -66,6 +68,7 @@ struct LiveRunTelemetry {
     accepts_progress: bool,
     first_observed_at: Option<DateTime<Utc>>,
     last_progress_at: Option<DateTime<Utc>>,
+    invocation_started_at: Option<DateTime<Utc>>,
     coverage_series: VecDeque<CoverageSample>,
     current_execs: Option<f64>,
     peak_execs: Option<f64>,
@@ -83,6 +86,7 @@ impl LiveRunTelemetry {
             accepts_progress: true,
             first_observed_at: None,
             last_progress_at: None,
+            invocation_started_at: None,
             coverage_series: VecDeque::new(),
             current_execs: None,
             peak_execs: None,
@@ -157,6 +161,7 @@ impl RunTelemetryRegistry {
         }
         run.managed_invocations_expected = 1;
         run.managed_invocations_alive = 1;
+        run.invocation_started_at = Some(Utc::now());
         drop(runs);
         Ok(ManagedInvocationGuard {
             registry: Arc::clone(self),
@@ -244,6 +249,7 @@ impl RunTelemetryRegistry {
         Some(RunTelemetryObservation {
             run_id,
             last_progress_at: run.last_progress_at,
+            invocation_started_at: run.invocation_started_at,
             coverage_series: run.coverage_series.iter().cloned().collect(),
             current_execs: run.current_execs,
             mean_execs: (run.throughput_sample_count > 0)

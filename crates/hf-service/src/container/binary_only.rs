@@ -746,6 +746,10 @@ pub struct BinaryFuzzOutcome {
     /// Whether the operator stopped the fuzz run before its duration ended.
     #[serde(default)]
     pub stopped: bool,
+    /// How the fuzzer process ended; absent in reports written before it was
+    /// recorded.
+    #[serde(default)]
+    pub end: Option<BinaryEnd>,
     /// The persistent-mode entry, e.g. `main (target+0x9d8)`, when used.
     #[serde(default)]
     pub persistent_entry: Option<String>,
@@ -756,6 +760,32 @@ pub struct BinaryFuzzOutcome {
     /// entry leaks state between iterations.
     #[serde(default)]
     pub stability_pct: Option<f64>,
+}
+
+/// How the fuzzer process of a session ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BinaryEnd {
+    /// AFL++ stopped on its own and exited with status 0.
+    Completed,
+    /// The sandbox wall-clock limit killed the fuzzer.
+    TimedOut,
+    /// The operator stopped the session.
+    Cancelled,
+    /// AFL++ exited with a non-zero status, for example 137 when the kernel
+    /// killed it for exceeding the memory limit.
+    Abnormal { exit_code: i32 },
+}
+
+/// Classify the end of the fuzzer process. The exit status is only
+/// authoritative when the runtime did not intervene.
+fn session_end(termination: CommandTermination, exit_code: i32) -> BinaryEnd {
+    match termination {
+        CommandTermination::TimedOut => BinaryEnd::TimedOut,
+        CommandTermination::Cancelled => BinaryEnd::Cancelled,
+        CommandTermination::Completed if exit_code == 0 => BinaryEnd::Completed,
+        CommandTermination::Completed => BinaryEnd::Abnormal { exit_code },
+    }
 }
 
 /// Where a running session is.
@@ -1614,6 +1644,7 @@ async fn run_session(
         dictionary_tokens: request.dictionary.len(),
         compcov: request.compcov,
         stopped,
+        end: Some(session_end(result.termination, result.exit_code)),
         target_args: request.target_args.clone(),
         persistent_entry: admitted
             .persistent
@@ -2368,6 +2399,35 @@ mod tests {
     }
 
     #[test]
+    fn the_session_end_follows_the_runtime_termination_and_the_exit_status() {
+        use CommandTermination::{Cancelled, Completed, TimedOut};
+        assert_eq!(session_end(Completed, 0), BinaryEnd::Completed);
+        assert_eq!(
+            session_end(Completed, 137),
+            BinaryEnd::Abnormal { exit_code: 137 }
+        );
+        assert_eq!(
+            session_end(Completed, 1),
+            BinaryEnd::Abnormal { exit_code: 1 }
+        );
+        // An exit status after a runtime kill is not authoritative.
+        assert_eq!(session_end(TimedOut, 137), BinaryEnd::TimedOut);
+        assert_eq!(session_end(Cancelled, 143), BinaryEnd::Cancelled);
+    }
+
+    #[test]
+    fn the_session_end_serializes_as_a_tagged_object() {
+        assert_eq!(
+            serde_json::to_value(BinaryEnd::Abnormal { exit_code: 137 }).unwrap(),
+            serde_json::json!({"kind": "abnormal", "exit_code": 137})
+        );
+        assert_eq!(
+            serde_json::to_value(BinaryEnd::TimedOut).unwrap(),
+            serde_json::json!({"kind": "timed_out"})
+        );
+    }
+
+    #[test]
     fn a_session_report_round_trips_through_json() {
         let outcome = BinaryFuzzOutcome {
             session: Uuid::nil(),
@@ -2399,6 +2459,7 @@ mod tests {
             dictionary_tokens: 0,
             compcov: false,
             stopped: false,
+            end: None,
             persistent_entry: None,
             target_args: Vec::new(),
             stability_pct: None,

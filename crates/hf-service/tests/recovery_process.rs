@@ -118,6 +118,50 @@ fn terminal_row_with_unclosed_journal_is_downgraded() {
 }
 
 #[test]
+fn a_journal_entry_without_a_row_does_not_stop_later_repairs() {
+    let root = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let store = Store::connect(root.path().join("runs.db")).await.unwrap();
+        // Replay lists interrupted runs in id order: the deleted run comes
+        // first, the retained one after it.
+        let deleted = Uuid::from_u128(1);
+        let mut run = RunRecord::new(
+            "/disposable/project",
+            EngineKind::LibFuzzer,
+            None,
+            Utc::now(),
+        );
+        run.id = Uuid::from_u128(2);
+        run.status = RunStatus::Running;
+        store.insert_run(&run).await.unwrap();
+        let journal = RunJournal::open(root.path().join("run_journal.jsonl"));
+        for id in [deleted, run.id] {
+            journal.open_run(
+                id,
+                Path::new("/disposable/project"),
+                "parser",
+                EngineKind::LibFuzzer,
+            );
+        }
+        drop(journal);
+        let journal = RunJournal::open(root.path().join("run_journal.jsonl"));
+        assert_eq!(journal.interrupted()[0].run_id, deleted.to_string());
+
+        assert_eq!(
+            reconcile_interrupted_run_statuses(&store, &journal)
+                .await
+                .expect("a deleted run is skipped, not an error"),
+            1
+        );
+        assert_eq!(
+            store.get_run(run.id).await.unwrap().unwrap().status,
+            RunStatus::Failed
+        );
+    });
+}
+
+#[test]
 fn recovery_process_child() {
     let Ok(root) = std::env::var(CHILD_ROOT) else {
         return;

@@ -251,9 +251,13 @@ async fn latest_duplicate_symbol_actions_use_each_retained_qualified_selector() 
 
 #[tokio::test]
 async fn latest_reproduction_uses_the_retained_qualified_workspace_source() {
-    let (container, directory, mut target, harness) = fixture().await;
+    let (container, directory, mut target, mut harness) = fixture().await;
     target.project_root = directory.path().to_path_buf();
+    // A run whose harness revision kept no source falls back to the workspace.
+    harness.id = Uuid::new_v4();
+    harness.source = String::new();
     let store = container.store().unwrap();
+    store.upsert_harness(&harness).await.unwrap();
     store.upsert_target(&target, Utc::now()).await.unwrap();
     let selector = "src/parser.c::parse_packet";
     let qualified_workspace = hf_service::workspace_dir(directory.path(), selector);
@@ -299,6 +303,47 @@ async fn latest_reproduction_uses_the_retained_qualified_workspace_source() {
     assert_eq!(
         std::fs::read_to_string(bundle.join("harness.c")).unwrap(),
         "qualified retained harness source"
+    );
+}
+
+/// The workspace harness is edited after a run; the bundle for that run's
+/// crash must carry the revision that produced it, not the edited one.
+#[tokio::test]
+async fn a_reproduction_bundle_carries_the_harness_the_run_used() {
+    let (container, directory, mut target, harness) = fixture().await;
+    target.project_root = directory.path().to_path_buf();
+    let store = container.store().unwrap();
+    store.upsert_target(&target, Utc::now()).await.unwrap();
+    let workspace = hf_service::workspace_dir(directory.path(), &target.symbol);
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("harness.source"), "edited after the run").unwrap();
+    let retained = run(
+        directory.path().to_str().unwrap(),
+        harness.id,
+        EngineKind::LibFuzzer,
+        0,
+    );
+    store.insert_run(&retained).await.unwrap();
+    let mut finding = crash(&retained, &target, CrashOrigin::Target);
+    finding.input_path = directory.path().join("crash-input");
+    std::fs::write(&finding.input_path, b"crash bytes").unwrap();
+    store.upsert_crash(&finding).await.unwrap();
+
+    let bundle = container
+        .export_repro_bundle_for_latest(
+            directory.path(),
+            &target.symbol,
+            EngineKind::LibFuzzer,
+            TargetLanguage::C,
+            Some(&finding.id.to_string()),
+            &directory.path().join("reproduction"),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(bundle.join("harness.c")).unwrap(),
+        harness.source
     );
 }
 

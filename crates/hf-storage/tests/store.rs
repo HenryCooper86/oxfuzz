@@ -1333,7 +1333,7 @@ async fn remediation_terminal_evidence_is_queryable_and_running_work_recovers() 
         .unwrap();
     assert_eq!(
         store
-            .recover_interrupted_remediations(Utc::now())
+            .recover_interrupted_remediations_where(Utc::now(), |_| true)
             .await
             .unwrap(),
         1
@@ -2607,107 +2607,6 @@ async fn auto_revert_events_record_list_scope_and_order() {
 }
 
 #[tokio::test]
-async fn append_message_assigns_monotonic_seq_and_orders_history() {
-    let (store, _dir) = temp_store().await;
-    let session = store.create_session(None, Utc::now()).await.unwrap();
-
-    store
-        .append_message(session, "user", "first", Utc::now())
-        .await
-        .unwrap();
-    store
-        .append_message(session, "assistant", "second", Utc::now())
-        .await
-        .unwrap();
-    store
-        .append_message(session, "user", "third", Utc::now())
-        .await
-        .unwrap();
-
-    let history = store.session_history(session).await.unwrap();
-    assert_eq!(
-        history,
-        vec![
-            ("user".to_owned(), "first".to_owned()),
-            ("assistant".to_owned(), "second".to_owned()),
-            ("user".to_owned(), "third".to_owned()),
-        ]
-    );
-}
-
-#[tokio::test]
-async fn concurrent_appends_get_distinct_seqs() {
-    // The atomic INSERT...SELECT must not assign duplicate seq under concurrency.
-    let (store, _dir) = temp_store().await;
-    let store = std::sync::Arc::new(store);
-    let session = store.create_session(None, Utc::now()).await.unwrap();
-
-    let mut handles = Vec::new();
-    for i in 0..20 {
-        let s = std::sync::Arc::clone(&store);
-        handles.push(tokio::spawn(async move {
-            s.append_message(session, "user", &format!("m{i}"), Utc::now())
-                .await
-        }));
-    }
-    for h in handles {
-        h.await.unwrap().unwrap();
-    }
-
-    // Every append got a distinct, gapless seq 0..20 (no collision, none lost).
-    let seqs: Vec<i64> =
-        sqlx::query_scalar("SELECT seq FROM messages WHERE session_id = ?1 ORDER BY seq ASC")
-            .bind(session.to_string())
-            .fetch_all(store.pool())
-            .await
-            .unwrap();
-    assert_eq!(
-        seqs,
-        (0..20).collect::<Vec<i64>>(),
-        "seqs must be distinct 0..20"
-    );
-}
-
-#[tokio::test]
-async fn append_message_waits_for_transient_write_contention() {
-    let (store, _dir) = temp_store().await;
-    let session = store.create_session(None, Utc::now()).await.unwrap();
-
-    // Keep two physical connections ready so the append immediately contends
-    // with the write transaction instead of waiting for pool setup.
-    let mut blocker = store.pool().acquire().await.unwrap();
-    let ready = store.pool().acquire().await.unwrap();
-    drop(ready);
-
-    sqlx::query("BEGIN IMMEDIATE")
-        .execute(&mut *blocker)
-        .await
-        .unwrap();
-
-    let append_store = store.clone();
-    let append = tokio::spawn(async move {
-        append_store
-            .append_message(session, "user", "after contention", Utc::now())
-            .await
-    });
-
-    tokio::time::sleep(StdDuration::from_secs(6)).await;
-    sqlx::query("ROLLBACK")
-        .execute(&mut *blocker)
-        .await
-        .unwrap();
-
-    append
-        .await
-        .unwrap()
-        .expect("a transient write lock must not lose the message");
-    assert_eq!(
-        store.session_history(session).await.unwrap(),
-        vec![("user".to_owned(), "after contention".to_owned())]
-    );
-}
-
-#[tokio::test]
 async fn dedupe_crashes_collapses_same_run_and_signature() {
     let (store, _dir) = temp_store().await;
     let run = RunRecord::new("/proj", EngineKind::LibFuzzer, None, Utc::now());
@@ -3977,6 +3876,58 @@ async fn delete_orphans_removes_dangling_children_keeps_valid() {
     assert_eq!(store.list_harnesses(valid_target).await.unwrap().len(), 1);
     assert!(store.list_all_corpus_entries().await.unwrap().is_empty());
     assert!(store.list_crashes_by_run(run_id).await.unwrap().is_empty());
+}
+
+/// A kernel campaign's crashes are attributed to a target id derived from the
+/// project and the kernel label; no `targets` row exists for a kernel. The
+/// connect-time orphan purge must not treat those findings as orphans.
+#[tokio::test]
+async fn reconnecting_keeps_the_crashes_of_a_kernel_campaign() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    let store = Store::connect(&path).await.expect("connect");
+
+    let run = RunRecord::new("/kernel", EngineKind::Syzkaller, None, Utc::now());
+    store.insert_run(&run).await.unwrap();
+    let derived_target = Uuid::new_v4();
+    let crash = |run_id: Uuid| Crash {
+        control_replay: None,
+        reproduction: None,
+        id: Uuid::new_v4(),
+        run_id,
+        target_id: derived_target,
+        input_path: PathBuf::from("crashes/0/log0"),
+        stack_signature: "KASAN: use-after-free in foo".to_owned(),
+        kind: CrashKind::Asan,
+        summary: "KASAN: use-after-free in foo".to_owned(),
+        minimized: false,
+        bug_report: None,
+        casr: None,
+        origin: hf_core::crash::CrashOrigin::Unknown,
+    };
+    store.upsert_crash(&crash(run.id)).await.unwrap();
+    // The same target id on a run that is not a kernel campaign, and on a run
+    // that no longer exists, is still an orphan.
+    let userspace = RunRecord::new("/kernel", EngineKind::LibFuzzer, None, Utc::now());
+    store.insert_run(&userspace).await.unwrap();
+    store.upsert_crash(&crash(userspace.id)).await.unwrap();
+    let deleted_run = Uuid::new_v4();
+    store.upsert_crash(&crash(deleted_run)).await.unwrap();
+    drop(store);
+
+    let store = Store::connect(&path).await.expect("reconnect");
+
+    assert_eq!(store.list_crashes_by_run(run.id).await.unwrap().len(), 1);
+    assert!(store
+        .list_crashes_by_run(userspace.id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .list_crashes_by_run(deleted_run)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
@@ -6737,7 +6688,6 @@ async fn build_inputs_atomic_retry_rolls_back_harness_changes_and_checks_ownersh
         .upsert_harness_with_build_inputs(&harness, &inputs)
         .await
         .unwrap();
-    store.set_harness_build_inputs(&inputs).await.unwrap();
     let mut changed = inputs.clone();
     changed.created_at += Duration::seconds(1);
     let mut advanced = harness.clone();
@@ -6752,7 +6702,10 @@ async fn build_inputs_atomic_retry_rolls_back_harness_changes_and_checks_ownersh
     );
     changed = inputs.clone();
     changed.compile_flags_sha256 = "a".repeat(64);
-    assert!(store.set_harness_build_inputs(&changed).await.is_err());
+    assert!(store
+        .upsert_harness_with_build_inputs(&harness, &changed)
+        .await
+        .is_err());
     assert_eq!(
         store.harness_build_inputs(harness.id).await.unwrap(),
         Some(inputs)
@@ -7333,7 +7286,10 @@ async fn build_inputs_reject_every_changed_immutable_field_on_retry() {
     changed.created_at += Duration::nanoseconds(1);
     retries.push(changed);
     for changed in retries {
-        assert!(store.set_harness_build_inputs(&changed).await.is_err());
+        assert!(store
+            .upsert_harness_with_build_inputs(&harness, &changed)
+            .await
+            .is_err());
     }
     assert_eq!(
         store.harness_build_inputs(harness.id).await.unwrap(),
@@ -7388,7 +7344,10 @@ async fn build_records_reject_corrupted_durable_digests_timestamps_enums_and_pro
             .execute(store.pool())
             .await
             .unwrap();
-        store.set_harness_build_inputs(&inputs).await.unwrap();
+        store
+            .upsert_harness_with_build_inputs(&harness, &inputs)
+            .await
+            .unwrap();
     }
     for (column, value) in [
         ("id", "not-a-uuid"),

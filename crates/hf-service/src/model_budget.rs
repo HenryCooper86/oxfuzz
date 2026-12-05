@@ -20,6 +20,8 @@ pub struct ModelBudgetSettings {
     /// Maximum cost in millionths of a US dollar.
     pub max_cost_microusd: Option<u64>,
     /// Explicit upper output allowance written into every admitted request.
+    /// Applied only while a limit is configured ([`Self::enabled`]); with no
+    /// limit no request is intercepted and this value has no effect.
     pub max_output_tokens: u32,
 }
 

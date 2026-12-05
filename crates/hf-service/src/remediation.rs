@@ -1,7 +1,6 @@
-//! Service-owned remediation handoff assembly and atomic draft export.
+//! Service-owned remediation handoff assembly.
 
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use hf_core::error::ClassifiedError;
 use hf_crash::remediation::{
@@ -14,79 +13,19 @@ use uuid::Uuid;
 use crate::container::ServiceContainer;
 use crate::evidence::{read_run_crash_file, CampaignEvidencePricing};
 
-const DEFAULT_REMEDIATION_FOLLOW_UP_SECS: u64 = 60;
 const REMEDIATION_REPLAY_TIMEOUT_SECS: u64 = 30;
 const MAX_REMEDIATION_REGRESSION_CASES: usize = 256;
 
 /// Reusable output of [`ServiceContainer::prepare_remediation_draft`]: the
 /// unverified handoff plus the durable identity a Patch-to-Proof operation
-/// record needs (project root, target) and the reproducer bytes for export.
+/// record needs (project root, target).
 pub(crate) struct RemediationDraftParts {
     pub handoff: RemediationHandoff,
-    pub reproducer: Vec<u8>,
-    #[cfg(feature = "patch-to-proof")]
     pub project_root: String,
-    #[cfg(feature = "patch-to-proof")]
     pub target: String,
 }
 
 impl ServiceContainer {
-    /// Assemble a visibly unverified remediation contract without writing it.
-    ///
-    /// # Errors
-    /// Returns a classified error for incomplete evidence, an unknown finding,
-    /// invalid patch content, or changed reproducer bytes.
-    pub async fn remediation_draft(
-        &self,
-        run_id: Uuid,
-        finding_id: Uuid,
-        patch: &str,
-        pricing: CampaignEvidencePricing,
-    ) -> Result<RemediationHandoff, ClassifiedError> {
-        Ok(self
-            .prepare_remediation_draft(
-                run_id,
-                finding_id,
-                patch,
-                pricing,
-                DEFAULT_REMEDIATION_FOLLOW_UP_SECS,
-            )
-            .await?
-            .handoff)
-    }
-
-    /// Export a bounded remediation candidate whose status is explicitly
-    /// `draft`. This method performs no patch application and accepts no
-    /// caller-supplied verification booleans.
-    ///
-    /// The completed directory contains `remediation.json`, `PATCH.diff`, the
-    /// exact `reproducer`, and `REMEDIATION.md`.
-    ///
-    /// # Errors
-    /// Returns a classified error for incomplete evidence, an unknown finding,
-    /// invalid patch content, changed reproducer bytes, or a destination that
-    /// cannot be published without overwriting existing data.
-    pub async fn export_remediation_draft(
-        &self,
-        run_id: Uuid,
-        finding_id: Uuid,
-        patch: &str,
-        destination: &Path,
-        pricing: CampaignEvidencePricing,
-    ) -> Result<RemediationHandoff, ClassifiedError> {
-        let parts = self
-            .prepare_remediation_draft(
-                run_id,
-                finding_id,
-                patch,
-                pricing,
-                DEFAULT_REMEDIATION_FOLLOW_UP_SECS,
-            )
-            .await?;
-        write_draft_bundle_atomic(destination, &parts.handoff, &parts.reproducer)?;
-        Ok(parts.handoff)
-    }
-
     pub(crate) async fn prepare_remediation_draft(
         &self,
         run_id: Uuid,
@@ -176,7 +115,7 @@ impl ServiceContainer {
             &run,
             &qualification_target,
         )?;
-        let (reproducer, reproducer_sha256) = read_run_crash_file(
+        let (_, reproducer_sha256) = read_run_crash_file(
             &managed_workspace_root,
             Path::new(&run.project_root),
             &retained_selector,
@@ -217,10 +156,7 @@ impl ServiceContainer {
 
         Ok(RemediationDraftParts {
             handoff,
-            reproducer,
-            #[cfg(feature = "patch-to-proof")]
             project_root: run.project_root.clone(),
-            #[cfg(feature = "patch-to-proof")]
             target: manifest.body.target.clone(),
         })
     }
@@ -310,156 +246,6 @@ fn resolve_remediation_verification_spec(
     spec.sha256()
         .map(|_| spec)
         .map_err(|error| ClassifiedError::Validation(error.to_string()))
-}
-
-fn write_draft_bundle_atomic(
-    destination: &Path,
-    handoff: &RemediationHandoff,
-    reproducer: &[u8],
-) -> Result<PathBuf, ClassifiedError> {
-    if destination.file_name().is_none() {
-        return Err(ClassifiedError::Validation(
-            "remediation destination must name a bundle directory".to_owned(),
-        ));
-    }
-    match std::fs::symlink_metadata(destination) {
-        Ok(_) => {
-            return Err(ClassifiedError::Validation(format!(
-                "remediation destination already exists: {}",
-                destination.display()
-            )));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(ClassifiedError::Storage(format!(
-                "inspect remediation destination {}: {error}",
-                destination.display()
-            )));
-        }
-    }
-    let parent = destination
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let parent_metadata = std::fs::symlink_metadata(parent).map_err(|error| {
-        ClassifiedError::Storage(format!(
-            "inspect remediation parent {}: {error}",
-            parent.display()
-        ))
-    })?;
-    if !parent_metadata.file_type().is_dir() {
-        return Err(ClassifiedError::Validation(format!(
-            "remediation parent is not a directory: {}",
-            parent.display()
-        )));
-    }
-    let name = destination
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("bundle");
-    let temporary = parent.join(format!(".{name}.{}.tmp", Uuid::new_v4()));
-    std::fs::create_dir(&temporary).map_err(|error| {
-        ClassifiedError::Storage(format!(
-            "create temporary remediation bundle {}: {error}",
-            temporary.display()
-        ))
-    })?;
-
-    let result = (|| {
-        let json = serde_json::to_vec_pretty(handoff).map_err(|error| {
-            ClassifiedError::Internal(format!("serialize remediation handoff: {error}"))
-        })?;
-        write_new(&temporary.join("remediation.json"), &json)?;
-        write_new(
-            &temporary.join("PATCH.diff"),
-            handoff.binding.patch.as_bytes(),
-        )?;
-        write_new(&temporary.join("reproducer"), reproducer)?;
-        write_new(
-            &temporary.join("REMEDIATION.md"),
-            render_summary(handoff).as_bytes(),
-        )?;
-        #[cfg(unix)]
-        sync_directory(&temporary)?;
-        if std::fs::symlink_metadata(destination).is_ok() {
-            return Err(ClassifiedError::Validation(format!(
-                "remediation destination appeared during export: {}",
-                destination.display()
-            )));
-        }
-        std::fs::rename(&temporary, destination).map_err(|error| {
-            ClassifiedError::Storage(format!(
-                "publish remediation bundle {}: {error}",
-                destination.display()
-            ))
-        })?;
-        #[cfg(unix)]
-        sync_directory(parent)?;
-        Ok(destination.to_path_buf())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(&temporary);
-    }
-    result
-}
-
-fn write_new(path: &Path, contents: &[u8]) -> Result<(), ClassifiedError> {
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|error| {
-            ClassifiedError::Storage(format!(
-                "create remediation artifact {}: {error}",
-                path.display()
-            ))
-        })?;
-    file.write_all(contents).map_err(|error| {
-        ClassifiedError::Storage(format!(
-            "write remediation artifact {}: {error}",
-            path.display()
-        ))
-    })?;
-    file.sync_all().map_err(|error| {
-        ClassifiedError::Storage(format!(
-            "sync remediation artifact {}: {error}",
-            path.display()
-        ))
-    })
-}
-
-/// Directory fsync is a POSIX durability idiom: `File::open` on a directory
-/// is refused on Windows, and rename durability is filesystem-managed there.
-/// The call sites compile the sync out on non-Unix platforms.
-#[cfg(unix)]
-fn sync_directory(path: &Path) -> Result<(), ClassifiedError> {
-    std::fs::File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| {
-            ClassifiedError::Storage(format!(
-                "sync remediation directory {}: {error}",
-                path.display()
-            ))
-        })
-}
-
-fn render_summary(handoff: &RemediationHandoff) -> String {
-    format!(
-        "# Remediation handoff\n\n\
-         Status: `draft`\n\n\
-         This patch candidate is not verified. Review it, then use the guarded \
-         sandbox verification workflow before making any verification claim.\n\n\
-         - Finding: `{}`\n\
-         - Source SHA-256: `{}`\n\
-         - Patch SHA-256: `{}`\n\
-         - Reproducer SHA-256: `{}`\n\
-         - Evidence manifest SHA-256: `{}`\n",
-        handoff.binding.finding_id,
-        handoff.binding.source_revision_sha256,
-        handoff.binding.patch_sha256,
-        handoff.binding.reproducer_sha256,
-        handoff.binding.evidence_manifest_sha256,
-    )
 }
 
 #[cfg(test)]

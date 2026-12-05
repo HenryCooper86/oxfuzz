@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 
 pub use hf_core::c_unit::{classify_unit, UnitRole};
 
-/// Workspace directories that never hold project source.
+/// Workspace directories, directly under the staged project root, that never
+/// hold project source.
 ///
 /// `corpus` and `out` hold attacker-controlled bytes, which may carry a source
 /// file's name; compiling one would build the fuzzer's own input. `fuzz` is the
@@ -28,6 +29,17 @@ pub use hf_core::c_unit::{classify_unit, UnitRole};
 /// those alongside the staged sources duplicates every target symbol after the
 /// first campaign.
 const NON_SOURCE_DIRS: [&str; 4] = ["corpus", "out", "fuzz", "runs"];
+
+/// Whether `name` inside `directory` is one of the workspace's own
+/// directories, which sit directly under the staged project `root`. A project
+/// directory of the same name deeper in the tree (`src/out`, `lib/fuzz`) is
+/// project source.
+fn is_workspace_directory(root: &Path, directory: &Path, name: &std::ffi::OsStr) -> bool {
+    directory == root
+        && NON_SOURCE_DIRS
+            .iter()
+            .any(|skipped| std::ffi::OsStr::new(skipped) == name)
+}
 
 /// Workspace file listing the translation units the project's own build
 /// compiles, one workspace-relative path per line. When present, only those
@@ -177,7 +189,7 @@ fn system_libraries_for(files: &[PathBuf]) -> Vec<&'static str> {
 #[must_use]
 pub fn project_headers(workspace: &Path) -> Vec<String> {
     let mut found = Vec::new();
-    collect_headers(workspace, &mut found);
+    collect_headers(workspace, workspace, &mut found);
     let mut relative: Vec<String> = found
         .iter()
         .filter_map(|path| path.strip_prefix(workspace).ok())
@@ -187,7 +199,7 @@ pub fn project_headers(workspace: &Path) -> Vec<String> {
     relative
 }
 
-fn collect_headers(directory: &Path, found: &mut Vec<PathBuf>) {
+fn collect_headers(root: &Path, directory: &Path, found: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
@@ -200,12 +212,8 @@ fn collect_headers(directory: &Path, found: &mut Vec<PathBuf>) {
         };
         let path = entry.path();
         if kind.is_dir() {
-            let name = entry.file_name();
-            if !NON_SOURCE_DIRS
-                .iter()
-                .any(|skipped| std::ffi::OsStr::new(skipped) == name)
-            {
-                collect_headers(&path, found);
+            if !is_workspace_directory(root, directory, &entry.file_name()) {
+                collect_headers(root, &path, found);
             }
         } else if kind.is_file()
             && path
@@ -256,7 +264,7 @@ impl ProjectLinkInputs {
                 .chain(&inputs.fuzz_entries)
                 .map(|path| workspace.join(path))
                 .collect();
-            collect_headers(workspace, &mut scanned);
+            collect_headers(workspace, workspace, &mut scanned);
             inputs.system_libraries = system_libraries_for(&scanned);
             // A C++ unit linked by the C driver (a C harness) needs the C++
             // standard library named; the C++ driver adds it on its own, and
@@ -287,15 +295,6 @@ impl ProjectLinkInputs {
             .iter()
             .chain(&self.entry_programs)
             .map(String::as_str)
-    }
-
-    /// Shell steps that compile each entry program alone, with `main` renamed,
-    /// into `/tmp`. `compile_prefix` is the compiler with its arguments and
-    /// flags, already quoted. Each step ends with `&& ` so the result is
-    /// prepended to the link command; empty when there is no entry program.
-    #[must_use]
-    pub fn precompile_script(&self, compile_prefix: &str, container_ws: &str) -> String {
-        self.precompile_script_with(compile_prefix, None, container_ws)
     }
 
     /// Split a harness build's project `flags` by language, when its units
@@ -333,8 +332,12 @@ impl ProjectLinkInputs {
         Some((side(harness_cpp), side(!harness_cpp)))
     }
 
-    /// [`precompile_script`](Self::precompile_script), and with
-    /// `foreign = Some((prefix, harness_cpp))` also the units in the other
+    /// Shell steps that compile each entry program alone, with `main` renamed,
+    /// into `/tmp`. `compile_prefix` is the compiler with its arguments and
+    /// flags, already quoted. Each step ends with `&& ` so the result is
+    /// prepended to the link command; empty when there is no entry program.
+    ///
+    /// With `foreign = Some((prefix, harness_cpp))` also the units in the other
     /// language than the harness, each compiled alone with `prefix` (from the
     /// second half of [`language_split`](Self::language_split)) into `/tmp`.
     /// A C unit under the C++ driver is compiled as C. Pass the same
@@ -402,18 +405,13 @@ impl ProjectLinkInputs {
     }
 
     /// Link arguments: the library units as container paths, then the archive
-    /// of entry-program objects [`precompile_script`](Self::precompile_script)
+    /// of entry-program objects [`precompile_script_with`](Self::precompile_script_with)
     /// produces, last so it resolves what the units before it left undefined.
     /// Every path from the project is shell-quoted.
-    #[must_use]
-    pub fn link_args(&self, container_ws: &str) -> String {
-        self.link_args_with(container_ws, None)
-    }
-
-    /// [`link_args`](Self::link_args), with the units
-    /// [`precompile_script_with`](Self::precompile_script_with) compiled apart
-    /// for a harness of `foreign_from` (`Some(harness_cpp)`) linked as their
-    /// objects, in place.
+    ///
+    /// The units `precompile_script_with` compiled apart for a harness of
+    /// `foreign_from` (`Some(harness_cpp)`) are linked as their objects, in
+    /// place.
     #[must_use]
     pub fn link_args_with(&self, container_ws: &str, foreign_from: Option<bool>) -> String {
         // System libraries come last, after every object that may need them,
@@ -493,7 +491,9 @@ fn collect_source_files(
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
-    for entry in entries.flatten() {
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
         if found.len() >= MAX_EXTRA_SOURCES {
             return;
         }
@@ -505,11 +505,7 @@ fn collect_source_files(
             continue;
         }
         if kind.is_dir() {
-            let name = entry.file_name();
-            if NON_SOURCE_DIRS
-                .iter()
-                .any(|skipped| std::ffi::OsStr::new(skipped) == name)
-            {
+            if is_workspace_directory(root, directory, &entry.file_name()) {
                 continue;
             }
             collect_source_files(root, &path, excluded_names, found);
@@ -565,7 +561,7 @@ pub(crate) fn sh_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::write_link_units;
-    use super::ProjectLinkInputs;
+    use super::{project_headers, ProjectLinkInputs, MAX_EXTRA_SOURCES};
 
     #[test]
     fn a_shipped_harness_links_the_libraries_its_own_includes_call_for() {
@@ -579,7 +575,7 @@ mod tests {
         .unwrap();
         let inputs = ProjectLinkInputs::collect(dir.path(), &["harness.cc"]);
         assert_eq!(inputs.linked_units().count(), 0);
-        assert!(inputs.link_args("/work").contains("-lz"));
+        assert!(inputs.link_args_with("/work", None).contains("-lz"));
     }
 
     #[test]
@@ -606,7 +602,7 @@ mod tests {
         write(dir.path(), "tools/tiffinfo.c", "int main(void){return 0;}");
 
         let inputs = ProjectLinkInputs::collect(dir.path(), &["harness.c"]);
-        let args = inputs.link_args("/work");
+        let args = inputs.link_args_with("/work", None);
 
         assert!(
             args.ends_with("/tmp/oxfuzz_project_programs.a -Wl,--as-needed -lz -llzma -lm"),
@@ -629,12 +625,14 @@ mod tests {
             "libtiff/tif_stream.cxx",
             "#include <ostream>\nint s;",
         );
-        let args = ProjectLinkInputs::collect(dir.path(), &["harness.c"]).link_args("/work");
+        let args =
+            ProjectLinkInputs::collect(dir.path(), &["harness.c"]).link_args_with("/work", None);
         assert!(args.ends_with("-Wl,--as-needed -lstdc++"), "{args}");
 
         let plain = tempfile::tempdir().unwrap();
         write(plain.path(), "a.c", "int a;");
-        let args = ProjectLinkInputs::collect(plain.path(), &["harness.c"]).link_args("/work");
+        let args =
+            ProjectLinkInputs::collect(plain.path(), &["harness.c"]).link_args_with("/work", None);
         assert!(!args.contains("stdc++"), "{args}");
     }
 
@@ -643,7 +641,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "harness.c", "#include <zlib.h>\nint h;");
         let inputs = ProjectLinkInputs::collect(dir.path(), &["harness.c"]);
-        assert_eq!(inputs.link_args("/work"), "");
+        assert_eq!(inputs.link_args_with("/work", None), "");
+    }
+
+    #[test]
+    fn workspace_directories_are_excluded_only_at_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "corpus/evil.c", "int c;");
+        write(dir.path(), "runs/r1/input/source-context/a.c", "int r;");
+        write(dir.path(), "out/o.c", "int o;");
+        write(dir.path(), "src/out/emit.c", "int e;");
+        write(dir.path(), "lib/fuzz/support.c", "int s;");
+        write(dir.path(), "tools/runs/x.c", "int x;");
+        write(dir.path(), "lib/fuzz/support.h", "");
+        let inputs = ProjectLinkInputs::collect(dir.path(), &["harness.c"]);
+        assert_eq!(
+            inputs.link_args_with("/work", None),
+            "/work/'lib/fuzz/support.c' /work/'src/out/emit.c' /work/'tools/runs/x.c'"
+        );
+        write(dir.path(), "corpus/x.h", "");
+        assert_eq!(project_headers(dir.path()), ["lib/fuzz/support.h"]);
+    }
+
+    #[test]
+    fn above_the_cap_the_retained_units_are_the_first_in_sorted_order() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..MAX_EXTRA_SOURCES + 20 {
+            write(dir.path(), &format!("u{index:05}.c"), "int u;");
+        }
+        let inputs = ProjectLinkInputs::collect(dir.path(), &[]);
+        let units: Vec<&str> = inputs.linked_units().collect();
+        assert_eq!(units.len(), MAX_EXTRA_SOURCES);
+        assert_eq!(units.last().copied(), Some("u04999.c"));
     }
 
     fn write(dir: &std::path::Path, path: &str, content: &str) {
@@ -670,7 +699,7 @@ mod tests {
         let inputs = ProjectLinkInputs::collect(dir.path(), &["harness.c"]);
 
         assert_eq!(
-            inputs.precompile_script("clang -fsanitize=fuzzer -I/work", "/work"),
+            inputs.precompile_script_with("clang -fsanitize=fuzzer -I/work", None, "/work"),
             "clang -fsanitize=fuzzer -I/work -Dmain=oxfuzz_project_main_0 -c /work/'tools/cli.c' \
              -o /tmp/oxfuzz_project_main_0.o && \
              clang -fsanitize=fuzzer -I/work -Dmain=oxfuzz_project_main_1 -c /work/'tools/dump.c' \
@@ -683,7 +712,7 @@ mod tests {
         // two programs defining the same global do not collide: only a member
         // the harness needs is pulled in.
         assert_eq!(
-            inputs.link_args("/work"),
+            inputs.link_args_with("/work", None),
             "/work/'lib/parse.c' /tmp/oxfuzz_project_programs.a"
         );
     }
@@ -708,7 +737,10 @@ mod tests {
         write(dir.path(), "example/demo.c", "int main(void){return 0;}");
 
         let all = ProjectLinkInputs::collect(dir.path(), &["harness.c"]);
-        assert!(all.link_args("/work").contains("os400"), "{all:?}");
+        assert!(
+            all.link_args_with("/work", None).contains("os400"),
+            "{all:?}"
+        );
 
         write_link_units(
             dir.path(),
@@ -717,10 +749,10 @@ mod tests {
         .unwrap();
         let limited = ProjectLinkInputs::collect(dir.path(), &["harness.c"]);
         assert_eq!(
-            limited.link_args("/work"),
+            limited.link_args_with("/work", None),
             "/work/'parser.c' /work/'tree.c'"
         );
-        assert_eq!(limited.precompile_script("clang", "/work"), "");
+        assert_eq!(limited.precompile_script_with("clang", None, "/work"), "");
 
         // A list that names nothing in this tree is not this tree's list.
         write_link_units(dir.path(), Some(&["elsewhere/a.c".to_owned()])).unwrap();
@@ -740,8 +772,8 @@ mod tests {
             "int parse(const char *s){return s[0];}",
         );
         let inputs = ProjectLinkInputs::collect(dir.path(), &["harness.c"]);
-        assert_eq!(inputs.precompile_script("clang", "/work"), "");
-        assert_eq!(inputs.link_args("/work"), "/work/'parse.c'");
+        assert_eq!(inputs.precompile_script_with("clang", None, "/work"), "");
+        assert_eq!(inputs.link_args_with("/work", None), "/work/'parse.c'");
     }
 
     #[test]
@@ -760,8 +792,8 @@ mod tests {
 
         let inputs = ProjectLinkInputs::collect(dir.path(), &["harness.c"]);
 
-        assert_eq!(inputs.link_args("/work"), "/work/'parse.c'");
-        assert_eq!(inputs.precompile_script("clang", "/work"), "");
+        assert_eq!(inputs.link_args_with("/work", None), "/work/'parse.c'");
+        assert_eq!(inputs.precompile_script_with("clang", None, "/work"), "");
         assert_eq!(inputs.fuzz_entries(), ["tests/fuzz_parse.c".to_owned()]);
     }
 
@@ -774,7 +806,8 @@ mod tests {
         write(dir.path(), "src/parser/dns.c", "int p(void){return 0;}");
         write(dir.path(), "top.c", "int t(void){return 0;}");
 
-        let listed = ProjectLinkInputs::collect(dir.path(), &["harness.c"]).link_args("/work");
+        let listed =
+            ProjectLinkInputs::collect(dir.path(), &["harness.c"]).link_args_with("/work", None);
 
         assert_eq!(listed, "/work/'src/parser/dns.c' /work/'top.c'");
     }
@@ -793,7 +826,8 @@ mod tests {
         );
         write(dir.path(), "real.c", "int r(void){return 0;}");
 
-        let listed = ProjectLinkInputs::collect(dir.path(), &["harness.c"]).link_args("/work");
+        let listed =
+            ProjectLinkInputs::collect(dir.path(), &["harness.c"]).link_args_with("/work", None);
 
         assert_eq!(listed, "/work/'real.c'");
     }
@@ -809,8 +843,8 @@ mod tests {
 
         let inputs = ProjectLinkInputs::collect(dir.path(), &["harness.c", "symcc_driver.c"]);
 
-        assert_eq!(inputs.link_args("/work"), "/work/'real.c'");
-        assert_eq!(inputs.precompile_script("clang", "/work"), "");
+        assert_eq!(inputs.link_args_with("/work", None), "/work/'real.c'");
+        assert_eq!(inputs.precompile_script_with("clang", None, "/work"), "");
     }
 
     #[test]
@@ -825,7 +859,10 @@ mod tests {
             first,
             ProjectLinkInputs::collect(dir.path(), &["harness.c"])
         );
-        assert_eq!(first.link_args("/work"), "/work/'a.c' /work/'b/two.c'");
+        assert_eq!(
+            first.link_args_with("/work", None),
+            "/work/'a.c' /work/'b/two.c'"
+        );
     }
 
     #[test]
@@ -838,13 +875,13 @@ mod tests {
 
         assert!(
             inputs
-                .link_args("/work")
+                .link_args_with("/work", None)
                 .contains("/work/'evil; touch pwned.c'"),
             "{inputs:?}"
         );
         assert!(
             inputs
-                .precompile_script("clang", "/work")
+                .precompile_script_with("clang", None, "/work")
                 .contains("/work/'it'\\''s main.c'"),
             "{inputs:?}"
         );

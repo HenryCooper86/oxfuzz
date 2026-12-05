@@ -2058,7 +2058,7 @@ fn preflight(
                 capture_path,
                 "capture.pcap",
                 "application/vnd.tcpdump.pcap",
-                settings.limits.max_input_bytes,
+                capture_size_limit(settings),
             )?;
             let artifact = prepared.artifact.clone();
             input = Some(prepared);
@@ -2217,6 +2217,16 @@ fn operation_limits(settings: &AutomotiveSettings) -> Result<OperationLimits, Cl
         max_duration_ms: settings.limits.max_duration_secs.saturating_mul(1000),
         max_rate_per_second: settings.limits.max_rate_per_second,
     })
+}
+
+/// The largest PCAP the sidecar will decode: it bounds a capture file by the
+/// operation's `max_payload_bytes`, so a larger capture admitted by
+/// `max_input_bytes` alone would only fail inside the sandbox.
+fn capture_size_limit(settings: &AutomotiveSettings) -> u64 {
+    settings
+        .limits
+        .max_input_bytes
+        .min(settings.limits.max_payload_bytes)
 }
 
 fn read_input(
@@ -2671,7 +2681,8 @@ fn validate_replay_policy(
                     "virtual CAN interface '{interface}' is not allowlisted"
                 )));
             }
-            Ok(())
+            let (_, services) = replay_allowlists(plan)?;
+            deny_dangerous_services(&services, settings.physical_bench.allow_dangerous_services)
         }
         ModeConfig::PhysicalBench {
             interface,
@@ -2838,7 +2849,17 @@ fn validate_physical_scope_policy(
             "replay contains a non-allowlisted UDS service".to_owned(),
         ));
     }
-    if !policy.allow_dangerous_services
+    deny_dangerous_services(&services, policy.allow_dangerous_services)
+}
+
+/// Refuse a replay that transmits a dangerous UDS service unless the policy
+/// allows them. The sidecar applies the same denial; checking here stops the
+/// operation before any container starts.
+fn deny_dangerous_services(
+    services: &BTreeSet<u8>,
+    allow_dangerous_services: bool,
+) -> Result<(), ClassifiedError> {
+    if !allow_dangerous_services
         && services
             .iter()
             .any(|service| DANGEROUS_UDS_SERVICES.contains(service))
@@ -3190,14 +3211,27 @@ fn approval_scope_hash(
     Ok(sha256_bytes(&bytes))
 }
 
+/// Parse an arbitration id written as plain decimal (no sign, no leading
+/// zeros) or `0x` hexadecimal digits. The sidecar re-parses the same string
+/// with Python's `int(value, 0)`, so only spellings both accept are admitted.
 fn parse_integer(value: &str) -> Option<u32> {
-    value
+    if let Some(hex) = value
         .strip_prefix("0x")
         .or_else(|| value.strip_prefix("0X"))
-        .map_or_else(
-            || value.parse().ok(),
-            |hex| u32::from_str_radix(hex, 16).ok(),
-        )
+    {
+        return if !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            u32::from_str_radix(hex, 16).ok()
+        } else {
+            None
+        };
+    }
+    let well_formed = value.bytes().all(|byte| byte.is_ascii_digit())
+        && (value == "0" || !value.starts_with('0'));
+    if well_formed {
+        value.parse().ok()
+    } else {
+        None
+    }
 }
 
 fn protocol_id(protocol: AutomotiveProtocol) -> &'static str {
@@ -3271,14 +3305,8 @@ fn approval_mac_key_dir() -> PathBuf {
 /// Returns a classified error when the key cannot be read, written or secured.
 fn load_or_create_approval_mac_key(state_dir: &Path) -> Result<[u8; 32], ClassifiedError> {
     let path = approval_mac_key_path(state_dir);
-    if let Ok(bytes) = std::fs::read(&path) {
-        let key: [u8; 32] = bytes.try_into().map_err(|_| {
-            ClassifiedError::Storage(format!(
-                "approval MAC key {} has an unexpected size",
-                path.display()
-            ))
-        })?;
-        return Ok(key);
+    if path.exists() {
+        return read_approval_mac_key(&path);
     }
     let directory = path.parent().ok_or_else(|| {
         ClassifiedError::Storage("approval MAC key path has no parent".to_owned())
@@ -3287,30 +3315,66 @@ fn load_or_create_approval_mac_key(state_dir: &Path) -> Result<[u8; 32], Classif
         ClassifiedError::Storage(format!("create approval MAC key directory: {error}"))
     })?;
     let key: [u8; 32] = concatenate_uuid_bytes(&Uuid::new_v4(), &Uuid::new_v4());
+    // The key is written completely to a private temporary file first and then
+    // linked into place, so a concurrent reader sees either no key or all of
+    // it, and the link never replaces a key another process already stored.
+    let temporary = directory.join(format!(
+        ".automotive-approval-mac.{}.tmp",
+        Uuid::new_v4().simple()
+    ));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
-    let written = options
-        .open(&path)
-        .and_then(|mut file| std::io::Write::write_all(&mut file, &key));
-    match written {
+    options
+        .open(&temporary)
+        .and_then(|mut file| {
+            std::io::Write::write_all(&mut file, &key)?;
+            file.sync_all()
+        })
+        .map_err(|error| {
+            ClassifiedError::Storage(format!(
+                "write approval MAC key {}: {error}",
+                temporary.display()
+            ))
+        })?;
+    let linked = std::fs::hard_link(&temporary, &path);
+    // The temporary name is only a staging path; a leftover would hold a copy
+    // of the key, so removal failure is reported rather than ignored.
+    std::fs::remove_file(&temporary).map_err(|error| {
+        ClassifiedError::Storage(format!(
+            "remove temporary approval MAC key {}: {error}",
+            temporary.display()
+        ))
+    })?;
+    match linked {
         Ok(()) => Ok(key),
-        // Another process won the create race; read whatever it stored.
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or_else(|| {
-                ClassifiedError::Storage(format!(
-                    "approval MAC key {} is unreadable",
-                    path.display()
-                ))
-            }),
+        // Another process won the create race; read its complete key.
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            read_approval_mac_key(&path)
+        }
         Err(error) => Err(ClassifiedError::Storage(format!(
             "write approval MAC key {}: {error}",
             path.display()
         ))),
     }
+}
+
+/// Read an existing key file; anything but exactly 32 bytes (including an
+/// empty file) is refused.
+fn read_approval_mac_key(path: &Path) -> Result<[u8; 32], ClassifiedError> {
+    let bytes = std::fs::read(path).map_err(|error| {
+        ClassifiedError::Storage(format!(
+            "approval MAC key {} is unreadable: {error}",
+            path.display()
+        ))
+    })?;
+    bytes.try_into().map_err(|_| {
+        ClassifiedError::Storage(format!(
+            "approval MAC key {} has an unexpected size",
+            path.display()
+        ))
+    })
 }
 
 fn concatenate_uuid_bytes(first: &Uuid, second: &Uuid) -> [u8; 32] {
@@ -3437,6 +3501,85 @@ fn verify_approval_scope_hmac(
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn virtual_replay_of_a_dangerous_service_is_refused_in_preflight() {
+        let mut plan = uds_replay_plan(AutomotiveMode::VirtualCan);
+        plan.steps[0].message.payload_hex = "1101".to_owned();
+        plan.steps[0]
+            .message
+            .fields
+            .insert("service".to_owned(), "0x11".to_owned());
+        let settings = enabled_settings();
+        let limits = operation_limits(&settings).unwrap();
+
+        let error = super::validate_replay_policy(&vcan0(), &plan, None, &settings, &limits, None)
+            .unwrap_err();
+
+        assert!(error.to_string().contains("dangerous"), "{error}");
+    }
+
+    #[test]
+    fn concurrent_first_use_of_the_approval_key_yields_one_complete_key() {
+        for _ in 0..20 {
+            let temp = tempfile::tempdir().unwrap();
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let dir = temp.path().to_path_buf();
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        super::load_or_create_approval_mac_key(&dir)
+                    })
+                })
+                .collect();
+            let keys: Vec<[u8; 32]> = handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap().unwrap())
+                .collect();
+            assert!(keys.windows(2).all(|pair| pair[0] == pair[1]));
+            let stored = std::fs::read(approval_mac_key_path(temp.path())).unwrap();
+            assert_eq!(stored, keys[0]);
+            let leftovers = std::fs::read_dir(temp.path()).unwrap().count();
+            assert_eq!(leftovers, 1, "no staging file remains");
+        }
+    }
+
+    #[test]
+    fn an_empty_approval_key_file_is_never_accepted() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(approval_mac_key_path(temp.path()), b"").unwrap();
+
+        let error = super::load_or_create_approval_mac_key(temp.path()).unwrap_err();
+
+        assert!(error.to_string().contains("unexpected size"), "{error}");
+    }
+
+    #[test]
+    fn arbitration_id_spellings_match_what_the_sidecar_parses_identically() {
+        for (text, value) in [
+            ("0", Some(0)),
+            ("2024", Some(2024)),
+            ("0x7E8", Some(0x7e8)),
+            ("0X7e8", Some(0x7e8)),
+            ("4294967295", Some(u32::MAX)),
+            ("0o17", None),
+            ("0b1", None),
+            ("017", None),
+            ("007", None),
+            ("1_000", None),
+            ("0x1_0", None),
+            ("+5", None),
+            ("-1", None),
+            ("0x+10", None),
+            ("0x", None),
+            ("", None),
+            (" 5", None),
+        ] {
+            assert_eq!(super::parse_integer(text), value, "{text:?}");
+        }
+    }
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 
@@ -4470,6 +4613,42 @@ mod tests {
             en_user.contains("### Evidence-backed interpretation"),
             "{en_user}"
         );
+    }
+
+    #[tokio::test]
+    async fn capture_larger_than_the_sidecar_payload_limit_is_refused_before_the_sandbox() {
+        let temp = tempfile::tempdir().unwrap();
+        let (project, capture) = project_fixture(temp.path());
+        let workspace = temp.path().join("workspace");
+        let runtime = Arc::new(RecordingRuntime::default());
+        let (service, _store) = service(Arc::clone(&runtime), temp.path()).await;
+        let size = std::fs::metadata(&capture).unwrap().len();
+        let mut settings = AutomotiveSettings {
+            enabled: true,
+            ..AutomotiveSettings::default()
+        };
+        settings.limits.max_input_bytes = size * 4;
+        settings.limits.max_payload_bytes = size - 1;
+        let request = AutomotiveOperationRequest {
+            project_root: project,
+            command: AutomotiveCommand::AnalyzeCapture {
+                protocol: AutomotiveProtocol::Uds,
+                capture_path: capture,
+            },
+            approval: None,
+            simulator_path: None,
+        };
+
+        let error = service
+            .execute_automotive_with_context(request, settings, &workspace, temp.path())
+            .await
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains(&format!("{} bytes", size - 1)),
+            "{error}"
+        );
+        assert!(runtime.calls().is_empty());
     }
 
     #[tokio::test]

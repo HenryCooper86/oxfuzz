@@ -113,6 +113,13 @@ retrieval_strategy = "hybrid" # hybrid | keyword; semantic needs embeddings
 bm25_weight = 1.0
 vector_weight = 1.0
 
+# Bounds for one concolic enrichment pass. Every value must be greater than zero.
+[concolic]
+max_inputs = 25 # corpus inputs explored per pass
+per_input_timeout_secs = 30
+max_solved_inputs = 200 # solved inputs retained per pass
+total_timeout_secs = 900
+
 # Session tree limits. Additional historical SessionConfig fields were removed
 # because no production lifecycle consumed them.
 [session]

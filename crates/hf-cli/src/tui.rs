@@ -39,8 +39,7 @@ impl Tui {
     /// # Errors
     /// Returns an error if the terminal cannot be initialized or an event
     /// loop error occurs.
-    pub async fn run(project: &Path) -> anyhow::Result<()> {
-        let lang = TargetLanguage::C;
+    pub async fn run(project: &Path, lang: TargetLanguage) -> anyhow::Result<()> {
         // Route discovery through the service container so results are persisted
         // (the DB) and ranked, instead of calling hf-discovery directly.
         let container = crate::approval::bootstrap().await;

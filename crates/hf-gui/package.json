@@ -39,7 +39,6 @@
     "@types/node": "^24.10.1",
     "@types/react": "^19.2.18",
     "@types/react-dom": "^19.2.4",
-    "@unocss/preset-uno": "^66.7.5",
     "@vitejs/plugin-react": "^5.1.1",
     "eslint": "^9.39.1",
     "eslint-plugin-react-hooks": "^7.0.1",
@@ -54,7 +53,7 @@
   },
   "overrides": {
     "minimatch": "11.0.10",
-    "dompurify": "3.4.17",
+    "dompurify": "3.5.1",
     "katex": "0.18.2",
     "js-yaml": "4.3.2"
   }

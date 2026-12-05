@@ -72,7 +72,7 @@ pub mod oracle_studio;
 #[cfg(any(feature = "ai-target-ranking", feature = "patch-to-proof"))]
 mod process_ownership;
 pub mod recovery;
-#[cfg(feature = "proof-carrying")]
+#[cfg(feature = "patch-to-proof")]
 pub mod remediation;
 #[cfg(feature = "patch-to-proof")]
 pub mod remediation_workflow;
@@ -199,7 +199,7 @@ pub use container::AnalyzedInventory;
 pub use container::HarnessWorkOrderExportRequest;
 #[cfg(feature = "binary-only-fuzzing")]
 pub use container::{
-    binary_signal_name, parse_binary_dictionary, BinaryExplanation, BinaryFinding,
+    binary_signal_name, parse_binary_dictionary, BinaryEnd, BinaryExplanation, BinaryFinding,
     BinaryFuzzOutcome, BinaryFuzzRequest, BinaryInput, BinaryPersistent, BinaryProfile,
     BinaryProgress, BinarySeedDraft, BinarySessionSummary, BinaryStage, ElfMachine, Linking,
     MinimizedInput, SeedPreview, BINARY_MAX_PERSISTENT_ITERATIONS, BINARY_MESSAGE_SEPARATOR,
@@ -209,15 +209,15 @@ pub use container::{
     project_workspace_dir, provider_pool_from_config, provider_pool_from_env, repo_root,
     runtime_from_env, smoke_crash_stop, workspace_dir, workspace_root, AgentInstanceSnapshot,
     AgentPoolSnapshot, ArtifactSummary, CompileOutcome, CorpusCapabilities, CorpusCapability,
-    CorpusImportOutcome, CorpusInventory, CoverageSample, EffectiveAutoRevert, FuzzOutcome,
-    FuzzPrepareRequest, FuzzPrepared, FuzzRequest, FuzzStage, FuzzStageView, HarnessBuildObserver,
-    HarnessStep, MemorySnapshot, MinimizeOutcome, OperationCancelOutcome, PreparedHarnessSource,
-    ProviderSnapshot, QualifiedSmoke, RegressionResult, ReplayInputs, ReplayReview,
-    RunCancelOutcome, RunControlStatus, RunDetailView, RunFunctionCoverage, RunHistoryItem,
-    RunLifecycleStatus, RunOwnerView, RunSummary, RunTelemetryView, SchedulableTarget, SeedEntry,
-    SeedRegenerationOutcome, SeedSurvivalReport, ServiceContainer, SmokeCrashStop, SystemSnapshot,
-    SyzkallerRunOpts, SyzkallerSummary, FUZZ_PIPELINE_REPAIRS, LLM_SEED_COUNT,
-    MAX_PREPARED_HARNESS_SOURCE_BYTES,
+    CorpusChange, CorpusImportOutcome, CorpusInventory, CoverageSample, EffectiveAutoRevert,
+    FuzzOutcome, FuzzPrepareRequest, FuzzPrepared, FuzzRequest, FuzzRunOptions, FuzzStage,
+    FuzzStageView, HarnessBuildObserver, HarnessStep, MemorySnapshot, MinimizeOutcome,
+    OperationCancelOutcome, PreparedHarnessSource, ProviderSnapshot, QualifiedSmoke,
+    RegressionResult, ReplayInputs, ReplayReview, RunCancelOutcome, RunControlStatus,
+    RunDetailView, RunFunctionCoverage, RunHistoryItem, RunLifecycleStatus, RunOwnerView,
+    RunSummary, RunTelemetryView, SchedulableTarget, SeedEntry, SeedRegenerationOutcome,
+    SeedSurvivalReport, ServiceContainer, SmokeCrashStop, SystemSnapshot, SyzkallerRunOpts,
+    SyzkallerSummary, FUZZ_PIPELINE_REPAIRS, LLM_SEED_COUNT, MAX_PREPARED_HARNESS_SOURCE_BYTES,
 };
 pub use container::{AiPolicy, CoverageLineReport, ScanPhase, ScanProgress};
 #[cfg(feature = "crash-bisection")]

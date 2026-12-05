@@ -136,7 +136,7 @@ fn report_has_title_and_core_sections() {
 fn report_distinguishes_observed_reproduction_counts_from_advisory_determinism() {
     use hf_core::crash::{CrashReplayObservation, CrashReproduction};
     let mut data = populated();
-    let reference = "ERROR: AddressSanitizer: heap-buffer-overflow\n#0 parse_header";
+    let reference = "ERROR: AddressSanitizer: heap-buffer-overflow\n    #0 0x4f2a80 in parse_header /work/parse.c:1:2";
     let (kind, signature, summary) = hf_crash::classify(reference);
     let crash = &mut data.crashes[0];
     crash.kind = kind;

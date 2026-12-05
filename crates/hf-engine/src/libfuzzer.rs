@@ -69,6 +69,7 @@ pub fn build_run_args(
         // runner sets it for fork runs.
         args.push("-detect_leaks=0".to_owned());
     }
+    args.extend(rss_limit_arg(cfg, cfg.max_cpus));
     args.push(corpus.to_owned());
     // `cfg.env` is deliberately absent from the argument list: both callers pass
     // the same map through `ResourceLimits.env`, which the sandbox renders onto
@@ -93,6 +94,19 @@ pub fn build_run_args(
         args.push(format!("-timeout={}", crate::timeout_secs_ceil(timeout)));
     }
     Ok(args)
+}
+
+/// `-rss_limit_mb=<n>` keeping each of `processes` libFuzzer processes below
+/// its share of the sandbox memory, derived as honggfuzz derives `--rlimit_rss`
+/// (three quarters of the share, leaving room for the parent and the corpus).
+/// libFuzzer's own default limit (2048 MB) equals the default sandbox limit, so
+/// without it the kernel kills the container before libFuzzer can report the
+/// out-of-memory input; in fork mode every child would also be allowed that
+/// much inside one cgroup. Emitted before `extra_args`, so an explicit
+/// `-rss_limit_mb` there wins.
+fn rss_limit_arg(cfg: &FuzzRunConfig, processes: u32) -> Option<String> {
+    let share = crate::honggfuzz::process_memory_share_mb(cfg.max_mem_mb, processes)?;
+    Some(format!("-rss_limit_mb={}", (share * 3 / 4).max(1)))
 }
 
 /// The argument list of an engine whose launcher hands its argv to an
@@ -132,6 +146,7 @@ pub(crate) fn build_single_process_args(
     // Both launchers report comparisons to libFuzzer's value profile.
     args.push("-use_value_profile=1".to_owned());
     args.push("-print_final_stats=1".to_owned());
+    args.extend(rss_limit_arg(cfg, 1));
     args.push(corpus.to_owned());
     args.extend(cfg.extra_args.iter().cloned());
     if let Some(seed) = cfg.seed {

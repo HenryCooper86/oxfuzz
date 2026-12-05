@@ -86,7 +86,7 @@ impl Drop for AgentTurnGuard {
 /// RAII guard that removes a run's cancellation token from the active-runs map
 /// on drop, so the entry cannot leak if the `run_fuzzer` future is
 /// dropped/aborted rather than returning normally (which would otherwise leave
-/// a phantom run that `active_run_ids` reports and `cancel_run` can never clear).
+/// a phantom run that `active_run_ids` reports and `request_run_cancel` can never clear).
 pub(super) struct ActiveRunGuard {
     pub(super) active_runs:
         Arc<std::sync::Mutex<std::collections::HashMap<Uuid, CancellationToken>>>,

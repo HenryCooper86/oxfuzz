@@ -213,6 +213,26 @@ async fn a_closeout_records_every_step_and_the_second_pass_resumes() {
     }
 }
 
+/// A pass over a run whose only retained outcome is a failure retries that
+/// step: it resumes there, and the retained view names the same step.
+#[tokio::test]
+async fn a_retry_after_a_recorded_failure_reports_where_it_resumed() {
+    let (container, _dir) = container().await;
+    let run_id = seeded_run(&container).await;
+    container
+        .store()
+        .unwrap()
+        .record_closeout_step(run_id, "Triage", "failed", "interrupted")
+        .await
+        .unwrap();
+
+    let retained = container.retained_run_closeout(run_id).await.unwrap();
+    let pass = container.close_out_run(run_id).await.unwrap();
+
+    assert_eq!(retained.resumed_at, Some(CloseoutStep::Triage));
+    assert_eq!(pass.resumed_at, retained.resumed_at);
+}
+
 #[tokio::test]
 async fn an_unknown_run_cannot_be_closed_out() {
     let (container, _dir) = container().await;

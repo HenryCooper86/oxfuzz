@@ -54,6 +54,57 @@ fn draft(crash: &Crash, project: &str) -> CrashReportDraftRecord {
 }
 
 #[tokio::test]
+async fn reconnecting_keeps_the_duplicate_crash_that_has_a_draft() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dedupe.db");
+    let store = Store::connect(&path).await.unwrap();
+    let run = RunRecord::new(
+        "/project",
+        hf_core::engine::EngineKind::Syzkaller,
+        None,
+        chrono::Utc::now(),
+    );
+    store.insert_run(&run).await.unwrap();
+    // A kernel campaign has no target row, so reconnecting does not treat its
+    // crashes as orphans.
+    let crash = |id: &str| Crash {
+        control_replay: None,
+        reproduction: None,
+        id: Uuid::parse_str(id).unwrap(),
+        run_id: run.id,
+        target_id: Uuid::new_v4(),
+        input_path: PathBuf::from("/work/out/crash-1"),
+        stack_signature: "sig".to_owned(),
+        kind: CrashKind::Asan,
+        summary: "overflow".to_owned(),
+        minimized: false,
+        bug_report: None,
+        casr: None,
+        origin: CrashOrigin::Target,
+    };
+    let unreferenced = crash("00000000-0000-4000-8000-000000000001");
+    let referenced = crash("ffffffff-ffff-4fff-8fff-ffffffffffff");
+    store
+        .upsert_crashes(&[unreferenced, referenced.clone()])
+        .await
+        .unwrap();
+    let record = draft(&referenced, "/project");
+    store.begin_crash_report_draft(&record).await.unwrap();
+    drop(store);
+
+    let store = Store::connect(&path).await.unwrap();
+
+    assert_eq!(
+        store
+            .crash_report_drafts_for_crash(referenced.id)
+            .await
+            .unwrap(),
+        vec![record]
+    );
+    assert_eq!(store.list_crashes_by_run(run.id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_draft_is_retained_before_dispatch_and_completed_once() {
     let (_dir, store, crash) = store_with_crash("/project").await;
     let record = draft(&crash, "/project");

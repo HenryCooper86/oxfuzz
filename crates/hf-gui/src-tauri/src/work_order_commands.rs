@@ -103,25 +103,6 @@ pub async fn work_order_list(
 }
 
 #[tauri::command]
-pub async fn work_order_get(
-    state: tauri::State<'_, crate::state::AppState>,
-    work_order_id: String,
-) -> Result<Value, Value> {
-    #[cfg(feature = "harness-work-order")]
-    return response(
-        state
-            .container
-            .harness_work_order_by_id(&work_order_id)
-            .await,
-    );
-    #[cfg(not(feature = "harness-work-order"))]
-    {
-        let _ = (state, work_order_id);
-        unavailable()
-    }
-}
-
-#[tauri::command]
 pub async fn work_order_import(
     state: tauri::State<'_, crate::state::AppState>,
     work_order_id: String,
@@ -212,20 +193,6 @@ pub async fn work_order_attempts(
     #[cfg(not(feature = "harness-work-order"))]
     {
         let _ = (state, submission_id);
-        unavailable()
-    }
-}
-
-#[tauri::command]
-pub async fn work_order_attempt(
-    state: tauri::State<'_, crate::state::AppState>,
-    attempt_id: Uuid,
-) -> Result<Value, Value> {
-    #[cfg(feature = "harness-work-order")]
-    return response(state.container.harness_work_order_attempt(attempt_id).await);
-    #[cfg(not(feature = "harness-work-order"))]
-    {
-        let _ = (state, attempt_id);
         unavailable()
     }
 }

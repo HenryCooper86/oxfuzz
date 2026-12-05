@@ -204,9 +204,15 @@ impl ServiceContainer {
                 // A held finding stays held, and its review stays recorded,
                 // until a later control replay of the same crash replaces it.
                 crash.control_replay.clone_from(&retained.control_replay);
+                // A drafted report describes the finding, not the pass that
+                // drafted it: every later pass keeps it, so the early
+                // classification write does not erase it and the drafting
+                // phase skips what is already there.
+                crash.bug_report.clone_from(&retained.bug_report);
                 if self.scan_control.is_some() {
-                    // Classification-only scans must not erase earlier enrichment.
-                    crash.bug_report.clone_from(&retained.bug_report);
+                    // A classification-only scan runs no minimizer, so it also
+                    // keeps the earlier pass's minimization. A full pass
+                    // derives that again from the original input.
                     crash.reproduction.clone_from(&retained.reproduction);
                     crash.minimized = retained.minimized;
                     crash.input_path.clone_from(&retained.input_path);
@@ -324,6 +330,14 @@ impl ServiceContainer {
         } else {
             None
         };
+        // The run's binary is replayed the way the harness it was built from
+        // reads input; the workspace's harness may have been edited since. A run
+        // without retained source predates revisions and uses the workspace's.
+        let run_replay = if run.harness_rev.is_some() {
+            CrashReplay::of_source(source_context.as_deref())
+        } else {
+            CrashReplay::of_workspace(&workspace)
+        };
 
         // Prefer CASR: it reproduces each crash, classifies exploitability and
         // severity, and clusters/deduplicates -- all in the sandbox. Fall back to
@@ -350,6 +364,7 @@ impl ServiceContainer {
                     engine,
                     run_id,
                     target_id,
+                    run_replay,
                 )
                 .await?
             }
@@ -602,6 +617,8 @@ impl ServiceContainer {
         // The run's retained per-input budget is the one the crash reproduced
         // under; the minimizer must judge executions by the same clock.
         let input_timeout = run.config.as_ref().and_then(|config| config.input_timeout);
+        let stdin_input = CrashReplay::of_run(workspace, run)?.afl_delivery()
+            == hf_engine::afl::AflDelivery::StdinAndFile;
         for crash in crashes.iter_mut().take(MAX_CRASH_MINIMIZATIONS) {
             if enrichment_window(deadline, tokio::time::Instant::now()).is_none() {
                 tracing::warn!(
@@ -619,6 +636,7 @@ impl ServiceContainer {
                 &original,
                 crash.id,
                 input_timeout,
+                stdin_input,
             ) {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -810,13 +828,7 @@ impl ServiceContainer {
         // The export goes to a workspace file, not stdout: a real project's
         // export runs to megabytes, past the sandbox's captured-output cap,
         // and a truncated JSON parses as "no line data".
-        let pipeline = format!(
-            "rm -f {COVERAGE_EXPORT_FILE}; ( {build} ) >/dev/null 2>&1 \
-             && LLVM_PROFILE_FILE=cov.profraw ./fuzz_cov -runs=0 corpus 2>/dev/null; \
-             llvm-profdata merge -sparse cov.profraw -o cov.profdata 2>/dev/null \
-             && llvm-cov export ./fuzz_cov -instr-profile=cov.profdata \
-                > {COVERAGE_EXPORT_FILE} 2>/dev/null"
-        );
+        let pipeline = coverage_pipeline(&build);
         tracing::debug!(%pipeline, "source-coverage pipeline");
         let cmd = vec!["sh".to_owned(), "-c".to_owned(), pipeline];
         let limits = hf_core::runtime::ResourceLimits {
@@ -890,12 +902,12 @@ impl ServiceContainer {
         workspace: &Path,
         binary_host: &Path,
         input_host_path: &Path,
+        replay: CrashReplay,
     ) -> Option<String> {
         if !binary_host.is_file() {
             return None;
         }
         let binary = container_input_path(workspace, binary_host);
-        let replay = CrashReplay::of_workspace(workspace);
         let go_replay = go_failing_input(workspace, input_host_path);
         let (cmd, workdir) = match go_replay {
             // A Go failing input is replayed by name from the directory that
@@ -946,6 +958,7 @@ impl ServiceContainer {
         binary_host: &Path,
         input: &Path,
         run_id: Uuid,
+        input_timeout: Option<std::time::Duration>,
     ) -> Option<String> {
         let root = workspace
             .join("runs")
@@ -953,7 +966,7 @@ impl ServiceContainer {
             .join("triage")
             .join("regress_replay");
         let trace = self
-            .run_honggfuzz_replay(workspace, binary_host, input, &root)
+            .run_honggfuzz_replay(workspace, binary_host, input, &root, input_timeout)
             .await;
         // Best effort: the directory is recreated empty by the next replay.
         let _ = std::fs::remove_dir_all(&root);
@@ -972,6 +985,7 @@ impl ServiceContainer {
         binary_host: &Path,
         input: &Path,
         root: &Path,
+        input_timeout: Option<std::time::Duration>,
     ) -> std::io::Result<Option<String>> {
         // A previous replay may have been interrupted; nothing in it is kept.
         let _ = std::fs::remove_dir_all(root);
@@ -985,6 +999,7 @@ impl ServiceContainer {
             &container_input_path(workspace, binary_host),
             &container_input_path(workspace, &input_dir),
             &out_container,
+            input_timeout,
         );
         let limits = hf_core::runtime::ResourceLimits {
             max_mem_mb: 2048,
@@ -1272,6 +1287,7 @@ impl ServiceContainer {
         engine: EngineKind,
         run_id: Uuid,
         target_id: Uuid,
+        replay: CrashReplay,
     ) -> Result<
         (
             Vec<hf_core::crash::Crash>,
@@ -1316,7 +1332,7 @@ impl ServiceContainer {
                 break;
             }
             let log = self
-                .reproduce_crash_locked(workspace, binary_host, &crash.input_path)
+                .reproduce_crash_locked(workspace, binary_host, &crash.input_path, replay)
                 .await;
             if self.scan_cancelled() {
                 break;
@@ -1327,11 +1343,16 @@ impl ServiceContainer {
             // short over-read replays cleanly through the standalone driver.
             // Classifying that output would replace the engine's description
             // with whatever the clean exit happened to print.
+            let replay_ran = log.is_some();
             let log = log.filter(|value| {
                 crash.summary.is_empty() || replay_reports_a_fault(value, &crash.input_path)
             });
             if log.as_deref().is_none_or(|value| value.trim().is_empty()) {
-                since_new_signature += 1;
+                // A replay that did not run says nothing about the signature
+                // set, so only one that ran and reported no fault counts.
+                if replay_ran {
+                    since_new_signature += 1;
+                }
             } else if let Some(log) = log.as_deref() {
                 let (kind, sig, summary) = hf_crash::classify(log);
                 crash.kind = kind;
@@ -1794,7 +1815,12 @@ impl ServiceContainer {
         let honggfuzz_run = latest_run
             .as_ref()
             .filter(|run| run.engine == EngineKind::Honggfuzz)
-            .map(|run| run.id);
+            .map(|run| {
+                (
+                    run.id,
+                    run.config.as_ref().and_then(|config| config.input_timeout),
+                )
+            });
         let mut results = Vec::with_capacity(inputs.len());
         for (crash_id, input) in inputs {
             if !is_regular_file(&input) {
@@ -1802,13 +1828,24 @@ impl ServiceContainer {
             }
             let binary = workspace.join(harness_binary_name(target));
             let trace = match honggfuzz_run {
-                Some(run_id) => {
-                    self.replay_through_honggfuzz_locked(&workspace, &binary, &input, run_id)
-                        .await
+                Some((run_id, input_timeout)) => {
+                    self.replay_through_honggfuzz_locked(
+                        &workspace,
+                        &binary,
+                        &input,
+                        run_id,
+                        input_timeout,
+                    )
+                    .await
                 }
                 None => {
-                    self.reproduce_crash_locked(&workspace, &binary, &input)
-                        .await
+                    self.reproduce_crash_locked(
+                        &workspace,
+                        &binary,
+                        &input,
+                        CrashReplay::of_workspace(&workspace),
+                    )
+                    .await
                 }
             };
             let verified = trace.is_some();
@@ -1939,22 +1976,18 @@ impl ServiceContainer {
         if let Some(reason) = self.coverage_unmeasured_reason(project, target).await {
             return Err(ClassifiedError::Validation(reason));
         }
-        let workspace = workspace_dir(project, target);
-        if !has_measurable_harness(&workspace) {
-            return Ok(None);
-        }
-        // The key and signature mirror `coverage_export_json_cached_locked`;
-        // this peek deliberately skips its compute-on-miss half.
-        let cache_key = format!("{}::{target}", project.display());
-        let signature = coverage_signature(&workspace);
-        // A poisoned cache lock reads as "not measured": the measuring path
-        // reports the failure, and a reader has nothing better to show.
-        let json = export_cache().lock().ok().and_then(|map| {
-            map.get(&cache_key)
-                .filter(|(cached, _)| *cached == signature)
-                .map(|(_, json)| json.clone())
-        });
-        Ok(json.and_then(|json| hf_coverage::parse_llvm_cov_summary(&json)))
+        Ok(cached_coverage_export(project, target)
+            .and_then(|json| hf_coverage::parse_llvm_cov_summary(&json)))
+    }
+
+    /// The functions covered by a measurement of `target`'s current corpus and
+    /// harness that is already held, and none otherwise. It never measures, so
+    /// no approval is requested; [`Self::coverage_functions`] is the measuring
+    /// twin.
+    #[must_use]
+    pub fn coverage_functions_cached(&self, project: &Path, target: &str) -> Vec<String> {
+        cached_coverage_export(project, target)
+            .map_or_else(Vec::new, |json| parse_covered_functions(&json))
     }
 
     /// Why the active harness of `target` has no source coverage: `Some` for
@@ -2155,6 +2188,25 @@ impl ServiceContainer {
     }
 }
 
+/// The held export for `target`'s current corpus and harness, if any. The key
+/// and signature mirror `coverage_export_json_cached_locked`; this peek
+/// deliberately skips its compute-on-miss half.
+fn cached_coverage_export(project: &Path, target: &str) -> Option<String> {
+    let workspace = workspace_dir(project, target);
+    if !has_measurable_harness(&workspace) {
+        return None;
+    }
+    let cache_key = format!("{}::{target}", project.display());
+    let signature = coverage_signature(&workspace);
+    // A poisoned cache lock reads as "not measured": the measuring path
+    // reports the failure, and a reader has nothing better to show.
+    export_cache().lock().ok().and_then(|map| {
+        map.get(&cache_key)
+            .filter(|(cached, _)| *cached == signature)
+            .map(|(_, json)| json.clone())
+    })
+}
+
 /// Whether a replay's output reports a fault. The input's own file name is
 /// left out of the check: honggfuzz names a crash file after the signal that
 /// ended the run (`SIGABRT.PC...`), and its standalone driver echoes the path
@@ -2162,7 +2214,7 @@ impl ServiceContainer {
 /// The log of one sandbox replay: its output, plus the memory-limit marker
 /// when the kernel killed it (exit 137) before any sanitizer reported, since a
 /// cgroup kill prints nothing of its own.
-fn replay_log(stdout: &str, stderr: &str, exit_code: i32) -> String {
+pub(super) fn replay_log(stdout: &str, stderr: &str, exit_code: i32) -> String {
     let mut log = format!("{stdout}\n{stderr}");
     if exit_code == 137 && !hf_crash::looks_like_crash(&log) {
         log.push('\n');
@@ -2357,6 +2409,28 @@ impl CrashReplay {
         Self::of_source(super::harness_workspace::read_current_harness_source(workspace).as_deref())
     }
 
+    /// For the binary `run` owns: it reads input the way the harness it was
+    /// built from does, whatever the workspace's harness has become since. A
+    /// run from before sources were retained uses the workspace's.
+    ///
+    /// # Errors
+    /// Returns an error when the run's retained source is missing or does not
+    /// match the digest recorded with the run.
+    pub(super) fn of_run(
+        workspace: &Path,
+        run: &hf_storage::RunRecord,
+    ) -> Result<Self, ClassifiedError> {
+        if run.harness_rev.is_none() {
+            return Ok(Self::of_workspace(workspace));
+        }
+        let source = run_source_path(workspace, run)?;
+        // An unreadable source leaves the argument delivery every harness
+        // accepts unless it was built to read standard input.
+        Ok(Self::of_source(
+            std::fs::read_to_string(source).ok().as_deref(),
+        ))
+    }
+
     pub(super) fn command(self, binary: &str, input: &str) -> Vec<String> {
         if self.persistent {
             persistent_replay_command(binary, input)
@@ -2400,14 +2474,30 @@ fn reattribute_to_target(crashes: &mut [hf_core::crash::Crash]) {
 }
 
 fn replay_reports_a_fault(log: &str, input: &Path) -> bool {
-    match input.file_name().and_then(|name| name.to_str()) {
-        Some(name) if !name.is_empty() => hf_crash::looks_like_crash(&log.replace(name, "")),
-        _ => hf_crash::looks_like_crash(log),
-    }
+    hf_crash::replay_reports_fault(log, input.file_name().and_then(|name| name.to_str()))
 }
 
 /// The workspace file the source-coverage pipeline writes its export to.
 const COVERAGE_EXPORT_FILE: &str = "cov.json";
+
+/// The sandbox shell line that builds the coverage binary, replays the corpus
+/// through it, and exports the result to [`COVERAGE_EXPORT_FILE`].
+///
+/// The replay's exit status is not chained: a corpus input that crashes the
+/// harness still leaves the counters of the inputs before it. The binary and
+/// profiles of an earlier measurement are therefore removed first; left in
+/// place, a failed build would skip the replay and export the old binary and
+/// profile with exit status 0, which reads as a fresh measurement.
+fn coverage_pipeline(build: &str) -> String {
+    format!(
+        "rm -f {COVERAGE_EXPORT_FILE} fuzz_cov cov.profraw cov.profdata; \
+         ( {build} ) >/dev/null 2>&1 \
+         && LLVM_PROFILE_FILE=cov.profraw ./fuzz_cov -runs=0 corpus 2>/dev/null; \
+         llvm-profdata merge -sparse cov.profraw -o cov.profdata 2>/dev/null \
+         && llvm-cov export ./fuzz_cov -instr-profile=cov.profdata \
+            > {COVERAGE_EXPORT_FILE} 2>/dev/null"
+    )
+}
 
 /// Largest coverage export read back from the workspace. A large C project's
 /// full export is tens of megabytes; past this the measurement is refused
@@ -2436,6 +2526,69 @@ fn coverage_export_output(workspace: &Path, stdout: String) -> Option<String> {
     };
     let _ = std::fs::remove_file(&path);
     read
+}
+
+#[cfg(all(test, unix))]
+mod coverage_pipeline_tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use super::{coverage_pipeline, COVERAGE_EXPORT_FILE};
+
+    fn executable(path: &Path, body: &str) {
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Run the pipeline in `workspace` with stand-ins for the LLVM tools that
+    /// behave like the real ones as far as the pipeline can tell: the merge
+    /// needs a raw profile, the export needs the binary and the merged
+    /// profile.
+    fn run(workspace: &Path, build: &str) -> bool {
+        let tools = workspace.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        executable(
+            &tools.join("llvm-profdata"),
+            "test -f cov.profraw && : > cov.profdata",
+        );
+        executable(
+            &tools.join("llvm-cov"),
+            "test -x ./fuzz_cov && test -f cov.profdata && echo '{\"data\":[]}'",
+        );
+        let path = format!(
+            "{}:{}",
+            tools.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(coverage_pipeline(build))
+            .current_dir(workspace)
+            .env("PATH", path)
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    const BUILD_OK: &str =
+        "printf '#!/bin/sh\\n: > \"$LLVM_PROFILE_FILE\"\\n' > fuzz_cov && chmod +x fuzz_cov";
+
+    #[test]
+    fn a_clean_build_and_replay_exports() {
+        let workspace = tempfile::tempdir().unwrap();
+        assert!(run(workspace.path(), BUILD_OK));
+        assert!(workspace.path().join(COVERAGE_EXPORT_FILE).exists());
+    }
+
+    #[test]
+    fn a_failed_build_does_not_export_the_previous_measurement() {
+        let workspace = tempfile::tempdir().unwrap();
+        assert!(run(workspace.path(), BUILD_OK));
+        // The harness changed and no longer builds; the earlier binary and
+        // profiles are still in the workspace.
+        assert!(!run(workspace.path(), "false"));
+        assert!(!workspace.path().join(COVERAGE_EXPORT_FILE).exists());
+    }
 }
 
 #[cfg(test)]
@@ -2536,6 +2689,46 @@ mod replay_command_tests {
         assert_eq!(
             super::persistent_replay_env()["ASAN_OPTIONS"],
             "handle_abort=1"
+        );
+    }
+
+    /// A run's binary keeps reading input the way it was built to after the
+    /// workspace's harness is rewritten to read it another way.
+    #[test]
+    fn a_run_is_replayed_by_its_own_retained_source() {
+        use sha2::{Digest as _, Sha256};
+        const RUN_SOURCE: &str =
+            "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }";
+        const EDITED_SOURCE: &str = "int main(void) { while (__AFL_LOOP(1000)) {} return 0; }";
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("harness.source"), EDITED_SOURCE).unwrap();
+        let mut run = hf_storage::RunRecord::new(
+            "/project",
+            hf_core::engine::EngineKind::AflPlusPlus,
+            None,
+            chrono::Utc::now(),
+        );
+        let retained = workspace
+            .path()
+            .join("runs")
+            .join(run.id.to_string())
+            .join("input");
+        std::fs::create_dir_all(&retained).unwrap();
+        std::fs::write(retained.join("harness.source"), RUN_SOURCE).unwrap();
+
+        // A run from before sources were retained falls back to the workspace.
+        assert_eq!(
+            super::CrashReplay::of_run(workspace.path(), &run)
+                .unwrap()
+                .afl_delivery(),
+            hf_engine::afl::AflDelivery::StdinAndFile
+        );
+        run.harness_rev = Some(format!("{:x}", Sha256::digest(RUN_SOURCE.as_bytes())));
+        assert_eq!(
+            super::CrashReplay::of_run(workspace.path(), &run)
+                .unwrap()
+                .afl_delivery(),
+            hf_engine::afl::AflDelivery::File
         );
     }
 

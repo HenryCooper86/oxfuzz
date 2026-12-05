@@ -199,22 +199,36 @@ fn summarize(outcome: &BinaryFuzzOutcome, workspace: &Path) -> BinarySessionSumm
     }
 }
 
-/// Real subdirectories of `directory` (no symbolic links), in name order,
-/// at most `limit`.
+/// Real subdirectories of `directory` (no symbolic links), most recently
+/// modified first, at most `limit`.
+///
+/// Session directories are named by random id, so name order says nothing
+/// about age: past the limit it would hide arbitrary sessions, the newest
+/// among them. Creating a session modifies its binary's directory, so the
+/// same order keeps the binaries in current use.
 fn subdirectories(directory: &Path, limit: usize) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(directory) else {
         // A missing directory has no sessions.
         return Vec::new();
     };
-    let mut found: Vec<PathBuf> = entries
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = entries
         // An unreadable entry is skipped; the others are still listed.
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| entry.path())
+        .map(|entry| {
+            let modified = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                // A directory whose time cannot be read sorts as the oldest.
+                .unwrap_or(std::time::UNIX_EPOCH);
+            (modified, entry.path())
+        })
         .collect();
-    found.sort();
+    found.sort_by(|(a_time, a_path), (b_time, b_path)| {
+        b_time.cmp(a_time).then_with(|| a_path.cmp(b_path))
+    });
     found.truncate(limit);
-    found
+    found.into_iter().map(|(_, path)| path).collect()
 }
 
 /// Every readable session report under `sessions` (a project's `.binary`
@@ -391,6 +405,31 @@ mod tests {
     use super::*;
     use crate::container::binary_only::BinaryFinding;
 
+    #[test]
+    fn past_the_limit_the_most_recent_directories_are_the_ones_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let at = |secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        // Names in the opposite order to their age.
+        for (name, modified) in [
+            ("a-oldest", 1_000),
+            ("b-middle", 2_000),
+            ("c-newest", 3_000),
+        ] {
+            let directory = root.path().join(name);
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::File::open(&directory)
+                .unwrap()
+                .set_modified(at(modified))
+                .unwrap();
+        }
+        let kept = subdirectories(root.path(), 2);
+        let names: Vec<_> = kept
+            .iter()
+            .map(|path| path.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(names, ["c-newest", "b-middle"]);
+    }
+
     fn outcome(session: Uuid, finished: i64, findings: Vec<BinaryFinding>) -> BinaryFuzzOutcome {
         BinaryFuzzOutcome {
             session,
@@ -414,6 +453,7 @@ mod tests {
             dictionary_tokens: 0,
             compcov: false,
             stopped: false,
+            end: None,
             persistent_entry: None,
             stability_pct: None,
             target_args: Vec::new(),

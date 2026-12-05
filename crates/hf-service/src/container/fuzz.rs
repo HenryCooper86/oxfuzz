@@ -942,8 +942,9 @@ impl ServiceContainer {
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
         });
+        let has_model = self.provider_pool().is_some();
         let Some((best, engine)) = prefer_template_buildable(&drivable, |(candidate, engine)| {
-            template_buildable(candidate, *engine)
+            draftable(candidate, *engine, has_model)
         }) else {
             return Err(ClassifiedError::Validation(no_drivable_target_message(
                 project,
@@ -1201,12 +1202,23 @@ fn no_drivable_target_message(
     )
 }
 
+/// Whether the pipeline can draft a harness for `candidate`: from a template,
+/// or for Rust (which has none) from the configured model. Without this a
+/// project mixing C and Rust would pass over its best Rust target even though
+/// the model writes it.
+fn draftable(candidate: &TargetCandidate, engine: EngineKind, has_model: bool) -> bool {
+    template_buildable(candidate, engine)
+        || (has_model && candidate.language == TargetLanguage::Rust)
+}
+
 /// Whether a harness for `candidate` can be drafted without a model: always
-/// for C, C++ and Rust (a model or the C template writes any signature), and
-/// for the fixed-template languages when their template accepts it.
+/// for C and C++ (the C template writes any signature), never for Rust (it
+/// has no template; a model writes the cargo-fuzz target), and for the
+/// fixed-template languages when their template accepts it.
 fn template_buildable(candidate: &TargetCandidate, engine: EngineKind) -> bool {
     match candidate.language {
-        TargetLanguage::C | TargetLanguage::Cpp | TargetLanguage::Rust => true,
+        TargetLanguage::C | TargetLanguage::Cpp => true,
+        TargetLanguage::Rust => false,
         TargetLanguage::Go
         | TargetLanguage::Python
         | TargetLanguage::Java
@@ -1387,6 +1399,30 @@ mod template_pick_tests {
         let picked = super::prefer_template_buildable(&drivable, |_| false);
         assert_eq!(picked.unwrap().symbol, "XML.stringToValue");
         assert!(super::prefer_template_buildable::<&TargetCandidate>(&[], |_| true).is_none());
+    }
+
+    #[test]
+    fn a_rust_target_is_not_buildable_from_a_template() {
+        assert!(!super::template_buildable(
+            &in_language(TargetLanguage::Rust),
+            EngineKind::LibFuzzer
+        ));
+        assert!(super::template_buildable(
+            &in_language(TargetLanguage::C),
+            EngineKind::LibFuzzer
+        ));
+    }
+
+    #[test]
+    fn a_rust_target_is_draftable_only_when_a_model_is_configured() {
+        let rust = in_language(TargetLanguage::Rust);
+        assert!(super::draftable(&rust, EngineKind::LibFuzzer, true));
+        assert!(!super::draftable(&rust, EngineKind::LibFuzzer, false));
+        assert!(super::draftable(
+            &in_language(TargetLanguage::C),
+            EngineKind::LibFuzzer,
+            false
+        ));
     }
 
     fn in_language(language: TargetLanguage) -> TargetCandidate {

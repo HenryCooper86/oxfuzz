@@ -25,6 +25,8 @@ loads unchanged:
 |-------|---------|
 | `project` | absolute path (canonicalised at creation -- a relative path hashes to the wrong workspace) |
 | `target: Option<String>` | `None` = portfolio (rotate all promoted targets); `Some` = one target. An old bare-string `target` deserialises to `Some`. |
+| `engine` | required for a single-target campaign (creation refuses an empty engine with a pinned target); a portfolio runs each promoted harness under its own engine |
+| `lang` | the promoted harness's language, shown in the campaign list; creation refuses an unknown language. Each fire runs in the language of the harness it picks, so this field never selects how a target is discovered or built. Absent in old schedules, it loads as `c`. |
 | `duration_secs` | one target's fuzz-run length |
 | `max_runs` / `max_total_secs` | budget (either, both, or neither) |
 | `schedule_id` | injected at creation so the headless dispatcher -- handed only the constant workflow kind -- can key per-campaign state |
@@ -42,7 +44,10 @@ archiving a user's database.
 `record_success` advances the target cursor once after a successful campaign
 outcome, adds every completed fuzz iteration to `runs_done`, and adds measured
 wall-clock campaign work to `secs_done`. Failed attempts and skipped fires do not
-consume the success budget. A per-schedule dispatch permit covers reading this
+consume the success budget. Deleting a schedule forgets its state; a run still
+in flight when its schedule is deleted keeps running (deletion does not cancel
+it), and its late result does not re-create the deleted schedule's state.
+A per-schedule dispatch permit covers reading this
 state, executing the campaign, and persisting its result; overlapping fires for
 that schedule skip rather than reuse an uncharged allowance. Different schedules
 still run concurrently under the global cap.
@@ -69,10 +74,11 @@ budgets or schedules.
 ## Each fire (`FuzzCampaignDispatcher::dispatch`)
 
 1. **Budget.** Spent -> record one skip, pause the schedule (via a `Weak<SchedulerManager>`, fire-and-forget so it cannot re-enter the store lock), return.
-2. **Concurrency.** `ConcurrencyGate::try_enter` (a resizable CAS-guarded counter). Full -> skip this fire. Skipped, never queued: a short interval over long runs would otherwise pile up unbounded background work.
-3. **Rotate.** `schedulable_targets(project)` -> `priority_order` (highest `fit_score` first) -> `rotate(cursor)` picks this fire's target. A single-target campaign narrows to its one target first.
-4. **Run** one promoted target through `run_campaign` (engine + language from the harness, never a guess), then atomically record the successful outcome's actual iterations and measured duration. A failed outcome leaves budget state unchanged.
-5. **On crashes:** best-effort auto-report (a "Needs Review" report draft), DefectDojo push if configured, and a `CampaignNotice` to the notifier. Failures here are logged, never fatal.
+2. **Authorization.** While the scheduler is disarmed, the fuzz-run approval is asked once before any target work: if the environment gate declines it too, the fire is skipped with the reason "scheduler not armed", so the rotation cursor does not move and no discovery or seed generation runs. A one-time schedule's occurrence was already admitted to the dispatcher, so like any skipped one-time dispatch it becomes recovery-required rather than consumed as failed. With `HF_AUTO_APPROVE` set, a disarmed scheduler still runs campaigns.
+3. **Concurrency.** `ConcurrencyGate::try_enter` (a resizable CAS-guarded counter). Full -> skip this fire. Skipped, never queued: a short interval over long runs would otherwise pile up unbounded background work.
+4. **Rotate.** `schedulable_targets(project)` -> `priority_order` (highest `fit_score` first) -> `rotate(cursor)` picks this fire's target. A single-target campaign narrows to its one target first.
+5. **Run** one promoted target through `run_campaign` (engine + language from the harness, never a guess), then atomically record the successful outcome's actual iterations and measured duration. A failed outcome leaves budget state unchanged.
+6. **On crashes:** best-effort auto-report (a "Needs Review" report draft), DefectDojo push if configured, and a `CampaignNotice` to the notifier. Failures here are logged, never fatal. This follow-up runs even when recording the outcome fails; the fire then still reports that its progress could not be persisted.
 
 The pure pieces -- `priority_order`, `rotate`, `budget_skip_reason`, the state
 store, the gate -- are unit-tested; `schedulable_targets` and the scheduler
@@ -184,7 +190,8 @@ enforced before a workflow starts:
   the newer one;
 - `max_executions_per_hour` is a rolling one-hour admission limit over started
   executions plus all live queued reservations, including historical backfill;
-  policy skips do not consume it.
+  policy skips and executions whose dispatcher skipped the workflow do not
+  consume it.
 
 Queued work remains `Pending` until it owns both its per-schedule queue position
 and a global execution slot. Pending/running rows and started rows still needed
@@ -194,9 +201,11 @@ display-history cap is restored as those rows finish or age out.
 A newly created cron schedule waits for the first calendar occurrence strictly
 after its creation time. Recovery uses that same starting point and applies the
 configured missed-fire policy only to occurrences that were actually due.
-Re-enabling a cron schedule advances its cursor to activation time; disabled
-periods are not implicitly replayed. Interval schedules retain their immediate
-first-fire behavior. Operator and persisted intervals must be positive and
+Re-enabling a cron schedule advances its cursor to activation time; re-enabling
+an interval schedule that missed occurrences while disabled advances its cursor
+to the latest missed occurrence, keeping its interval grid. Disabled periods are
+not implicitly replayed. Interval schedules retain their immediate first-fire
+behavior, including one that is enabled for the first time. Operator and persisted intervals must be positive and
 representable as a Chrono duration; next-date calculation is checked and an
 unrepresentable future occurrence is never dispatched.
 
@@ -227,7 +236,7 @@ has today:
 |------------|-----------|----------------|
 | `crash.found` | triage completion with classified crashes (`triage_run_record_inner`) | `project`, `target`, `run_id`, `crashes` |
 | `run.completed` | fuzz-run termination, success or cancellation (`run_fuzzer_with_started`) | `project`, `target`, `run_id`, `engine`, `edges`, `execs`, `crashes`, `termination` |
-| `run.failed` | a *started* fuzz run terminating with a failure | `project`, `target`, `run_id`, `engine`, `error` |
+| `run.failed` | a *started* fuzz run terminating with a failure, including one the sandbox wall-clock cap stopped (stored `Failed` with its evidence kept) | `project`, `target`, `run_id`, `engine`, `error` |
 
 `ServiceContainer` holds a late-bound, clone-shared `Weak<SchedulerManager>`
 slot that `CampaignScheduler::try_start` binds; every surface built from that
@@ -268,8 +277,13 @@ returned instants but does not calculate schedule rules.
 The preview uses the evaluator's current persisted cursor and calendar parser.
 New cron schedules start after creation; intervals are initially due now. An
 overdue trigger is labelled due at the next scheduler tick, followed by future
-calendar occurrences. Interval projections assume dispatch at the displayed
-opportunity and therefore shift with actual dispatch time. A one-time schedule
+calendar occurrences. Interval occurrences follow the grid of the cursor: a fire
+handled after its due time advances the cursor to the latest due occurrence, not
+to the dispatch time, so the cadence does not drift with tick or dispatch
+latency, and live firing agrees with the occurrences recovery computes after a
+restart. Projections after an overdue interval opportunity therefore continue
+from the latest due occurrence that fire advances the cursor to, not from the
+displayed tick time. A one-time schedule
 has at most one opportunity; an event schedule has no predicted timestamp.
 
 Recovery-required and consumed one-time schedules have no opportunities. An

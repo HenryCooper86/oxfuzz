@@ -549,6 +549,18 @@ impl ServiceContainer {
             ),
             None => crate::diagnostics::DiagnosticsRecorder::new(build_cost_map()),
         });
+        if store.is_some() {
+            match diagnostics
+                .prune_older_than(crate::diagnostics::TRACE_RETENTION_DAYS)
+                .await
+            {
+                Ok(0) => {}
+                Ok(removed) => tracing::info!(removed, "pruned expired LLM usage traces"),
+                // The traces are an observability record; failing to trim
+                // them must not stop the service from starting.
+                Err(error) => tracing::warn!(%error, "could not prune LLM usage traces"),
+            }
+        }
         let provider_pool = Arc::new(std::sync::RwLock::new(provider_pool));
         // Recover frozen providers (including permanent freezes, which have no
         // auto-thaw) on the pool's configured health-check cadence. The guard

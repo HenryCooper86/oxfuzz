@@ -22,7 +22,35 @@ fn reports_sanitizer(log: &str) -> bool {
         || log.contains("ERROR: MemorySanitizer")
         || log.contains("WARNING: ThreadSanitizer")
         || log.contains("runtime error:")
+        || log.contains("ERROR: LeakSanitizer")
         || log.contains("ERROR: libFuzzer")
+}
+
+/// Whether the log carries the headline of a native sanitizer report. The
+/// sanitizer authored the finding, so it decides the kind even when the target
+/// printed `panic:` or `timeout:` lines of its own before it.
+fn has_sanitizer_headline(lower: &str) -> bool {
+    lower.lines().any(|line| {
+        line.contains("error: addresssanitizer")
+            || line.contains("error: memorysanitizer")
+            || line.contains("error: leaksanitizer")
+            || line.contains("warning: threadsanitizer")
+    })
+}
+
+/// Whether the log names the abort signal or call: `SIGABRT`, or `abort` /
+/// `aborted` as a whole identifier (a libc `abort` frame, `Aborted (core
+/// dumped)`), not a prefix of another name such as `abort_handler`.
+fn reports_abort(lower: &str) -> bool {
+    lower.contains("sigabrt")
+        || lower
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|word| {
+                matches!(
+                    word.trim_start_matches('_'),
+                    "abort" | "aborted" | "gi_abort"
+                )
+            })
 }
 
 /// Classify a crash log.
@@ -66,6 +94,40 @@ pub fn classify(log: &str) -> (CrashKind, String, String) {
     };
     let summary = extract_summary(log, kind);
     (kind, sig, summary)
+}
+
+/// Whether a replay's output reports a fault, judged without the input's own
+/// file name: honggfuzz names a saved input after the signal that ended its
+/// run (`SIGSEGV.PC...`), and a replay driver echoes the path it was given.
+///
+/// The name is left out only where it stands as a whole file name. A corpus
+/// entry may be named `a`, and removing every `a` would erase the report.
+#[must_use]
+pub fn replay_reports_fault(log: &str, input_name: Option<&str>) -> bool {
+    match input_name.filter(|name| !name.is_empty()) {
+        Some(name) => looks_like_crash(&without_file_name(log, name)),
+        None => looks_like_crash(log),
+    }
+}
+
+/// `log` without the occurrences of `name` that are not part of a longer
+/// file name.
+fn without_file_name(log: &str, name: &str) -> String {
+    let in_file_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    let mut kept = String::with_capacity(log.len());
+    let mut copied = 0;
+    for (start, _) in log.match_indices(name) {
+        let end = start + name.len();
+        if log[..start].chars().next_back().is_some_and(in_file_name)
+            || log[end..].chars().next().is_some_and(in_file_name)
+        {
+            continue;
+        }
+        kept.push_str(&log[copied..start]);
+        copied = end;
+    }
+    kept.push_str(&log[copied..]);
+    kept
 }
 
 /// Whether a sandbox replay trace indicates the input still crashes.
@@ -120,14 +182,15 @@ fn detect_kind(log: &str) -> CrashKind {
     // a "SUMMARY: ... timeout"), so key on that rather than any "timeout"/
     // "alarm" substring -- a frame like `connect_timeout` or an incidental
     // "alarm" elsewhere in the log must not reclassify an `ASan`/SEGV crash.
-    if reports_timeout(&lower) {
+    let sanitizer_headline = has_sanitizer_headline(&lower);
+    if !sanitizer_headline && reports_timeout(&lower) {
         return CrashKind::Timeout;
     }
     // A managed-runtime fault (Go panic, Rust panic, or an uncaught Python
     // exception under Atheris) is checked before the native sanitizer/signal
     // classes: a Go nil-pointer panic mentions "SIGSEGV" but is a runtime panic,
     // not a native SEGV.
-    if reports_panic(&lower) {
+    if !sanitizer_headline && reports_panic(&lower) {
         return CrashKind::Panic;
     }
     // Each sanitizer is keyed on the name it writes about itself, never on a
@@ -153,7 +216,7 @@ fn detect_kind(log: &str) -> CrashKind {
         CrashKind::Asan
     } else if lower.contains("segv") || lower.contains("sigsegv") {
         CrashKind::Segv
-    } else if lower.contains("sigabrt") || lower.contains("abort") {
+    } else if reports_abort(&lower) {
         CrashKind::Abort
     } else {
         CrashKind::Other
@@ -464,11 +527,36 @@ fn extract_python_frames(log: &str, n: usize) -> Vec<String> {
     frames
 }
 
+/// Whether a line is a stack frame: `#<digits>` followed by a hex address
+/// (`#0 0x4f2a80 ...`), by the symbolized ` in ` form, by a module offset
+/// group or by a debugger's `function (arguments) at file` form. libFuzzer's status
+/// lines (`#2 INITED cov: ...`, `#1234 NEW cov: ...`) share the `#<digits>`
+/// prefix but are volatile engine output, not frames.
+fn is_sanitizer_frame_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix('#') else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return false;
+    }
+    let after = rest[digits..].trim_start();
+    after
+        .strip_prefix("0x")
+        .is_some_and(|hex| hex.bytes().next().is_some_and(|b| b.is_ascii_hexdigit()))
+        || after.contains(" in ")
+        // `TSan` frames carry no address column: `#0 w /work/t.c:5:35 (t+0x1294f8)`.
+        || (after.ends_with(')') && after.contains("+0x"))
+        // gdb omits the address of an innermost frame at the start of a
+        // source line: `#0  parse (data=0x1) at /work/parse.c:12`.
+        || after.contains(") at ")
+}
+
 fn extract_top_frames(log: &str, n: usize) -> Vec<String> {
     let mut frames = Vec::new();
     for line in log.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with('#') {
+        if is_sanitizer_frame_line(trimmed) {
             // Extract the function + location part after the address.
             // Format: "#0 0xADDR in FUNCTION FILE:LINE:COL"
             if let Some(pos) = trimmed.find(" in ") {

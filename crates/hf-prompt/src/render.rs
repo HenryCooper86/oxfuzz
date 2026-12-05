@@ -320,25 +320,6 @@ pub fn render_related_context_section(related: &[RelatedContext]) -> String {
     )
 }
 
-/// Render the harness generation prompt, augmented with related project
-/// context retrieved from the knowledge index. An empty slice renders the
-/// base prompt unchanged, so a missing/failed retrieval degrades gracefully.
-#[must_use]
-pub fn render_harness_prompt_with_context(
-    target: &TargetCandidate,
-    engine: EngineKind,
-    related: &[RelatedContext],
-    build: Option<&BuildContext>,
-) -> String {
-    compose_prompt_sections(
-        target,
-        render_harness_prompt(target, engine),
-        related,
-        build,
-        &[],
-    )
-}
-
 /// Append the optional context sections to a base harness prompt. Every
 /// absent section renders nothing, so a project without an index, build
 /// context, or promotions renders the base unchanged.
@@ -477,9 +458,9 @@ pub fn render_target_crate_note(crate_ident: &str, relative_file: &str) -> Strin
 /// Render the harness generation prompt with related context, build context,
 /// and previously accepted harness examples.
 ///
-/// An empty `examples` slice renders exactly what
-/// [`render_harness_prompt_with_context`] renders, so callers can pass
-/// whatever the store returned without branching.
+/// Empty `related` and `examples` slices and an absent `build` render the base
+/// prompt unchanged, so callers can pass whatever the store returned without
+/// branching.
 #[must_use]
 pub fn render_harness_prompt_with_examples(
     target: &TargetCandidate,
@@ -1319,7 +1300,7 @@ mod tests {
     fn a_harness_prompt_without_build_context_is_unchanged() {
         let target = sample_target();
         assert_eq!(
-            render_harness_prompt_with_context(&target, EngineKind::LibFuzzer, &[], None),
+            render_harness_prompt_with_examples(&target, EngineKind::LibFuzzer, &[], None, &[]),
             render_harness_prompt(&target, EngineKind::LibFuzzer),
         );
     }
@@ -1330,11 +1311,12 @@ mod tests {
             include_dirs: vec![std::path::PathBuf::from("/proj/include")],
             ..hf_core::build::BuildContext::default()
         };
-        let prompt = render_harness_prompt_with_context(
+        let prompt = render_harness_prompt_with_examples(
             &sample_target(),
             EngineKind::LibFuzzer,
             &[],
             Some(&ctx),
+            &[],
         );
         assert!(prompt.contains("include"), "{prompt}");
     }
@@ -1854,8 +1836,13 @@ mod tests {
             file: "src/caller.c".to_owned(),
             snippet: "void handle(void) { parse_header(buf, len); }".to_owned(),
         }];
-        let prompt =
-            render_harness_prompt_with_context(&target, EngineKind::LibFuzzer, &related, None);
+        let prompt = render_harness_prompt_with_examples(
+            &target,
+            EngineKind::LibFuzzer,
+            &related,
+            None,
+            &[],
+        );
         // The related-context section carries the retrieved chunk.
         assert!(prompt.contains("Related project context"));
         assert!(prompt.contains("src/caller.c"));
@@ -1869,7 +1856,7 @@ mod tests {
     fn harness_prompt_with_empty_context_is_byte_identical_to_base() {
         let target = sample_target();
         assert_eq!(
-            render_harness_prompt_with_context(&target, EngineKind::LibFuzzer, &[], None),
+            render_harness_prompt_with_examples(&target, EngineKind::LibFuzzer, &[], None, &[]),
             render_harness_prompt(&target, EngineKind::LibFuzzer),
             "no retrieved chunks must render the un-augmented prompt"
         );
@@ -1982,7 +1969,7 @@ mod tests {
         let target = sample_target();
         assert_eq!(
             render_harness_prompt_with_examples(&target, EngineKind::LibFuzzer, &[], None, &[]),
-            render_harness_prompt_with_context(&target, EngineKind::LibFuzzer, &[], None)
+            render_harness_prompt_with_examples(&target, EngineKind::LibFuzzer, &[], None, &[])
         );
     }
 

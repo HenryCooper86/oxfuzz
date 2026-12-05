@@ -99,9 +99,6 @@ impl FreezeManager {
             state.consecutive_freezes += 1;
             return;
         }
-        state.frozen = true;
-        state.reason = Some(reason);
-        state.frozen_at = Some(Instant::now());
         state.consecutive_freezes += 1;
 
         // An explicit zero duration (e.g. a `retry-after: 0` header) would set
@@ -114,7 +111,17 @@ impl FreezeManager {
             .filter(|d| !d.is_zero())
             .unwrap_or_else(|| self.adaptive_duration(state.consecutive_freezes))
             .min(max);
-        state.thaw_at = Some(Instant::now() + target);
+        let thaw_at = Instant::now() + target;
+        // A shorter freeze (a failed health ping, a late error from a call that
+        // began before the freeze) must not cut short a longer one the provider
+        // itself asked for, such as a one-hour Retry-After.
+        if state.frozen && state.thaw_at.is_some_and(|existing| existing > thaw_at) {
+            return;
+        }
+        state.frozen = true;
+        state.reason = Some(reason);
+        state.frozen_at = Some(Instant::now());
+        state.thaw_at = Some(thaw_at);
         state.permanent = false;
     }
 
@@ -221,6 +228,23 @@ mod tests {
         assert!(status.is_frozen);
         assert_eq!(status.reason, Some("rate limited".into()));
         assert!(status.thaw_at.is_some());
+    }
+
+    #[test]
+    fn shorter_freeze_does_not_cut_a_longer_one_short() {
+        let fm = FreezeManager::new(30, 3600);
+        fm.freeze("retry-after".into(), Some(Duration::from_hours(1)));
+        let before = fm.status().thaw_at.unwrap();
+        fm.freeze("health check failed".into(), None);
+        let status = fm.status();
+        assert_eq!(status.thaw_at, Some(before));
+        assert_eq!(status.reason, Some("retry-after".into()));
+        assert!(status.is_frozen);
+        // A longer freeze still extends.
+        let fm = FreezeManager::new(30, 7200);
+        fm.freeze("short".into(), Some(Duration::from_mins(1)));
+        fm.freeze("long".into(), Some(Duration::from_hours(2)));
+        assert_eq!(fm.status().reason, Some("long".into()));
     }
 
     #[test]

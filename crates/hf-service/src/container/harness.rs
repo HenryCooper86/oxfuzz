@@ -1240,6 +1240,19 @@ impl ServiceContainer {
         Ok(proposal)
     }
 
+    /// Bring the staged project sources and generated build inputs of the
+    /// target workspace up to the project's current state, for a rebuild that
+    /// is not a first compile.
+    async fn restage_target_workspace(
+        &self,
+        project: &Path,
+        workspace: &Path,
+    ) -> Result<(), ClassifiedError> {
+        copy_project_sources(project, workspace);
+        self.stage_generated_build_inputs_for_project(project, workspace)
+            .await
+    }
+
     /// Compile a replacement while the caller holds workspace-operation followed
     /// by target-revision leases for the complete read/replace sequence.
     ///
@@ -2182,7 +2195,10 @@ impl ServiceContainer {
         .await?;
 
         let build_workspace = match destination {
-            RefineDestination::TargetWorkspace => workspace,
+            RefineDestination::TargetWorkspace => {
+                self.restage_target_workspace(project, &workspace).await?;
+                workspace
+            }
             RefineDestination::Proposal => {
                 self.prepare_proposal_workspace_locked(project, target)
                     .await?
@@ -2311,6 +2327,7 @@ impl ServiceContainer {
             .await?;
         let workspace = workspace_dir(project, target);
         let active = self.active_harness_locked(project, target, engine).await?;
+        self.restage_target_workspace(project, &workspace).await?;
         let diagnostics =
             format!("The harness compiled, but its smoke run failed:\n{smoke_diagnostics}");
         let Some(repaired) = self

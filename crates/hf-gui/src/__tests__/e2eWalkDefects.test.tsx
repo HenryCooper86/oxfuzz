@@ -113,7 +113,6 @@ describe("labels that claimed more than the product does", () => {
   it("lists Go, Python, Java, and JavaScript with their engines in About, not as discovery-only", () => {
     const about = source("../components/settings/AboutTab.tsx");
     expect(about).not.toMatch(/<Badge>(Go|Python|Java)<\/Badge>/);
-    expect(about).not.toContain("settings.about.discoveryOnly");
     expect(about).toContain("parity.lang.aboutLanguage");
     expect(about).toContain('language: "JavaScript"');
   });

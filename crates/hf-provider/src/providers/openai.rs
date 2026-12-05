@@ -300,10 +300,21 @@ impl OpenAiProvider {
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(60_u64);
 
-            return Err(ProviderError::RateLimited {
-                provider: self.metadata.id.to_string(),
-                retry_after_secs: retry_after,
-            });
+            // An unreadable or oversized body only loses the quota signal; the 429 and
+
+            // its Retry-After still stand, so it stays a rate limit.
+
+            let error_body = crate::response_body::read_text(response, self.response_body_limits)
+                .await
+                .unwrap_or_default();
+
+            return Err(
+                crate::error_classifier::rate_limit_failure_to_provider_error(
+                    &self.metadata.id.to_string(),
+                    retry_after,
+                    &error_body,
+                ),
+            );
         }
 
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
@@ -641,10 +652,21 @@ impl LlmProvider for OpenAiProvider {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(60u64);
 
-            return Err(ProviderError::RateLimited {
-                provider: self.metadata.id.to_string(),
-                retry_after_secs: retry_after,
-            });
+            // An unreadable or oversized body only loses the quota signal; the 429 and
+
+            // its Retry-After still stand, so it stays a rate limit.
+
+            let error_body = crate::response_body::read_text(response, self.response_body_limits)
+                .await
+                .unwrap_or_default();
+
+            return Err(
+                crate::error_classifier::rate_limit_failure_to_provider_error(
+                    &self.metadata.id.to_string(),
+                    retry_after,
+                    &error_body,
+                ),
+            );
         }
 
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
@@ -786,10 +808,11 @@ impl LlmProvider for OpenAiProvider {
             let error_body =
                 crate::response_body::read_text(response, self.response_body_limits).await?;
             return Err(if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                ProviderError::RateLimited {
-                    provider: self.metadata.id.to_string(),
-                    retry_after_secs: retry_after.unwrap_or(60),
-                }
+                crate::error_classifier::rate_limit_failure_to_provider_error(
+                    &self.metadata.id.to_string(),
+                    retry_after.unwrap_or(60),
+                    &error_body,
+                )
             } else if status == reqwest::StatusCode::UNAUTHORIZED
                 || status == reqwest::StatusCode::FORBIDDEN
             {
@@ -811,7 +834,11 @@ impl LlmProvider for OpenAiProvider {
 
         Ok(ChatStreamResponse {
             stream: crate::inter_stream_adapter::into_chat_stream(Box::pin(
-                build_openai_inter_stream(Box::pin(byte_stream), self.response_stream_limits),
+                build_openai_inter_stream(
+                    Box::pin(byte_stream),
+                    self.response_stream_limits,
+                    self.metadata.id.to_string(),
+                ),
             )),
             raw_request,
             provider_id: None,
@@ -837,6 +864,7 @@ impl LlmProvider for OpenAiProvider {
 fn build_openai_inter_stream(
     byte_stream: crate::sse::ByteStream,
     limits: hf_core::provider::ResponseStreamLimits,
+    provider_id: String,
 ) -> impl futures::Stream<Item = Result<crate::inter_stream::InterStreamEvent, ProviderError>> + Send
 {
     futures::stream::unfold(
@@ -844,100 +872,110 @@ fn build_openai_inter_stream(
             crate::sse::SseStreamState::new(byte_stream, limits, crate::sse::StreamFraming::Sse),
             ToolCallAccumulatorSet::default(),
             VecDeque::<InterStreamEvent>::new(),
+            // Whether a `finish_reason` arrived: compat backends that omit
+            // `[DONE]` still ended their reply.
+            false,
         ),
-        |mut composite| async move {
-            let (ref mut state, ref mut tool_acc, ref mut pending) = composite;
+        move |mut composite| {
+            let provider_id = provider_id.clone();
+            async move {
+                let (ref mut state, ref mut tool_acc, ref mut pending, ref mut finished) =
+                    composite;
 
-            if let Some(event) = pending.pop_front() {
-                return Some((Ok(event), composite));
-            }
+                if let Some(event) = pending.pop_front() {
+                    return Some((Ok(event), composite));
+                }
 
-            if state.done {
-                return None;
-            }
+                if state.done {
+                    return None;
+                }
 
-            loop {
-                if let Some(event) = crate::sse::extract_sse_data(&mut state.buffer) {
-                    let trimmed = event.trim();
-                    if trimmed.is_empty() {
-                        continue;
+                loop {
+                    if let Some(event) = crate::sse::extract_sse_data(&mut state.buffer) {
+                        let trimmed = event.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+
+                        if trimmed == "[DONE]" {
+                            state.done = true;
+                            for tc in tool_acc.drain_completed() {
+                                pending.push_back(InterStreamEvent::ToolCall(tc));
+                            }
+                            if let Some(event) = pending.pop_front() {
+                                return Some((Ok(event), composite));
+                            }
+                            return None;
+                        }
+
+                        match serde_json::from_str::<OpenAiStreamChunk>(trimmed) {
+                            Ok(chunk) => {
+                                if let Some(err) = &chunk.error {
+                                    // Mid-stream error frame: fail the stream so the
+                                    // pool can freeze/fail over instead of returning a
+                                    // silently truncated success (see the `error`
+                                    // field docs and the Anthropic backend's parity).
+                                    state.done = true;
+                                    return Some((
+                                        Err(
+                                            crate::error_classifier::stream_error_to_provider_error(
+                                                &provider_id,
+                                                err,
+                                            ),
+                                        ),
+                                        composite,
+                                    ));
+                                }
+                                if chunk.choices.iter().any(|c| c.finish_reason.is_some()) {
+                                    *finished = true;
+                                }
+                                let mut events = map_to_inter_events(&chunk, tool_acc);
+                                if events.is_empty() {
+                                    continue;
+                                }
+                                let first = events.remove(0);
+                                pending.extend(events);
+                                return Some((Ok(first), composite));
+                            }
+                            Err(e) => {
+                                // Tolerate non-conforming events from OpenAI-compat
+                                // relays (keepalive frames, proxy comments,
+                                // vendor-specific control messages). Terminating on
+                                // a single malformed event would kill the whole turn
+                                // — the Vercel `@ai-sdk/openai-compatible` reference
+                                // SDK also keeps the stream alive after such
+                                // failures.
+                                tracing::warn!(
+                                    error = %e,
+                                    data = %trimmed,
+                                    "Skipping unparseable OpenAI SSE event"
+                                );
+                                continue;
+                            }
+                        }
                     }
 
-                    if trimmed == "[DONE]" {
-                        state.done = true;
-                        for tc in tool_acc.drain_completed() {
-                            pending.push_back(InterStreamEvent::ToolCall(tc));
-                        }
-                        if let Some(event) = pending.pop_front() {
-                            return Some((Ok(event), composite));
-                        }
-                        return None;
-                    }
-
-                    match serde_json::from_str::<OpenAiStreamChunk>(trimmed) {
-                        Ok(chunk) => {
-                            if let Some(err) = &chunk.error {
-                                // Mid-stream error frame: fail the stream so the
-                                // pool can freeze/fail over instead of returning a
-                                // silently truncated success (see the `error`
-                                // field docs and the Anthropic backend's parity).
-                                state.done = true;
+                    match state.read_next().await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            if !*finished || !state.buffer.trim().is_empty() {
                                 return Some((
-                                    Err(crate::error_classifier::stream_error_to_provider_error(
-                                        "openai", err,
-                                    )),
+                                    Err(ProviderError::NetworkError {
+                                        message: "stream ended before the final event".into(),
+                                    }),
                                     composite,
                                 ));
                             }
-                            let mut events = map_to_inter_events(&chunk, tool_acc);
-                            if events.is_empty() {
-                                continue;
+                            for tc in tool_acc.drain_completed() {
+                                pending.push_back(InterStreamEvent::ToolCall(tc));
                             }
-                            let first = events.remove(0);
-                            pending.extend(events);
-                            return Some((Ok(first), composite));
+                            if let Some(event) = pending.pop_front() {
+                                return Some((Ok(event), composite));
+                            }
+                            return None;
                         }
-                        Err(e) => {
-                            // Tolerate non-conforming events from OpenAI-compat
-                            // relays (keepalive frames, proxy comments,
-                            // vendor-specific control messages). Terminating on
-                            // a single malformed event would kill the whole turn
-                            // — the Vercel `@ai-sdk/openai-compatible` reference
-                            // SDK also keeps the stream alive after such
-                            // failures.
-                            tracing::warn!(
-                                error = %e,
-                                data = %trimmed,
-                                "Skipping unparseable OpenAI SSE event"
-                            );
-                            continue;
-                        }
+                        Err(e) => return Some((Err(e), composite)),
                     }
-                }
-
-                match state.read_next().await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        while let Some(event) = crate::sse::extract_sse_data(&mut state.buffer) {
-                            let trimmed = event.trim();
-                            if trimmed.is_empty() || trimmed == "[DONE]" {
-                                continue;
-                            }
-                            if let Ok(chunk) = serde_json::from_str::<OpenAiStreamChunk>(trimmed) {
-                                for ev in map_to_inter_events(&chunk, tool_acc) {
-                                    pending.push_back(ev);
-                                }
-                            }
-                        }
-                        for tc in tool_acc.drain_completed() {
-                            pending.push_back(InterStreamEvent::ToolCall(tc));
-                        }
-                        if let Some(event) = pending.pop_front() {
-                            return Some((Ok(event), composite));
-                        }
-                        return None;
-                    }
-                    Err(e) => return Some((Err(e), composite)),
                 }
             }
         },
@@ -2272,7 +2310,11 @@ mod tests {
                 .into_iter()
                 .map(|s| Ok::<_, reqwest::Error>(Bytes::from_static(s.as_bytes()))),
         );
-        super::build_openai_inter_stream(Box::pin(stream), crate::sse::resolve_default_limits())
+        super::build_openai_inter_stream(
+            Box::pin(stream),
+            crate::sse::resolve_default_limits(),
+            "groq".into(),
+        )
     }
 
     /// A garbage event in the middle of an otherwise-valid stream must be
@@ -2367,6 +2409,69 @@ mod tests {
                 Some(ProviderError::ServerError { message, .. }) if message.contains("upstream overloaded")
             ),
             "mid-stream error frame was not surfaced as a ServerError: {events:?}"
+        );
+    }
+
+    /// A reply cut off by a proxy closing the connection (no `finish_reason`,
+    /// no `[DONE]`) is a network failure, not a short answer.
+    #[tokio::test]
+    async fn stream_closed_before_the_final_event_is_an_error() {
+        use futures::StreamExt as _;
+
+        let stream = inter_stream_from_chunks(vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":null}]}\n\n",
+        ]);
+        let events: Vec<_> = stream.collect().await;
+        assert!(
+            matches!(events.last(), Some(Err(ProviderError::NetworkError { .. }))),
+            "truncated stream was not an error: {events:?}"
+        );
+    }
+
+    /// Compat backends that end after `finish_reason` without `[DONE]` are complete.
+    #[tokio::test]
+    async fn stream_with_finish_reason_but_no_done_is_complete() {
+        use futures::StreamExt as _;
+
+        let stream = inter_stream_from_chunks(vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+        ]);
+        let events: Vec<_> = stream.collect().await;
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+    }
+
+    /// A half-received event left in the buffer at end of stream is an error.
+    #[tokio::test]
+    async fn stream_with_partial_trailing_event_is_an_error() {
+        use futures::StreamExt as _;
+
+        let stream = inter_stream_from_chunks(vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"con",
+        ]);
+        let events: Vec<_> = stream.collect().await;
+        assert!(
+            matches!(events.last(), Some(Err(ProviderError::NetworkError { .. }))),
+            "{events:?}"
+        );
+    }
+
+    /// An error frame carries the configured provider id and is classified by
+    /// its content.
+    #[tokio::test]
+    async fn stream_error_frame_uses_provider_id_and_classification() {
+        use futures::StreamExt as _;
+
+        let stream = inter_stream_from_chunks(vec![
+            "data: {\"error\":{\"message\":\"You exceeded your current quota\",\"code\":\"insufficient_quota\"}}\n\n",
+        ]);
+        let events: Vec<_> = stream.collect().await;
+        assert!(
+            matches!(
+                events.last(),
+                Some(Err(ProviderError::QuotaExhausted { provider, .. })) if provider == "groq"
+            ),
+            "{events:?}"
         );
     }
 }

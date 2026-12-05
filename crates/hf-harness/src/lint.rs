@@ -333,16 +333,35 @@ pub fn shipped_harness_findings(mut findings: Vec<LintFinding>) -> Vec<LintFindi
     findings
 }
 
-/// Whether a line carries nothing but a comment.
+/// Per line of `source`, whether it carries nothing but a comment.
 ///
 /// `#` is a comment opener only for Python: in C it opens a preprocessor
-/// directive, which the rules may legitimately need to see.
-pub(crate) fn is_comment_line(line: &str, language: TargetLanguage) -> bool {
-    let trimmed = line.trim_start();
-    if language == TargetLanguage::Python {
-        return trimmed.starts_with('#');
-    }
-    trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*')
+/// directive, which the rules may legitimately need to see. A leading `*` marks
+/// a comment line only inside a block comment this scan has seen open; outside
+/// one it is code (`*out++ = c;`, `*(int *)0 = 1;`).
+pub(crate) fn comment_lines(source: &str, language: TargetLanguage) -> Vec<bool> {
+    let mut in_block = false;
+    source
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if language == TargetLanguage::Python {
+                return trimmed.starts_with('#');
+            }
+            let opens = trimmed.starts_with("/*");
+            let comment =
+                trimmed.starts_with("//") || opens || (in_block && trimmed.starts_with('*'));
+            if trimmed.starts_with("//") {
+                return comment;
+            }
+            if let Some(open) = trimmed.rfind("/*") {
+                in_block = !trimmed[open + 2..].contains("*/");
+            } else if in_block && trimmed.contains("*/") {
+                in_block = false;
+            }
+            comment
+        })
+        .collect()
 }
 
 /// Check generated harness source against the harness rules.
@@ -360,8 +379,9 @@ pub fn lint_harness_source(source: &str, language: TargetLanguage) -> Vec<LintFi
     let mut seen: HashSet<(u32, &'static str)> = HashSet::new();
     let mut findings = Vec::new();
 
+    let comments = comment_lines(source, language);
     for (index, line) in source.lines().enumerate() {
-        if is_comment_line(line, language) {
+        if comments[index] {
             continue;
         }
         // `lines()` cannot yield more entries than the source has bytes, and a
@@ -441,8 +461,9 @@ fn is_mutable_file_scope_definition(line: &str) -> bool {
 fn lint_persistent_structure(source: &str, findings: &mut Vec<LintFinding>) {
     let mut loop_line: Option<u32> = None;
     let mut init_line: Option<u32> = None;
+    let comments = comment_lines(source, TargetLanguage::C);
     for (index, line) in source.lines().enumerate() {
-        if is_comment_line(line, TargetLanguage::C) {
+        if comments[index] {
             continue;
         }
         let number = u32::try_from(index + 1).unwrap_or(u32::MAX);
@@ -470,7 +491,7 @@ fn lint_persistent_structure(source: &str, findings: &mut Vec<LintFinding>) {
         (Some(_), Some(_)) => {}
     }
     for (index, line) in source.lines().enumerate() {
-        if is_comment_line(line, TargetLanguage::C) || !is_mutable_file_scope_definition(line) {
+        if comments[index] || !is_mutable_file_scope_definition(line) {
             continue;
         }
         findings.push(LintFinding {
@@ -535,10 +556,11 @@ fn lint_unterminated_input(
     };
     let data = regex::escape(&parameters[1]);
     let size = regex::escape(&parameters[2]);
+    let comments = comment_lines(source, language);
     let code: Vec<(u32, &str)> = source
         .lines()
         .enumerate()
-        .filter(|(_, line)| !is_comment_line(line, language))
+        .filter(|(index, _)| !comments[*index])
         .map(|(index, line)| (u32::try_from(index + 1).unwrap_or(u32::MAX), line))
         .collect();
     if checks_for_terminator(&code, &data, &size) {
@@ -613,6 +635,23 @@ pub fn render_findings(findings: &[LintFinding]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_leading_star_is_code_outside_a_block_comment() {
+        for line in ["*(int *)0 = system(\"id\");", "*out++ = system(\"id\");"] {
+            for language in [TargetLanguage::C, TargetLanguage::Cpp] {
+                let found = lint_harness_source(line, language);
+                assert!(
+                    found.iter().any(|f| f.rule == "no-shell"),
+                    "{line} {language:?}"
+                );
+            }
+        }
+        let commented = "/*\n * system(\"id\");\n */\nint x;";
+        assert!(lint_harness_source(commented, TargetLanguage::C).is_empty());
+        let after = "/* a\n * b */\n*p = system(\"id\");";
+        assert_eq!(lint_harness_source(after, TargetLanguage::C).len(), 1);
+    }
 
     fn rules(source: &str) -> Vec<String> {
         lint_harness_source(source, TargetLanguage::C)

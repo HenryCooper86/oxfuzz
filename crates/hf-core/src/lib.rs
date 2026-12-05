@@ -8,7 +8,7 @@
 //! | Module | Key Traits | Design Reference |
 //! |--------|-----------|-----------------|
 //! | [`types`] | Shared IDs, `Message`, `TokenUsage` | - |
-//! | [`error`] | `ClassifiedError`, `Redactable` | - |
+//! | [`error`] | `ClassifiedError` | - |
 //! | [`provider`] | `LlmProvider`, `ProviderPool` | (reuse y-agent) |
 //! | [`runtime`] | `RuntimeAdapter` | runtime-design.md |
 //! | [`tool`] | `Tool`, `ToolRegistry` | TOOL_CALL_PROTOCOL.md |

@@ -100,15 +100,26 @@ After durable approval and guardrail authorization, the service performs these
 steps through `hf-runtime` with the pinned image and no network access:
 
 1. **Original replay** -- execute the exact retained original binary with the
-   exact reproducer of the binding. If the finding does not reproduce normally, the
-   result is inconclusive and later steps are skipped.
+   exact reproducer of the binding. Only an observed crash counts as
+   reproduction: a sanitizer or engine fault report, or an exit by a fault
+   signal (SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGTRAP). A SIGKILL
+   (exit 137) counts only when the finding is itself a kill at the sandbox
+   memory limit. A clean exit, a timeout, a sandbox failure (docker's 125,
+   126, 127, or no exit status), or a failing status without a fault report
+   makes the result inconclusive, and later steps are skipped.
 2. **Patch and build** -- copy the current staged source snapshot into the
    operation directory, prove that its digest still equals the original source
    revision, apply the reviewed patch with fixed arguments, and compile the
-   approved harness. A patch or build failure rejects the candidate.
+   approved harness. A patch that does not apply or a build that does not
+   compile (the tool's own failure status, 1 to 124) rejects the candidate.
+   A step the sandbox did not let finish -- a timeout, cancellation, sandbox
+   failure, or a kill by a signal -- is inconclusive. The build gets the time
+   the approved harness compile gets.
 3. **Patched replay** -- execute the patched binary with the same reproducer. A
-   matching crash rejects the candidate. Timeout, cancellation, or sandbox
-   failure is inconclusive.
+   crash, observed as in step 1, rejects the candidate. Timeout,
+   cancellation, sandbox failure, or a failing status without a fault report
+   is inconclusive. Step 4 judges each corpus replay, and step 5 a libFuzzer
+   exit status, the same way.
 4. **Regression corpus** -- replay a bounded, deterministic ordering of the
    retained starting corpus. An empty set is inconclusive; a crash rejects the
    candidate.
@@ -121,7 +132,10 @@ steps through `hf-runtime` with the pinned image and no network access:
 Each command uses an operation-owned writable directory below the managed
 workspace. The original run inputs and corpus remain read-only. The service
 revalidates retained digests before the first command and the patched binary
-digest before every patched execution.
+digest before every patched execution: the patched replay, each regression
+case, and the follow-up run. A patched binary that no longer has its build's
+digest, or cannot be read, is not executed, and the stage is inconclusive
+(`patched_binary_changed`).
 
 ## 6. Evidence and Result Rules
 

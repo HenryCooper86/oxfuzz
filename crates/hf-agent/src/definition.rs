@@ -43,18 +43,20 @@ impl AgentRole {
     }
 }
 
-/// How much the agent may act without human confirmation. Surfaced to the user
-/// and (via the container's guardrails) governs whether risky tool calls prompt
-/// for approval.
+/// Whether the agent's tool calls need per-call operator approval. Only
+/// `Manual` changes behavior in the agent loop; `Assist` and `Auto` are accepted
+/// in definition files and behave identically.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Autonomy {
-    /// Every privileged action requires explicit approval.
+    /// Every tool call, reads included, requires operator approval before it
+    /// runs. Agents delegated to by a manual agent inherit it.
     Manual,
-    /// Reads/analysis run freely; builds and runs prompt for approval.
+    /// No per-call approval from the agent loop; guardrails inside the tool
+    /// dispatcher still apply.
     #[default]
     Assist,
-    /// Runs the whole pipeline without prompting (trusted, local use).
+    /// Same as `Assist`: the agent loop does not distinguish the two.
     Auto,
 }
 

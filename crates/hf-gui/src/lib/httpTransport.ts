@@ -95,7 +95,6 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
   automotive_live_monitor: { method: "POST", path: "/automotive/live-monitor" },
   work_order_export: { method: "POST", path: "/harness/work-orders" },
   work_order_list: { method: "GET", path: "/harness/work-orders" },
-  work_order_get: { method: "GET", path: "/harness/work-orders/{work_order_id}" },
   work_order_import: {
     method: "POST",
     path: "/harness/work-orders/{work_order_id}/submissions",
@@ -112,10 +111,6 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
   work_order_attempts: {
     method: "GET",
     path: "/harness/work-order-submissions/{submission_id}/qualifications",
-  },
-  work_order_attempt: {
-    method: "GET",
-    path: "/harness/work-order-attempts/{attempt_id}",
   },
   work_order_rank: { method: "POST", path: "/harness/work-order-attempts/rank" },
   work_order_promote: {
@@ -154,8 +149,6 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
   allocation_status: { method: "POST", path: "/campaign/allocation/status" },
   allocation_propose: { method: "POST", path: "/campaign/allocation/propose" },
   allocation_review: { method: "POST", path: "/campaign/allocation/review" },
-  campaign_evidence: { method: "POST", path: "/campaign/evidence" },
-  remediation_draft: { method: "POST", path: "/remediation/draft" },
   create_remediation_operation: { method: "POST", path: "/remediation/operations" },
   approve_remediation_operation: {
     method: "POST",
@@ -167,7 +160,6 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
   },
   remediation_operation: { method: "GET", path: "/remediation/operations/{operation_id}" },
   remediation_operation_for_finding: { method: "GET", path: "/findings/{finding_id}/remediation" },
-  finding_proof_card_for_crash: { method: "GET", path: "/findings/{crash_id}/proof-card" },
   finding_review_queue: { method: "POST", path: "/findings/review" },
   finding_review: { method: "GET", path: "/findings/{finding_id}/review" },
   finding_usage_review: { method: "POST", path: "/findings/{finding_id}/usage-review" },
@@ -202,7 +194,6 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
   automotive_lab_simulate: { method: "POST", path: "/automotive/lab/simulate" },
   automotive_lab_reset: { method: "POST", path: "/automotive/lab/reset" },
   oracle_scaffold: { method: "POST", path: "/oracles/scaffold" },
-  oracle_violation: { method: "GET", path: "/findings/{crash_id}/oracle-violation" },
   project_auto_revert_override: { method: "POST", path: "/projects/auto-revert" },
   project_auto_revert_overrides: { method: "GET", path: "/projects/auto-revert/all" },
   effective_auto_revert_policy: { method: "POST", path: "/projects/auto-revert/effective" },
@@ -246,10 +237,8 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
   workbench_dashboard: { method: "POST", path: "/workbench/dashboard" },
   harness_review_queue: { method: "POST", path: "/workbench/harnesses" },
   harness_active_review: { method: "POST", path: "/harness/active-review" },
-  gitlab_issue_export: { method: "POST", path: "/gitlab/issue" },
   issue_export: { method: "POST", path: "/issues/export" },
   file_issue: { method: "POST", path: "/issues/file" },
-  issue_tracker_configured: { method: "GET", path: "/issues/configured" },
   sarif_document: { method: "POST", path: "/sarif" },
   fuzz_prepare: { method: "POST", path: "/fuzz/prepare" },
   issue_tracker_test_connection: { method: "GET", path: "/issues/test" },
@@ -269,7 +258,6 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
     path: "/schedule/recovery/{occurrenceId}/acknowledge",
   },
   schedule_targets: { method: "POST", path: "/schedule/targets" },
-  schedule_concurrency_get: { method: "GET", path: "/schedule/concurrency" },
   schedule_runtime: { method: "GET", path: "/schedule/runtime" },
   schedule_arm: { method: "POST", path: "/schedule/arm", emptyBody: true },
   schedule_disarm: { method: "DELETE", path: "/schedule/arm" },
@@ -277,17 +265,16 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
   schedule_concurrency_set: { method: "POST", path: "/schedule/concurrency" },
   schedule_delete: { method: "DELETE", path: "/schedule/{id}" },
   schedule_set_enabled: { method: "POST", path: "/schedule/{id}/enabled" },
-  system_status: { method: "GET", path: "/system/status" },
   system_status_cmd: { method: "GET", path: "/system/status" },
   select_project: { method: "POST", path: "/projects/select" },
   ensure_docker: { method: "GET", path: "/system/status" },
   chat_agent: { method: "POST", path: "/chat/agent" },
   chat_cancel: { method: "POST", path: "/chat/cancel" },
   chat_answer_permission: { method: "POST", path: "/chat/permission" },
+  chat_pending_permissions: { method: "GET", path: "/chat/permission/pending" },
   agent_info: { method: "GET", path: "/agents/info" },
   agent_tools: { method: "GET", path: "/agents/tools" },
   list_agents: { method: "GET", path: "/agents" },
-  get_agent: { method: "POST", path: "/agents/read" },
   save_agent: { method: "POST", path: "/agents/save" },
   delete_agent: { method: "POST", path: "/agents/delete" },
   list_skills: { method: "GET", path: "/skills" },
@@ -303,7 +290,6 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
   chat_branch: { method: "POST", path: "/chat/branch" },
   chat_branches: { method: "POST", path: "/chat/branches" },
   list_models: { method: "GET", path: "/config/models" },
-  list_configs: { method: "GET", path: "/config/sections" },
   read_config: { method: "POST", path: "/config/read" },
   write_config: { method: "POST", path: "/config/write" },
   model_budget_view: { method: "GET", path: "/model-budget" },
@@ -331,7 +317,6 @@ const COMMAND_MAP: Record<string, CommandEndpoint> = {
   patch_defectdojo_config: { method: "PATCH", path: "/config/defectdojo" },
   get_issue_tracker_config: { method: "GET", path: "/config/issue-tracker" },
   patch_issue_tracker_config: { method: "PATCH", path: "/config/issue-tracker" },
-  provider_statuses: { method: "GET", path: "/providers/status" },
   diagnostics_cost_summary: { method: "GET", path: "/diagnostics/cost" },
   app_paths: { method: "GET", path: "/system/paths" },
   host_arch: { method: "GET", path: "/system/arch" },
@@ -414,8 +399,14 @@ interface RunHistorySnapshot {
   stopped_at_first_crash?: boolean;
 }
 
+/**
+ * `run_fuzzer` carries its per-run choices in a nested `options` object; the
+ * REST request takes them as top-level fields.
+ */
 function runStartArgs(args?: Record<string, unknown>): Record<string, unknown> {
-  const mapped = { ...(args ?? {}) };
+  const { options, ...rest } = args ?? {};
+  const mapped: Record<string, unknown> = { ...rest };
+  if (options !== null && typeof options === "object") Object.assign(mapped, options);
   if ("duration" in mapped) {
     mapped.durationSecs = mapped.duration;
     delete mapped.duration;
@@ -456,12 +447,10 @@ function finiteMetric(value: number | null | undefined): number | null {
 
 /**
  * Commands the browser answers without a `COMMAND_MAP` route: run lifecycle
- * handled by the transport itself, window lifecycle no-ops, and files saved
- * as browser downloads.
+ * handled by the transport itself and files saved as browser downloads.
  */
 const BROWSER_HANDLED_COMMANDS: ReadonlySet<string> = new Set([
   "run_fuzzer", "replay_run", "cancel_run", "semgrep_enrich", "semgrep_cancel", "run_syzkaller",
-  "show_window", "heartbeat_pong", "toggle_devtools",
   "save_text_file", "export_coverage_line_report",
 ]);
 
@@ -737,10 +726,6 @@ export function createHttpTransport(options: HttpTransportOptions = {}): Transpo
       }
       const endpoint = COMMAND_MAP[command];
       if (!endpoint) {
-        // Window lifecycle commands have no browser-side work to perform.
-        if (["show_window", "heartbeat_pong", "toggle_devtools"].includes(command)) {
-          return undefined as T;
-        }
         // Fail loudly for commands without an HTTP equivalent so callers can
         // present an accurate unsupported/offline state.
         throw new Error(`Unsupported command in web mode: ${command}`);

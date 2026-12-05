@@ -40,6 +40,13 @@ struct Launch {
 struct AflSessionRuntime {
     launches: Mutex<Vec<Launch>>,
     write_crash: std::sync::atomic::AtomicBool,
+    /// Stop the run while the fuzz command runs.
+    cancel_fuzz: std::sync::atomic::AtomicBool,
+    /// `afl-showmap` invocations seen.
+    showmaps: std::sync::atomic::AtomicUsize,
+    /// Hold `afl-showmap` until the test drops the run, signalling here once
+    /// it started.
+    hold_showmap: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl AflSessionRuntime {
@@ -95,6 +102,17 @@ impl RuntimeAdapter for AflSessionRuntime {
     ) -> Result<CommandResult, hf_core::error::ClassifiedError> {
         // Run-end edge-set capture replays the run corpus through afl-showmap.
         let stdout = if cmd.first().is_some_and(|command| command == "afl-showmap") {
+            self.showmaps
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let hold = self
+                .hold_showmap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(started) = hold {
+                let _ = started.send(());
+                std::future::pending::<()>().await;
+            }
             "7:1\n9:1\n".to_owned()
         } else {
             "DONE exec/s: 64".to_owned()
@@ -114,7 +132,7 @@ impl RuntimeAdapter for AflSessionRuntime {
         cwd: &Path,
         limits: &ResourceLimits,
         opts: &SandboxOptions,
-        _cancel: &tokio_util::sync::CancellationToken,
+        cancel: &tokio_util::sync::CancellationToken,
         on_line: &LineSink<'_>,
     ) -> Result<CommandResult, hf_core::error::ClassifiedError> {
         let out = Self::out_mount(opts).expect("fuzz runs mount their output tree");
@@ -127,12 +145,19 @@ impl RuntimeAdapter for AflSessionRuntime {
             });
         self.write_session_tree(&out);
         on_line("DONE");
+        let termination = if self.cancel_fuzz.load(std::sync::atomic::Ordering::SeqCst) {
+            // The Stop lands while the engine runs.
+            cancel.cancel();
+            CommandTermination::Cancelled
+        } else {
+            CommandTermination::Completed
+        };
         Ok(CommandResult {
             exit_code: 0,
             stdout: "DONE".to_owned(),
             stderr: String::new(),
             workspace: cwd.to_path_buf(),
-            termination: CommandTermination::Completed,
+            termination,
         })
     }
 
@@ -226,6 +251,9 @@ async fn afl_project(
     let runtime = Arc::new(AflSessionRuntime {
         launches: Mutex::new(Vec::new()),
         write_crash: std::sync::atomic::AtomicBool::new(write_crash),
+        cancel_fuzz: std::sync::atomic::AtomicBool::new(false),
+        showmaps: std::sync::atomic::AtomicUsize::new(0),
+        hold_showmap: Mutex::new(None),
     });
     let container = ServiceContainer::new(
         Arc::clone(&runtime) as Arc<dyn RuntimeAdapter>,
@@ -298,6 +326,105 @@ async fn run_end_captures_the_runs_covered_edge_set() {
         "the fixture map covers edges 7 and 9"
     );
     assert!(retained.inputs >= 1);
+}
+
+/// A cancelled run ends without replaying its corpus: the capture is a
+/// closeout step that can run later, and a Stop must not wait for it.
+#[cfg(feature = "run-closeout")]
+#[tokio::test]
+async fn a_cancelled_run_does_not_start_the_edge_set_capture() {
+    let (_dir, project, store, container, runtime) =
+        afl_project("oxfuzz_afl_resume_cancel_edges", false).await;
+    let workspace = hf_service::workspace_dir(&project, TARGET);
+    std::fs::create_dir_all(workspace.join("corpus")).unwrap();
+    std::fs::write(workspace.join("corpus/seed-a"), b"seed a").unwrap();
+    runtime
+        .cancel_fuzz
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // Harness qualification replays inputs through afl-showmap too.
+    let showmaps_before_run = runtime.showmaps.load(std::sync::atomic::Ordering::SeqCst);
+    let sink = |_: hf_service::FuzzProgress| {};
+
+    let summary = container
+        .run_fuzzer(
+            &project,
+            TARGET,
+            EngineKind::AflPlusPlus,
+            1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &sink,
+            hf_service::AiPolicy::Auto,
+        )
+        .await
+        .expect("a cancelled run keeps its evidence");
+
+    assert_eq!(summary.termination, CommandTermination::Cancelled);
+    assert_eq!(
+        runtime.showmaps.load(std::sync::atomic::Ordering::SeqCst),
+        showmaps_before_run,
+        "a cancelled run must not replay its corpus"
+    );
+    assert!(store.run_edge_set(summary.run_id).await.unwrap().is_none());
+}
+
+/// A Stop that lands while the run-end capture replays the corpus abandons
+/// the capture, so the run reaches its terminal status at once.
+#[cfg(feature = "run-closeout")]
+#[tokio::test]
+async fn a_stop_during_the_edge_set_capture_abandons_it() {
+    let (_dir, project, store, container, runtime) =
+        afl_project("oxfuzz_afl_resume_stop_capture", false).await;
+    let workspace = hf_service::workspace_dir(&project, TARGET);
+    std::fs::create_dir_all(workspace.join("corpus")).unwrap();
+    std::fs::write(workspace.join("corpus/seed-a"), b"seed a").unwrap();
+    let (capture_started_tx, capture_started) = tokio::sync::oneshot::channel();
+    *runtime.hold_showmap.lock().unwrap() = Some(capture_started_tx);
+    let (terminal_tx, terminal) = tokio::sync::oneshot::channel();
+    let terminal_tx = Arc::new(Mutex::new(Some(terminal_tx)));
+    let status_sink = Arc::new(
+        move |_: uuid::Uuid, status: hf_service::RunLifecycleStatus| {
+            if status != hf_service::RunLifecycleStatus::Running {
+                if let Some(sender) = terminal_tx.lock().unwrap().take() {
+                    let _ = sender.send(status);
+                }
+            }
+        },
+    );
+
+    let run_id = container
+        .start_fuzzer(
+            project.clone(),
+            TARGET.to_owned(),
+            EngineKind::AflPlusPlus,
+            1,
+            None,
+            hf_service::FuzzRunOptions::default(),
+            hf_service::AiPolicy::Auto,
+            Arc::new(|_, _| {}),
+            status_sink,
+        )
+        .await
+        .expect("run starts");
+    tokio::time::timeout(std::time::Duration::from_secs(30), capture_started)
+        .await
+        .expect("the run-end capture starts")
+        .expect("the runtime signals the capture");
+    assert_eq!(
+        container.request_run_cancel(run_id).await.unwrap(),
+        hf_service::RunCancelOutcome::Accepted
+    );
+
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), terminal)
+        .await
+        .expect("the run ends without waiting for the capture")
+        .expect("terminal status delivered");
+    assert_eq!(status, hf_service::RunLifecycleStatus::Done);
+    assert!(store.run_edge_set(run_id).await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -441,6 +568,9 @@ async fn resume_on_a_non_afl_engine_fails_loud() {
         Arc::new(AflSessionRuntime {
             launches: Mutex::new(Vec::new()),
             write_crash: std::sync::atomic::AtomicBool::new(false),
+            cancel_fuzz: std::sync::atomic::AtomicBool::new(false),
+            showmaps: std::sync::atomic::AtomicUsize::new(0),
+            hold_showmap: Mutex::new(None),
         }),
         None,
     );

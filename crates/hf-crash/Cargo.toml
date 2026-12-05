@@ -21,8 +21,6 @@ hex = { workspace = true }
 regex = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
-futures = { workspace = true }
 uuid = { workspace = true }
 tempfile = { workspace = true }
 

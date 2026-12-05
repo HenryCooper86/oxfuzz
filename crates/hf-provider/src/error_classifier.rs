@@ -43,6 +43,10 @@ pub enum StandardError {
     ResponseStreamLimitExceeded,
     /// Workflow accounting requires operator action; do not retry or freeze.
     ModelBudgetDenied,
+    /// The provider rejected this request as malformed or unacceptable
+    /// (400/404/413/422 without a more specific signal). Resending it, here or
+    /// on another provider, fails the same way, so it neither retries nor freezes.
+    BadRequest,
     /// Unclassified error.
     Unknown,
 }
@@ -79,6 +83,7 @@ impl StandardError {
             | Self::ResponseBodyLimitExceeded
             | Self::ResponseStreamLimitExceeded
             | Self::ContentFiltered
+            | Self::BadRequest
             | Self::KeyInvalid
             | Self::QuotaExhausted
             | Self::InsufficientBalance => None,
@@ -117,6 +122,7 @@ impl StandardError {
             Self::ModelBudgetDenied
                 | Self::ContextWindowExceeded
                 | Self::ContentFiltered
+                | Self::BadRequest
                 | Self::ResponseBodyLimitExceeded
                 | Self::ResponseStreamLimitExceeded
         )
@@ -133,15 +139,19 @@ pub fn classify(status: u16, body: &str) -> StandardError {
     match status {
         401 => classify_auth_error(body),
         403 => classify_forbidden_error(body),
-        429 => StandardError::RateLimited { retry_after: None },
+        429 => classify_rate_limit_body(body),
         404 => {
             if body_contains_any(body, &["model", "not found", "does not exist"]) {
                 StandardError::ModelNotFound
             } else {
-                StandardError::Unknown
+                StandardError::BadRequest
             }
         }
         400 => classify_bad_request(body),
+        413 | 422 => match classify_from_body(body) {
+            StandardError::Unknown => StandardError::BadRequest,
+            specific => specific,
+        },
         500..=599 => StandardError::ServerError,
         0 => StandardError::NetworkError, // Status 0 indicates network failure.
         _ => classify_from_body(body),
@@ -301,24 +311,75 @@ pub(crate) fn http_failure_to_provider_error(
     }
 }
 
+/// Build a [`ProviderError`] for a 429, keeping the provider's `Retry-After`
+/// unless the body says the quota or balance is spent, which is permanent and
+/// must not be retried as a rate limit.
+///
+/// [`ProviderError`]: hf_core::provider::ProviderError
+pub(crate) fn rate_limit_failure_to_provider_error(
+    provider_id: &str,
+    retry_after_secs: u64,
+    body: &str,
+) -> hf_core::provider::ProviderError {
+    use hf_core::provider::ProviderError;
+    match classify_rate_limit_body(body) {
+        StandardError::QuotaExhausted => ProviderError::QuotaExhausted {
+            provider: provider_id.to_string(),
+            message: format!("HTTP 429: {body}"),
+        },
+        _ => ProviderError::RateLimited {
+            provider: provider_id.to_string(),
+            retry_after_secs,
+        },
+    }
+}
+
 /// Convert a mid-stream `{"error": {...}}` frame into a classified
 /// [`hf_core::provider::ProviderError`].
 ///
 /// OpenAI-compatible relays and content filters deliver terminal errors as an
-/// SSE data frame at HTTP 200 rather than a non-2xx status. Mirroring the
-/// Anthropic backend, this maps to a transient `ServerError` so the pool
-/// freezes and fails over instead of accepting a silently truncated reply.
+/// SSE data frame at HTTP 200 rather than a non-2xx status. The frame text is
+/// classified with the same signals as an HTTP error body, so a rate limit,
+/// spent quota, bad key or oversized prompt is not mistaken for a server fault;
+/// anything else is a transient `ServerError` so the pool freezes and fails over
+/// instead of accepting a silently truncated reply.
 pub(crate) fn stream_error_to_provider_error(
     provider_id: &str,
     error: &serde_json::Value,
 ) -> hf_core::provider::ProviderError {
+    use hf_core::provider::ProviderError;
     let message = error
         .get("message")
         .and_then(serde_json::Value::as_str)
         .map_or_else(|| error.to_string(), ToOwned::to_owned);
-    hf_core::provider::ProviderError::ServerError {
-        provider: provider_id.to_string(),
-        message,
+    let frame = error.to_string();
+    match classify_from_body(&frame) {
+        StandardError::RateLimited { .. } => ProviderError::RateLimited {
+            provider: provider_id.to_string(),
+            retry_after_secs: 60,
+        },
+        StandardError::QuotaExhausted | StandardError::InsufficientBalance => {
+            ProviderError::QuotaExhausted {
+                provider: provider_id.to_string(),
+                message,
+            }
+        }
+        StandardError::KeyInvalid => ProviderError::KeyInvalid {
+            provider: provider_id.to_string(),
+            message,
+        },
+        // The `HTTP 400:` prefix lets `classify_provider_error` recover the
+        // request-specific classification, which never freezes the provider.
+        StandardError::ContextWindowExceeded | StandardError::ContentFiltered => {
+            ProviderError::ServerError {
+                provider: provider_id.to_string(),
+                message: format!("HTTP 400: {frame}"),
+            }
+        }
+        _ => ProviderError::ServerError {
+            provider: provider_id.to_string(),
+            message,
+        },
     }
 }
 
@@ -356,7 +417,13 @@ fn classify_forbidden_error(body: &str) -> StandardError {
 
 fn classify_bad_request(body: &str) -> StandardError {
     let lower = body.to_lowercase();
-    if (lower.contains("context") && (lower.contains("length") || lower.contains("window")))
+    if lower.contains("api key not valid")
+        || lower.contains("api_key_invalid")
+        || lower.contains("invalid_api_key")
+        || lower.contains("invalid api key")
+    {
+        StandardError::KeyInvalid
+    } else if (lower.contains("context") && (lower.contains("length") || lower.contains("window")))
         || (lower.contains("maximum") && lower.contains("token"))
     {
         StandardError::ContextWindowExceeded
@@ -365,7 +432,37 @@ fn classify_bad_request(body: &str) -> StandardError {
     } else if lower.contains("model") && lower.contains("not") {
         StandardError::ModelNotFound
     } else {
-        StandardError::Unknown
+        StandardError::BadRequest
+    }
+}
+
+/// A 429 is a transient rate limit unless the body says the account's quota or
+/// balance is spent (`OpenAI` `insufficient_quota`). Per-minute wording and
+/// retry hints (Gemini reports its per-minute limit as a "quota") keep it a
+/// rate limit.
+fn classify_rate_limit_body(body: &str) -> StandardError {
+    let lower = body.to_lowercase();
+    let transient_hint = [
+        "per min",
+        "perminute",
+        "per second",
+        "retrydelay",
+        "retry_delay",
+        "try again in",
+        "rate limit",
+        "rate_limit",
+    ]
+    .iter()
+    .any(|hint| lower.contains(hint));
+    let spent = lower.contains("insufficient_quota")
+        || (!transient_hint
+            && ["quota", "billing", "balance"]
+                .iter()
+                .any(|word| lower.contains(word)));
+    if spent {
+        StandardError::QuotaExhausted
+    } else {
+        StandardError::RateLimited { retry_after: None }
     }
 }
 
@@ -712,5 +809,86 @@ mod tests {
 
         // Context window: no freeze (None).
         assert_eq!(StandardError::ContextWindowExceeded.freeze_duration(), None);
+    }
+
+    #[test]
+    fn plain_request_rejections_are_not_provider_faults() {
+        for status in [400_u16, 404, 413, 422] {
+            let std_err = classify(status, "{\"error\":\"bad field\"}");
+            assert_eq!(std_err, StandardError::BadRequest, "status {status}");
+            assert!(!std_err.is_transient());
+            assert!(!std_err.should_freeze());
+            assert_eq!(std_err.freeze_duration(), None);
+        }
+        let err = http_failure_to_provider_error("p", 422, "unprocessable");
+        assert_eq!(classify_provider_error(&err), StandardError::BadRequest);
+    }
+
+    #[test]
+    fn openai_insufficient_quota_429_is_quota_exhausted() {
+        let body = r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","code":"insufficient_quota"}}"#;
+        assert_eq!(classify(429, body), StandardError::QuotaExhausted);
+        let err = rate_limit_failure_to_provider_error("openai", 30, body);
+        assert!(matches!(
+            err,
+            hf_core::provider::ProviderError::QuotaExhausted { .. }
+        ));
+        assert!(classify_provider_error(&err).is_permanent());
+    }
+
+    #[test]
+    fn per_minute_429_stays_rate_limited() {
+        let body = r#"{"error":{"message":"Rate limit reached for gpt-4 on tokens per min. Please try again in 6s."}}"#;
+        let err = rate_limit_failure_to_provider_error("openai", 7, body);
+        assert!(matches!(
+            err,
+            hf_core::provider::ProviderError::RateLimited {
+                retry_after_secs: 7,
+                ..
+            }
+        ));
+        let gemini = r#"{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.","details":[{"retryDelay":"20s"}]}}"#;
+        assert_eq!(
+            classify(429, gemini),
+            StandardError::RateLimited { retry_after: None }
+        );
+    }
+
+    #[test]
+    fn gemini_invalid_key_400_is_key_invalid() {
+        let body = r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}"#;
+        assert_eq!(classify(400, body), StandardError::KeyInvalid);
+        let err = http_failure_to_provider_error("gemini", 400, body);
+        assert!(classify_provider_error(&err).is_permanent());
+    }
+
+    #[test]
+    fn stream_error_frames_are_classified_with_the_real_provider() {
+        use hf_core::provider::ProviderError;
+        let frame = |v: &str| serde_json::from_str::<serde_json::Value>(v).unwrap();
+        let rl = stream_error_to_provider_error(
+            "groq",
+            &frame(r#"{"message":"Rate limit reached","type":"rate_limit_error"}"#),
+        );
+        assert!(matches!(&rl, ProviderError::RateLimited { provider, .. } if provider == "groq"));
+        let quota = stream_error_to_provider_error(
+            "groq",
+            &frame(r#"{"message":"You exceeded your current quota","code":"insufficient_quota"}"#),
+        );
+        assert!(
+            matches!(&quota, ProviderError::QuotaExhausted { provider, .. } if provider == "groq")
+        );
+        let ctx = stream_error_to_provider_error(
+            "groq",
+            &frame(r#"{"message":"too long","code":"context_length_exceeded"}"#),
+        );
+        assert_eq!(
+            classify_provider_error(&ctx),
+            StandardError::ContextWindowExceeded
+        );
+        let other = stream_error_to_provider_error("groq", &frame(r#"{"message":"overloaded"}"#));
+        assert!(
+            matches!(&other, ProviderError::ServerError { provider, .. } if provider == "groq")
+        );
     }
 }

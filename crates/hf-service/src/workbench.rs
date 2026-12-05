@@ -653,8 +653,9 @@ fn file_issue_lock(dedup_key: &str) -> Arc<tokio::sync::Mutex<()>> {
 ///
 /// # Errors
 /// Returns [`ClassifiedError`] when the claim cannot be persisted, another
-/// non-stale filing holds the claim, `create` fails (its claim is retained),
-/// or reconciliation against the remote tracker fails.
+/// non-stale filing holds the claim, `create` fails, or reconciliation
+/// against the remote tracker fails. A create the tracker did not perform
+/// releases the claim; one that may have created the issue retains it.
 pub(crate) async fn file_issue_exactly_once<Search, Create, SFut, CFut>(
     store: &Store,
     dedup_key: &str,
@@ -665,7 +666,9 @@ where
     Search: FnMut() -> SFut,
     SFut: Future<Output = Result<Option<crate::issue_tracker::CreatedIssue>, ClassifiedError>>,
     Create: FnMut() -> CFut,
-    CFut: Future<Output = Result<crate::issue_tracker::CreatedIssue, ClassifiedError>>,
+    CFut: Future<
+        Output = Result<crate::issue_tracker::CreatedIssue, crate::issue_tracker::CreateIssueError>,
+    >,
 {
     let lock = file_issue_lock(dedup_key);
     let _guard = lock.lock().await;
@@ -686,9 +689,12 @@ where
                 Ok(Some(existing)) => existing,
                 // Search miss or search failure are both safe to fall through
                 // on a fresh claim: the claim serializes creates for this key.
-                // A failed create may have reached the tracker. Retaining the
-                // claim forces reconciliation before a later retry can create.
-                _ => create().await?,
+                _ => match create().await {
+                    Ok(issue) => issue,
+                    Err(error) => {
+                        return Err(failed_create(store, dedup_key, &attempt_id, error).await)
+                    }
+                },
             };
             record_filed_issue(store, dedup_key, &attempt_id, issue).await
         }
@@ -717,10 +723,12 @@ where
                     .await
                     .map_err(ClassifiedError::from)?
                 {
-                    FiledIssueClaim::Claimed => {
-                        let issue = create().await?;
-                        record_filed_issue(store, dedup_key, &attempt_id, issue).await
-                    }
+                    FiledIssueClaim::Claimed => match create().await {
+                        Ok(issue) => record_filed_issue(store, dedup_key, &attempt_id, issue).await,
+                        Err(error) => {
+                            Err(failed_create(store, dedup_key, &attempt_id, error).await)
+                        }
+                    },
                     FiledIssueClaim::Completed(recorded) => {
                         decode_filed_issue(dedup_key, &recorded)
                     }
@@ -731,6 +739,26 @@ where
             }
         }
     }
+}
+
+/// The error of a failed create, after releasing the claim when the tracker
+/// did not create the issue. A create that may have reached the tracker
+/// keeps the claim, so a later filing must reconcile before it creates.
+async fn failed_create(
+    store: &Store,
+    dedup_key: &str,
+    attempt_id: &str,
+    error: crate::issue_tracker::CreateIssueError,
+) -> ClassifiedError {
+    if matches!(error, crate::issue_tracker::CreateIssueError::NotCreated(_)) {
+        // A claim that cannot be released stays held until it goes stale and
+        // is reconciled: a retry waits, but no issue is filed twice. The
+        // create's error is the one the caller needs.
+        if let Err(release) = store.release_filed_issue(dedup_key, attempt_id).await {
+            tracing::warn!(%release, dedup_key, "could not release a refused issue filing");
+        }
+    }
+    error.into()
 }
 
 async fn record_filed_issue(
@@ -1736,8 +1764,10 @@ mod tests {
                 &key,
                 || async { Ok(None) },
                 || async {
-                    Err(ClassifiedError::Provider(
-                        "response lost after remote acceptance".to_owned(),
+                    Err(crate::issue_tracker::CreateIssueError::MaybeCreated(
+                        ClassifiedError::Provider(
+                            "response lost after remote acceptance".to_owned(),
+                        ),
                     ))
                 },
             )
@@ -1761,6 +1791,52 @@ mod tests {
             )
             .await;
             assert!(retry.is_err());
+        }
+    }
+
+    /// A create the tracker refused left no issue behind. The claim it held
+    /// stayed for ten minutes, so the operator could not file again after
+    /// fixing the cause (a missing label, a token scope).
+    #[tokio::test]
+    async fn a_refused_create_releases_the_claim_for_an_immediate_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::connect(root.path().join("claims.db")).await.unwrap();
+        let issue = crate::issue_tracker::CreatedIssue {
+            url: "https://tracker/issues/3".to_owned(),
+            number: Some(3),
+        };
+        for stale in [false, true] {
+            let key = format!("refused-{stale}");
+            if stale {
+                store
+                    .claim_filed_issue(&key, "dead", Utc::now() - chrono::Duration::minutes(11))
+                    .await
+                    .unwrap();
+            }
+            let refused = file_issue_exactly_once(
+                &store,
+                &key,
+                || async { Ok(None) },
+                || async {
+                    Err(crate::issue_tracker::CreateIssueError::NotCreated(
+                        ClassifiedError::Provider("issue tracker error: 422".to_owned()),
+                    ))
+                },
+            )
+            .await;
+            assert!(
+                matches!(&refused, Err(ClassifiedError::Provider(message)) if message.contains("422")),
+                "{refused:?}"
+            );
+            let retry = file_issue_exactly_once(
+                &store,
+                &key,
+                || async { Ok(None) },
+                || async { Ok(issue.clone()) },
+            )
+            .await
+            .expect("a refused filing can be retried at once");
+            assert_eq!(retry.url, issue.url, "stale {stale}");
         }
     }
 
@@ -1874,7 +1950,11 @@ mod tests {
             &store,
             &key,
             || async { Ok(None) },
-            || async { Err(ClassifiedError::Provider("lost create response".to_owned())) },
+            || async {
+                Err(crate::issue_tracker::CreateIssueError::MaybeCreated(
+                    ClassifiedError::Provider("lost create response".to_owned()),
+                ))
+            },
         )
         .await
         .is_err());

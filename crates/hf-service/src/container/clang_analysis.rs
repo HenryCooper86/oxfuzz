@@ -202,7 +202,7 @@ impl ServiceContainer {
             ));
         }
         let profile = self.build_profile(&request.project).await?;
-        let (database, profile_sha256, image) = if let Some(profile) = profile {
+        let (database, profile_sha256, image, reviewed_image) = if let Some(profile) = profile {
             let configuration =
                 crate::config::effective_build_profile_settings().map_err(invalid)?;
             if !crate::build_profiles::check_build_profile(&profile, &configuration)?.is_empty() {
@@ -212,19 +212,28 @@ impl ServiceContainer {
                 PathBuf::from(profile.compile_database_path),
                 Some(profile.profile_sha256),
                 profile.sandbox_image_tag,
+                Some(profile.sandbox_image_id),
             )
         } else {
             let database = super::build_context::COMPILE_DATABASE_PATHS
                 .iter()
                 .find(|p| request.project.join(p).exists())
                 .ok_or_else(|| invalid("compile database missing"))?;
-            (PathBuf::from(database), None, settings.image.clone())
+            (PathBuf::from(database), None, settings.image.clone(), None)
         };
         let image = self
             .runtime_adapter()
             .resolve_image_reference(&image)
             .await?
             .ok_or_else(|| invalid("immutable sandbox image unavailable"))?;
+        // The profile's database was produced by the image the operator
+        // reviewed. A tag that now resolves to another image makes the
+        // profile stale, exactly as the build diagnosis reports it.
+        if reviewed_image.is_some_and(|reviewed| reviewed != image.reference()) {
+            return Err(invalid(
+                "saved build profile is stale: its sandbox image changed since it was reviewed",
+            ));
+        }
         let target_files = candidates
             .iter()
             .filter(|candidate| request.target_ids.contains(&candidate.id))

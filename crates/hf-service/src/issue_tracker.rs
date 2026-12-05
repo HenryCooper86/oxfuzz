@@ -544,6 +544,25 @@ pub struct CreatedIssue {
     pub number: Option<u64>,
 }
 
+/// Why creating an issue failed, as far as it shows whether the issue exists.
+#[derive(Debug)]
+pub(crate) enum CreateIssueError {
+    /// The tracker did not create the issue: no connection was made, or it
+    /// refused the request with a client-error status.
+    NotCreated(ClassifiedError),
+    /// The issue may exist: the request was sent, and the answer was lost,
+    /// was a server error, or could not be read.
+    MaybeCreated(ClassifiedError),
+}
+
+impl From<CreateIssueError> for ClassifiedError {
+    fn from(error: CreateIssueError) -> Self {
+        match error {
+            CreateIssueError::NotCreated(error) | CreateIssueError::MaybeCreated(error) => error,
+        }
+    }
+}
+
 /// REST client that files issues in the configured repository.
 pub struct IssueTrackerClient {
     provider: Provider,
@@ -615,14 +634,16 @@ impl IssueTrackerClient {
     /// File an issue and return its browser URL.
     ///
     /// # Errors
-    /// Returns [`ClassifiedError::Validation`] on auth failure (401/403) and
-    /// [`ClassifiedError::Provider`] on transport or server errors.
+    /// Returns [`CreateIssueError::NotCreated`] when no connection was made
+    /// or the tracker answered with a 4xx status (401/403 carry a
+    /// [`ClassifiedError::Validation`]), and [`CreateIssueError::MaybeCreated`]
+    /// for any failure after the request may have been accepted.
     pub(crate) async fn create_issue(
         &self,
         title: &str,
         body: &str,
         labels: &[String],
-    ) -> Result<CreatedIssue, ClassifiedError> {
+    ) -> Result<CreatedIssue, CreateIssueError> {
         let endpoint = api_create_endpoint(self.provider, &self.web_base, &self.repo);
         let payload = create_body(self.provider, &self.repo, title, body, labels);
         let resp = self
@@ -630,16 +651,29 @@ impl IssueTrackerClient {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| ClassifiedError::Provider(format!("issue tracker unreachable: {e}")))?;
+            .map_err(|e| {
+                let error = ClassifiedError::Provider(format!("issue tracker unreachable: {e}"));
+                if e.is_connect() {
+                    CreateIssueError::NotCreated(error)
+                } else {
+                    CreateIssueError::MaybeCreated(error)
+                }
+            })?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(classify_status(status));
+            let error = classify_status(status);
+            return Err(if status.is_client_error() {
+                CreateIssueError::NotCreated(error)
+            } else {
+                CreateIssueError::MaybeCreated(error)
+            });
         }
-        let json: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| ClassifiedError::Provider(format!("issue tracker bad response: {e}")))?;
-        parse_created(self.provider, &self.web_base, &json)
+        let json: serde_json::Value = resp.json().await.map_err(|e| {
+            CreateIssueError::MaybeCreated(ClassifiedError::Provider(format!(
+                "issue tracker bad response: {e}"
+            )))
+        })?;
+        parse_created(self.provider, &self.web_base, &json).map_err(CreateIssueError::MaybeCreated)
     }
 
     /// Search for an already-filed issue for this crash, keyed on
@@ -811,6 +845,76 @@ mod tests {
         let result = client.find_existing_issue("signature").await;
         server.await.unwrap();
         result
+    }
+
+    async fn create_fixture(
+        status: &'static str,
+        body: &'static str,
+    ) -> Result<CreatedIssue, CreateIssueError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        });
+        let result = fixture_client(address)
+            .create_issue("title", "body", &[])
+            .await;
+        server.await.unwrap();
+        result
+    }
+
+    fn fixture_client(address: std::net::SocketAddr) -> IssueTrackerClient {
+        IssueTrackerClient {
+            provider: Provider::GitHub,
+            web_base: format!("http://{address}"),
+            repo: "owner/repo".to_owned(),
+            token: "test-token".to_owned(),
+            username: None,
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        }
+    }
+
+    /// A refused request or one that never connected created nothing; a
+    /// server error or an unreadable success may have created the issue.
+    #[tokio::test]
+    async fn a_create_failure_says_whether_the_issue_may_exist() {
+        for status in [
+            "422 Unprocessable Entity",
+            "401 Unauthorized",
+            "404 Not Found",
+        ] {
+            let result = create_fixture(status, "{}").await;
+            assert!(
+                matches!(result, Err(CreateIssueError::NotCreated(_))),
+                "{status}: {result:?}"
+            );
+        }
+        for (status, body) in [
+            ("502 Bad Gateway", "{}"),
+            ("500 Internal Server Error", "{}"),
+            ("201 Created", "not JSON"),
+        ] {
+            let result = create_fixture(status, body).await;
+            assert!(
+                matches!(result, Err(CreateIssueError::MaybeCreated(_))),
+                "{status}: {result:?}"
+            );
+        }
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let refused = fixture_client(closed)
+            .create_issue("title", "body", &[])
+            .await;
+        assert!(
+            matches!(refused, Err(CreateIssueError::NotCreated(_))),
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]

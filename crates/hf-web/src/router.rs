@@ -615,10 +615,10 @@ pub fn build_with_state_and_security(mut state: AppState, security: WebSecurityC
         .route("/defectdojo/status", get(defectdojo_status))
         .route("/defectdojo/start", post(defectdojo_start))
         .route("/defectdojo/stop", post(defectdojo_stop))
-        .route("/chat/send", post(chat_send))
         .route("/chat/agent", post(chat_agent))
         .route("/chat/cancel", post(chat_cancel))
         .route("/chat/permission", post(chat_answer_permission))
+        .route("/chat/permission/pending", get(chat_pending_permissions))
         .route("/agents", get(list_agents))
         .route("/agents/info", get(agent_info))
         .route("/agents/tools", get(agent_tools))
@@ -760,9 +760,7 @@ fn automotive_routes() -> Router<AppState> {
 
 #[cfg(feature = "proof-carrying")]
 fn proof_carrying_routes() -> Router<AppState> {
-    Router::new()
-        .route("/campaign/evidence", post(campaign_evidence))
-        .route("/remediation/draft", post(remediation_draft))
+    Router::new().route("/campaign/evidence", post(campaign_evidence))
 }
 
 #[cfg(not(feature = "proof-carrying"))]
@@ -1183,7 +1181,7 @@ async fn semgrep_start(
 async fn semgrep_status(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> ApiResult<hf_service::SemgrepOperationView> {
+) -> ApiResult<serde_json::Value> {
     let operation_id = uuid::Uuid::parse_str(&id).map_err(|error| {
         classified_api_error(ClassifiedError::Validation(format!(
             "invalid Semgrep operation id: {error}"
@@ -1202,7 +1200,8 @@ async fn semgrep_status(
                 }),
             )
         })?;
-    Ok(Json(operation))
+    approved_project(&state, std::path::Path::new(&operation.project_root))?;
+    Ok(Json(public_value(operation)?))
 }
 
 #[cfg(feature = "semgrep-enrichment")]
@@ -1215,6 +1214,14 @@ async fn semgrep_cancel(
             "invalid Semgrep operation id: {error}"
         )))
     })?;
+    if let Some(operation) = state
+        .container
+        .semgrep_operation(operation_id)
+        .await
+        .map_err(classified_api_error)?
+    {
+        approved_project(&state, std::path::Path::new(&operation.project_root))?;
+    }
     match state
         .container
         .request_semgrep_cancel(operation_id)
@@ -1296,6 +1303,23 @@ async fn approve_run_owner(state: &AppState, run_id: &str) -> Result<(), ApiErro
         .map_err(classified_api_error)?;
     approved_project(state, &owner)?;
     Ok(())
+}
+
+/// Authorizes the project that owns a persisted crash. An unknown crash id is
+/// left to the service, which reports it.
+#[cfg(any(feature = "oracle-studio", feature = "patch-to-proof"))]
+async fn approve_crash_owner(state: &AppState, crash_id: uuid::Uuid) -> Result<(), ApiError> {
+    let Some(store) = state.container.store() else {
+        return Ok(());
+    };
+    let crash = store
+        .get_crash(crash_id)
+        .await
+        .map_err(|error| classified_api_error(ClassifiedError::Storage(error.to_string())))?;
+    match crash {
+        Some(crash) => approve_run_owner(state, &crash.run_id.to_string()).await,
+        None => Ok(()),
+    }
 }
 
 fn public_value<T: Serialize>(value: T) -> Result<serde_json::Value, ApiError> {
@@ -1380,6 +1404,7 @@ async fn campaign_evidence(
     State(state): State<AppState>,
     Json(request): Json<CampaignEvidenceRequest>,
 ) -> ApiResult<serde_json::Value> {
+    approve_run_owner(&state, &request.run_id.to_string()).await?;
     let evidence = state
         .container
         .campaign_evidence_manifest(
@@ -1392,37 +1417,6 @@ async fn campaign_evidence(
         .await
         .map_err(classified_api_error)?;
     Ok(Json(public_value(evidence)?))
-}
-
-#[cfg(feature = "proof-carrying")]
-#[derive(Debug, Deserialize)]
-struct RemediationDraftRequest {
-    run_id: uuid::Uuid,
-    finding_id: uuid::Uuid,
-    patch: String,
-    compute_usd_per_hour: f64,
-    model_cost_usd: f64,
-}
-
-#[cfg(feature = "proof-carrying")]
-async fn remediation_draft(
-    State(state): State<AppState>,
-    Json(request): Json<RemediationDraftRequest>,
-) -> ApiResult<serde_json::Value> {
-    let handoff = state
-        .container
-        .remediation_draft(
-            request.run_id,
-            request.finding_id,
-            &request.patch,
-            hf_service::evidence::CampaignEvidencePricing {
-                compute_usd_per_hour: request.compute_usd_per_hour,
-                model_cost_usd: request.model_cost_usd,
-            },
-        )
-        .await
-        .map_err(classified_api_error)?;
-    Ok(Json(public_value(handoff)?))
 }
 
 #[cfg(feature = "automotive-lab")]
@@ -1494,6 +1488,7 @@ async fn oracle_violation(
     State(state): State<AppState>,
     Path(id): Path<uuid::Uuid>,
 ) -> ApiResult<serde_json::Value> {
+    approve_crash_owner(&state, id).await?;
     let violation = state
         .container
         .oracle_violation_for_crash(id)
@@ -1685,11 +1680,26 @@ async fn change_publish(
     Ok(Json(public_value(published)?))
 }
 
+/// Authorizes the project that owns the run a remediation operation belongs to.
+#[cfg(feature = "patch-to-proof")]
+async fn approve_remediation_owner(
+    state: &AppState,
+    operation_id: uuid::Uuid,
+) -> Result<(), ApiError> {
+    let operation = state
+        .container
+        .remediation_operation(operation_id)
+        .await
+        .map_err(classified_api_error)?;
+    approve_run_owner(state, &operation.run_id.to_string()).await
+}
+
 #[cfg(feature = "patch-to-proof")]
 async fn remediation_operation_create(
     State(state): State<AppState>,
     Json(request): Json<hf_service::RemediationDraftRequest>,
 ) -> ApiResult<serde_json::Value> {
+    approve_run_owner(&state, &request.run_id.to_string()).await?;
     let view = state
         .container
         .create_remediation_operation(request)
@@ -1711,6 +1721,7 @@ async fn remediation_operation_approve(
     // The body carries no attribution: the shared web token has no identity
     // claims, so the durable approval records the server-side transport label
     // (VULN-009). Unknown body fields stay ignored for client compatibility.
+    approve_remediation_owner(&state, id).await?;
     let view = state
         .container
         .approve_remediation_operation(id, hf_service::RemediationApprover::WebApi)
@@ -1724,6 +1735,7 @@ async fn remediation_operation_verify(
     State(state): State<AppState>,
     Path(id): Path<uuid::Uuid>,
 ) -> ApiResult<serde_json::Value> {
+    approve_remediation_owner(&state, id).await?;
     workflow_container(&state, ExplicitAction::VerifyRemediation)
         .start_remediation_verification(hf_service::RemediationStartRequest { operation_id: id })
         .await
@@ -1738,6 +1750,7 @@ async fn remediation_operation_get(
     State(state): State<AppState>,
     Path(id): Path<uuid::Uuid>,
 ) -> ApiResult<serde_json::Value> {
+    approve_remediation_owner(&state, id).await?;
     let view = state
         .container
         .remediation_operation(id)
@@ -1752,6 +1765,7 @@ async fn remediation_operation_for_finding(
     State(state): State<AppState>,
     Path(id): Path<uuid::Uuid>,
 ) -> ApiResult<serde_json::Value> {
+    approve_crash_owner(&state, id).await?;
     let view = state
         .container
         .latest_remediation_operation_for_finding(id)
@@ -2308,6 +2322,31 @@ struct HarnessDraftRequest {
     /// written before this field keeps its behaviour.
     #[serde(default)]
     ai: hf_service::AiPolicy,
+    #[serde(default)]
+    build: HarnessBuildOptions,
+}
+
+/// Build choices baked into a harness binary; absent fields keep the
+/// configured defaults.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct HarnessBuildOptions {
+    /// `address`, `undefined`, `thread` or `memory`.
+    sanitizer: Option<String>,
+    /// AFL++: also build the `CmpLog` companion binary.
+    cmplog: bool,
+    /// AFL++: draft a persistent-mode harness that owns `main`.
+    persistent: bool,
+}
+
+impl HarnessBuildOptions {
+    fn sanitizer(&self) -> Result<Option<hf_service::Sanitizer>, ApiError> {
+        self.sanitizer
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(map_err(StatusCode::BAD_REQUEST))
+    }
 }
 
 async fn harness_draft(
@@ -2322,10 +2361,15 @@ async fn harness_draft(
     };
     let draft = state
         .container
-        // The REST surface carries no persistent-flavor request; a
-        // persistent-structured source still compiles driver-less through the
-        // source-derived build variant on the compile route.
-        .harness_draft_with_policy(&project, &req.target, engine, lang, req.ai, None, false)
+        .harness_draft_with_policy(
+            &project,
+            &req.target,
+            engine,
+            lang,
+            req.ai,
+            req.build.sanitizer()?,
+            req.build.persistent,
+        )
         .await
         .map_err(classified_api_error)?;
     Ok(Json(serde_json::json!({
@@ -2351,6 +2395,8 @@ struct HarnessCompileRequest {
     engine: String,
     target: String,
     lang: Option<String>,
+    #[serde(default)]
+    build: HarnessBuildOptions,
 }
 
 async fn harness_compile(
@@ -2363,12 +2409,18 @@ async fn harness_compile(
         Some(l) => parse_lang(l).map_err(map_err(StatusCode::BAD_REQUEST))?,
         None => TargetLanguage::C,
     };
+    let sanitizer = req.build.sanitizer()?;
     let out = state
         .container
-        // The REST surface carries no sanitizer or CmpLog request: the
-        // configured `fuzzing.default_sanitizer` applies and no CmpLog
-        // companion is built.
-        .harness_compile(req.source, &project, engine, &req.target, lang, None, false)
+        .harness_compile(
+            req.source,
+            &project,
+            engine,
+            &req.target,
+            lang,
+            sanitizer,
+            req.build.cmplog,
+        )
         .await
         .map_err(classified_api_error)?;
     Ok(Json(serde_json::json!({
@@ -2768,6 +2820,16 @@ struct RunStartRequest {
     /// 2^53 through JavaScript's float numbers, so the seed travels as a
     /// string exactly like `ReplayReview.seed`.
     seed: Option<String>,
+    /// CPUs to allocate; the configured maximum when omitted.
+    cpus: Option<u32>,
+    /// Per-input timeout in milliseconds; the configured default when omitted.
+    timeout_ms: Option<u64>,
+    /// AFL++: resume from the retained queue.
+    resume: Option<bool>,
+    /// Sanitizer the promoted harness must have been built with.
+    sanitizer: Option<String>,
+    /// AFL++: run the `CmpLog` companion.
+    cmplog: Option<bool>,
     /// AI policy for the run's model-assisted steps (dictionary
     /// augmentation); `auto` when omitted.
     #[serde(default)]
@@ -2787,6 +2849,7 @@ enum CampaignLaunch {
         engine: EngineKind,
         duration_secs: u64,
         seed: Option<u64>,
+        options: hf_service::FuzzRunOptions,
         ai: hf_service::AiPolicy,
     },
     Replay(hf_service::ReplayReview),
@@ -2892,6 +2955,18 @@ async fn run_start(
             engine,
             duration_secs: req.duration_secs,
             seed: parse_seed(req.seed.as_deref()).map_err(map_err(StatusCode::BAD_REQUEST))?,
+            options: hf_service::FuzzRunOptions {
+                cpus: req.cpus,
+                timeout_ms: req.timeout_ms,
+                resume: req.resume,
+                sanitizer: req
+                    .sanitizer
+                    .as_deref()
+                    .map(str::parse)
+                    .transpose()
+                    .map_err(map_err(StatusCode::BAD_REQUEST))?,
+                cmplog: req.cmplog,
+            },
             ai: req.ai,
         },
     )
@@ -2950,6 +3025,7 @@ async fn launch_campaign(
             engine,
             duration_secs,
             seed,
+            options,
             ai,
         } => {
             workflow_container(&state, ExplicitAction::RunFuzzer)
@@ -2959,6 +3035,7 @@ async fn launch_campaign(
                     engine,
                     duration_secs,
                     seed,
+                    options,
                     ai,
                     on_progress,
                     on_status,
@@ -3359,20 +3436,24 @@ async fn corpus(
             Ok(Json(public_file_rows(corpus.entries)?))
         }
         "seed" => {
-            let n = state
+            let change = state
                 .container
                 .corpus_seed(&project, &req.target)
                 .await
                 .map_err(classified_api_error)?;
-            Ok(Json(serde_json::json!({"seeded": n})))
+            Ok(Json(
+                serde_json::json!({"seeded": change.added, "entries": change.total}),
+            ))
         }
         "grow" => {
-            let n = state
+            let change = state
                 .container
                 .corpus_grow(&project, &req.target)
                 .await
                 .map_err(classified_api_error)?;
-            Ok(Json(serde_json::json!({"entries": n})))
+            Ok(Json(
+                serde_json::json!({"added": change.added, "entries": change.total}),
+            ))
         }
         "prune" => {
             let outcome = state
@@ -3437,11 +3518,17 @@ async fn scan_crashes(
     Ok(Json(public_file_rows(crashes)?))
 }
 
+/// Stop a crash scan. A running scan is stopped only for a caller approved
+/// for its project; an id no running scan holds is passed through, so a stop
+/// sent before the scan registers still refuses it.
 async fn cancel_crash_scan(
     State(state): State<AppState>,
     Path(id): Path<uuid::Uuid>,
-) -> Json<hf_service::OperationCancelOutcome> {
-    Json(state.container.cancel_crash_scan(id))
+) -> ApiResult<hf_service::OperationCancelOutcome> {
+    if let Some(project) = state.container.crash_scan_project(id) {
+        approved_project(&state, &project)?;
+    }
+    Ok(Json(state.container.cancel_crash_scan(id)))
 }
 
 #[derive(serde::Deserialize)]
@@ -3533,14 +3620,18 @@ async fn harness_review_queue(
     Ok(Json(public_value(queue)?))
 }
 
+#[derive(Debug, Deserialize)]
+struct HarnessActiveReviewRequest {
+    project: PathBuf,
+    target: String,
+}
+
+/// The target's active harness, whatever engine it was built for.
 async fn harness_active_review(
     State(state): State<AppState>,
-    Json(req): Json<HarnessQualificationRequest>,
+    Json(req): Json<HarnessActiveReviewRequest>,
 ) -> ApiResult<serde_json::Value> {
     let project = approved_project(&state, &req.project)?;
-    // The page's selected engine is still validated, but the answer is the
-    // target's active harness whatever engine it was built for.
-    parse_engine(&req.engine).map_err(map_err(StatusCode::BAD_REQUEST))?;
     let review = state
         .container
         .harness_active_review(&project, &req.target)
@@ -3983,23 +4074,6 @@ async fn report(
 }
 
 #[derive(Debug, Deserialize)]
-struct ChatSendRequest {
-    message: String,
-}
-
-async fn chat_send(
-    State(state): State<AppState>,
-    Json(req): Json<ChatSendRequest>,
-) -> ApiResult<String> {
-    let resp = state
-        .container
-        .chat_send(&req.message)
-        .await
-        .map_err(classified_api_error)?;
-    Ok(Json(resp))
-}
-
-#[derive(Debug, Deserialize)]
 struct ChatAgentRequest {
     message: String,
     response_language: Option<hf_service::ChatResponseLanguage>,
@@ -4216,23 +4290,28 @@ struct ChatPermissionRequest {
     approved: bool,
 }
 
+/// The refusal of the approval-prompt routes on a server without a bearer
+/// token, which never prompts (see [`interactive_approval_enabled`]).
+fn approval_prompts_disabled() -> ApiError {
+    (
+        StatusCode::FORBIDDEN,
+        Json(ErrorResponse {
+            error: "approval prompts are answered only on a server with HF_WEB_TOKEN set; \
+                    this open-access server uses the environment gate instead (set \
+                    HF_AUTO_APPROVE=1 on the server to approve gated actions)"
+                .to_owned(),
+        }),
+    )
+}
+
 /// Answer a pending approval prompt. Returns whether a prompt was waiting.
-/// Refused on a server without a bearer token, which never prompts (see
-/// [`interactive_approval_enabled`]).
+/// Refused on a server without a bearer token.
 async fn chat_answer_permission(
     State(state): State<AppState>,
     Json(req): Json<ChatPermissionRequest>,
 ) -> ApiResult<bool> {
     if !interactive_approval_enabled(&state) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(ErrorResponse {
-                error: "approval prompts are answered only on a server with HF_WEB_TOKEN set; \
-                        this open-access server uses the environment gate instead (set \
-                        HF_AUTO_APPROVE=1 on the server to approve gated actions)"
-                    .to_owned(),
-            }),
-        ));
+        return Err(approval_prompts_disabled());
     }
     let id = uuid::Uuid::parse_str(&req.id).map_err(|error| {
         (
@@ -4243,6 +4322,16 @@ async fn chat_answer_permission(
         )
     })?;
     Ok(Json(state.pending_approvals.resolve(id, req.approved)))
+}
+
+/// The approval prompts still waiting for an answer, as `chat:permission_request`
+/// announced them, so a browser whose event stream lagged or reconnected can
+/// show a prompt it missed. Answers nothing; refused where answering is.
+async fn chat_pending_permissions(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
+    if !interactive_approval_enabled(&state) {
+        return Err(approval_prompts_disabled());
+    }
+    Ok(Json(public_value(state.pending_approvals.pending())?))
 }
 
 #[cfg(test)]

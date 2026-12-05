@@ -170,6 +170,11 @@ pub struct Labels {
     pub harness_defects_section: &'static str,
     /// One line explaining why those are listed apart from the findings.
     pub harness_defects_note: &'static str,
+    /// Heading for input-independent faults held until a person reviews the
+    /// harness's API usage.
+    pub held_section: &'static str,
+    /// One line explaining the hold and how to resolve it.
+    pub held_note: &'static str,
     // Executive summary narrative
     pub status_unknown: &'static str,
     pub engine_unknown: &'static str,
@@ -386,6 +391,13 @@ impl Labels {
             harness_defects_note: "These crashes fault inside the generated harness, not the \
                                    target. They are harness bugs to fix, not findings about \
                                    the project, and are excluded from the counts above.",
+            held_section: "Held for usage review",
+            held_note: "These faults reproduced on every benign control input, which points \
+                        at how the harness calls the target rather than at the input. They \
+                        are not confirmed findings: they stay out of the counts above and \
+                        out of SARIF and DefectDojo exports until the harness is repaired or \
+                        a person records that its API usage is valid (`oxfuzz triage \
+                        --accept-usage <id>`).",
             status_unknown: "no run recorded",
             engine_unknown: "n/a",
             coverage_unknown: "not available",
@@ -601,6 +613,11 @@ impl Labels {
             harness_defects_note: "这些崩溃发生在生成的测试桩内部，而非目标项目。\
                                    它们是需要修复的测试桩缺陷，不属于对项目的发现项，\
                                    因此不计入上述统计。",
+            held_section: "待复核的使用方式 (Held for usage review)",
+            held_note: "这些故障在每个良性对照输入上都能复现，说明问题在于测试桩调用目标的方式，\
+                        而非输入本身。它们不是已确认的发现项：在修复测试桩或有人记录其 API \
+                        用法有效（`oxfuzz triage --accept-usage <id>`）之前，不计入上述统计，\
+                        也不会进入 SARIF 和 DefectDojo 导出。",
             unique_crashes: "去重后的崩溃数",
             exploitable_line: "可利用 / 可能可利用",
             corpus_line: "语料库",
@@ -770,32 +787,63 @@ impl Labels {
 /// guard (`ensure_required_evidence`) partition through this one home so no
 /// count, chart, or re-injected section can present a harness defect as a
 /// project finding while another part of the same report excludes it.
-fn partition_harness_defects(data: &ReportData) -> (Vec<Crash>, std::borrow::Cow<'_, ReportData>) {
+fn partition_harness_defects(data: &ReportData) -> Partition<'_> {
     let harness_defects: Vec<Crash> = data
         .crashes
         .iter()
         .filter(|crash| crash.origin == CrashOrigin::Harness)
         .cloned()
         .collect();
-    if harness_defects.is_empty() {
-        return (harness_defects, std::borrow::Cow::Borrowed(data));
+    let held: Vec<Crash> = data
+        .crashes
+        .iter()
+        .filter(|crash| crate::finding_proof::held_for_usage_review(crash))
+        .cloned()
+        .collect();
+    if harness_defects.is_empty() && held.is_empty() {
+        return Partition {
+            harness_defects,
+            held,
+            target: std::borrow::Cow::Borrowed(data),
+        };
     }
     let target_only = ReportData {
         crashes: data
             .crashes
             .iter()
-            .filter(|crash| crash.origin != CrashOrigin::Harness)
+            .filter(|crash| {
+                crash.origin != CrashOrigin::Harness
+                    && !crate::finding_proof::held_for_usage_review(crash)
+            })
             .cloned()
             .collect(),
         ..data.clone()
     };
-    (harness_defects, std::borrow::Cow::Owned(target_only))
+    Partition {
+        harness_defects,
+        held,
+        target: std::borrow::Cow::Owned(target_only),
+    }
+}
+
+/// A report's crashes split into the confirmed target view and the two groups
+/// kept apart from it.
+struct Partition<'a> {
+    harness_defects: Vec<Crash>,
+    /// Input-independent faults awaiting a usage review; SARIF and `DefectDojo`
+    /// hold the same set back.
+    held: Vec<Crash>,
+    target: std::borrow::Cow<'a, ReportData>,
 }
 
 /// Render a campaign report as GitHub-flavored Markdown.
 #[must_use]
 pub fn render_markdown(data: &ReportData, labels: &Labels) -> String {
-    let (harness_defects, data) = partition_harness_defects(data);
+    let Partition {
+        harness_defects,
+        held,
+        target: data,
+    } = partition_harness_defects(data);
     let data = data.as_ref();
 
     let mut md = String::with_capacity(4096);
@@ -833,10 +881,11 @@ pub fn render_markdown(data: &ReportData, labels: &Labels) -> String {
     render_coverage(&mut md, data, labels);
     render_corpus(&mut md, data, labels);
     render_findings(&mut md, data, labels);
-    render_earlier_findings(&mut md, data, labels);
-    guidance::render_recommendations(&mut md, data, harness_defects.len(), labels);
+    render_earlier_findings(&mut md, data, harness_defects.len() + held.len(), labels);
+    guidance::render_recommendations(&mut md, data, harness_defects.len(), held.len(), labels);
     render_casr_verdicts(&mut md, data, labels);
     render_harness_defects(&mut md, &harness_defects, labels);
+    render_held_faults(&mut md, &held, labels);
 
     let _ = writeln!(md, "---");
     let _ = writeln!(md);
@@ -858,12 +907,33 @@ pub fn render_markdown(data: &ReportData, labels: &Labels) -> String {
 /// a statement about the project under test. Renders nothing when there are
 /// none, so an ordinary report is unchanged.
 fn render_harness_defects(md: &mut String, defects: &[Crash], labels: &Labels) {
+    render_excluded_faults(
+        md,
+        defects,
+        labels.harness_defects_section,
+        labels.harness_defects_note,
+        labels,
+    );
+}
+
+/// List input-independent faults that wait for a usage review.
+fn render_held_faults(md: &mut String, held: &[Crash], labels: &Labels) {
+    render_excluded_faults(md, held, labels.held_section, labels.held_note, labels);
+}
+
+fn render_excluded_faults(
+    md: &mut String,
+    defects: &[Crash],
+    section: &str,
+    note: &str,
+    labels: &Labels,
+) {
     if defects.is_empty() {
         return;
     }
-    let _ = writeln!(md, "## {}", labels.harness_defects_section);
+    let _ = writeln!(md, "## {section}");
     let _ = writeln!(md);
-    let _ = writeln!(md, "{}", labels.harness_defects_note);
+    let _ = writeln!(md, "{note}");
     let _ = writeln!(md);
     for (index, crash) in defects.iter().enumerate() {
         let _ = writeln!(
@@ -872,7 +942,7 @@ fn render_harness_defects(md: &mut String, defects: &[Crash], labels: &Labels) {
             labels.finding_prefix,
             labels.bullet_colon,
             index + 1,
-            crash.summary
+            escape_markdown_text(&crash.summary)
         );
         let _ = writeln!(
             md,
@@ -1425,13 +1495,18 @@ fn render_findings(md: &mut String, data: &ReportData, labels: &Labels) {
 
 /// Findings earlier runs confirmed and the reported run did not re-observe,
 /// numbered after the run's own findings so every "Finding N" is unique.
-fn render_earlier_findings(md: &mut String, data: &ReportData, labels: &Labels) {
+fn render_earlier_findings(
+    md: &mut String,
+    data: &ReportData,
+    harness_defects: usize,
+    labels: &Labels,
+) {
     if data.earlier_findings.is_empty() {
         return;
     }
     let _ = writeln!(md, "## {}", labels.earlier_findings_section);
     let _ = writeln!(md);
-    match untriaged_crashing_inputs(data) {
+    match untriaged_crashing_inputs(data, harness_defects) {
         0 => {
             let _ = writeln!(md, "{}", labels.earlier_findings_note);
         }
@@ -1450,10 +1525,14 @@ fn render_earlier_findings(md: &mut String, data: &ReportData, labels: &Labels) 
 }
 
 /// Crashing inputs the reported run retained beyond its triaged findings: a
-/// run with retained crashes and no findings has not been triaged.
-pub(crate) fn untriaged_crashing_inputs(data: &ReportData) -> u64 {
+/// run with retained crashes and no findings has not been triaged. `data` is
+/// the target-only view, so a run whose crashes were all classified as harness
+/// defects (`harness_defects`) has been triaged.
+pub(crate) fn untriaged_crashing_inputs(data: &ReportData, harness_defects: usize) -> u64 {
     match &data.run {
-        Some(run) if data.crashes.is_empty() => run.crash_count.unwrap_or(0),
+        Some(run) if data.crashes.is_empty() && harness_defects == 0 => {
+            run.crash_count.unwrap_or(0)
+        }
         _ => 0,
     }
 }
@@ -1804,7 +1883,7 @@ pub fn ensure_required_evidence(ai_markdown: &str, data: &ReportData, labels: &L
     // re-injected fallback sections must not count a harness fault as a
     // project finding, or the appended evidence would contradict the counts
     // the preserved fact sheet already states.
-    let (_harness_defects, data) = partition_harness_defects(data);
+    let data = partition_harness_defects(data).target;
     let data = data.as_ref();
     let mut out = without_generated_footer(ai_markdown, labels).to_owned();
     for crash in &data.crashes {
@@ -1966,6 +2045,107 @@ mod ensure_required_evidence_tests {
             covered_functions: 0,
             corpus: super::CorpusStats::default(),
         }
+    }
+
+    fn run_with_crashes(count: u64) -> hf_storage::RunRecord {
+        let mut run = hf_storage::RunRecord::new(
+            "libfoo".to_owned(),
+            hf_core::engine::EngineKind::AflPlusPlus,
+            None,
+            chrono::Utc::now(),
+        );
+        run.crash_count = Some(count);
+        run
+    }
+
+    /// A run whose every crash was triaged as a harness defect has been
+    /// triaged; telling the operator to run triage again is wrong.
+    #[test]
+    fn a_run_with_only_harness_defects_is_not_reported_as_untriaged() {
+        let labels = Labels::english();
+        let mut report_data = data(vec![crash(CrashOrigin::Harness, false)]);
+        report_data.run = Some(run_with_crashes(1));
+
+        let markdown = render_markdown(&report_data, &labels);
+
+        let untriaged_note = labels.rec_triage_pending.replace("{n}", "1");
+        assert!(
+            !markdown.contains(&untriaged_note),
+            "a triaged run must not be told to run triage:\n{markdown}"
+        );
+        assert!(markdown.contains(&labels.rec_harness_defects.replace("{n}", "1")));
+
+        let mut untriaged = data(vec![]);
+        untriaged.run = Some(run_with_crashes(1));
+        assert!(render_markdown(&untriaged, &labels).contains(&untriaged_note));
+    }
+
+    /// An input-independent fault whose control replay shows it reproducing on
+    /// every benign control: held until a person reviews the harness's usage.
+    fn held_crash() -> Crash {
+        use hf_core::crash::{CrashControlKind, CrashControlObservation, CrashControlReplay};
+        use sha2::{Digest, Sha256};
+
+        let log = "==9==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x502000000033\n\
+                   READ of size 1\n    #0 0xaaaa in decode_utf8 /work/utf8.c:31:27\n";
+        let failing = || CrashReplayObservation {
+            exit_code: Some(1),
+            termination: Some(hf_core::runtime::CommandTermination::Completed),
+            log: log.to_owned(),
+            matches_reference: true,
+            error: None,
+        };
+        let mut held = crash(CrashOrigin::Target, false);
+        held.control_replay = Some(CrashControlReplay {
+            version: 1,
+            input_path: held.input_path.clone(),
+            input_sha256: "e".repeat(64),
+            input_len: 8,
+            binary_sha256: "c".repeat(64),
+            image: format!("sha256:{}", "d".repeat(64)),
+            baseline: vec![failing(), failing()],
+            observations: CrashControlKind::ALL
+                .iter()
+                .map(|kind| CrashControlObservation {
+                    kind: *kind,
+                    input_sha256: format!("{:x}", Sha256::digest(kind.input(8))),
+                    observation: failing(),
+                })
+                .collect(),
+            usage_review: None,
+        });
+        assert!(crate::finding_proof::held_for_usage_review(&held));
+        held
+    }
+
+    /// SARIF and `DefectDojo` hold an input-independent fault back; the report
+    /// must not present it as a confirmed finding either.
+    #[test]
+    fn a_held_fault_is_listed_apart_from_the_findings() {
+        let labels = Labels::english();
+        let report_data = data(vec![crash(CrashOrigin::Target, false), held_crash()]);
+
+        let markdown = render_markdown(&report_data, &labels);
+
+        assert!(markdown.contains(&format!("## {}", labels.held_section)));
+        assert!(
+            markdown.contains("\"Undefined\" : 1") && !markdown.contains("\"Undefined\" : 2"),
+            "the held fault is not counted as a finding:\n{markdown}"
+        );
+    }
+
+    /// A summary is sanitizer output from untrusted code; it must not break the
+    /// list or inject markup.
+    #[test]
+    fn a_harness_defect_summary_is_escaped() {
+        let labels = Labels::english();
+        let mut harness = crash(CrashOrigin::Harness, false);
+        harness.summary = "x | `y` <script>alert(1)</script>\n## injected".to_owned();
+        let markdown = render_markdown(&data(vec![harness]), &labels);
+
+        assert!(!markdown.contains("<script>"), "{markdown}");
+        assert!(!markdown.contains("\n## injected"), "{markdown}");
+        assert!(markdown.contains("x \\| \\`y\\`"), "{markdown}");
     }
 
     /// The fact sheet renders only the deterministic reproduction bullet, so

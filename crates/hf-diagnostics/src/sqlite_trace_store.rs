@@ -13,10 +13,7 @@ use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use crate::trace_store::{TraceStore, TraceStoreError};
-use crate::types::{
-    Observation, ObservationStatus, ObservationType, Score, ScoreSource, ScoreValue, Trace,
-    TraceStatus,
-};
+use crate::types::{Observation, ObservationStatus, ObservationType, Trace, TraceStatus};
 
 // ---------------------------------------------------------------------------
 // Error helper
@@ -355,82 +352,6 @@ impl ObsRow {
     }
 }
 
-#[derive(sqlx::FromRow)]
-struct ScoreRow {
-    id: String,
-    trace_id: String,
-    observation_id: Option<String>,
-    name: String,
-    value: Option<f64>,
-    data_type: Option<String>,
-    string_value: Option<String>,
-    comment: Option<String>,
-    source: Option<String>,
-    created_at: String,
-}
-
-impl ScoreRow {
-    /// Decode a persisted row. Malformed ids/timestamps are hard errors: a
-    /// corrupt row must fail the read, never be silently dropped from the
-    /// result set (`DATABASE_SCHEMA.md` §7).
-    fn into_score(self) -> Result<Score, TraceStoreError> {
-        let id = Uuid::parse_str(&self.id)
-            .map_err(|e| storage_err(format!("decode diag_scores.id {:?}: {e}", self.id)))?;
-        let trace_id = Uuid::parse_str(&self.trace_id).map_err(|e| {
-            storage_err(format!(
-                "decode diag_scores.trace_id {:?}: {e}",
-                self.trace_id
-            ))
-        })?;
-        let observation_id =
-            decode_optional_uuid(self.observation_id.as_deref(), "diag_scores.observation_id")?;
-        let created_at: DateTime<Utc> = self.created_at.parse().map_err(|e| {
-            storage_err(format!(
-                "decode diag_scores.created_at {:?}: {e}",
-                self.created_at
-            ))
-        })?;
-        let data_type = required_column(self.data_type.as_deref(), "diag_scores.data_type")?;
-        let value = match data_type {
-            "boolean" => {
-                let value = finite_number(self.value, "diag_scores.value")?;
-                let boolean = if value == 0.0 {
-                    false
-                } else if value.to_bits() == 1.0_f64.to_bits() {
-                    true
-                } else {
-                    return Err(storage_err("decode diag_scores.value: invalid boolean"));
-                };
-                ScoreValue::Boolean(boolean)
-            }
-            "categorical" => ScoreValue::Categorical(required_column(
-                self.string_value,
-                "diag_scores.string_value",
-            )?),
-            "numeric" => ScoreValue::Numeric(finite_number(self.value, "diag_scores.value")?),
-            _ => return Err(storage_err("decode diag_scores.data_type: unknown type")),
-        };
-        let source = match self.source.as_deref() {
-            Some("llm") => ScoreSource::Llm,
-            Some("human") => ScoreSource::Human,
-            Some("user_feedback") => ScoreSource::UserFeedback,
-            Some("external") => ScoreSource::External,
-            Some("system") => ScoreSource::System,
-            _ => return Err(storage_err("decode diag_scores.source: unknown source")),
-        };
-        Ok(Score {
-            id,
-            trace_id,
-            observation_id,
-            name: self.name,
-            value,
-            source,
-            comment: self.comment,
-            created_at,
-        })
-    }
-}
-
 // ---------------------------------------------------------------------------
 // SqliteTraceStore
 // ---------------------------------------------------------------------------
@@ -710,69 +631,6 @@ impl TraceStore for SqliteTraceStore {
         rows.into_iter().map(ObsRow::into_observation).collect()
     }
 
-    async fn insert_score(&self, score: Score) -> Result<(), TraceStoreError> {
-        let id = score.id.to_string();
-        let trace_id = score.trace_id.to_string();
-        let observation_id = score.observation_id.map(|u| u.to_string());
-        let created_at = score.created_at.to_rfc3339();
-
-        // Decompose ScoreValue enum into flat DB columns.
-        let (value_f64, data_type, string_value): (f64, &str, Option<String>) = match &score.value {
-            ScoreValue::Numeric(v) => (
-                finite_number(Some(*v), "diag_scores.value")?,
-                "numeric",
-                None,
-            ),
-            ScoreValue::Boolean(b) => (if *b { 1.0 } else { 0.0 }, "boolean", None),
-            ScoreValue::Categorical(s) => (0.0, "categorical", Some(s.clone())),
-        };
-
-        let source_str = match score.source {
-            ScoreSource::System => "system",
-            ScoreSource::Llm => "llm",
-            ScoreSource::Human => "human",
-            ScoreSource::UserFeedback => "user_feedback",
-            ScoreSource::External => "external",
-        };
-
-        sqlx::query(
-            "INSERT INTO diag_scores \
-             (id, trace_id, observation_id, name, value, data_type, string_value, \
-              comment, source, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
-             ON CONFLICT(id) DO NOTHING",
-        )
-        .bind(&id)
-        .bind(&trace_id)
-        .bind(&observation_id)
-        .bind(&score.name)
-        .bind(value_f64)
-        .bind(data_type)
-        .bind(&string_value)
-        .bind(&score.comment)
-        .bind(source_str)
-        .bind(&created_at)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| storage_err(format!("insert_score: {e}")))?;
-        Ok(())
-    }
-
-    async fn get_scores(&self, trace_id: Uuid) -> Result<Vec<Score>, TraceStoreError> {
-        let trace_id_str = trace_id.to_string();
-        let rows: Vec<ScoreRow> = sqlx::query_as(
-            "SELECT id, trace_id, observation_id, name, value, data_type, string_value, \
-             comment, source, created_at \
-             FROM diag_scores WHERE trace_id = ?1 ORDER BY created_at ASC",
-        )
-        .bind(&trace_id_str)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| storage_err(format!("get_scores: {e}")))?;
-
-        rows.into_iter().map(ScoreRow::into_score).collect()
-    }
-
     async fn delete_before(&self, before: DateTime<Utc>) -> Result<u64, TraceStoreError> {
         let before_str = before.to_rfc3339();
         let n = sqlx::query("DELETE FROM diag_traces WHERE started_at < ?1")
@@ -915,7 +773,6 @@ impl TraceStore for SqliteTraceStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ScoreSource;
 
     /// Build a `SqliteTraceStore` over a real (tempfile-backed) database with
     /// the migrated `diag_*` schema. The `TempDir` must stay alive for the
@@ -928,6 +785,42 @@ mod tests {
             .expect("connect");
         let traces = SqliteTraceStore::new(store.pool().clone());
         (store, traces, dir)
+    }
+
+    #[tokio::test]
+    async fn retention_removes_an_expired_trace_together_with_its_observations() {
+        let (store, traces, _dir) = test_store().await;
+        let mut expired = Trace::new(Uuid::new_v4(), "expired");
+        expired.started_at = Utc::now() - chrono::Duration::days(100);
+        let current = Trace::new(Uuid::new_v4(), "current");
+        for trace in [&expired, &current] {
+            traces.insert_trace(trace.clone()).await.unwrap();
+            traces
+                .insert_observation(Observation::new(
+                    trace.id,
+                    ObservationType::Generation,
+                    "model response",
+                ))
+                .await
+                .unwrap();
+        }
+
+        let removed = traces
+            .delete_before(Utc::now() - chrono::Duration::days(90))
+            .await
+            .unwrap();
+
+        assert_eq!(removed, 1);
+        assert!(traces.get_trace(current.id).await.is_ok());
+        assert!(traces.get_trace(expired.id).await.is_err());
+        let observations: i64 = sqlx::query_scalar("SELECT count(*) FROM diag_observations")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            observations, 1,
+            "the expired trace's observation went with it"
+        );
     }
 
     #[tokio::test]
@@ -1013,37 +906,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn corrupt_rating_discriminants_fail_instead_of_changing_meaning() {
-        let (store, traces, _dir) = test_store().await;
-        let trace = Trace::new(Uuid::new_v4(), "durable trace");
-        traces.insert_trace(trace.clone()).await.unwrap();
-        let rating = Score::numeric(trace.id, "quality", 1.0, ScoreSource::Human);
-        traces.insert_score(rating.clone()).await.unwrap();
-        for (column, value) in [("data_type", "unrecognized"), ("source", "unrecognized")] {
-            let original: String =
-                sqlx::query_scalar(&format!("SELECT {column} FROM diag_scores WHERE id = ?"))
-                    .bind(rating.id.to_string())
-                    .fetch_one(store.pool())
-                    .await
-                    .unwrap();
-            sqlx::query(&format!("UPDATE diag_scores SET {column} = ? WHERE id = ?"))
-                .bind(value)
-                .bind(rating.id.to_string())
-                .execute(store.pool())
-                .await
-                .unwrap();
-            let result = traces.get_scores(trace.id).await;
-            assert!(result.is_err(), "{column}: {result:?}");
-            sqlx::query(&format!("UPDATE diag_scores SET {column} = ? WHERE id = ?"))
-                .bind(original)
-                .bind(rating.id.to_string())
-                .execute(store.pool())
-                .await
-                .unwrap();
-        }
-    }
-
-    #[tokio::test]
     async fn malformed_numeric_evidence_is_not_silently_reset() {
         let (store, traces, _dir) = test_store().await;
         let trace = Trace::new(Uuid::new_v4(), "numeric evidence");
@@ -1085,32 +947,6 @@ mod tests {
                 .execute(store.pool())
                 .await
                 .unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn invalid_score_payloads_fail_instead_of_becoming_other_values() {
-        let (store, traces, _dir) = test_store().await;
-        let trace = Trace::new(Uuid::new_v4(), "numeric evidence");
-        traces.insert_trace(trace.clone()).await.unwrap();
-        let rating = Score::numeric(trace.id, "quality", 1.0, ScoreSource::Human);
-        traces.insert_score(rating.clone()).await.unwrap();
-        for (kind, value) in [
-            ("boolean", 2.0),
-            ("numeric", f64::INFINITY),
-            ("categorical", 0.0),
-        ] {
-            sqlx::query("UPDATE diag_scores SET data_type = ?, value = ? WHERE id = ?")
-                .bind(kind)
-                .bind(value)
-                .bind(rating.id.to_string())
-                .execute(store.pool())
-                .await
-                .unwrap();
-            assert!(
-                traces.get_scores(trace.id).await.is_err(),
-                "{kind}: {value}"
-            );
         }
     }
 
@@ -1174,15 +1010,6 @@ mod tests {
         invalid_observation.cost_usd = f64::INFINITY;
         assert!(traces
             .insert_observation(invalid_observation)
-            .await
-            .is_err());
-        assert!(traces
-            .insert_score(Score::numeric(
-                trace.id,
-                "quality",
-                f64::INFINITY,
-                ScoreSource::Human
-            ))
             .await
             .is_err());
     }
@@ -1282,37 +1109,6 @@ mod tests {
             err.to_string().contains("decode diag_observations"),
             "{err}"
         );
-    }
-
-    #[tokio::test]
-    async fn get_scores_propagates_corrupt_row_decode_failure() {
-        let (store, traces, _dir) = test_store().await;
-        let trace = Trace::new(Uuid::new_v4(), "t");
-        let trace_id = trace.id;
-        traces.insert_trace(trace).await.expect("insert trace");
-        traces
-            .insert_score(Score::numeric(
-                trace_id,
-                "quality",
-                1.0,
-                ScoreSource::System,
-            ))
-            .await
-            .expect("insert valid score");
-        sqlx::query(
-            "INSERT INTO diag_scores (id, trace_id, name, created_at) \
-             VALUES ('bad-id', ?1, 'corrupt', '2024-01-01T00:00:00Z')",
-        )
-        .bind(trace_id.to_string())
-        .execute(store.pool())
-        .await
-        .expect("insert corrupt score row");
-
-        let err = traces
-            .get_scores(trace_id)
-            .await
-            .expect_err("corrupt row must fail the read, not shrink it");
-        assert!(err.to_string().contains("decode diag_scores"), "{err}");
     }
 
     #[tokio::test]

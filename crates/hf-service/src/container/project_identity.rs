@@ -133,7 +133,10 @@ pub(crate) fn retained_run_target_selector(
     let project = Path::new(&run.project_root);
     let qualified = qualified_target_selector(target);
     for selector in [&target.symbol, &qualified] {
-        if *corpus == super::workspace_dir(project, selector).join("corpus") {
+        if names_directory(
+            corpus,
+            &super::workspace_dir(project, selector).join("corpus"),
+        ) {
             return Ok(selector.clone());
         }
     }
@@ -141,6 +144,36 @@ pub(crate) fn retained_run_target_selector(
         "run {} retained corpus path does not identify a workspace for target {}",
         run.id, target.id
     )))
+}
+
+/// Whether the `stored` path of a run names the `derived` workspace directory.
+///
+/// A run stores the resolved path, while the derived one starts at the
+/// workspace root as configured, so a root reached through a link (`/tmp` on
+/// macOS) differs textually from every run it holds.
+fn names_directory(stored: &Path, derived: &Path) -> bool {
+    stored == derived || std::fs::canonicalize(derived).is_ok_and(|resolved| resolved == stored)
+}
+
+#[cfg(test)]
+mod workspace_identity_tests {
+    use super::names_directory;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_workspace_root_reached_through_a_link_still_names_its_runs() {
+        let directory = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(directory.path())
+            .unwrap()
+            .join("real");
+        std::fs::create_dir_all(real.join("corpus")).unwrap();
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(names_directory(&real.join("corpus"), &link.join("corpus")));
+        assert!(names_directory(&real.join("corpus"), &real.join("corpus")));
+        assert!(!names_directory(&real.join("other"), &link.join("corpus")));
+    }
 }
 
 #[cfg(test)]

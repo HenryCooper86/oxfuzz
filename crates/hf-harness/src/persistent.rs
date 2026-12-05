@@ -51,8 +51,9 @@ pub const MAX_LOOP_COUNT: u32 = 100_000;
 /// (`__AFL_LOOP_COUNT`) is not a call.
 #[must_use]
 pub fn is_persistent_source(source: &str) -> bool {
-    source.lines().any(|line| {
-        !crate::lint::is_comment_line(line, TargetLanguage::C)
+    let comments = crate::lint::comment_lines(source, TargetLanguage::C);
+    source.lines().zip(comments).any(|(line, comment)| {
+        !comment
             && (line_calls_macro(line, "__AFL_LOOP") || line_calls_macro(line, "__AFL_FUZZ_INIT"))
     })
 }
@@ -280,6 +281,12 @@ mod tests {
     use crate::{build_command, build_command_for_source, cmplog_build_command_for_source};
     use hf_core::engine::EngineKind;
     use hf_core::target::{Sanitizer, TargetLanguage};
+
+    #[test]
+    fn a_code_line_starting_with_a_star_still_counts_as_persistent() {
+        assert!(is_persistent_source("*p = __AFL_LOOP(1000);"));
+        assert!(!is_persistent_source("/*\n * __AFL_LOOP(1000)\n */\n"));
+    }
 
     fn parts() -> PersistentHarnessParts<'static> {
         PersistentHarnessParts {

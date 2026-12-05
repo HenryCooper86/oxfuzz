@@ -15,8 +15,9 @@ use uuid::Uuid;
 use super::project_identity::stored_project_matches;
 use crate::container::ServiceContainer;
 use crate::run_closeout::{
-    blocked_by, closeout_ladder, decode_outcome, decode_step, pending_steps, CloseoutAvailability,
-    CloseoutReport, CloseoutStep, CloseoutStepRecord, StepOutcome, RUN_CLOSEOUT_SCHEMA_VERSION,
+    blocked_by, closeout_ladder, decode_outcome, decode_step, pending_steps, resume_point,
+    CloseoutAvailability, CloseoutReport, CloseoutStep, CloseoutStepRecord, StepOutcome,
+    RUN_CLOSEOUT_SCHEMA_VERSION,
 };
 use crate::AiPolicy;
 use crate::ClassifiedError;
@@ -72,9 +73,7 @@ impl ServiceContainer {
             }
         }
         let pending = pending_steps(&recorded);
-        let resumed_at = (pending.len() < closeout_ladder().len())
-            .then(|| pending.first().copied())
-            .flatten();
+        let resumed_at = resume_point(&recorded);
 
         for step in pending {
             let outcome = match blocked_by(step, &recorded) {
@@ -111,10 +110,7 @@ impl ServiceContainer {
             }
             Err(error) => return Err(error),
         };
-        let pending = pending_steps(&recorded);
-        let resumed_at = (!recorded.is_empty())
-            .then(|| pending.first().copied())
-            .flatten();
+        let resumed_at = resume_point(&recorded);
         Ok(report_from_recorded(
             run_id,
             availability,

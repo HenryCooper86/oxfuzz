@@ -21,6 +21,7 @@ regex = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+toml = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 uuid = { workspace = true }
@@ -28,7 +29,6 @@ sha2 = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }
-futures = { workspace = true }
 uuid = { workspace = true }
 tempfile = { workspace = true }
 hf-test-utils = { workspace = true }

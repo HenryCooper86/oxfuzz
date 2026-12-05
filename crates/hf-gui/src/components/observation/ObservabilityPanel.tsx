@@ -202,6 +202,7 @@ export function ObservabilityPanel() {
           </div>
         ) : (
           <>
+            {error && <p className="obs-no-items" role="alert">{t("obs.loadFailed", { error })}</p>}
             <p className="obs-no-items">{t("obs.poolLifetime")}</p>
             <Section title={t("obs.providerPool")} count={providerCount} open={providersOpen} onToggle={() => setProvidersOpen(!providersOpen)}>
               {snap.providers.length === 0 ? (

@@ -112,7 +112,7 @@ impl ServiceContainer {
         scan_id: Uuid,
         listener: Arc<dyn Fn(ScanProgress) + Send + Sync>,
     ) -> Result<Vec<Crash>, ClassifiedError> {
-        let mut registration = self.crash_scans.register(scan_id)?;
+        let mut registration = self.crash_scans.register_for(scan_id, project)?;
         let control = Arc::new(ScanControl {
             cancel: registration.token().clone(),
             started: Instant::now(),
@@ -177,6 +177,13 @@ impl ServiceContainer {
     /// Request a stop; the scan response acknowledges completed sandbox teardown.
     pub fn cancel_crash_scan(&self, scan_id: Uuid) -> OperationCancelOutcome {
         self.crash_scans.cancel(scan_id)
+    }
+
+    /// The project a running crash scan classifies; `None` once it has
+    /// finished, or for an id no scan registered.
+    #[must_use]
+    pub fn crash_scan_project(&self, scan_id: Uuid) -> Option<std::path::PathBuf> {
+        self.crash_scans.project(scan_id)
     }
 
     pub(super) fn scan_cancelled(&self) -> bool {

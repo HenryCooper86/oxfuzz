@@ -715,11 +715,15 @@ impl Store {
     }
 
     /// Remove duplicate crash rows, keeping one representative per
-    /// `(run_id, stack_signature)` -- preferring a row that already carries a
-    /// drafted bug report, else the lexicographically smallest id. Rows with an
-    /// empty signature are never collapsed (distinct un-signatured crashes are
-    /// kept). Heals databases that accumulated duplicates before crash ids were
-    /// made deterministic; idempotent thereafter.
+    /// `(run_id, stack_signature)` -- preferring a row that dependent records
+    /// (remediation operations, report/verify drafts, harness repairs) point
+    /// at, then one that already carries a drafted bug report, else the
+    /// lexicographically smallest id. A row that is referenced is never
+    /// deleted, because the foreign keys cascade and would take the operator's
+    /// history with it. Rows with an empty signature are never collapsed
+    /// (distinct un-signatured crashes are kept). Heals databases that
+    /// accumulated duplicates before crash ids were made deterministic;
+    /// idempotent thereafter.
     ///
     /// # Errors
     /// Returns an error on a SQL failure.
@@ -727,11 +731,21 @@ impl Store {
         sqlx::query(
             "DELETE FROM crashes
              WHERE stack_signature <> ''
+               AND id NOT IN (SELECT finding_id FROM remediation_operations)
+               AND id NOT IN (SELECT crash_id FROM crash_report_drafts)
+               AND id NOT IN (SELECT crash_id FROM crash_verify_drafts)
+               AND id NOT IN (SELECT crash_id FROM finding_harness_repairs)
                AND id NOT IN (
                  SELECT id FROM (
                    SELECT id, ROW_NUMBER() OVER (
                      PARTITION BY run_id, stack_signature
-                     ORDER BY (bug_report_json IS NOT NULL) DESC, id ASC
+                     ORDER BY (
+                         id IN (SELECT finding_id FROM remediation_operations)
+                         OR id IN (SELECT crash_id FROM crash_report_drafts)
+                         OR id IN (SELECT crash_id FROM crash_verify_drafts)
+                         OR id IN (SELECT crash_id FROM finding_harness_repairs)
+                       ) DESC,
+                       (bug_report_json IS NOT NULL) DESC, id ASC
                    ) AS rn
                    FROM crashes WHERE stack_signature <> ''
                  ) WHERE rn = 1
@@ -1673,7 +1687,9 @@ impl Store {
         }
     }
 
-    /// Release an uncompleted claim attempt so a failed filing can be retried.
+    /// Release an uncompleted claim attempt so a filing the tracker did not
+    /// create can be retried at once. A create that may have reached the
+    /// tracker must keep its claim instead.
     ///
     /// Fenced by `attempt_id`: a delayed claimant cannot free a row a newer
     /// claimant now holds.
@@ -2876,7 +2892,9 @@ impl Store {
     /// Remove child rows whose parent target no longer exists: harnesses,
     /// corpus entries, and crashes pointing at a `target_id` absent from
     /// `targets`. Repairs data orphaned by older partial clears (which is why
-    /// such harnesses render with an "unknown" symbol). Idempotent.
+    /// such harnesses render with an "unknown" symbol). Crashes of a kernel
+    /// campaign are kept while their run exists, because a kernel never has a
+    /// `targets` row. Idempotent.
     ///
     /// # Errors
     /// Returns an error on a SQL failure.
@@ -2907,13 +2925,24 @@ impl Store {
         )
         .execute(&mut *tx)
         .await?;
-        for table in ["harnesses", "corpus_entries", "crashes"] {
+        for table in ["harnesses", "corpus_entries"] {
             sqlx::query(&format!(
                 "DELETE FROM {table} WHERE target_id NOT IN (SELECT id FROM targets)"
             ))
             .execute(&mut *tx)
             .await?;
         }
+        // A kernel campaign has no `targets` row: its crashes carry a target id
+        // derived from the project and the kernel label. They belong to their
+        // run, so they are orphans only once that run is gone.
+        sqlx::query(
+            "DELETE FROM crashes
+             WHERE target_id NOT IN (SELECT id FROM targets)
+               AND run_id NOT IN (SELECT id FROM runs WHERE engine = ?1)",
+        )
+        .bind(enum_str(&EngineKind::Syzkaller)?)
+        .execute(&mut *tx)
+        .await?;
         // Chat checkpoints whose session metadata row is gone (deleted by an
         // older binary before the delete cascade existed) are unreachable
         // dead weight; prune them with the other orphans.
@@ -3815,83 +3844,6 @@ impl Store {
                     .map_err(|e| StorageError::InvalidData(e.to_string()))?;
                 Ok((target_id, json_col::<CorpusEntry>(row, "data_json")?))
             })
-            .collect()
-    }
-
-    // -- sessions -----------------------------------------------------------
-
-    /// Create a conversation session (optionally a child of `parent`) and
-    /// return its id.
-    ///
-    /// # Errors
-    /// Returns an error on a SQL failure.
-    pub async fn create_session(
-        &self,
-        parent: Option<Uuid>,
-        created_at: DateTime<Utc>,
-    ) -> Result<Uuid, StorageError> {
-        let id = Uuid::new_v4();
-        sqlx::query(
-            "INSERT INTO sessions (id, parent_id, title, created_at) VALUES (?1, ?2, NULL, ?3)",
-        )
-        .bind(id.to_string())
-        .bind(parent.map(|p| p.to_string()))
-        .bind(created_at.to_rfc3339())
-        .execute(&self.pool)
-        .await?;
-        Ok(id)
-    }
-
-    /// Append a message to a session. The sequence number is assigned
-    /// automatically as `max(seq) + 1`.
-    ///
-    /// # Errors
-    /// Returns an error on a SQL failure.
-    pub async fn append_message(
-        &self,
-        session: Uuid,
-        role: &str,
-        content: &str,
-        created_at: DateTime<Utc>,
-    ) -> Result<(), StorageError> {
-        // Compute the next seq and insert in a SINGLE statement so the
-        // read-then-write is atomic. A prior SELECT-then-INSERT had a TOCTOU
-        // race: two concurrent appends to one session could read the same MAX
-        // and write a duplicate seq. SQLite serializes writers, so an
-        // `INSERT ... SELECT` evaluates the aggregate under the write lock.
-        // (The `MAX` aggregate always yields exactly one row, even for a session
-        // with no messages yet, so the first insert gets seq 0.)
-        sqlx::query(
-            "INSERT INTO messages (id, session_id, seq, role, content, created_at)
-             SELECT ?1, ?2, COALESCE(MAX(seq), -1) + 1, ?3, ?4, ?5
-             FROM messages WHERE session_id = ?2",
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(session.to_string())
-        .bind(role)
-        .bind(content)
-        .bind(created_at.to_rfc3339())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// Return a session's messages as `(role, content)` pairs, oldest first.
-    ///
-    /// # Errors
-    /// Returns an error on a SQL failure.
-    pub async fn session_history(
-        &self,
-        session: Uuid,
-    ) -> Result<Vec<(String, String)>, StorageError> {
-        let rows = sqlx::query(
-            "SELECT role, content FROM messages WHERE session_id = ?1 ORDER BY seq ASC",
-        )
-        .bind(session.to_string())
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter()
-            .map(|r| Ok((r.try_get("role")?, r.try_get("content")?)))
             .collect()
     }
 }

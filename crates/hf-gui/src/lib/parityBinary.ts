@@ -73,6 +73,13 @@ export interface BinaryFinding {
   minimized: MinimizedInput | null;
 }
 
+/** How the fuzzer process ended; absent in reports written before it was recorded. */
+export type BinaryEnd =
+  | { kind: "completed" }
+  | { kind: "timed_out" }
+  | { kind: "cancelled" }
+  | { kind: "abnormal"; exit_code: number };
+
 export interface BinaryFuzzOutcome {
   session: string;
   workspace: string;
@@ -95,6 +102,7 @@ export interface BinaryFuzzOutcome {
   dictionary_tokens?: number;
   compcov?: boolean;
   stopped?: boolean;
+  end?: BinaryEnd | null;
   /** The persistent loop entry, as resolved (for example "main (target+0x9d8)"). */
   persistent_entry?: string | null;
   stability_pct?: number | null;

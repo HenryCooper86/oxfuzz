@@ -47,10 +47,13 @@ Two accepted inputs produce the same parsed value:
    directly, for contexts that have the patch but no checkout.
 
 The parser accepts unified diffs only. It records, per changed file, the old and
-new paths and the changed line ranges on the new side. Renames are recorded with
-both paths. Binary files, mode-only changes, and deleted files are retained as
-changed files with no line ranges, because a target cannot overlap a range that
-does not exist. Bounded: a diff above the fixed 4 MiB byte ceiling, an
+new paths, the changed line ranges on the new side, and the removal points: the
+new-side line directly after which lines were removed. Removed lines have no
+new-side line of their own, so a hunk that only removes (a deleted bounds check)
+leaves no range, and the removal point is its only trace. Renames are recorded
+with both paths. Binary files, mode-only changes, and deleted files are retained
+as changed files with no line ranges, because a target cannot overlap a range
+that does not exist. Bounded: a diff above the fixed 4 MiB byte ceiling, an
 unparseable hunk header, or a hunk whose line counts do not agree with its body
 is rejected with a named reason rather than partially parsed. A partially
 understood diff would under-report affected targets, which is the one failure
@@ -61,8 +64,10 @@ mode this subsystem must not have silently.
 Each discovered target for the project is classified against the parsed diff:
 
 - **`changed`** -- the target's own definition overlaps a changed line range in
-  the same file. Exact, from the persisted `SourceLocation` (`file`, `line`,
-  `end_line`).
+  the same file, or lines were removed from inside it (the lines on both sides
+  of the removal point belong to the definition; a removal between two
+  definitions changes neither). Exact, from the persisted `SourceLocation`
+  (`file`, `line`, `end_line`).
 - **`reaches_change`** -- the target does not itself overlap, but a changed
   function name appears in the target's retained reachable set. Approximate.
 - **`unknown`** -- neither holds, or the evidence needed to decide is missing:
@@ -138,7 +143,9 @@ continues to use the Patch to Proof workflow and its exact sandbox evidence.
 Coverage comparison is the peak-edge delta between runs with matched harness
 source and run settings, taken from the retained `edges` of each run. A measured
 drop is reported when head peak edges are below base peak edges by at least the
-configured percentage. This numeric delta is descriptive and does not prove
+configured percentage. The percentage is zero or more and finite; with zero,
+any drop is reported and an unchanged count is not. This numeric delta is
+descriptive and does not prove
 that a particular source path was lost. A run missing retained peak edges makes
 the coverage comparison unavailable, not zero.
 

@@ -28,6 +28,7 @@ from .replay import (
     physical_replay_scope_sha256,
 )
 from .state import uds_state_signatures
+from .transport import MAX_RECEIVE_TIMEOUT_SECONDS, classify_uds_reply
 from .validation import validate_operation_config
 
 _ENVELOPE_KEYS = frozenset({"schema_version", "request_id", "operation", "payload"})
@@ -42,6 +43,11 @@ _OPERATIONS = frozenset(
         "scan_uds",
     }
 )
+
+_CLASSIC_CAN_FRAME_BYTES = 8
+_STANDARD_CAN_ID_MAX = 0x7FF
+_EXTENDED_CAN_ID_MAX = 0x1FFFFFFF
+_NORMAL_FIXED_PHYSICAL_PREFIX = 0x18DA
 
 # Read-only UDS discovery probes: the exact request bytes sent per service id.
 # Only non-actuating, non-security services with fixed safe sub-functions.
@@ -796,29 +802,23 @@ def _live_monitor(
     )
 
 
-def _classify_uds_response(sid: int, data: bytes) -> tuple[bool, int | None] | None:
-    """Classify a raw response frame's first ISO-TP data. Returns
-    ``(supported, nrc)`` or ``None`` when it is not a UDS reply. Only the first
-    frame is needed for discovery: a First Frame already carries the response
-    service byte of a multi-frame positive response."""
-    if not data:
-        return None
-    pci_type = data[0] >> 4
-    if pci_type == 0x0:
-        length = data[0] & 0x0F
-        uds = data[1 : 1 + length]
-    elif pci_type == 0x1:
-        uds = data[2:]
-    else:
-        return None
-    if not uds:
-        return None
-    if uds[0] == (sid + 0x40) & 0xFF:
-        return (True, None)
-    if uds[0] == 0x7F:
-        nrc = uds[2] if len(uds) >= 3 else None
-        return (False, nrc)
-    return None
+def _uds_response_id(request_id: int) -> int:
+    """The physical-addressing response id for a UDS request id: +8 inside the
+    11-bit range, target and source swapped for 29-bit normal fixed addressing
+    (0x18DA<target><source>). Any other id has no derivable response."""
+    if 0 <= request_id <= _STANDARD_CAN_ID_MAX:
+        response_id = request_id + 8
+        if response_id <= _STANDARD_CAN_ID_MAX:
+            return response_id
+    elif request_id >> 16 == _NORMAL_FIXED_PHYSICAL_PREFIX and request_id <= _EXTENDED_CAN_ID_MAX:
+        target = (request_id >> 8) & 0xFF
+        source = request_id & 0xFF
+        return (_NORMAL_FIXED_PHYSICAL_PREFIX << 16) | (source << 8) | target
+    raise validation_error(
+        "request id has no derivable UDS response id",
+        field="payload.request_ids",
+        details={"request_id": request_id},
+    )
 
 
 def _int_list(value: Any, field: str) -> list[int]:
@@ -835,10 +835,17 @@ def _int_list(value: Any, field: str) -> list[int]:
 class _ScanBudget:
     def __init__(self, limits: dict[str, int], probe_count: int, payload_bytes: int) -> None:
         self.limits = limits
-        self._check(probe_count > limits["max_events"], "max_events")
-        self._check(payload_bytes > limits["max_payload_bytes"], "max_payload_bytes")
+        # Every probe logs a transmit and, at worst, a full classic CAN reply,
+        # and a silent probe waits out the transport's receive timeout.
+        wait_ms = min(MAX_RECEIVE_TIMEOUT_SECONDS * 1_000, limits["max_duration_ms"])
+        self._check(2 * probe_count > limits["max_events"], "max_events")
         self._check(
-            (probe_count - 1) * 1_000 >= limits["max_duration_ms"] * limits["max_rate_per_second"],
+            payload_bytes + probe_count * _CLASSIC_CAN_FRAME_BYTES > limits["max_payload_bytes"],
+            "max_payload_bytes",
+        )
+        self._check(
+            probe_count * wait_ms * limits["max_rate_per_second"] + (probe_count - 1) * 1_000
+            >= limits["max_duration_ms"] * limits["max_rate_per_second"],
             "max_duration_ms",
         )
         self.started = time.monotonic()
@@ -938,6 +945,7 @@ def _scan_uds(
                 "request id is not in the approved allowlist",
                 field="payload.request_ids",
             )
+    response_ids = {request_id: _uds_response_id(request_id) for request_id in request_ids}
     for service in services:
         if service not in allowed_services or service not in _UDS_PROBES:
             raise SidecarError(
@@ -953,7 +961,7 @@ def _scan_uds(
     )
     ecus: list[dict[str, Any]] = []
     for request_id in request_ids:
-        response_id = request_id + 8  # 11-bit UDS response convention
+        response_id = response_ids[request_id]
         discovered: list[dict[str, Any]] = []
         for service in services:
             probe = _UDS_PROBES[service]
@@ -970,7 +978,7 @@ def _scan_uds(
                 )
             response = bytes(response)
             budget.record("receive", response_id, response)
-            classification = _classify_uds_response(service, response)
+            classification = classify_uds_reply(service, response)
             if classification is None:
                 continue
             supported, nrc = classification

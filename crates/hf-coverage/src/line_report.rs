@@ -202,6 +202,10 @@ pub fn parse_llvm_cov_lines(json: &str) -> Option<LineReport> {
             // llvm-cov emits segments in source order; a stable sort keeps
             // same-line order and makes the walk correct for any input.
             segments.sort_by_key(|segment| segment.line);
+            if segments.is_empty() {
+                // Nothing to report and no bound exceeded.
+                continue;
+            }
             let lines = if report.files.len() < MAX_FILES {
                 file_lines(&segments)
             } else {
@@ -609,6 +613,20 @@ mod tests {
         assert_eq!(report.skipped_files, 1);
         assert_eq!(report.files.len(), 1);
         assert_eq!(report.files[0].path, "/work/ok.c");
+    }
+
+    #[test]
+    fn a_file_without_segments_and_a_duplicate_path_are_not_bound_violations() {
+        let json = r#"{"data":[{"files":[
+            {"filename":"/work/empty.c","segments":[]},
+            {"filename":"/work/ok.c","segments":[
+                [1,1,1,true,true,false],[2,1,0,false,false,false]]},
+            {"filename":"/work/ok.c","segments":[
+                [1,1,1,true,true,false],[2,1,0,false,false,false]]}
+        ]}]}"#;
+        let report = parse_llvm_cov_lines(json).unwrap();
+        assert_eq!(report.skipped_files, 0);
+        assert_eq!(report.files.len(), 1);
     }
 
     #[test]

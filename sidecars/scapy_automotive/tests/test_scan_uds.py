@@ -130,5 +130,68 @@ class ScanUdsTests(unittest.TestCase):
             self.assertEqual(response["result"]["data"]["ecus"], [])
 
 
+class _RecordingTransport(_ScanTransport):
+    def __init__(self) -> None:
+        super().__init__({})
+        self.response_ids: list[int] = []
+
+    def probe(self, request_id: int, response_id: int, payload: bytes) -> bytes | None:
+        self.response_ids.append(response_id)
+        return super().probe(request_id, response_id, payload)
+
+
+class ScanResponseIdTests(unittest.TestCase):
+    def scan(self, request_id: int):
+        config = virtual_config()
+        config["arbitration_id_allowlist"] = [request_id]
+        request = {
+            "schema_version": 1,
+            "request_id": "scan-ids",
+            "operation": "scan_uds",
+            "payload": {
+                "mode": {"mode": "virtual_can", "interface": config["interface"]},
+                "request_ids": [request_id],
+                "services": [0x10],
+                "limits": config["limits"],
+            },
+        }
+        transport = _RecordingTransport()
+        with tempfile.TemporaryDirectory() as directory:
+            response = process_request(
+                request,
+                artifact_store=_store(Path(directory)),
+                execution_config=config,
+                transport=transport,
+            )
+        return response, transport
+
+    def test_an_11_bit_id_with_an_in_range_response_uses_plus_eight(self) -> None:
+        response, transport = self.scan(0x7F0)
+        self.assertTrue(response["ok"], response.get("error"))
+        self.assertEqual(transport.response_ids, [0x7F8])
+
+    def test_an_11_bit_id_whose_response_leaves_the_range_is_refused(self) -> None:
+        for request_id in (0x7F8, 0x7FF):
+            with self.subTest(request_id=request_id):
+                response, transport = self.scan(request_id)
+                self.assertFalse(response["ok"])
+                self.assertEqual(response["error"]["code"], "invalid_request")
+                self.assertEqual(response["error"]["field"], "payload.request_ids")
+                self.assertEqual(transport.sent, [])
+
+    def test_a_normal_fixed_29_bit_id_swaps_target_and_source(self) -> None:
+        response, transport = self.scan(0x18DA10F1)
+        self.assertTrue(response["ok"], response.get("error"))
+        self.assertEqual(transport.response_ids, [0x18DAF110])
+
+    def test_other_29_bit_ids_are_refused(self) -> None:
+        for request_id in (0x18DB33F1, 0x1FFFFFFF, 0x800):
+            with self.subTest(request_id=request_id):
+                response, transport = self.scan(request_id)
+                self.assertFalse(response["ok"])
+                self.assertEqual(response["error"]["code"], "invalid_request")
+                self.assertEqual(transport.sent, [])
+
+
 if __name__ == "__main__":
     unittest.main()

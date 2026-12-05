@@ -195,8 +195,10 @@ fn sarif_level(score: f64) -> &'static str {
     }
 }
 
-/// Parse a CASR crashline (`file:line:col` or `file:line`) into a (uri, line).
-pub(crate) fn parse_location(crashline: &str) -> Option<(String, u32)> {
+/// Parse a CASR crashline (`file:line:col` or `file:line`) into a (file, line).
+/// A line of 0 means the line is unknown and is returned as `None`: SARIF and
+/// `DefectDojo` number lines from 1.
+pub(crate) fn parse_location(crashline: &str) -> Option<(String, Option<u32>)> {
     if crashline.is_empty() {
         return None;
     }
@@ -206,7 +208,7 @@ pub(crate) fn parse_location(crashline: &str) -> Option<(String, u32)> {
     if file.is_empty() {
         return None;
     }
-    Some((file.to_owned(), line))
+    Some((file.to_owned(), (line > 0).then_some(line)))
 }
 
 /// Map an absolute host path to a SARIF `artifactLocation.uri`.
@@ -214,11 +216,12 @@ pub(crate) fn parse_location(crashline: &str) -> Option<(String, u32)> {
 /// GitHub code scanning anchors alerts using repo-relative URIs, and an absolute
 /// build path (e.g. `/home/builder/src/parse.c`) both fails to anchor and leaks
 /// the operator's host layout into a shared dashboard. So a path under
-/// `project_root` or under the sandbox's project mount is made
-/// project-relative, and any other absolute path is redacted. Relative paths (already repo-relative) keep their components.
+/// `project_root` (when known) or under the sandbox's project mount is made
+/// project-relative, and any other absolute path is redacted. Relative paths
+/// (already repo-relative) keep their components.
 /// Every emitted uri is `/`-separated: a Windows-host `out\crash-1` is not a
 /// valid SARIF uri and would not anchor.
-fn sarif_uri(raw: &str, project_root: &std::path::Path) -> String {
+pub(crate) fn sarif_uri(raw: &str, project_root: Option<&std::path::Path>) -> String {
     let path = std::path::Path::new(raw);
     // Crash input paths and CASR crashlines originate in the Linux sandbox,
     // so absoluteness is judged by POSIX rules on every host first: std::path
@@ -230,14 +233,16 @@ fn sarif_uri(raw: &str, project_root: &std::path::Path) -> String {
     // A sanitizer names the file as the sandbox saw it: the project is mounted
     // at `SANDBOX_PROJECT_ROOT` there, so that prefix maps onto the project and
     // discloses nothing about the host.
-    match path
-        .strip_prefix(project_root)
-        .or_else(|_| path.strip_prefix(SANDBOX_PROJECT_ROOT))
-    {
-        Ok(relative) => hf_core::runtime::posix_relative(relative),
-        Err(_) => "<redacted-host-path>".to_owned(),
+    let host_relative = project_root.and_then(|root| path.strip_prefix(root).ok());
+    match host_relative.or_else(|| path.strip_prefix(SANDBOX_PROJECT_ROOT).ok()) {
+        Some(relative) => hf_core::runtime::posix_relative(relative),
+        None => REDACTED_PATH.to_owned(),
     }
 }
+
+/// Stands in for an absolute path outside the project. A relative reference,
+/// so it is a valid URI wherever a path is emitted.
+const REDACTED_PATH: &str = "redacted-host-path";
 
 /// Where the sandbox mounts the project; crash lines recorded there carry it.
 const SANDBOX_PROJECT_ROOT: &str = "/work";
@@ -345,14 +350,17 @@ pub fn crashes_to_sarif(
             .as_ref()
             .and_then(|c| parse_location(&c.crashline));
         let phys = if let Some((uri, line)) = location {
-            json!({
-                "artifactLocation": { "uri": sarif_uri(&uri, project_root) },
-                "region": { "startLine": line }
-            })
+            let mut physical = json!({
+                "artifactLocation": { "uri": sarif_uri(&uri, Some(project_root)) },
+            });
+            if let Some(line) = line {
+                physical["region"] = json!({ "startLine": line });
+            }
+            physical
         } else {
             json!({
                 "artifactLocation": {
-                    "uri": sarif_uri(&crash.input_path.to_string_lossy(), project_root)
+                    "uri": sarif_uri(&crash.input_path.to_string_lossy(), Some(project_root))
                 }
             })
         };

@@ -80,7 +80,8 @@ pub struct RunJournal {
     /// WAL path; `None` disables persistence (tests / no data dir).
     wal_path: Option<PathBuf>,
     /// Serializes WAL replay, compaction, and appends. Instances opened on the
-    /// same path share this lock within the process.
+    /// same path share this lock within the process; the advisory lock on
+    /// [`wal_file_lock_path`] extends it to other processes.
     wal_lock: Arc<Mutex<()>>,
     /// Sticky replay/write failure for callers that need fail-closed startup.
     durability_error: Mutex<Option<String>>,
@@ -168,6 +169,7 @@ impl RunJournal {
     pub fn open(wal_path: PathBuf) -> Self {
         let wal_lock = wal_lock_for_path(&wal_path);
         let _wal_guard = lock_recover(&wal_lock);
+        let wal_file_lock = lock_wal_file(&wal_path);
         let replay = read_wal(&wal_path);
         // run_id -> the open event, removed when a matching close/dismiss is seen.
         let open = replay_open_events(&replay.events);
@@ -187,8 +189,10 @@ impl RunJournal {
         // Compact only a fully valid replay. If even one record is malformed,
         // preserve the original WAL byte-for-byte so ambiguous open-run
         // evidence remains available for recovery and operator inspection.
+        // Without the cross-process lock another process may be appending, so
+        // the WAL is left as it is.
         let mut durability_error = replay.issue;
-        if durability_error.is_none() {
+        if durability_error.is_none() && wal_file_lock.is_some() {
             if let Err(error) = compact_wal(&wal_path, open.values()) {
                 durability_error = Some(format!(
                     "run journal compaction durability could not be confirmed: {error}"
@@ -233,8 +237,11 @@ impl RunJournal {
             ts: now(),
         };
         let _wal_guard = lock_recover(&self.wal_lock);
-        self.append_locked(&event);
+        // The owner lock comes first: another process replaying the WAL must
+        // never see this open event without a live owner, or it would report
+        // the live run interrupted and fail it.
         self.take_owner_lock(&run_id.to_string());
+        self.append_locked(&event);
     }
 
     /// Hold `run_id`'s owner lock until the run is closed or dismissed.
@@ -331,6 +338,7 @@ impl RunJournal {
         let Some(path) = &self.wal_path else {
             return true;
         };
+        let _wal_file_lock = lock_wal_file(path);
         if let Err(error) = append_wal(path, event) {
             let message = format!("run journal append failed: {error}");
             tracing::error!(%error, path = %path.display(), "run journal append failed");
@@ -350,25 +358,31 @@ impl RunJournal {
 /// Repeating this operation leaves already failed rows untouched. An unclosed
 /// entry is not evidence that a terminal database row completed its journal
 /// close, so it is also downgraded on the first reconciliation.
+///
+/// An entry with an invalid id or without a row (the run was deleted, or
+/// belongs to another database) has nothing to repair and is skipped; it stays
+/// in the recovery list for the operator to dismiss.
 pub async fn reconcile_interrupted_run_statuses(
     store: &Store,
     journal: &RunJournal,
 ) -> Result<usize, ClassifiedError> {
     let mut repaired = 0;
     for run in journal.interrupted() {
-        let id = run.run_id.parse::<Uuid>().map_err(|error| {
-            ClassifiedError::Storage(format!(
-                "interrupted run has invalid id {}: {error}",
-                run.run_id
-            ))
-        })?;
-        let retained = store
+        let id = match run.run_id.parse::<Uuid>() {
+            Ok(id) => id,
+            Err(error) => {
+                tracing::warn!(run_id = %run.run_id, %error, "interrupted run has an invalid id");
+                continue;
+            }
+        };
+        let Some(retained) = store
             .get_run(id)
             .await
             .map_err(|error| ClassifiedError::Storage(error.to_string()))?
-            .ok_or_else(|| {
-                ClassifiedError::Storage(format!("interrupted run {id} has no retained row"))
-            })?;
+        else {
+            tracing::warn!(%id, "interrupted run has no retained row");
+            continue;
+        };
         if retained.status == RunStatus::Failed {
             continue;
         }
@@ -400,6 +414,38 @@ fn wal_lock_for_path(path: &Path) -> Arc<Mutex<()>> {
     let lock = Arc::new(Mutex::new(()));
     locks.insert(path.to_path_buf(), Arc::downgrade(&lock));
     lock
+}
+
+/// The file whose advisory lock serializes WAL replay, compaction and appends
+/// across processes sharing the journal.
+fn wal_file_lock_path(wal_path: &Path) -> PathBuf {
+    let mut name = wal_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    wal_path.with_file_name(name)
+}
+
+/// Take the cross-process WAL lock, waiting while another process sharing the
+/// journal holds it. `None` when the lock file cannot be opened or locked; the
+/// caller then holds only the in-process lock.
+fn lock_wal_file(wal_path: &Path) -> Option<File> {
+    let path = wal_file_lock_path(wal_path);
+    let locked = std::fs::create_dir_all(parent_directory(&path))
+        .and_then(|()| {
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&path)
+        })
+        .and_then(|file| file.lock().map(|()| file));
+    match locked {
+        Ok(file) => Some(file),
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "could not take the run journal lock");
+            None
+        }
+    }
 }
 
 fn replay_open_events(events: &[RunEvent]) -> BTreeMap<String, RunEvent> {
@@ -756,6 +802,44 @@ mod tests {
         let interrupted = after_loss.interrupted();
         assert_eq!(interrupted.len(), 1);
         assert_eq!(interrupted[0].run_id, live.to_string());
+    }
+
+    /// Another process (the desktop app beside `oxfuzz serve`) holds the WAL
+    /// file lock while it appends. Replay and compaction must wait for it, or
+    /// the compacted file replaces the WAL without the event just appended.
+    #[test]
+    fn replay_and_append_wait_for_another_process_holding_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("run_journal.jsonl");
+        let held = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(wal_file_lock_path(&wal))
+            .unwrap();
+        held.lock().unwrap();
+
+        let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+        let path = wal.clone();
+        let opener = std::thread::spawn(move || {
+            let journal = RunJournal::open(path);
+            journal.open_run(Uuid::new_v4(), Path::new("/p"), "t", EngineKind::LibFuzzer);
+            opened_tx.send(()).unwrap();
+            journal
+        });
+        assert!(
+            opened_rx
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "the journal replayed and appended while another process held the WAL"
+        );
+        drop(held);
+        opened_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the journal proceeds once the WAL is released");
+        let journal = opener.join().unwrap();
+        assert!(journal.durability_error().is_none());
     }
 
     #[test]

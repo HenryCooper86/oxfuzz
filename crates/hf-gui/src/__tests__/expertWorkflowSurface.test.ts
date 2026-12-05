@@ -15,12 +15,10 @@ describe("expert workflow adapters", () => {
     for (const command of [
       "work_order_export",
       "work_order_list",
-      "work_order_get",
       "work_order_import",
       "work_order_submissions",
       "work_order_qualify",
       "work_order_attempts",
-      "work_order_attempt",
       "work_order_rank",
       "work_order_promote",
     ]) {

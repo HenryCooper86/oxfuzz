@@ -1152,9 +1152,11 @@ pub struct CampaignParams {
     /// where each promoted harness carries its own).
     #[serde(default)]
     pub engine: String,
-    /// Target language, taken from the promoted harness at schedule time.
-    /// Defaults to C so schedules persisted before this field existed still load
-    /// (they could only ever have been C -- the dispatcher hardcoded it).
+    /// Target language, taken from the promoted harness at schedule time and
+    /// shown in the campaign list; each fire runs in the language of the
+    /// harness it picks. Defaults to C so schedules persisted before this
+    /// field existed still load (they could only ever have been C -- the
+    /// dispatcher hardcoded it).
     #[serde(default = "default_lang")]
     pub lang: String,
     /// Duration of one target's fuzz run.
@@ -1267,7 +1269,20 @@ fn validate_campaign_fuzzing_policy(params: &CampaignParams) -> Result<(), Campa
             "max_total_secs must be at least 1 when a time budget is set".to_owned(),
         ));
     }
+    params
+        .lang
+        .parse::<TargetLanguage>()
+        .map_err(CampaignSchedulerError::Validation)?;
+    let pinned_target = params
+        .target
+        .as_deref()
+        .is_some_and(|target| !target.is_empty());
     let engine = if params.engine.trim().is_empty() {
+        if pinned_target {
+            return Err(CampaignSchedulerError::Validation(
+                "a campaign pinned to one target needs an engine".to_owned(),
+            ));
+        }
         None
     } else {
         Some(
@@ -1804,6 +1819,53 @@ impl FuzzCampaignDispatcher {
         });
     }
 
+    /// Why this fire's run would be refused, asked of the run approval while
+    /// the scheduler is disarmed. Armed, the approval grants the run, so
+    /// nothing is asked here; disarmed, the environment gate still decides.
+    async fn disarmed_refusal(&self, params: &CampaignParams) -> Option<String> {
+        if self
+            .manager
+            .upgrade()
+            .is_some_and(|manager| manager.is_armed())
+        {
+            return None;
+        }
+        let action = hf_guardrails::Action::RunFuzzer {
+            engine: params.engine.clone(),
+            duration_secs: params.duration_secs,
+        };
+        self.container
+            .guardrails()
+            .authorize(action)
+            .await
+            .err()
+            .map(|error| format!("scheduler not armed: {error}"))
+    }
+
+    /// Persist a successful fire's progress and run the follow-up for the
+    /// crashes it found. The follow-up runs even when persistence fails: the
+    /// crashes are real whether or not the budget bookkeeping was saved.
+    async fn record_successful_fire(
+        &self,
+        params: &CampaignParams,
+        target: &str,
+        crashes: usize,
+        iterations: usize,
+        elapsed: Duration,
+    ) -> Result<CampaignRuntimeState, DispatchError> {
+        let recorded = self
+            .state
+            .record_success(&params.schedule_id, iterations, elapsed);
+        if crashes > 0 {
+            self.on_crashes(params, target, crashes).await;
+        }
+        recorded.map_err(|error| {
+            DispatchError::Internal(format!(
+                "campaign completed but progress could not be persisted: {error}"
+            ))
+        })
+    }
+
     /// Advance the target-rotation cursor after a failed fire, best-effort.
     ///
     /// A persistence failure here is logged rather than masking the original
@@ -1865,7 +1927,13 @@ impl FuzzCampaignDispatcher {
             return Ok(skip_result(&reason));
         }
 
-        // 2. Concurrency. Full -> skip this fire (never queue: short intervals
+        // 2. Authorization. A refused run is a skip known before any target
+        // work, so the rotation does not move past a target nothing ran.
+        if let Some(reason) = self.disarmed_refusal(&params).await {
+            return Ok(skip_result(&reason));
+        }
+
+        // 3. Concurrency. Full -> skip this fire (never queue: short intervals
         // over long runs would pile up unbounded background work).
         let Some(_permit) = self.gate.try_enter() else {
             return Ok(skip_result(&format!(
@@ -1900,7 +1968,7 @@ impl FuzzCampaignDispatcher {
             Err(error) => return Ok(skip_result(&error.to_string())),
         };
 
-        // 3. Pick the next target in priority rotation (promoted only).
+        // 4. Pick the next target in priority rotation (promoted only).
         let resolved_targets = match &allocation {
             Some(grant) => Ok(vec![SchedulableTarget {
                 target: grant.candidate.dispatch_target.clone(),
@@ -1963,7 +2031,7 @@ impl FuzzCampaignDispatcher {
             targets.len(),
         );
 
-        // 4. Run one promoted target. A successful outcome advances the rotation
+        // 5. Run one promoted target. A successful outcome advances the rotation
         // and charges its actual iterations/measured elapsed time; a failed fire
         // advances the cursor only (no charge) so a target that keeps failing
         // yields to the next instead of pinning the rotation.
@@ -2033,17 +2101,14 @@ impl FuzzCampaignDispatcher {
             }
             Ok(outcome) => {
                 let advanced = self
-                    .state
-                    .record_success(&params.schedule_id, outcome.iterations, elapsed)
-                    .map_err(|error| {
-                        DispatchError::Internal(format!(
-                            "campaign completed but progress could not be persisted: {error}"
-                        ))
-                    })?;
-                if outcome.crashes > 0 {
-                    self.on_crashes(&params, &outcome.target, outcome.crashes)
-                        .await;
-                }
+                    .record_successful_fire(
+                        &params,
+                        &outcome.target,
+                        outcome.crashes,
+                        outcome.iterations,
+                        elapsed,
+                    )
+                    .await?;
                 let budget = budget_note(&advanced, &params);
                 Ok(DispatchResult {
                     success: true,
@@ -8193,6 +8258,57 @@ mod tests {
     }
 
     #[test]
+    fn schedule_creation_rejects_a_pinned_target_without_an_engine() {
+        // The dispatcher parses the engine of a pinned target on every fire;
+        // an empty one would be accepted here and then skip every fire.
+        let mut params = CampaignParams {
+            project: "/p".to_owned(),
+            target: Some("t".to_owned()),
+            engine: " ".to_owned(),
+            lang: "c".to_owned(),
+            duration_secs: 60,
+            ..CampaignParams::default()
+        };
+        let error = validate_campaign_fuzzing_policy(&params).unwrap_err();
+        assert!(
+            matches!(&error, CampaignSchedulerError::Validation(message) if message.contains("engine")),
+            "{error}"
+        );
+        assert!(requested_campaign_engine(&params).is_err());
+
+        // A portfolio campaign runs each promoted harness under its own engine.
+        params.target = None;
+        assert!(validate_campaign_fuzzing_policy(&params).is_ok());
+    }
+
+    #[test]
+    fn schedule_creation_rejects_an_unknown_language() {
+        let mut params = CampaignParams {
+            project: "/p".to_owned(),
+            target: Some("t".to_owned()),
+            engine: "libfuzzer".to_owned(),
+            lang: "klingon".to_owned(),
+            duration_secs: 60,
+            ..CampaignParams::default()
+        };
+        let error = validate_campaign_fuzzing_policy(&params).unwrap_err();
+        assert!(
+            matches!(&error, CampaignSchedulerError::Validation(message) if message.contains("klingon")),
+            "{error}"
+        );
+        params.lang = "C++".to_owned();
+        assert!(validate_campaign_fuzzing_policy(&params).is_ok());
+
+        // Validation guards creation only: a stored schedule keeps loading.
+        let stored: CampaignParams = serde_json::from_value(serde_json::json!({
+            "project": "/p", "target": "t", "engine": "libfuzzer",
+            "lang": "klingon", "duration_secs": 60
+        }))
+        .unwrap();
+        assert_eq!(stored.lang, "klingon");
+    }
+
+    #[test]
     fn parse_trigger_handles_each_kind() {
         assert!(matches!(
             parse_trigger("interval", "3600"),
@@ -9136,5 +9252,55 @@ mod skip_and_target_matching_tests {
         }
         assert!(scheduler.manager.list_schedules().await.is_empty());
         scheduler.stop().await;
+    }
+}
+
+#[cfg(test)]
+mod fire_outcome_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn found_crashes_are_followed_up_when_progress_cannot_be_persisted() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        std::fs::create_dir(&state_dir).unwrap();
+        let state =
+            Arc::new(CampaignStateStore::try_load(state_dir.join("campaign_state.json")).unwrap());
+        // Replace the sidecar's directory with a file so every write fails.
+        std::fs::remove_dir(&state_dir).unwrap();
+        std::fs::write(&state_dir, "file").unwrap();
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&notices);
+        let notifier: CampaignNotifier = Arc::new(move |notice: CampaignNotice| {
+            sink.lock().unwrap().push(notice);
+        });
+        let dispatcher = FuzzCampaignDispatcher {
+            container: ServiceContainer::stubbed(),
+            state: Arc::clone(&state),
+            gate: Arc::new(ConcurrencyGate::new(1)),
+            notifier: Arc::new(Mutex::new(Some(notifier))),
+            schedules: Arc::new(ScheduleFileStore::new(root.path().join("schedules.json"))),
+            manager: Weak::new(),
+        };
+        let params = CampaignParams {
+            project: root.path().display().to_string(),
+            schedule_id: "crashing".to_owned(),
+            duration_secs: 60,
+            ..CampaignParams::default()
+        };
+
+        let error = dispatcher
+            .record_successful_fire(&params, "parse", 2, 1, Duration::from_secs(5))
+            .await
+            .expect_err("progress persistence fails");
+
+        assert!(
+            error.to_string().contains("could not be persisted"),
+            "{error}"
+        );
+        let notices = notices.lock().unwrap();
+        assert_eq!(notices.len(), 1, "the crash follow-up must still run");
+        assert_eq!(notices[0].crashes, 2);
+        assert_eq!(state.snapshot("crashing"), CampaignRuntimeState::default());
     }
 }

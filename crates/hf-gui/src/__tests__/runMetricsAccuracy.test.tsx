@@ -24,8 +24,6 @@ describe("total executions", () => {
   it("are shown for every engine, not only syzkaller", () => {
     const run = source("../views/RunView.tsx");
     expect(run).toContain('label={t("run.totalExecutions")} value={summary.executions}');
-    // The rate field is never labelled as a count.
-    expect(run).not.toContain('label={t("run.executed")} value={summary.execs}');
   });
 
   it("appear in run history and comparison", () => {

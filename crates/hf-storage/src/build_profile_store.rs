@@ -366,18 +366,6 @@ impl Store {
         rows.iter().map(diagnosis_from_row).collect()
     }
 
-    /// Insert immutable inputs for an existing harness, accepting only exact retries.
-    /// Successful compile publication must use `upsert_harness_with_build_inputs`.
-    pub async fn set_harness_build_inputs(
-        &self,
-        record: &HarnessBuildInputsRecord,
-    ) -> Result<(), StorageError> {
-        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
-        insert_inputs(&mut tx, record).await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
     /// Load immutable compile inputs, rejecting malformed durable evidence.
     pub async fn harness_build_inputs(
         &self,

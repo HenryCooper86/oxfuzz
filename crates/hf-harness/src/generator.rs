@@ -2581,13 +2581,47 @@ pub fn repro_build_script(
     ))
 }
 
-/// A project flag with the sandbox workspace `/work` replaced by `.`.
+/// Flag prefixes whose remainder is a filesystem path.
+const PATH_FLAG_PREFIXES: [&str; 8] = [
+    "-I",
+    "-isystem",
+    "-iquote",
+    "-idirafter",
+    "-include",
+    "-imacros",
+    "-L",
+    "-F",
+];
+
+/// A project flag with each path under the sandbox workspace `/work` rooted
+/// at `.` instead.
+///
+/// Only a path that starts at `/work` is rewritten: at the start of the flag,
+/// directly after a path flag (`-I/work/include`), or after a separator inside
+/// a define or a linker option (`-DSRC="/work/src"`, `-Wl,-rpath,/work/lib`).
+/// A longer path that merely contains the component, such as
+/// `-DDATA_DIR="/srv/work/data"` or `-I/opt/work/inc`, is left as written.
 fn rooted_at_bundle(flag: &str) -> String {
-    let flag = flag.replace("/work/", "./");
-    match flag.strip_suffix("/work") {
-        Some(prefix) => format!("{prefix}."),
-        None => flag,
+    const ROOT: &str = "/work";
+    let mut out = String::with_capacity(flag.len());
+    let mut rest = flag;
+    while let Some(at) = rest.find(ROOT) {
+        let before = &flag[..flag.len() - rest.len() + at];
+        let after = &rest[at + ROOT.len()..];
+        let starts_a_path = before.is_empty()
+            || PATH_FLAG_PREFIXES.contains(&before)
+            || before.ends_with(['=', '"', '\'', ',', ':']);
+        let ends_the_component = after.is_empty() || after.starts_with(['/', '"', '\'', ',', ':']);
+        out.push_str(&rest[..at]);
+        out.push_str(if starts_a_path && ends_the_component {
+            "."
+        } else {
+            ROOT
+        });
+        rest = after;
     }
+    out.push_str(rest);
+    out
 }
 
 /// Explicit context sections for an analysis-conditioned draft.
@@ -2717,6 +2751,30 @@ mod tests {
     use hf_core::types::TokenUsage;
     use hf_test_utils::mock_provider::MockProvider;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn only_a_sandbox_root_path_is_rewritten_for_the_bundle() {
+        for (flag, expected) in [
+            ("-I/work/include", "-I./include"),
+            ("-I/work", "-I."),
+            ("-isystem/work/vendor", "-isystem./vendor"),
+            ("/work/ext/a.h", "./ext/a.h"),
+            ("/work", "."),
+            (
+                "-DDATA_DIR=\"/srv/work/data\"",
+                "-DDATA_DIR=\"/srv/work/data\"",
+            ),
+            ("-DROOT=/srv/work", "-DROOT=/srv/work"),
+            ("-I/opt/work/inc", "-I/opt/work/inc"),
+            ("-I/workspace/inc", "-I/workspace/inc"),
+            ("-DSRC=\"/work/src\"", "-DSRC=\"./src\""),
+            ("-DROOT=/work", "-DROOT=."),
+            ("-Wl,-rpath,/work/lib", "-Wl,-rpath,./lib"),
+            ("-DPATHS=/work/a:/work/b", "-DPATHS=./a:./b"),
+        ] {
+            assert_eq!(rooted_at_bundle(flag), expected, "{flag}");
+        }
+    }
 
     /// Bounded smoke-fuzz duration, in seconds (tests exercise the command
     /// construction paths; the production service resolves its own budget).
@@ -3574,11 +3632,12 @@ mod tests {
         let prompt = seen.lock().expect("capture lock").clone();
         assert_eq!(
             prompt,
-            hf_prompt::render_harness_prompt_with_context(
+            hf_prompt::render_harness_prompt_with_examples(
                 &target,
                 EngineKind::LibFuzzer,
                 &[],
-                None
+                None,
+                &[]
             )
         );
     }
@@ -5135,8 +5194,10 @@ Iterations : 12345
         .unwrap();
         // The real libFuzzer adapter argv for the same single-instance
         // config: self-limit, artifact prefix, value profile, final counters
-        // (so a smoke that crashes at once still reports its executions), and
-        // the corpus positional.
+        // (so a smoke that crashes at once still reports its executions), the
+        // RSS limit held under the sandbox memory limit (so libFuzzer reports
+        // the leak instead of the kernel killing it), and the corpus
+        // positional.
         assert_eq!(
             cmd,
             vec![
@@ -5145,6 +5206,7 @@ Iterations : 12345
                 "-artifact_prefix=/work/out/",
                 "-use_value_profile=1",
                 "-print_final_stats=1",
+                "-rss_limit_mb=2304",
                 "/work/corpus",
             ]
         );

@@ -51,30 +51,29 @@ use commands::{
     automotive_lab_coverage, automotive_lab_plan, automotive_lab_reset, automotive_lab_simulate,
     automotive_live_monitor, automotive_mint_approval, automotive_scan_uds, build_diagnose,
     build_history, build_profile, build_profile_clear, build_profile_set, build_run,
-    campaign_evidence, cancel_crash_scan, cancel_run, change_compare, change_impact,
-    change_publish, chat_agent, chat_answer_permission, chat_branch, chat_branches, chat_cancel,
-    chat_checkpoints, chat_history, chat_rollback, chat_rollback_to, clear_all_artifacts,
-    clear_all_runs, clear_knowledge, clear_project_auto_revert_override, clear_workspace,
-    config_toml_to_value, config_value_to_toml, corpus_capabilities, corpus_grow, corpus_import,
-    corpus_list, corpus_minimize, corpus_prune, corpus_prune_coverage, corpus_seed,
-    coverage_blockers, coverage_functions, create_remediation_operation, create_session,
-    defectdojo_configured, defectdojo_embed, defectdojo_embed_close, defectdojo_embed_reload,
-    defectdojo_start, defectdojo_status, defectdojo_stop, defectdojo_test_connection, delete_agent,
+    cancel_crash_scan, cancel_run, change_compare, change_impact, change_publish, chat_agent,
+    chat_answer_permission, chat_branch, chat_branches, chat_cancel, chat_checkpoints,
+    chat_history, chat_rollback, chat_rollback_to, clear_all_artifacts, clear_all_runs,
+    clear_knowledge, clear_project_auto_revert_override, clear_workspace, config_toml_to_value,
+    config_value_to_toml, corpus_capabilities, corpus_grow, corpus_import, corpus_list,
+    corpus_minimize, corpus_prune, corpus_prune_coverage, corpus_seed, coverage_blockers,
+    coverage_functions, create_remediation_operation, create_session, defectdojo_configured,
+    defectdojo_embed, defectdojo_embed_close, defectdojo_embed_reload, defectdojo_start,
+    defectdojo_status, defectdojo_stop, defectdojo_test_connection, delete_agent,
     delete_corpus_entry, delete_crash, delete_project, delete_report_draft, delete_run,
     delete_session, delete_skill, diagnostics_cost_summary, discover, dismiss_interrupted_run,
     effective_auto_revert_policy, ensure_docker, export_markdown, export_project_data,
-    export_remediation_draft, export_report, export_repro, export_sarif, file_issue,
-    finding_harness_repair, finding_proof_card_for_crash, finding_review, finding_review_queue,
-    finding_usage_review, fuzz_prepare, generate_automotive_report, generate_report,
-    generate_seeds, generate_seeds_llm, get_automotive_settings, get_defectdojo_config,
-    get_fuzzing_settings, get_issue_tracker_config, get_providers, harness_active_review,
-    harness_compile, harness_draft, harness_promote, harness_promote_with_findings,
-    harness_review_queue, harness_smoke, harness_tournament, host_arch, initialize_provider,
-    interrupted_runs, issue_export, issue_tracker_test_connection, knowledge_index,
-    knowledge_ingest, knowledge_search, knowledge_stats, knowledge_summary, list_agents,
-    list_automotive_operations, list_automotive_state_corpus, list_models, list_report_drafts,
-    list_skills, managed_mutator_status, model_budget_view, open_defectdojo, open_file_dialog,
-    open_folder_dialog, open_url, oracle_scaffold, oracle_violation, patch_defectdojo_config,
+    export_report, export_repro, export_sarif, file_issue, finding_harness_repair, finding_review,
+    finding_review_queue, finding_usage_review, fuzz_prepare, generate_automotive_report,
+    generate_report, generate_seeds, generate_seeds_llm, get_automotive_settings,
+    get_defectdojo_config, get_fuzzing_settings, get_issue_tracker_config, get_providers,
+    harness_active_review, harness_compile, harness_draft, harness_promote,
+    harness_promote_with_findings, harness_review_queue, harness_smoke, harness_tournament,
+    host_arch, initialize_provider, interrupted_runs, issue_export, issue_tracker_test_connection,
+    knowledge_index, knowledge_ingest, knowledge_search, knowledge_stats, knowledge_summary,
+    list_agents, list_automotive_operations, list_automotive_state_corpus, list_models,
+    list_report_drafts, list_skills, managed_mutator_status, model_budget_view, open_defectdojo,
+    open_file_dialog, open_folder_dialog, open_url, oracle_scaffold, patch_defectdojo_config,
     patch_issue_tracker_config, policy_decisions, project_auto_revert_override,
     project_auto_revert_overrides, project_language, promote_automotive_state_artifact,
     provider_test, push_report_to_defectdojo, push_to_defectdojo, read_config, read_skill,
@@ -91,9 +90,8 @@ use commands::{
     workbench_dashboard, write_config,
 };
 use work_order_commands::{
-    work_order_attempt, work_order_attempts, work_order_export, work_order_get, work_order_import,
-    work_order_list, work_order_promote, work_order_qualify, work_order_rank,
-    work_order_submissions,
+    work_order_attempts, work_order_export, work_order_import, work_order_list, work_order_promote,
+    work_order_qualify, work_order_rank, work_order_submissions,
 };
 
 #[cfg(feature = "semgrep-enrichment")]
@@ -110,10 +108,12 @@ use commands::{
 /// # Panics
 /// Panics if the Tauri runtime fails to initialize.
 pub fn run() {
+    let context = tauri::generate_context!();
     let app_state = match build_app_state() {
         Ok(state) => state,
         Err(error) => {
             eprintln!("failed to initialize oxfuzz application state: {error}");
+            report_startup_failure(context, error);
             return;
         }
     };
@@ -175,8 +175,46 @@ pub fn run() {
 
         Ok(())
     })
-    .run(tauri::generate_context!())
+    .run(context)
     .expect("error while running oxfuzz GUI");
+}
+
+/// Show why the app cannot open, then exit.
+///
+/// A double-clicked app has no terminal, so the error on stderr alone would
+/// leave the user with an app that never appears. The main window is not
+/// created: its commands need the state that failed to build.
+fn report_startup_failure(mut context: tauri::Context<tauri::Wry>, message: String) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+
+    context.config_mut().app.windows.clear();
+    let shown = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            app.dialog()
+                .message(message)
+                .title("oxfuzz cannot start")
+                .kind(MessageDialogKind::Error)
+                .show(move |_| handle.exit(1));
+            Ok(())
+        })
+        .run(context);
+    if let Err(error) = shown {
+        eprintln!("could not show the startup error: {error}");
+    }
+}
+
+/// The startup error a desktop user can act on.
+fn scheduler_startup_error(error: &hf_service::scheduler::CampaignSchedulerError) -> String {
+    match error {
+        hf_service::scheduler::CampaignSchedulerError::OwnedByAnotherProcess { path } => format!(
+            "Another oxfuzz process owns the scheduled campaigns in {}: an `oxfuzz serve` \
+             server or a second copy of this app. Quit that process, then open oxfuzz again.",
+            path.display()
+        ),
+        other => other.to_string(),
+    }
 }
 
 /// The command registration list. A flat list with one entry per command is
@@ -214,12 +252,10 @@ macro_rules! webview_commands {
             harness_promote_with_findings,
             work_order_export,
             work_order_list,
-            work_order_get,
             work_order_import,
             work_order_submissions,
             work_order_qualify,
             work_order_attempts,
-            work_order_attempt,
             work_order_rank,
             work_order_promote,
             generate_seeds,
@@ -300,8 +336,6 @@ macro_rules! webview_commands {
             allocation_status,
             allocation_propose,
             allocation_review,
-            campaign_evidence,
-            export_remediation_draft,
             automotive_lab_coverage,
             automotive_lab_plan,
             automotive_lab_simulate,
@@ -314,7 +348,6 @@ macro_rules! webview_commands {
             harness_tournament,
             coverage_blockers,
             oracle_scaffold,
-            oracle_violation,
             build_run,
             change_impact,
             change_compare,
@@ -324,7 +357,6 @@ macro_rules! webview_commands {
             start_remediation_verification,
             remediation_operation,
             remediation_operation_for_finding,
-            finding_proof_card_for_crash,
             finding_review_queue,
             finding_review,
             finding_usage_review,
@@ -566,7 +598,7 @@ fn build_app_state() -> Result<AppState, String> {
                 None,
             )
             .await
-            .map_err(|error| error.to_string())?,
+            .map_err(|error| scheduler_startup_error(&error))?,
         );
         Ok(AppState::new(container, scheduler))
     })
@@ -730,6 +762,22 @@ mod tests {
             received[0]["event"]["id"],
             retained[0].id.unwrap().to_string()
         );
+    }
+
+    #[test]
+    fn a_scheduler_owned_elsewhere_names_the_process_to_quit() {
+        let path = std::path::PathBuf::from("/data/oxfuzz/schedules.json");
+        let message = super::scheduler_startup_error(
+            &hf_service::scheduler::CampaignSchedulerError::OwnedByAnotherProcess {
+                path: path.clone(),
+            },
+        );
+        assert!(message.contains("oxfuzz serve"), "{message}");
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains("Quit"), "{message}");
+
+        let other = hf_service::scheduler::CampaignSchedulerError::Startup("boom".to_owned());
+        assert_eq!(super::scheduler_startup_error(&other), other.to_string());
     }
 
     #[test]

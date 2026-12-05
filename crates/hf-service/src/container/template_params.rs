@@ -30,6 +30,7 @@ pub(super) fn param_type(param: &str) -> String {
     match words.split_last() {
         Some((last, rest))
             if !rest.is_empty()
+                && !matches!(rest.last(), Some(&("struct" | "union" | "enum")))
                 && !INTEGER_WORDS.contains(last)
                 && last.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
         {
@@ -184,6 +185,8 @@ mod tests {
         assert_eq!(super::param_type("ini_handler handler"), "ini_handler");
         assert_eq!(super::param_type("unsigned int n"), "unsigned int");
         assert_eq!(super::param_type("const char* s"), "const char*");
+        assert_eq!(super::param_type("enum kind"), "enum kind");
+        assert_eq!(super::param_type("struct node n"), "struct node");
         assert!(super::is_c_string("const char* string"));
         assert!(!super::is_c_string("const unsigned char *data"));
         assert!(!super::is_c_string("const uint8_t *data"));

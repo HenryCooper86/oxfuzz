@@ -339,8 +339,12 @@ pub fn finding_for(crash: &Crash) -> serde_json::Value {
         f["cwe"] = json!(cwe);
     }
     if let Some((file, line)) = location {
-        f["file_path"] = json!(file);
-        f["line"] = json!(line);
+        // The same project-relative or redacted path SARIF publishes: a CASR
+        // crash line names the file as the sandbox saw it.
+        f["file_path"] = json!(crate::sarif::sarif_uri(&file, None));
+        if let Some(line) = line {
+            f["line"] = json!(line);
+        }
     }
     if let Some(br) = &crash.bug_report {
         if let Some(fix) = br.suggested_fix.as_ref().filter(|s| !s.trim().is_empty()) {
@@ -377,23 +381,31 @@ pub fn crashes_to_generic(crashes: &[Crash]) -> serde_json::Value {
 /// How many of `crashes` a push leaves out for a usage review.
 ///
 /// # Errors
-/// Returns a validation error when held findings are all the push would carry,
-/// so the operator sees why nothing was filed instead of an empty import.
+/// Returns a validation error when nothing publishable is left: every crash is
+/// held for a usage review or is a harness defect. An import with no findings
+/// is a no-op that reports success, so the operator is told why nothing was
+/// filed instead.
 pub fn findings_held(crashes: &[Crash]) -> Result<usize, ClassifiedError> {
     let held = crashes
         .iter()
         .filter(|crash| crate::finding_proof::held_for_usage_review(crash))
         .count();
-    if held > 0
+    if !crashes.is_empty()
         && crashes.iter().all(|crash| {
             crash.origin == CrashOrigin::Harness
                 || crate::finding_proof::held_for_usage_review(crash)
         })
     {
-        return Err(ClassifiedError::Validation(format!(
-            "{held} finding(s) are held for a harness usage review; repair the harness or record \
-             the review before pushing to DefectDojo"
-        )));
+        return Err(ClassifiedError::Validation(if held > 0 {
+            format!(
+                "{held} finding(s) are held for a harness usage review; repair the harness or \
+                 record the review before pushing to DefectDojo"
+            )
+        } else {
+            "nothing to publish to DefectDojo: every crash is a harness defect, not a finding \
+             about the project"
+                .to_owned()
+        }));
     }
     Ok(held)
 }
@@ -696,6 +708,37 @@ mod tests {
         let document = crashes_to_generic(&[base_crash(), harness_crash]);
         let findings = document["findings"].as_array().expect("findings array");
         assert_eq!(findings.len(), 1, "harness defect leaked: {document}");
+    }
+
+    #[test]
+    fn a_push_of_only_harness_defects_is_refused_with_the_reason() {
+        let mut harness_crash = base_crash();
+        harness_crash.origin = CrashOrigin::Harness;
+        let error = findings_held(std::slice::from_ref(&harness_crash)).unwrap_err();
+        assert!(error.to_string().contains("nothing to publish"), "{error}");
+        assert_eq!(findings_held(&[harness_crash, base_crash()]).unwrap(), 0);
+    }
+
+    #[test]
+    fn file_paths_are_project_relative_or_redacted_like_sarif() {
+        let located = |crashline: &str| {
+            let mut crash = base_crash();
+            crash.casr = Some(CasrReport {
+                severity: CrashSeverity::Exploitable,
+                severity_short: "heap-buffer-overflow(write)".to_owned(),
+                crashline: crashline.to_owned(),
+                stack: vec![],
+                cluster: None,
+            });
+            finding_for(&crash)
+        };
+        let sandbox = located("/work/src/parse.c:42:7");
+        assert_eq!(sandbox["file_path"], "src/parse.c");
+        let host = located("/home/builder/secret/parse.c:10:1");
+        assert_eq!(host["file_path"], "redacted-host-path");
+        let unknown_line = located("src/parse.c:0:0");
+        assert_eq!(unknown_line["file_path"], "src/parse.c");
+        assert!(unknown_line.get("line").is_none());
     }
 
     #[test]

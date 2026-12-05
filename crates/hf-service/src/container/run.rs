@@ -43,9 +43,9 @@ use super::{
     auto_revert_baseline_compatible, auto_revert_decision, ensure_workspace_directory,
     merge_run_discoveries, persist_terminal_run_evidence, resolve_fuzzing_run, syz_kvm_usable,
     syzkaller_manager_command, terminal_run_metrics, AiPolicy, AutoRevertOutcome, CampaignOutcome,
-    CoverageFeedback, LlmProviderBridge, RefineProposal, RunCancelOutcome, RunControlStatus,
-    RunLifecycleStatus, RunSummary, ServiceContainer, SyzkallerRunOpts, SyzkallerSummary,
-    TerminalRunMetrics,
+    CoverageFeedback, FuzzRunOptions, LlmProviderBridge, RefineProposal, RunCancelOutcome,
+    RunControlStatus, RunLifecycleStatus, RunSummary, ServiceContainer, SyzkallerRunOpts,
+    SyzkallerSummary, TerminalRunMetrics,
 };
 
 /// Inputs selected explicitly for a seeded campaign.
@@ -412,8 +412,9 @@ fn report_syzkaller_launch(
 }
 
 /// Exit status of a process ended by `SIGKILL` (128 + 9). Nothing in a
-/// campaign sends it but the kernel's out-of-memory killer and the sandbox
-/// deadline, and the deadline is reported as a timeout, not as this status.
+/// campaign sends it but the kernel's out-of-memory killer, the inner
+/// `timeout --kill-after` escalation, and the sandbox deadline; the deadline
+/// is reported as a timeout, not as this status.
 const SANDBOX_KILLED_EXIT_CODE: i32 = 137;
 
 /// What to do about a syz-manager failure whose cause the bare line does not
@@ -429,11 +430,35 @@ fn syzkaller_failure_hint(detail: &str) -> Option<&'static str> {
 
 /// The error a failed syz-manager run reports: its exit code, its last
 /// stderr line and, when one is known, what to do about it.
-fn syzkaller_failure_message(exit_code: i32, detail: &str, budget_mb: u64) -> String {
+///
+/// Status 137 has two sources that look alike: the kernel's out-of-memory
+/// killer, and `timeout --kill-after` escalating to `SIGKILL` because
+/// syz-manager ignored `SIGTERM` at the end of the campaign window. A kill
+/// that arrives only after the whole window elapsed is attributed to the
+/// escalation, an earlier one to the memory limit; the message says so as a
+/// likelihood, since the exit status alone cannot prove either.
+fn syzkaller_failure_message(
+    result: &hf_core::runtime::CommandResult,
+    budget_mb: u64,
+    ran_secs: u64,
+    duration_secs: u64,
+) -> String {
+    let exit_code = result.exit_code;
+    let detail = result.stderr.lines().last().unwrap_or("no error output");
     if exit_code == SANDBOX_KILLED_EXIT_CODE {
+        if ran_secs >= duration_secs {
+            return format!(
+                "syz-manager was force-killed (exit {exit_code}) after running {ran_secs}s of \
+                 its {duration_secs}s campaign: it did not stop after the end-of-campaign \
+                 SIGTERM and `timeout` escalated to SIGKILL. A kill at the memory budget of \
+                 {budget_mb} MiB looks the same, so if the VMs were busy raise \
+                 fuzzing.sandbox.max_mem_mb or request fewer VMs. Last output: {detail}"
+            );
+        }
         return format!(
-            "the sandbox killed the campaign (exit {exit_code}); a kill that syz-manager did \
-             not report itself is what exceeding the sandbox memory budget of {budget_mb} MiB \
+            "the sandbox killed the campaign (exit {exit_code}) after {ran_secs}s of its \
+             {duration_secs}s window; a kill that syz-manager did not report itself, before \
+             the window ended, is what exceeding the sandbox memory budget of {budget_mb} MiB \
              looks like. Raise fuzzing.sandbox.max_mem_mb or request fewer VMs, then run it \
              again. Last output: {detail}"
         );
@@ -441,6 +466,24 @@ fn syzkaller_failure_message(exit_code: i32, detail: &str, budget_mb: u64) -> St
     match syzkaller_failure_hint(detail) {
         Some(hint) => format!("syz-manager exited with {exit_code}: {detail} ({hint})"),
         None => format!("syz-manager exited with {exit_code}: {detail}"),
+    }
+}
+
+/// The status a userspace run that ended with `termination` is stored with,
+/// reported to lifecycle subscribers and announced by its scheduler event.
+///
+/// The sandbox cap is a backstop over the fuzzer's own self-limit, and nothing
+/// enforces that limit but the fuzzer itself, so reaching the cap can mean a
+/// slow shutdown or a wedged harness. The run's evidence is kept either way;
+/// the status keeps the overrun visible rather than reporting a campaign that
+/// never finished as `Done`. A kernel campaign differs: an inner `timeout`
+/// bounds it, so its outer deadline is only a slow teardown
+/// ([`syzkaller_terminal_status`]).
+fn userspace_terminal_status(termination: hf_core::runtime::CommandTermination) -> RunStatus {
+    match termination {
+        hf_core::runtime::CommandTermination::Cancelled => RunStatus::Cancelled,
+        hf_core::runtime::CommandTermination::TimedOut => RunStatus::Failed,
+        hf_core::runtime::CommandTermination::Completed => RunStatus::Done,
     }
 }
 
@@ -1098,8 +1141,10 @@ impl ServiceContainer {
 
     /// Run a fuzzer to termination and notify event-driven schedules about the
     /// outcome: `run.completed` on success (cancellation included), `run.failed`
-    /// when a started run terminates with a failure. Errors before the run
-    /// becomes durable are rejections, not run failures, and emit nothing.
+    /// when a started run terminates with a failure -- an error, or a run the
+    /// sandbox wall-clock cap stopped, which keeps its summary but is stored
+    /// `Failed`. Errors before the run becomes durable are rejections, not run
+    /// failures, and emit nothing.
     ///
     /// `policy` governs the run's LLM dictionary augmentation (see
     /// [`Self::augment_dictionary_llm`]).
@@ -1147,6 +1192,19 @@ impl ServiceContainer {
             )
             .await;
         match &result {
+            Ok(summary) if userspace_terminal_status(summary.termination) == RunStatus::Failed => {
+                self.emit_scheduler_event(
+                    crate::scheduler::EVENT_RUN_FAILED,
+                    serde_json::json!({
+                        "project": project.display().to_string(),
+                        "target": target,
+                        "run_id": summary.run_id.to_string(),
+                        "engine": engine.as_str(),
+                        "error": "the sandbox wall-clock cap stopped the run before the fuzzer ended it",
+                    }),
+                )
+                .await;
+            }
             Ok(summary) => {
                 self.emit_scheduler_event(
                     crate::scheduler::EVENT_RUN_COMPLETED,
@@ -1588,12 +1646,12 @@ impl ServiceContainer {
             .await?;
         let run_id = run_record.id;
 
-        // Register a cancellation token so `cancel_run(run_id)` can stop this
+        // Register a cancellation token so `request_run_cancel(run_id)` can stop this
         // run cooperatively. `ActiveRunGuard` removes it again when this scope
         // ends -- crucially, even if the `run_fuzzer` future is dropped/aborted
         // (e.g. wrapped in a `timeout`) rather than returning normally. A plain
         // post-await removal would leak the entry on abort, leaving a phantom
-        // run that `active_run_ids` reports and `cancel_run` can never clear.
+        // run that `active_run_ids` reports and `request_run_cancel` can never clear.
         let (cancel, _active_run_guard) = self.register_active_run(run_id);
         #[cfg(feature = "campaign-health")]
         if !self
@@ -1755,7 +1813,7 @@ impl ServiceContainer {
         // Best-effort edge-set capture for AFL++ runs: journaled on failure,
         // never fails the run; closeout or `runs capture-edges` can retry.
         #[cfg(feature = "run-closeout")]
-        self.close_run_edge_set(&run_record, target).await;
+        self.close_run_edge_set(&run_record, target, &cancel).await;
 
         // Summarize from the parsed events. Live streaming already forwarded
         // them to `on_progress`, so do not re-emit here.
@@ -1793,16 +1851,7 @@ impl ServiceContainer {
         if let Some(stats) = afl_stats {
             watched(FuzzProgress::Stats(stats.to_engine_stats()));
         }
-        let status = match result.termination {
-            hf_core::runtime::CommandTermination::Cancelled => RunStatus::Cancelled,
-            // The sandbox cap is a backstop over the fuzzer's own self-limit, and
-            // nothing enforces that limit but the fuzzer itself, so reaching the
-            // cap can mean a slow shutdown or a wedged harness. The evidence
-            // above is kept either way; the status keeps the overrun visible
-            // rather than reporting a campaign that never finished as `Done`.
-            hf_core::runtime::CommandTermination::TimedOut => RunStatus::Failed,
-            hf_core::runtime::CommandTermination::Completed => RunStatus::Done,
-        };
+        let status = userspace_terminal_status(result.termination);
         let status_update = store
             .set_run_status(run_record.id, status, Some(Utc::now()))
             .await;
@@ -2293,18 +2342,21 @@ impl ServiceContainer {
         engine: EngineKind,
         duration_secs: u64,
         seed: Option<u64>,
+        options: FuzzRunOptions,
         ai: AiPolicy,
         on_progress: Arc<dyn Fn(Uuid, FuzzProgress) + Send + Sync + 'static>,
         on_status: Arc<dyn Fn(Uuid, RunLifecycleStatus) + Send + Sync + 'static>,
     ) -> Result<Uuid, ClassifiedError> {
-        // The web/desktop launch surface carries no per-run timeout, resume,
-        // sanitizer, or CmpLog override; the configured
-        // `fuzzing.default_timeout_ms` / `fuzzing.default_resume` apply, CmpLog
-        // stays off (per-run opt-in only), and the run records the harness's
-        // own sanitizer. A seed arrives as decimal text from the wire callers
-        // so browser clients keep all 64 bits.
-        let resolved =
-            resolve_fuzzing_run(engine, duration_secs, None, None, None, None, None, seed)?;
+        let resolved = resolve_fuzzing_run(
+            engine,
+            duration_secs,
+            options.cpus,
+            options.timeout_ms,
+            options.resume,
+            options.sanitizer,
+            options.cmplog,
+            seed,
+        )?;
         self.start_run_launch(
             RunLaunch {
                 project,
@@ -2397,13 +2449,9 @@ impl ServiceContainer {
                     .await;
                 match result {
                     Ok(summary) => {
-                        let status = if summary.termination
-                            == hf_core::runtime::CommandTermination::Cancelled
-                        {
-                            RunLifecycleStatus::Cancelled
-                        } else {
-                            RunLifecycleStatus::Done
-                        };
+                        let status = RunLifecycleStatus::from(userspace_terminal_status(
+                            summary.termination,
+                        ));
                         notify_run_subscriber(|| on_status(summary.run_id, status));
                     }
                     Err(error) => {
@@ -2493,25 +2541,6 @@ impl ServiceContainer {
         }
         token.cancel();
         Ok(RunCancelOutcome::Accepted)
-    }
-
-    /// Cancel an in-flight fuzz run by id.
-    ///
-    /// Fires the run's cancellation token, which cooperatively tears down the
-    /// sandboxed fuzzer (the container is killed) and lets [`Self::run_fuzzer`]
-    /// return with the partial results it collected, marking the run
-    /// `Cancelled`. Returns `true` if a matching active run was found.
-    #[must_use]
-    pub fn cancel_run(&self, run_id: Uuid) -> bool {
-        let Ok(runs) = self.active_runs.lock() else {
-            return false;
-        };
-        if let Some(token) = runs.get(&run_id) {
-            token.cancel();
-            true
-        } else {
-            false
-        }
     }
 
     /// Cancel every in-flight fuzz run, returning how many were signalled.
@@ -3077,8 +3106,10 @@ impl ServiceContainer {
         // rather than a flat 30s -- a slow shutdown that tripped the old margin
         // was classified as TimedOut and discarded the whole campaign summary.
         // The inner `timeout --kill-after` force-kills syz-manager well before
-        // this backstop, so reaching it is genuinely exceptional.
-        let (inner_kill_after_secs, limits) = syzkaller_runtime_limits(&resolved, opts.vm_count);
+        // this backstop, so reaching it is genuinely exceptional. The count is
+        // the staged config's, which a supplied manager.cfg can set itself.
+        let vm_count = stage.effective_vm_count().or(opts.vm_count);
+        let (inner_kill_after_secs, limits) = syzkaller_runtime_limits(&resolved, vm_count);
         // Cross-line state for the streaming callback.
         let peak_edges = AtomicU64::new(0);
         let last_execs = AtomicU64::new(0);
@@ -3137,7 +3168,7 @@ impl ServiceContainer {
         };
 
         // Register the cancellation token so the UI Stop button (which fires
-        // `cancel_all_runs`) and `cancel_run` can tear down a long KVM campaign.
+        // `cancel_all_runs`) and `request_run_cancel` can tear down a long KVM campaign.
         // `ActiveRunGuard` removes it again even if this future is aborted.
         let (cancel, _active_run_guard) = self.register_active_run(run_id);
         #[cfg(feature = "campaign-health")]
@@ -3185,6 +3216,7 @@ impl ServiceContainer {
             crate::syzkaller::WritableBudgetMonitor::start(&stage, cancel.clone());
         #[cfg(feature = "campaign-health")]
         let managed_invocation = self.campaign_telemetry.register_invocation(run_id)?;
+        let campaign_started = std::time::Instant::now();
         let run_result = self
             .runtime
             .run_command_streaming_opts(&cmd, &workspace, &limits, &sandbox_opts, &cancel, &on_line)
@@ -3249,9 +3281,12 @@ impl ServiceContainer {
             hf_core::runtime::CommandTermination::Completed
                 if result.exit_code != 0 && result.exit_code != 124 =>
             {
-                let detail = result.stderr.lines().last().unwrap_or("no error output");
-                let message =
-                    syzkaller_failure_message(result.exit_code, detail, resolved.max_mem_mb);
+                let message = syzkaller_failure_message(
+                    &result,
+                    resolved.max_mem_mb,
+                    campaign_started.elapsed().as_secs(),
+                    duration_secs,
+                );
                 let status_update = self.fail_syzkaller_run(run_id, &figures()).await;
                 if status_update.is_ok() {
                     match close_run_journal(&self.run_journal, run_id) {
@@ -3466,9 +3501,56 @@ mod syzkaller_failure_hint_tests {
         );
         assert_eq!(super::syzkaller_failure_hint("some other failure"), None);
         assert_eq!(
-            super::syzkaller_failure_message(1, "some other failure", 4096),
+            super::syzkaller_failure_message(&failed(1, "some other failure"), 4096, 10, 60),
             "syz-manager exited with 1: some other failure"
         );
+    }
+
+    fn failed(exit_code: i32, stderr: &str) -> hf_core::runtime::CommandResult {
+        hf_core::runtime::CommandResult {
+            exit_code,
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+            workspace: std::path::PathBuf::new(),
+            termination: hf_core::runtime::CommandTermination::Completed,
+        }
+    }
+
+    #[test]
+    fn a_kill_after_the_whole_window_is_not_reported_as_a_memory_kill_alone() {
+        let escalated = super::syzkaller_failure_message(&failed(137, ""), 4096, 61, 60);
+        assert!(
+            escalated.contains("SIGKILL") && escalated.contains("timeout"),
+            "{escalated}"
+        );
+        assert!(
+            escalated.contains("4096"),
+            "memory stays a stated possibility"
+        );
+
+        let early = super::syzkaller_failure_message(&failed(137, ""), 4096, 12, 60);
+        assert!(
+            early.contains("memory budget") && !early.contains("escalated"),
+            "{early}"
+        );
+    }
+
+    #[test]
+    fn teardown_grace_scales_with_the_vm_count_it_is_given() {
+        let resolved = crate::config::ResolvedFuzzingRun {
+            engine: hf_core::engine::EngineKind::Syzkaller,
+            duration_secs: 60,
+            max_mem_mb: 8192,
+            max_cpus: 4,
+            timeout_ms: 1000,
+            resume: false,
+            cmplog: false,
+            sanitizer: None,
+            seed: None,
+        };
+        let (_, one) = super::syzkaller_runtime_limits(&resolved, Some(1));
+        let (_, three) = super::syzkaller_runtime_limits(&resolved, Some(3));
+        assert!(three.max_duration_secs > one.max_duration_secs);
     }
 }
 

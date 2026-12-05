@@ -44,6 +44,11 @@ pub struct ChangedFile {
     pub new_path: Option<String>,
     /// Added-line spans on the new side. Empty for deletions and binaries.
     pub ranges: Vec<LineRange>,
+    /// New-side line numbers directly after which lines were removed, in
+    /// ascending order; 0 when they were removed from the top of the file.
+    /// Removed lines have no new-side line of their own, so this is the only
+    /// trace a hunk that adds nothing leaves.
+    pub removals: Vec<u32>,
     /// Whether the diff reported this file as binary.
     pub binary: bool,
 }
@@ -199,6 +204,7 @@ pub fn parse_unified_diff(text: &str) -> Result<ParsedDiff, DiffRejection> {
                 old_path,
                 new_path,
                 ranges: Vec::new(),
+                removals: Vec::new(),
                 binary: false,
             });
         } else if let Some(rest) = line.strip_prefix("--- ") {
@@ -244,7 +250,19 @@ pub fn parse_unified_diff(text: &str) -> Result<ParsedDiff, DiffRejection> {
                         });
                         new_seen += 1;
                     }
-                    Some('-') => old_seen += 1,
+                    Some('-') => {
+                        // With no new-side lines the header already names
+                        // the line before the removal.
+                        let after = if header.new_count == 0 {
+                            header.new_start
+                        } else {
+                            (header.new_start + new_seen).saturating_sub(1)
+                        };
+                        if file.removals.last() != Some(&after) {
+                            file.removals.push(after);
+                        }
+                        old_seen += 1;
+                    }
                     Some(' ') | None => {
                         old_seen += 1;
                         new_seen += 1;
@@ -495,7 +513,9 @@ pub fn compare_coverage(
     }
     // Scale before dividing so exact tenths stay exact.
     let delta_pct = ((head as f64 - base as f64) * 100.0) / base as f64;
-    if delta_pct <= -regression_threshold_pct {
+    // A regression is a drop: with a zero threshold an unchanged count must
+    // not satisfy `0.0 <= -0.0`.
+    if delta_pct < 0.0 && delta_pct <= -regression_threshold_pct {
         CoverageComparison::Regressed { delta_pct }
     } else {
         CoverageComparison::Stable { delta_pct }
@@ -507,6 +527,7 @@ fn blank_file() -> ChangedFile {
         old_path: None,
         new_path: None,
         ranges: Vec::new(),
+        removals: Vec::new(),
         binary: false,
     }
 }
@@ -569,18 +590,26 @@ fn parse_span(span: &str) -> Option<(u32, u32)> {
 }
 
 /// Whether a target's persisted definition range overlaps a changed range in
-/// the same file.
+/// the same file, or had lines removed from inside it.
 fn definition_overlaps(diff: &ParsedDiff, target: &TargetCandidate) -> bool {
     let Some(end_line) = target.location.end_line else {
         return false;
     };
+    let line = target.location.line;
     diff.files.iter().any(|file| {
         file.new_path.as_deref().is_some_and(|path| {
             path_matches(&target.location.file, path)
-                && file
+                && (file
                     .ranges
                     .iter()
-                    .any(|range| range.start <= end_line && target.location.line <= range.end)
+                    .any(|range| range.start <= end_line && line <= range.end)
+                    // A removal is inside the definition when the lines on
+                    // both sides of it are; one between two definitions
+                    // belongs to neither.
+                    || file
+                        .removals
+                        .iter()
+                        .any(|&after| line <= after && after < end_line))
         })
     })
 }

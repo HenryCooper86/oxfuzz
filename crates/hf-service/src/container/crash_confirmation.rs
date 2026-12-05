@@ -633,7 +633,7 @@ impl ServiceContainer {
     ) -> Result<hf_core::crash::CrashControlReplay, ClassifiedError> {
         let input = read_bounded_input(&crash.input_path)?;
         let input_sha256 = format!("{:x}", Sha256::digest(&input));
-        let feed = super::triage::CrashReplay::of_workspace(workspace);
+        let feed = super::triage::CrashReplay::of_run(workspace, run)?;
         let limits = replay_limits(policy, feed);
         let sandbox = replay_sandbox(image);
         let binary_path = container_input_path(workspace, binary);
@@ -729,7 +729,7 @@ impl ServiceContainer {
             candidate: Vec::new(),
             confirmed: false,
         };
-        let replay = super::triage::CrashReplay::of_workspace(workspace);
+        let replay = super::triage::CrashReplay::of_run(workspace, run)?;
         let limits = replay_limits(policy, replay);
         let sandbox = replay_sandbox(image);
         for (input, observations) in [
@@ -803,9 +803,9 @@ mod tests {
     #[test]
     fn unknown_categories_cannot_establish_failure_identity() {
         for log in [
-            "ERROR: AddressSanitizer: unknown-class\n#0 parse_input",
-            "parser.c:1:1: runtime error: unknown category\n#0 parse_input",
-            "parser.c:1:1: runtime error: signed integer overflowing\n#0 parse_input",
+            "ERROR: AddressSanitizer: unknown-class\n    #0 0x4f2a80 in parse_input /work/parse.c:1:2",
+            "parser.c:1:1: runtime error: unknown category\n    #0 0x4f2a80 in parse_input /work/parse.c:1:2",
+            "parser.c:1:1: runtime error: signed integer overflowing\n    #0 0x4f2a80 in parse_input /work/parse.c:1:2",
         ] {
             let observation = CrashReplayObservation {
                 exit_code: Some(1),

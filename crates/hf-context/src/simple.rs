@@ -6,11 +6,7 @@ use hf_core::types::{Message, Role};
 /// Default assembly budget in tokens (leaves headroom under a 128k window).
 pub const DEFAULT_BUDGET_TOKENS: usize = 96_000;
 
-/// Estimate the token count of a string (~4 chars/token heuristic).
-#[must_use]
-pub fn estimate_tokens(text: &str) -> usize {
-    text.len().div_ceil(4)
-}
+pub use crate::token_utils::estimate_tokens;
 
 /// Total estimated tokens across a message slice.
 #[must_use]

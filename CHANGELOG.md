@@ -10,6 +10,77 @@ retain only the current release; older entries remain here as the record.
 
 ## Unreleased
 
+### Changed
+
+- A Rust target without a configured model is refused with a message that says
+  so. It was given a C template that could not build. With a model it is still
+  offered by **Fuzz this project**.
+- `oxfuzz regress` exits non-zero when a crash still reproduces.
+- `oxfuzz corpus --op` accepts only the listed operations, and `--from` only
+  with `import`. `oxfuzz tui` takes `--lang`.
+- A corpus seed or grow reports how many entries it added and the new total.
+  It reported the total as the number added.
+- A run's source revision covers project directories named `src`, `out`,
+  `fuzz`, `runs`, `corpus` or `target` below the project root, which the
+  harness links. A run recorded earlier in such a project reads as built from
+  changed source; start a new run before verifying a patch against it.
+- LLM usage traces older than 90 days are removed when the application starts.
+- A provider that answers 429 without `Retry-After` is frozen and the request
+  goes to the next provider, instead of being retried in place.
+- An engine that writes no statistics for 180 seconds after launch raises the
+  stale-worker warning.
+- A UDS scan whose worst case does not fit the time limit is refused before it
+  starts.
+- Automotive arbitration ids are plain decimal or `0x` hexadecimal. A virtual
+  replay plan with a dangerous UDS service is refused before the sidecar
+  starts, and a capture above 1 MiB is refused by the service.
+- A scheduled campaign with a pinned target and no engine, or with an unknown
+  language, is refused. It was accepted and could never run.
+- The report lists held faults apart from findings and leaves harness defects
+  out of the finding count. SARIF omits the region of a location whose line is
+  unknown.
+- A DefectDojo push with nothing but harness defects is refused instead of
+  reported as sent, and host paths under the project are redacted.
+
+### Fixed
+
+- A run stopped by the sandbox time limit was stored as failed and shown as
+  done.
+- Stop waited for a coverage capture before it returned.
+- The run journal could lose an entry when the desktop app and `oxfuzz serve`
+  wrote to it together, and recovery stopped at an entry without a run.
+- A crash was replayed, minimized and confirmed with the harness the workspace
+  holds now, not the one its run was built from.
+- Bisection treated a kill at the memory limit as a good revision.
+- Deleting a run removed its record before its evidence.
+- A replay whose input had a short name, such as `a`, could lose its fault
+  report and end inconclusive.
+- A file deleted from the project stayed in the staged copy and was still
+  compiled. Refine and smoke repair compiled against that stale copy.
+- Patch to Proof: a sandbox failure counted as a reproduction and could end in
+  Verified; a build that ran out of time rejected the patch; the patched binary
+  was not checked again before each execution. These stages now end
+  inconclusive.
+- An issue-filing claim was kept after the tracker refused the issue, which
+  blocked a second attempt.
+- A fire of a disarmed schedule moved the target rotation on, and deleted
+  campaign state came back.
+- The desktop app exited without a message when another process owned the
+  scheduler or start-up failed. It shows a dialog.
+- REST routes addressed by id (campaign evidence, remediation, oracle
+  violation, Semgrep status and cancel, crash-scan cancel) did not check that
+  the id belongs to the project in the request.
+- Browser mode dropped the Run view options and the harness build options.
+- An approval prompt was lost when the event stream lagged or reconnected
+  (`GET /chat/permission/pending` returns the open ones).
+- A binary-only session did not say how it ended.
+- Patch to Proof showed raw detail codes for most outcomes.
+
+### Removed
+
+- REST `POST /chat/send` and `POST /remediation/draft`, which had no caller,
+  and the `engine` parameter of `/harness/active-review`.
+
 ## 0.9.14 - 2026-12-02
 
 ### Added

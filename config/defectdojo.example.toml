@@ -35,7 +35,7 @@ verify_tls = true
 # DefectDojo creates them on first push if they do not already exist, so you do
 # not have to pre-provision anything. Leave product_name empty to default it to
 # the fuzzed project's name.
-product_name = "oxfuzz"
+# product_name = "my-product"
 # Product type the product is filed under. DefectDojo requires this to create a
 # brand-new product under auto_create; it is created on demand if it does not
 # already exist. Defaults to "oxfuzz" when blank.

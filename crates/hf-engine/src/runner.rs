@@ -509,7 +509,8 @@ impl EngineRunner {
             || result.exit_code == 70
             || result.exit_code == 77
             || go_finding
-            || saw_completion.load(std::sync::atomic::Ordering::Relaxed);
+            || (!exit_code_means_killed_or_unstarted(result.exit_code)
+                && saw_completion.load(std::sync::atomic::Ordering::Relaxed));
         if !is_valid_outcome {
             return Err(ClassifiedError::Engine(format!(
                 "fuzz run exited {} : {}",
@@ -524,6 +525,16 @@ impl EngineRunner {
             termination: CommandTermination::Completed,
         })
     }
+}
+
+/// Whether an exit status says the process never ran or was killed: 125-127
+/// are the container runtime's own failures (125 daemon error, 126 not
+/// executable, 127 not found) and 128+n is death by signal n (137 is SIGKILL,
+/// typically the cgroup OOM killer). A completion line printed earlier, for
+/// instance by a sanitizer in a surviving fork-mode child, must not turn such
+/// an exit into a finished run.
+const fn exit_code_means_killed_or_unstarted(exit_code: i32) -> bool {
+    exit_code >= 125
 }
 
 /// Longest failure reason carried in an engine error.

@@ -37,8 +37,3 @@ pub enum ClassifiedError {
     #[error("internal: {0}")]
     Internal(String),
 }
-
-/// Redact secrets from a string before returning to the LLM.
-pub trait Redactable {
-    fn redact(&self) -> String;
-}

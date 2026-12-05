@@ -382,6 +382,36 @@ describe("BinaryView", () => {
     expect(host.textContent).toContain("CompCov");
   });
 
+  it.each([
+    [{ kind: "abnormal", exit_code: 137 }, "Ended abnormally (exit 137)"],
+    [{ kind: "timed_out" }, "Timed out"],
+  ] as const)("labels a session that did not end normally: %j", async (end, label) => {
+    mocks.invoke.mockImplementation((name: string) => {
+      if (name === "binary_fuzz") return Promise.resolve({ ...outcome, end });
+      return Promise.resolve(null);
+    });
+    mocks.pickFile.mockResolvedValue("/bin/server");
+    render();
+    await click(button("Browse"));
+    await click(button("Start session"));
+    await settle();
+    expect(host.textContent).toContain(label);
+  });
+
+  it("shows no end label for a session that completed", async () => {
+    mocks.invoke.mockImplementation((name: string) => {
+      if (name === "binary_fuzz") return Promise.resolve({ ...outcome, end: { kind: "completed" } });
+      return Promise.resolve(null);
+    });
+    mocks.pickFile.mockResolvedValue("/bin/server");
+    render();
+    await click(button("Browse"));
+    await click(button("Start session"));
+    await settle();
+    expect(host.textContent).not.toContain("Ended abnormally");
+    expect(host.textContent).not.toContain("Timed out");
+  });
+
   it("continues an earlier session of the same binary", async () => {
     mocks.invoke.mockImplementation(async (name: string) => name === "binary_sessions" ? [summary] : name === "binary_fuzz" ? outcome : null);
     render();

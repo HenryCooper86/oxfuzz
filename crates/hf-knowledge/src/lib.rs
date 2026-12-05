@@ -9,17 +9,12 @@
 //! - [`bm25`] — BM25 inverted index for keyword search
 //! - [`chunking::ChunkingStrategy`] — L0/L1/L2 multi-resolution chunking
 //! - [`config`] — Chunking, retrieval, and quality settings
-//! - [`metadata`] — Multi-dimensional document metadata (`DocumentMetadata`)
-//! - [`models`] — Core data models (`KnowledgeEntry`, `KnowledgeCollection`, etc.)
 //! - [`retrieval::HybridRetriever`] — blend search (vector + BM25) with dedup
 //! - [`tokenizer`] — English/Chinese text segmentation
 
 pub mod bm25;
 pub mod chunking;
 pub mod config;
-pub mod error;
-pub mod metadata;
-pub mod models;
 pub mod retrieval;
 pub mod tokenizer;
 
@@ -27,8 +22,5 @@ pub mod tokenizer;
 pub use bm25::Bm25Index;
 pub use chunking::{estimate_tokens, Chunk, ChunkLevel, ChunkerType, ChunkingStrategy};
 pub use config::KnowledgeConfig;
-pub use error::KnowledgeError;
-pub use metadata::DocumentMetadata;
-pub use models::{EntryState, KnowledgeCollection, KnowledgeEntry, L1Section, SourceRef};
-pub use retrieval::{HybridRetriever, SearchStrategy, SummaryGenerator};
+pub use retrieval::{HybridRetriever, SearchStrategy};
 pub use tokenizer::{AutoTokenizer, ChineseTokenizer, SimpleTokenizer, Tokenizer};

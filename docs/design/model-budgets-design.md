@@ -9,7 +9,9 @@ Streaming handshakes reserve before obtaining an upstream stream.
 
 `oxfuzz.toml` exposes `[model_budget]`: explicit `scope_id`, optional `max_calls`,
 `max_tokens`, `max_cost_microusd` (one dollar is 1000000), and
-`max_output_tokens` (default 4096). No configured limits means disabled. A scope
+`max_output_tokens` (default 4096). No configured limits means disabled, and a
+disabled policy intercepts no request, so `max_output_tokens` takes effect only
+while at least one of `max_calls`, `max_tokens`, `max_cost_microusd` is set. A scope
 identifies one campaign, benchmark trial, or multi-command workflow; use the same
 scope and `HF_DB_PATH` throughout that workflow, including restarts. All model
 operations in that configured service share the scope. This deliberate workflow

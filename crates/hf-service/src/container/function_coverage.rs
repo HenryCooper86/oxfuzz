@@ -58,9 +58,13 @@ pub(in crate::container) enum TargetEntryEvidence {
     Unverified,
 }
 
-/// LLVM reports mangled C++ symbols, so a target is matched by containment.
+/// Whether the export's `function` is `target`. LLVM prefixes an internal
+/// function with its file (`utils.c:parse`) and mangles C++ names, so the
+/// export name is reduced to the source's spelling first; that spelling drops
+/// a C++ namespace, so a qualified target also matches by its last component.
 fn names_target(function: &str, target: &str) -> bool {
-    function.contains(target)
+    let source = super::coverage_cache::source_function_name(function);
+    source == target || target.rsplit("::").next() == Some(source)
 }
 
 /// Counters are decimal strings so a browser client keeps the full LLVM range;
@@ -757,5 +761,25 @@ mod relocation_tests {
 
         assert!(config.env.is_empty());
         assert!(!super::collection::requested(&config));
+    }
+}
+
+#[cfg(test)]
+mod names_target_tests {
+    use super::names_target;
+
+    #[test]
+    fn a_target_is_not_matched_inside_a_longer_function_name() {
+        assert!(!names_target("parse_header", "parse"));
+        assert!(!names_target("do_parse", "parse"));
+        assert!(!names_target("utils.c:parse_header", "parse"));
+    }
+
+    #[test]
+    fn a_target_matches_its_own_spellings_in_the_export() {
+        assert!(names_target("parse", "parse"));
+        assert!(names_target("utils.c:parse", "parse"));
+        assert!(names_target("_ZN8cfgparse5parseEPKhm", "parse"));
+        assert!(names_target("_ZN8cfgparse5parseEPKhm", "cfgparse::parse"));
     }
 }

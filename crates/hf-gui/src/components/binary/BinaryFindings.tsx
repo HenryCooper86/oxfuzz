@@ -233,6 +233,8 @@ export function BinaryOutcome({ project, outcome }: { project: string; outcome: 
         <h2 className="text-sm font-semibold text-text-primary flex items-center gap-2 flex-wrap">
           {t("binary.result")}
           {outcome.stopped && <Badge variant="warning">{t("binary.stoppedEarly")}</Badge>}
+          {outcome.end?.kind === "timed_out" && <Badge variant="warning">{t("binary.endTimedOut")}</Badge>}
+          {outcome.end?.kind === "abnormal" && <Badge variant="error">{t("binary.endAbnormal", { code: String(outcome.end.exit_code) })}</Badge>}
           {outcome.compcov && <Badge variant="accent">{t("binary.compcovUsed")}</Badge>}
           {outcome.persistent_entry && <Badge variant="accent">{t("binary.persistentUsed", { entry: outcome.persistent_entry })}</Badge>}
         </h2>

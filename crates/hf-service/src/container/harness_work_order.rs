@@ -1220,7 +1220,15 @@ fn valid_failure(record: &HarnessWorkOrderAttemptRecord) -> bool {
     record.failure_code.as_deref().is_some_and(|code| {
         matches!(
             code,
-            "provider" | "sandbox" | "engine" | "harness" | "validation" | "timeout" | "internal"
+            "provider"
+                | "sandbox"
+                | "engine"
+                | "harness"
+                | "storage"
+                | "validation"
+                | "timeout"
+                | "cancelled"
+                | "internal"
         )
     }) && record
         .failure_message
@@ -2028,5 +2036,47 @@ mod signature_compatibility_tests {
             Some("parse(const char *s)")
         ));
         assert!(!signature_still_matches(current, None));
+    }
+}
+
+#[cfg(test)]
+mod failure_code_tests {
+    use hf_core::error::ClassifiedError;
+    use hf_storage::{
+        HarnessWorkOrderAttemptRecord, HarnessWorkOrderAttemptStage, HarnessWorkOrderAttemptStatus,
+    };
+
+    #[test]
+    fn every_recorded_failure_reads_back_as_valid() {
+        let errors = [
+            ClassifiedError::Provider("p".to_owned()),
+            ClassifiedError::Sandbox("s".to_owned()),
+            ClassifiedError::Engine("e".to_owned()),
+            ClassifiedError::Harness("h".to_owned()),
+            ClassifiedError::Storage("db".to_owned()),
+            ClassifiedError::Validation("v".to_owned()),
+            ClassifiedError::Timeout,
+            ClassifiedError::Cancelled,
+            ClassifiedError::Internal("i".to_owned()),
+        ];
+        for error in errors {
+            let (code, message) = super::bounded_attempt_failure(&error);
+            let now = chrono::Utc::now();
+            let record = HarnessWorkOrderAttemptRecord {
+                id: uuid::Uuid::new_v4(),
+                submission_id: uuid::Uuid::new_v4(),
+                status: HarnessWorkOrderAttemptStatus::CompileFailed,
+                current_stage: HarnessWorkOrderAttemptStage::Compile,
+                harness_id: None,
+                smoke_run_id: None,
+                result_json: None,
+                failure_code: Some(code.clone()),
+                failure_message: Some(message),
+                started_at: now,
+                updated_at: now,
+                ended_at: Some(now),
+            };
+            assert!(super::valid_failure(&record), "{code} must be readable");
+        }
     }
 }

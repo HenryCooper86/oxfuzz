@@ -119,7 +119,6 @@ clap = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 axum = { workspace = true }
-reqwest = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
 rustix = { workspace = true, optional = true }

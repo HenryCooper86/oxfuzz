@@ -425,21 +425,41 @@ fn probe_outcome(out: Option<std::process::Output>) -> Result<SandboxEngines, St
     }
 }
 
-/// Run a one-shot container that reports which engine binaries exist in the
-/// image.
-fn probe_sandbox_engines() -> Result<SandboxEngines, String> {
-    let mut command = crate::process_env::scrubbed_command(docker_bin());
-    command.args([
+/// The shell line the engine probe runs inside the image.
+const ENGINE_PROBE_SCRIPT: &str =
+    "for b in clang afl-fuzz honggfuzz syz-manager jazzer jazzer-js; do \
+     command -v \"$b\" >/dev/null 2>&1 && echo \"$b\"; done; \
+     python3 -I -c 'import atheris' >/dev/null 2>&1 && echo atheris; true";
+
+/// The `docker` arguments of the engine probe.
+///
+/// The probe mounts nothing and runs only the image's own shell and Python,
+/// but it is still a container started from the sandbox image, so it gets the
+/// isolation every other sandbox container has: no network, no capabilities,
+/// no privilege escalation, and bounded processes and memory.
+fn engine_probe_args() -> [&'static str; 13] {
+    [
         "run",
         "--rm",
+        "--network=none",
+        "--cap-drop=ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--pids-limit=256",
+        "--memory=1024m",
         "--entrypoint",
         "sh",
         SANDBOX_IMAGE,
         "-c",
-        "for b in clang afl-fuzz honggfuzz syz-manager jazzer jazzer-js; do \
-             command -v \"$b\" >/dev/null 2>&1 && echo \"$b\"; done; \
-             python3 -I -c 'import atheris' >/dev/null 2>&1 && echo atheris; true",
-    ]);
+        ENGINE_PROBE_SCRIPT,
+    ]
+}
+
+/// Run a one-shot container that reports which engine binaries exist in the
+/// image.
+fn probe_sandbox_engines() -> Result<SandboxEngines, String> {
+    let mut command = crate::process_env::scrubbed_command(docker_bin());
+    command.args(engine_probe_args());
     probe_outcome(run_bounded(command, DOCKER_PROBE_TIMEOUT))
 }
 
@@ -624,7 +644,9 @@ pub fn can_run_platform(platform: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{engines_from_probe_output, run_bounded, SandboxEngines, SANDBOX_IMAGE};
+    use super::{
+        engine_probe_args, engines_from_probe_output, run_bounded, SandboxEngines, SANDBOX_IMAGE,
+    };
     use hf_core::engine::EngineKind;
     use std::time::{Duration, Instant};
 
@@ -687,6 +709,31 @@ mod tests {
             .expect("fast command completes");
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ready");
+    }
+
+    #[test]
+    fn the_engine_probe_container_is_isolated_like_any_sandbox_container() {
+        let args = engine_probe_args();
+        let image = args
+            .iter()
+            .position(|arg| *arg == SANDBOX_IMAGE)
+            .expect("the probe names the sandbox image");
+        let options = &args[..image];
+        for flag in [
+            "--network=none",
+            "--cap-drop=ALL",
+            "no-new-privileges",
+            "--pids-limit=256",
+            "--memory=1024m",
+        ] {
+            assert!(options.contains(&flag), "{flag} missing from {options:?}");
+        }
+        assert!(
+            !options
+                .iter()
+                .any(|arg| arg.starts_with("-v") || arg.starts_with("--mount")),
+            "the probe mounts nothing: {options:?}"
+        );
     }
 
     #[test]

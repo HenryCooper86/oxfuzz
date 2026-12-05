@@ -323,7 +323,10 @@ fn scan_lexical(
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
-        if !exts.contains(&ext) || skip_file(path) {
+        // The filters judge the path below the project root: the directories
+        // the project itself is checked out under say nothing about it.
+        let relative = path.strip_prefix(root).unwrap_or(path);
+        if !exts.contains(&ext) || skip_file(relative) {
             continue;
         }
         files.push(path.to_path_buf());
@@ -613,9 +616,17 @@ fn extract_java_methods(src: &str, path: &Path, out: &mut Vec<TargetCandidate>) 
             // A top-level type declaration opens or closes the scope the
             // candidates come from.
             let words: Vec<&str> = trimmed.split_whitespace().collect();
-            if let Some(at) = words.iter().position(|word| *word == "class") {
-                let name = words.get(at + 1).map(|word| read_ident(word));
-                in_file_class = name.as_deref() == Some(file_class);
+            let comment = trimmed.starts_with(['/', '*']);
+            if let Some(at) = words.iter().position(|word| {
+                matches!(
+                    word.trim_start_matches('@'),
+                    "class" | "interface" | "enum" | "record"
+                )
+            }) {
+                if !comment {
+                    let name = words.get(at + 1).map(|word| read_ident(word));
+                    in_file_class = name.as_deref() == Some(file_class);
+                }
             }
             continue;
         }
@@ -1192,6 +1203,9 @@ fn extract_rust_functions(src: &str, path: &Path, out: &mut Vec<TargetCandidate>
         if param_count == 0 {
             continue; // no untrusted input to feed
         }
+        if rust_has_self_receiver(&params) {
+            continue; // a method needs an instance a harness cannot name
+        }
         let input_surface = rust_input_surface(&params);
         let kind = if ["parse", "decode", "read", "deserialize", "from_bytes"]
             .iter()
@@ -1392,6 +1406,9 @@ fn extract_python_functions(src: &str, path: &Path, out: &mut Vec<TargetCandidat
     // a class; defs push a scope so deeper-nested defs stay non-candidates.
     let mut scopes: Vec<(usize, Option<String>)> = Vec::new();
     let harness_callback = atheris_callback(src);
+    // Open brackets of a `def` or `class` header still unclosed: its
+    // continuation lines carry no scope of their own.
+    let mut header_depth = 0_i32;
     let mut byte_off = 0usize;
     for (idx, raw) in src.split_inclusive('\n').enumerate() {
         let line_start = byte_off;
@@ -1399,6 +1416,10 @@ fn extract_python_functions(src: &str, path: &Path, out: &mut Vec<TargetCandidat
         let line = raw.trim_end_matches(['\n', '\r']);
         let trimmed = line.trim_start();
         if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if header_depth > 0 {
+            header_depth += bracket_balance(trimmed);
             continue;
         }
         let indent = line.len() - trimmed.len();
@@ -1411,6 +1432,7 @@ fn extract_python_functions(src: &str, path: &Path, out: &mut Vec<TargetCandidat
         }
         if let Some(after_class) = trimmed.strip_prefix("class ") {
             scopes.push((indent, Some(read_ident(after_class))));
+            header_depth = bracket_balance(trimmed);
             continue;
         }
         let Some(after_def) = trimmed
@@ -1419,6 +1441,7 @@ fn extract_python_functions(src: &str, path: &Path, out: &mut Vec<TargetCandidat
         else {
             continue;
         };
+        header_depth = bracket_balance(trimmed);
         let class = scopes.last().and_then(|(_, class)| class.as_ref()).cloned();
         let nested_in_def = scopes.last().is_some_and(|(_, class)| class.is_none());
         scopes.push((indent, None));
@@ -1534,16 +1557,35 @@ fn python_input_surface(params: &str) -> InputSurface {
     }
 }
 
+/// Upper bound of `TargetCandidate::complexity`, the scale `compute_fit_score`
+/// assumes.
+const MAX_COMPLEXITY: u32 = 100;
+
+/// Opening minus closing brackets in `text`.
+fn bracket_balance(text: &str) -> i32 {
+    text.chars().fold(0, |depth, ch| match ch {
+        '(' | '[' | '{' => depth + 1,
+        ')' | ']' | '}' => depth - 1,
+        _ => depth,
+    })
+}
+
 /// Python cyclomatic estimate: 1 plus the control-flow keywords in the
 /// indented body. The body is every line indented past `def_indent`; the
 /// first non-blank line back at or left of it ends the block. Lexical, so it
 /// is an estimate, not exact.
 fn python_body_complexity(s: &str, def_indent: usize) -> u32 {
     let mut count = 1u32;
-    for raw in s.split_inclusive('\n').skip(1) {
+    let mut lines = s.split_inclusive('\n');
+    let mut header_depth = lines.next().map_or(0, bracket_balance);
+    for raw in lines {
         let line = raw.trim_end_matches(['\n', '\r']);
         let trimmed = line.trim_start();
         if trimmed.is_empty() {
+            continue;
+        }
+        if header_depth > 0 {
+            header_depth += bracket_balance(trimmed);
             continue;
         }
         if line.len() - trimmed.len() <= def_indent {
@@ -1560,7 +1602,7 @@ fn python_body_complexity(s: &str, def_indent: usize) -> u32 {
         count += u32::try_from(trimmed.matches(" and ").count() + trimmed.matches(" or ").count())
             .unwrap_or(0);
     }
-    count.min(200)
+    count.min(MAX_COMPLEXITY)
 }
 
 /// If `line` (already left-trimmed) declares a public function, return the slice
@@ -1725,7 +1767,22 @@ fn brace_body_complexity(s: &str, keywords: &[&str]) -> u32 {
     for kw in keywords {
         count += u32::try_from(body.matches(kw).count()).unwrap_or(0);
     }
-    count.min(200)
+    count.min(MAX_COMPLEXITY)
+}
+
+/// Whether the first parameter of a Rust parameter list is a `self` receiver
+/// (`self`, `&self`, `&mut self`, `mut self`, `&'a self`, `self: Box<Self>`).
+fn rust_has_self_receiver(params: &str) -> bool {
+    let first = params.split(',').next().unwrap_or_default().trim();
+    let mut rest = first.trim_start_matches('&').trim_start();
+    if let Some(after_lifetime) = rest.strip_prefix('\'') {
+        rest = after_lifetime
+            .trim_start_matches(|c: char| c.is_alphanumeric() || c == '_')
+            .trim_start();
+    }
+    let rest = rest.strip_prefix("mut ").map_or(rest, str::trim_start);
+    rest.strip_prefix("self")
+        .is_some_and(|after| !after.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
 }
 
 /// Rust cyclomatic estimate over the balanced-brace body heuristic.
@@ -1788,11 +1845,14 @@ fn scan_c(root: &Path, lang: TargetLanguage) -> Result<ScanResult, ClassifiedErr
         if is_header(&relative) {
             for name in called_or_declared_names(&src) {
                 header_declarations
-                    .entry(name.to_owned())
+                    .entry(name)
                     .or_default()
                     .push(relative.clone());
             }
         }
+    }
+    if lang == TargetLanguage::Cpp {
+        index_declaring_headers(root, lang, &mut header_declarations)?;
     }
     // Annotate candidates with reachability + accumulated complexity.
     crate::reachability::analyze(&mut candidates, &calls, &complexity_map);
@@ -1815,6 +1875,45 @@ fn scan_c(root: &Path, lang: TargetLanguage) -> Result<ScanResult, ClassifiedErr
     Ok((candidates, call_graph, signals))
 }
 
+/// Add the declarations of the `.h` and `.hxx` headers of a C++ project to
+/// `header_declarations`. Those extensions are not in the C++ source list, so
+/// the headers are indexed here without being parsed for definitions.
+fn index_declaring_headers(
+    root: &Path,
+    lang: TargetLanguage,
+    header_declarations: &mut std::collections::HashMap<String, Vec<PathBuf>>,
+) -> Result<(), ClassifiedError> {
+    let mut headers = Vec::new();
+    for entry in project_walker(root) {
+        let entry = entry.map_err(|error| ClassifiedError::Internal(error.to_string()))?;
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if matches!(extension, "h" | "hxx") && !exts_for(lang).contains(&extension) {
+            if let Ok(relative) = path.strip_prefix(root) {
+                headers.push(relative.to_path_buf());
+            }
+        }
+    }
+    headers.sort();
+    for relative in headers {
+        let Some(src) = read_source_lossy(&root.join(&relative)) else {
+            continue;
+        };
+        for name in called_or_declared_names(&src) {
+            header_declarations
+                .entry(name)
+                .or_default()
+                .push(relative.clone());
+        }
+    }
+    Ok(())
+}
+
 /// Score taken from a candidate outside the library proper: a test, example,
 /// demo, benchmark or support program. js-yaml 4.1.0's top candidate was
 /// `decode` in `support/demo_template/base64.js`, a browser demo that does
@@ -1827,26 +1926,32 @@ const AUXILIARY_PENALTY: f64 = 0.3;
 /// and reached 7 edges in 30 seconds.
 const PATH_INPUT_PENALTY: f64 = 0.2;
 
-/// Directory names that hold a project's auxiliary programs, not its library.
-const AUXILIARY_DIRS: [&str; 17] = [
+/// Directories whose sources build programs around a library -- its tests,
+/// examples, benchmarks, fuzzers, demos -- rather than the library itself.
+pub(crate) const AUXILIARY_DIRS: [&str; 17] = [
     "test",
     "tests",
     "testing",
+    "unittest",
+    "unittests",
     "example",
     "examples",
-    "sample",
-    "samples",
-    "demo",
-    "demos",
-    "demo_template",
     "bench",
     "benches",
     "benchmark",
     "benchmarks",
-    "support",
-    "docs",
-    "doc",
+    "fuzz",
+    "fuzzing",
+    "demo",
+    "demos",
+    "sample",
+    "samples",
 ];
+
+/// Directories that only the ranking treats as auxiliary. A candidate there
+/// is ranked lower; a compile entry there still contributes build flags,
+/// because projects keep library sources under `support/`.
+const RANKING_ONLY_AUXILIARY_DIRS: [&str; 4] = ["support", "docs", "doc", "demo_template"];
 
 /// Parameter names that mean "a path to read", not data.
 const PATH_PARAMETER_NAMES: [&str; 10] = [
@@ -1875,7 +1980,9 @@ fn deprioritize_secondary_surface(candidates: &mut [TargetCandidate], root: &Pat
         let auxiliary = relative.parent().is_some_and(|parent| {
             parent.components().any(|component| {
                 component.as_os_str().to_str().is_some_and(|name| {
-                    AUXILIARY_DIRS.contains(&name.to_ascii_lowercase().as_str())
+                    let name = name.to_ascii_lowercase();
+                    AUXILIARY_DIRS.contains(&name.as_str())
+                        || RANKING_ONLY_AUXILIARY_DIRS.contains(&name.as_str())
                 })
             })
         });
@@ -1933,7 +2040,9 @@ fn is_header(path: &Path) -> bool {
 /// The function names `text` declares or calls: every identifier followed by
 /// `(`, allowing whitespace, and every identifier closing a macro wrapper as
 /// in `API(name) (`.
-fn called_or_declared_names(text: &str) -> Vec<&str> {
+fn called_or_declared_names(text: &str) -> Vec<String> {
+    let code = blank_non_declarations(text);
+    let text = code.as_str();
     let bytes = text.as_bytes();
     let is_identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
     let skip_space = |mut at: usize| {
@@ -1958,10 +2067,96 @@ fn called_or_declared_names(text: &str) -> Vec<&str> {
         let wrapped =
             bytes.get(after) == Some(&b')') && bytes.get(skip_space(after + 1)) == Some(&b'(');
         if opens || wrapped {
-            names.push(&text[start..at]);
+            names.push(text[start..at].to_owned());
         }
     }
     names
+}
+
+/// `text` with comments, string and character literals, and preprocessor
+/// directives (with their continuation lines) replaced by spaces, newlines
+/// kept: none of them declares a function.
+fn blank_non_declarations(text: &str) -> String {
+    #[derive(PartialEq)]
+    enum State {
+        Code,
+        Line,
+        Block,
+        Literal(char),
+        Directive,
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut state = State::Code;
+    let mut line_is_blank_so_far = true;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let mut keep = false;
+        match state {
+            State::Code => match ch {
+                '/' if chars.peek() == Some(&'/') => state = State::Line,
+                '/' if chars.peek() == Some(&'*') => {
+                    chars.next();
+                    out.push(' ');
+                    state = State::Block;
+                }
+                '"' | '\'' => state = State::Literal(ch),
+                '#' if line_is_blank_so_far => state = State::Directive,
+                _ => keep = true,
+            },
+            State::Line => {
+                if ch == '\n' {
+                    state = State::Code;
+                    keep = true;
+                }
+            }
+            State::Block => {
+                if ch == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    out.push(' ');
+                    state = State::Code;
+                } else {
+                    keep = ch == '\n';
+                }
+            }
+            State::Literal(quote) => match ch {
+                '\\' => {
+                    chars.next();
+                    out.push(' ');
+                }
+                '\n' => {
+                    state = State::Code;
+                    keep = true;
+                }
+                c if c == quote => state = State::Code,
+                _ => {}
+            },
+            State::Directive => match ch {
+                '\\' if chars.peek() == Some(&'\n') => {
+                    chars.next();
+                    out.push_str(" \n");
+                    continue;
+                }
+                '\n' => {
+                    state = State::Code;
+                    keep = true;
+                }
+                _ => {}
+            },
+        }
+        if keep {
+            out.push(ch);
+        } else if ch == '\n' {
+            out.push('\n');
+        } else {
+            out.push(' ');
+        }
+        if ch == '\n' {
+            line_is_blank_so_far = true;
+        } else if !ch.is_whitespace() {
+            line_is_blank_so_far = false;
+        }
+    }
+    out
 }
 
 /// Raise the candidates a project exposes: those declared in a header that
@@ -2543,9 +2738,14 @@ fn classify(symbol: &str) -> TargetKind {
 }
 
 fn infer_input_surface(parameters: &str) -> InputSurface {
-    if parameters.contains("FILE") {
+    let has_token = |wanted: &str| {
+        parameters
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|token| token == wanted)
+    };
+    if has_token("FILE") {
         InputSurface::File
-    } else if parameters.contains("stdin") {
+    } else if has_token("stdin") {
         InputSurface::Stdin
     } else if split_parameters(parameters).any(is_buffer_parameter) {
         InputSurface::Bytes
@@ -2640,18 +2840,46 @@ fn is_buffer_parameter(parameter: &str) -> bool {
     parameter.contains(['*', '[', '&']) && tokens.any(|token| BYTE_TYPES.contains(&token))
 }
 
+/// Whether `token` names a C or C++ integer type: `int`, `size_t`,
+/// `uint32_t`, `unsigned`, and the like.
+fn is_integer_type_token(token: &str) -> bool {
+    const NAMED: [&str; 14] = [
+        "size_t",
+        "ssize_t",
+        "ptrdiff_t",
+        "off_t",
+        "intptr_t",
+        "uintptr_t",
+        "long",
+        "short",
+        "unsigned",
+        "signed",
+        "usize",
+        "isize",
+        "u8",
+        "u16",
+    ];
+    if NAMED.contains(&token) || matches!(token, "u32" | "u64" | "i32" | "i64") {
+        return true;
+    }
+    let sized = token
+        .strip_prefix('u')
+        .unwrap_or(token)
+        .strip_prefix("int")
+        .map(|rest| rest.strip_suffix("_t").unwrap_or(rest));
+    sized.is_some_and(|digits| digits.chars().all(|c| c.is_ascii_digit()))
+}
+
 /// Whether a parameter list pairs a byte buffer with an integer right after
 /// it: the `(data, len)` signature a harness can call with no decoding.
 fn has_buffer_and_length(parameters: &str) -> bool {
     let list: Vec<&str> = split_parameters(parameters).collect();
     list.windows(2).any(|pair| {
         is_buffer_parameter(pair[0]) && !pair[1].contains(['*', '[', '&']) && {
-            let lower = pair[1].to_ascii_lowercase();
-            [
-                "size_t", "int", "long", "unsigned", "uint", "u32", "u64", "short",
-            ]
-            .iter()
-            .any(|integer| lower.contains(integer))
+            pair[1]
+                .to_ascii_lowercase()
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(is_integer_type_token)
         }
     })
 }
@@ -2667,7 +2895,7 @@ fn compute_complexity(func: tree_sitter::Node) -> u32 {
         _ => {}
     };
     walk_nodes(func, &mut f);
-    score.min(100)
+    score.min(MAX_COMPLEXITY)
 }
 
 /// The heuristic score before the reachability and public-declaration
@@ -2798,6 +3026,12 @@ mod tests {
                 "int parse_file_header(const uint8_t *data, size_t len)",
                 0.6,
             ),
+            candidate(
+                "fuzz/driver.c",
+                "drive_input",
+                "int drive_input(const uint8_t *data, size_t len)",
+                0.6,
+            ),
         ];
         super::deprioritize_secondary_surface(&mut candidates, root);
         let score = |symbol: &str| {
@@ -2814,6 +3048,7 @@ mod tests {
         // "file" in a function name, not a parameter, is no path input.
         assert!((score("parse_file_header") - 0.6).abs() < f64::EPSILON);
         assert!((score("load") - 0.223).abs() < f64::EPSILON);
+        assert!((score("drive_input") - 0.3).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -4206,5 +4441,213 @@ mod tests {
         ids.sort();
         rescan_ids.sort();
         assert_eq!(ids, rescan_ids, "ids are deterministic across scans");
+    }
+
+    #[tokio::test]
+    async fn a_project_checked_out_under_a_test_or_vendor_directory_is_still_scanned() {
+        let parent = tempfile::tempdir().unwrap();
+        let cases: [(TargetLanguage, &str, &str); 4] = [
+            (
+                TargetLanguage::Go,
+                "parser.go",
+                "package p
+
+func Parse(data []byte) int { return 0 }
+",
+            ),
+            (
+                TargetLanguage::Python,
+                "parser.py",
+                "def parse(data):\n    return data\n",
+            ),
+            (
+                TargetLanguage::Java,
+                "Frames.java",
+                "public class Frames {\n    public static int parse(byte[] data) { return 0; }\n}\n",
+            ),
+            (
+                TargetLanguage::JavaScript,
+                "parser.js",
+                "function parse(data) { return data; }\nmodule.exports = { parse };\n",
+            ),
+        ];
+        for outer in ["vendor", "test", "tests", "node_modules", "__tests__"] {
+            for (lang, file, src) in cases {
+                let project = parent.path().join(outer).join(lang.as_str());
+                std::fs::create_dir_all(&project).unwrap();
+                std::fs::write(project.join(file), src).unwrap();
+                let inventory = super::discover(&project, lang).await.unwrap();
+                assert!(
+                    !inventory.candidates.is_empty(),
+                    "{} project under `{outer}` yielded no candidates",
+                    lang.as_str()
+                );
+            }
+        }
+        // The filters still apply below the project root.
+        let project = parent.path().join("proj");
+        std::fs::create_dir_all(project.join("vendor")).unwrap();
+        std::fs::write(
+            project.join("vendor/dep.py"),
+            "def parse(data):\n    return data\n",
+        )
+        .unwrap();
+        let inventory = super::discover(&project, TargetLanguage::Python)
+            .await
+            .unwrap();
+        assert!(inventory.candidates.is_empty());
+    }
+
+    #[test]
+    fn python_multi_line_signature_does_not_close_its_scope_or_zero_its_complexity() {
+        let src = "def outer(\n    data,\n    limit=0,\n):\n    def helper(x):\n        return x\n    if data:\n        for b in data:\n            pass\n    return helper(data)\n\n\nclass Codec:\n    def decode(\n        self,\n        data,\n    ):\n        def inner(y):\n            return y\n        if data:\n            return inner(data)\n";
+        let found = python_candidates(src);
+        let symbols: Vec<&str> = found.iter().map(|c| c.symbol.as_str()).collect();
+        assert_eq!(symbols, ["outer", "Codec.decode"]);
+        assert_eq!(found[0].complexity, 3, "if and for in the body");
+        assert_eq!(found[1].complexity, 2, "the if in the body");
+    }
+
+    #[test]
+    fn complexity_is_capped_at_the_scale_the_fit_score_assumes() {
+        let branches = "    if a:\n        pass\n".repeat(150);
+        let py = python_candidates(&format!("def parse(a):\n{branches}"));
+        assert_eq!(py[0].complexity, 100);
+        let ifs = "    if a { }\n".repeat(150);
+        let mut rs = Vec::new();
+        super::extract_rust_functions(
+            &format!("pub fn parse(a: &[u8]) {{\n{ifs}}}\n"),
+            Path::new("lib.rs"),
+            &mut rs,
+        );
+        assert_eq!(rs[0].complexity, 100);
+    }
+
+    #[test]
+    fn rust_methods_with_a_self_receiver_are_not_candidates() {
+        let src = "impl Reader {\n\
+                   \x20   pub fn len(&self) -> usize { 0 }\n\
+                   \x20   pub fn feed(&mut self, data: &[u8]) {}\n\
+                   \x20   pub fn take(self, data: &[u8]) {}\n\
+                   \x20   pub fn take_mut(mut self, data: &[u8]) {}\n\
+                   \x20   pub fn boxed(self: Box<Self>, data: &[u8]) {}\n\
+                   \x20   pub fn scoped(&'a self, data: &[u8]) {}\n\
+                   \x20   pub fn selfish(selfie: &[u8]) {}\n\
+                   }\n\
+                   pub fn parse(data: &[u8]) {}\n";
+        let mut out = Vec::new();
+        super::extract_rust_functions(src, Path::new("lib.rs"), &mut out);
+        let symbols: Vec<&str> = out.iter().map(|c| c.symbol.as_str()).collect();
+        assert_eq!(symbols, ["selfish", "parse"]);
+    }
+
+    #[test]
+    fn java_a_later_top_level_type_does_not_lend_its_methods_to_the_file_class() {
+        let src = "public class Frames {\n\
+                   \x20   public static int parse(byte[] data) { return 0; }\n\
+                   }\n\
+                   \n\
+                   enum Mode {\n\
+                   \x20   A;\n\
+                   \x20   public static Mode of(String text) { return A; }\n\
+                   }\n\
+                   interface Sink {\n\
+                   \x20   public static int drain(byte[] data) { return 0; }\n\
+                   }\n\
+                   record Pair(int a) {\n\
+                   \x20   public static Pair make(byte[] data) { return null; }\n\
+                   }\n";
+        let found = java_candidates("Frames.java", src);
+        let symbols: Vec<&str> = found.iter().map(|c| c.symbol.as_str()).collect();
+        assert_eq!(symbols, ["Frames.parse"]);
+    }
+
+    #[test]
+    fn declared_names_ignore_comments_strings_and_macro_bodies() {
+        let header = "/* see parse_frame() */\n\
+                      // also decode_frame()\n\
+                      #define WRAP(x) \\\n    inner_call(x)\n\
+                      static const char *msg = \"call log_it() first\";\n\
+                      int parse_real(const uint8_t *data, size_t len);\n\
+                      API(exported_one) (int a);\n";
+        let names = super::called_or_declared_names(header);
+        assert!(names.contains(&"parse_real".to_owned()), "{names:?}");
+        assert!(names.contains(&"exported_one".to_owned()), "{names:?}");
+        for noise in [
+            "parse_frame",
+            "decode_frame",
+            "log_it",
+            "inner_call",
+            "WRAP",
+        ] {
+            assert!(!names.contains(&noise.to_owned()), "{noise} in {names:?}");
+        }
+    }
+
+    #[test]
+    fn input_surface_matches_whole_tokens() {
+        use super::infer_input_surface;
+        assert_eq!(
+            infer_input_surface("(const uint8_t *data, size_t len, PROFILE_INFO *p)"),
+            InputSurface::Bytes
+        );
+        assert_eq!(
+            infer_input_surface("(const uint8_t *data, size_t len, int FILENAME)"),
+            InputSurface::Bytes
+        );
+        assert_eq!(infer_input_surface("(FILE *fp)"), InputSurface::File);
+        assert_eq!(
+            infer_input_surface("(const char *stdin_name)"),
+            InputSurface::Bytes
+        );
+        assert_eq!(infer_input_surface("(int stdin)"), InputSurface::Stdin);
+    }
+
+    #[test]
+    fn a_length_parameter_is_an_integer_type_not_a_name_containing_int() {
+        use super::has_buffer_and_length;
+        assert!(has_buffer_and_length("(const uint8_t *d, size_t n)"));
+        assert!(has_buffer_and_length("(const char *d, uint32_t n)"));
+        assert!(has_buffer_and_length("(const char *d, unsigned long n)"));
+        assert!(!has_buffer_and_length("(const char *d, point_t p)"));
+        assert!(!has_buffer_and_length("(const char *d, printer_t *p)"));
+        assert!(!has_buffer_and_length("(const char *d, Config printer)"));
+    }
+
+    #[tokio::test]
+    async fn cpp_scan_reads_dot_h_headers_for_the_public_entry_bonus() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("include")).unwrap();
+        std::fs::create_dir_all(root.join("src/deep/er")).unwrap();
+        std::fs::write(
+            root.join("include/frames.h"),
+            "int next_frame(const unsigned char *data, unsigned long len);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/deep/er/frames.cc"),
+            "int next_frame(const unsigned char *data, unsigned long len) { return len && data[0]; }\n\
+             int next_internal(const unsigned char *data, unsigned long len) { return len && data[0]; }\n",
+        )
+        .unwrap();
+        let inventory = super::discover(&root, TargetLanguage::Cpp).await.unwrap();
+        let kind = |symbol: &str| {
+            inventory
+                .candidates
+                .iter()
+                .find(|c| c.symbol == symbol)
+                .unwrap_or_else(|| panic!("{symbol} not found"))
+                .kind
+        };
+        assert_eq!(kind("next_frame"), TargetKind::ApiEntry);
+        assert_ne!(kind("next_internal"), TargetKind::ApiEntry);
+        assert!(
+            inventory
+                .candidates
+                .iter()
+                .all(|c| !c.location.file.ends_with("frames.h")),
+            "headers feed the index only"
+        );
     }
 }

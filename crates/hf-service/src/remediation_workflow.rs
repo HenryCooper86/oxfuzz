@@ -503,9 +503,15 @@ impl ServiceContainer {
         )
         .await;
 
+        // A passed build always carries the patched digest; every later stage
+        // revalidates the binary against it before each execution.
+        let patched_digest = patched_binary_sha256
+            .as_deref()
+            .filter(|_| passed_stage(&patch_build));
+
         // Stage 3: the same reproducer must no longer crash the patched binary.
-        let patched_replay = if passed_stage(&patch_build) {
-            stage_patched_replay(&runtime, context, &opts).await
+        let patched_replay = if let Some(digest) = patched_digest {
+            stage_patched_replay(&runtime, context, &opts, digest).await
         } else {
             skipped("skipped_upstream")
         };
@@ -519,11 +525,12 @@ impl ServiceContainer {
         .await;
 
         // Stage 4: the retained corpus must not crash the patched binary.
-        let regression = if passed_stage(&patched_replay) {
-            stage_regression(&runtime, context, &opts).await
-        } else {
-            skipped("skipped_upstream")
-        };
+        let regression =
+            if let (true, Some(digest)) = (passed_stage(&patched_replay), patched_digest) {
+                stage_regression(&runtime, context, &opts, digest).await
+            } else {
+                skipped("skipped_upstream")
+            };
         self.advance_after(
             store,
             operation_id,
@@ -535,11 +542,12 @@ impl ServiceContainer {
 
         // Stage 5: a bounded fuzzing pass against the patched binary must not
         // find a new crash.
-        let follow_up_fuzz = if passed_stage(&regression) {
-            stage_follow_up_fuzz(&runtime, context, &opts).await
-        } else {
-            skipped("skipped_upstream")
-        };
+        let follow_up_fuzz =
+            if let (true, Some(digest)) = (passed_stage(&regression), patched_digest) {
+                stage_follow_up_fuzz(&runtime, context, &opts, digest).await
+            } else {
+                skipped("skipped_upstream")
+            };
 
         let binding = &context.binding;
         SandboxVerificationEvidence {
@@ -703,11 +711,38 @@ fn map_status(status: RemediationStatus) -> RemediationOperationStatus {
     }
 }
 
+/// What one sandboxed execution of a harness showed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReplayOutcome {
+    /// The program reported a fault, or a fault signal ended it.
     Crashed,
+    /// The program exited with status 0.
     Clean,
-    Inconclusive,
+    /// Neither: the execution says nothing about the input.
+    Unproven(Unproven),
+}
+
+/// Why an execution showed neither a crash nor a clean run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unproven {
+    /// The sandbox deadline or a cancellation ended it.
+    TimedOut,
+    /// The sandbox could not run it, or reported no exit status.
+    SandboxFailure,
+    /// A failing status without a fault report, or a kill that is not the
+    /// finding's own kind.
+    Unattributed,
+}
+
+impl Unproven {
+    /// The detail code of the inconclusive `stage`.
+    fn detail(self, stage: &str) -> String {
+        match self {
+            Self::TimedOut => format!("{stage}_timeout"),
+            Self::SandboxFailure => format!("{stage}_runtime_error"),
+            Self::Unattributed => format!("{stage}_unattributed_exit"),
+        }
+    }
 }
 
 /// Where the sandbox mounts the working directory of a command.
@@ -741,19 +776,64 @@ fn with_read_only_mounts(opts: &SandboxOptions, mounts: &[(&Path, &str)]) -> San
     opts
 }
 
-/// Exit statuses a shell or container runtime reports when the program could
-/// not be executed at all. They say nothing about the input.
-const EXEC_FAILURE_EXIT_CODES: [i32; 2] = [126, 127];
+/// Exit statuses that report the sandbox rather than the program: docker
+/// could not run the container (125), the program could not be executed
+/// (126) or found (127), or the runtime got no exit status at all (-1). They
+/// say nothing about the input.
+const SANDBOX_FAILURE_EXIT_CODES: [i32; 4] = [-1, 125, 126, 127];
 
-fn replay_outcome(result: &CommandResult) -> ReplayOutcome {
+/// Exit statuses of a program a fault signal ended (128 + SIGILL, SIGTRAP,
+/// SIGABRT, SIGBUS, SIGFPE, SIGSEGV), as the container runtime reports them.
+const FAULT_SIGNAL_EXIT_CODES: [i32; 6] = [132, 133, 134, 135, 136, 139];
+
+/// Exit status of a program SIGKILL ended: the kernel at the sandbox memory
+/// limit, or a supervisor. A fault only when the finding is such a kill.
+const KILLED_EXIT_CODE: i32 = 137;
+
+/// What a sandboxed execution showed. `input` is the file name of the input
+/// it was given, if any; `finding_is_memory_kill` says whether the finding
+/// under remediation is itself a kill at the sandbox memory limit.
+fn replay_outcome(
+    result: &CommandResult,
+    input: Option<&str>,
+    finding_is_memory_kill: bool,
+) -> ReplayOutcome {
     match result.termination {
-        CommandTermination::Completed if EXEC_FAILURE_EXIT_CODES.contains(&result.exit_code) => {
-            ReplayOutcome::Inconclusive
+        CommandTermination::Completed => {}
+        CommandTermination::TimedOut | CommandTermination::Cancelled => {
+            return ReplayOutcome::Unproven(Unproven::TimedOut);
         }
-        CommandTermination::Completed if result.exit_code != 0 => ReplayOutcome::Crashed,
-        CommandTermination::Completed => ReplayOutcome::Clean,
-        CommandTermination::TimedOut | CommandTermination::Cancelled => ReplayOutcome::Inconclusive,
     }
+    match result.exit_code {
+        0 => ReplayOutcome::Clean,
+        code if SANDBOX_FAILURE_EXIT_CODES.contains(&code) => {
+            ReplayOutcome::Unproven(Unproven::SandboxFailure)
+        }
+        _ if reports_fault(result, input) => ReplayOutcome::Crashed,
+        code if FAULT_SIGNAL_EXIT_CODES.contains(&code) => ReplayOutcome::Crashed,
+        KILLED_EXIT_CODE if finding_is_memory_kill => ReplayOutcome::Crashed,
+        _ => ReplayOutcome::Unproven(Unproven::Unattributed),
+    }
+}
+
+/// Whether an execution's output reports a fault. The input's file name is
+/// left out: honggfuzz names a saved input after the signal that ended its
+/// run (`SIGSEGV.PC...`), and a replay driver echoes the path it was given.
+fn reports_fault(result: &CommandResult, input: Option<&str>) -> bool {
+    let log = format!("{}\n{}", result.stdout, result.stderr);
+    hf_crash::replay_reports_fault(&log, input)
+}
+
+/// Whether a finding is a kill at the sandbox memory limit: triage records
+/// one, which prints nothing of its own, under the signature of the marker
+/// it appends to the replay log.
+fn is_memory_kill_finding(stack_signature: &str) -> bool {
+    stack_signature == hf_crash::classify(hf_crash::OOM_KILL_MARKER).1
+}
+
+/// The file name of `path`, for leaving it out of a fault check.
+fn input_name(path: &Path) -> Option<&str> {
+    path.file_name().and_then(|name| name.to_str())
 }
 
 fn passed(detail: &str, cases: usize) -> VerificationStageEvidence {
@@ -876,6 +956,9 @@ struct VerificationContext {
     corpus_dir: PathBuf,
     build_dir: PathBuf,
     follow_up_dir: PathBuf,
+    /// The finding is a kill at the sandbox memory limit, so such a kill is
+    /// its crash rather than a sandbox outcome.
+    finding_is_memory_kill: bool,
 }
 
 impl VerificationContext {
@@ -955,6 +1038,7 @@ async fn load_verification_context(
     Ok(VerificationContext {
         binding,
         harness,
+        finding_is_memory_kill: is_memory_kill_finding(&crash.stack_signature),
         original_binary: run_root.join("input").join("harness"),
         reproducer: crash.input_path,
         corpus_dir: run_root.join("corpus"),
@@ -1059,10 +1143,14 @@ async fn stage_original_replay(
         )
         .await
     {
-        Ok(result) => match replay_outcome(&result) {
+        Ok(result) => match replay_outcome(
+            &result,
+            input_name(&context.reproducer),
+            context.finding_is_memory_kill,
+        ) {
             ReplayOutcome::Crashed => passed("original_reproduced", 1),
             ReplayOutcome::Clean => inconclusive("original_not_reproduced", 1),
-            ReplayOutcome::Inconclusive => inconclusive("original_replay_timeout", 1),
+            ReplayOutcome::Unproven(why) => inconclusive(&why.detail("original_replay"), 1),
         },
         Err(error) => {
             tracing::warn!(%error, "original replay command failed");
@@ -1086,60 +1174,119 @@ async fn stage_patch_build(
         "-i".to_owned(),
         "PATCH.diff".to_owned(),
     ];
-    let patch_ok = matches!(
-        runtime
-            .as_ref()
-            .run_command_opts(
-                &patch_cmd,
-                &context.build_dir,
-                &resource_limits(spec, spec.replay_timeout_secs),
-                opts,
-            )
-            .await,
-        Ok(result) if result.termination == CommandTermination::Completed && result.exit_code == 0
-    );
-    if patch_ok {
-        // The harness's own build, rendered against the patched tree: the same
-        // compiler, flags, project units and renamed `main`s as the build
-        // that produced the approved binary.
-        let Some(script) = hf_harness::rebuild_script(
-            &context.harness,
+    let patched = runtime
+        .as_ref()
+        .run_command_opts(
+            &patch_cmd,
             &context.build_dir,
-            &patched_output_name(&context.harness),
-        ) else {
-            return (inconclusive("build_unsupported_language", 1), None);
-        };
-        let build_cmd = ["bash".to_owned(), "-c".to_owned(), script];
-        let build_ok = matches!(
-            runtime
-                .as_ref()
-                .run_command_opts(
-                    &build_cmd,
-                    &context.build_dir,
-                    &resource_limits(spec, spec.replay_timeout_secs * 2 + 30),
-                    opts,
-                )
-                .await,
-            Ok(result) if result.termination == CommandTermination::Completed && result.exit_code == 0
-        );
-        if build_ok {
-            let patched_path = context.patched_binary();
-            match tokio::task::spawn_blocking(move || sha256_file(&patched_path)).await {
-                Ok(Ok(digest)) => (passed("patch_built", 1), Some(digest)),
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "patched binary digest failed");
-                    (inconclusive("patched_binary_unreadable", 1), None)
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "patched binary digest task failed");
-                    (inconclusive("patched_binary_unreadable", 1), None)
-                }
-            }
-        } else {
-            (failed("build_failed", 1, 1), None)
+            &resource_limits(spec, spec.replay_timeout_secs),
+            opts,
+        )
+        .await;
+    match step_end(patched, "patch") {
+        StepEnd::Succeeded => {}
+        StepEnd::Failed => return (failed("patch_failed", 1, 1), None),
+        StepEnd::Unproven(why) => return (inconclusive(&why.detail("patch"), 1), None),
+    }
+    // The harness's own build, rendered against the patched tree: the same
+    // compiler, flags, project units and renamed `main`s as the build that
+    // produced the approved binary.
+    let Some(script) = hf_harness::rebuild_script(
+        &context.harness,
+        &context.build_dir,
+        &patched_output_name(&context.harness),
+    ) else {
+        return (inconclusive("build_unsupported_language", 1), None);
+    };
+    let build_cmd = ["bash".to_owned(), "-c".to_owned(), script];
+    let built = runtime
+        .as_ref()
+        .run_command_opts(
+            &build_cmd,
+            &context.build_dir,
+            &resource_limits(spec, PATCHED_BUILD_TIMEOUT_SECS),
+            opts,
+        )
+        .await;
+    match step_end(built, "build") {
+        StepEnd::Succeeded => {}
+        StepEnd::Failed => return (failed("build_failed", 1, 1), None),
+        StepEnd::Unproven(why) => return (inconclusive(&why.detail("build"), 1), None),
+    }
+    match patched_binary_digest(context).await {
+        Some(digest) => (passed("patch_built", 1), Some(digest)),
+        None => (inconclusive("patched_binary_unreadable", 1), None),
+    }
+}
+
+/// Time the patched build gets: the time the approved C or C++ harness
+/// compile gets (`hf_harness::generator`), since it is the same build.
+const PATCHED_BUILD_TIMEOUT_SECS: u64 = 120;
+
+/// How the patch or build step ended, as evidence about the patch.
+enum StepEnd {
+    Succeeded,
+    /// The tool itself reported failure: the patch did not apply, or the
+    /// build did not compile.
+    Failed,
+    /// The sandbox did not let the step finish; nothing is known about the
+    /// patch.
+    Unproven(Unproven),
+}
+
+/// `patch` and the build shell report their own failures with statuses
+/// 1 to 124. Bash reserves 125 and up for a command that could not run and
+/// for a kill by a signal, and docker uses 125 to 127 for itself.
+fn step_end(result: Result<CommandResult, ClassifiedError>, step: &str) -> StepEnd {
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::warn!(%error, step, "remediation step did not run");
+            return StepEnd::Unproven(Unproven::SandboxFailure);
         }
-    } else {
-        (failed("patch_failed", 1, 1), None)
+    };
+    match (result.termination, result.exit_code) {
+        (CommandTermination::TimedOut | CommandTermination::Cancelled, _) => {
+            StepEnd::Unproven(Unproven::TimedOut)
+        }
+        (CommandTermination::Completed, 0) => StepEnd::Succeeded,
+        (CommandTermination::Completed, 1..=124) => StepEnd::Failed,
+        (CommandTermination::Completed, code) if code >= 128 => {
+            StepEnd::Unproven(Unproven::Unattributed)
+        }
+        (CommandTermination::Completed, _) => StepEnd::Unproven(Unproven::SandboxFailure),
+    }
+}
+
+/// Detail code of a stage that found the patched binary no longer the one
+/// the build produced.
+const PATCHED_BINARY_CHANGED: &str = "patched_binary_changed";
+
+/// Whether the patched binary still has the digest its build recorded. An
+/// unreadable binary has not.
+async fn patched_binary_unchanged(context: &VerificationContext, expected: &str) -> bool {
+    let unchanged = patched_binary_digest(context)
+        .await
+        .is_some_and(|digest| digest == expected);
+    if !unchanged {
+        tracing::error!("the patched binary changed after its build; not executing it");
+    }
+    unchanged
+}
+
+/// The digest of the patched binary, or `None` when it cannot be read.
+async fn patched_binary_digest(context: &VerificationContext) -> Option<String> {
+    let patched_path = context.patched_binary();
+    match tokio::task::spawn_blocking(move || sha256_file(&patched_path)).await {
+        Ok(Ok(digest)) => Some(digest),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "patched binary digest failed");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "patched binary digest task failed");
+            None
+        }
     }
 }
 
@@ -1148,6 +1295,7 @@ async fn stage_patched_replay(
     runtime: &Arc<dyn RuntimeAdapter>,
     context: &VerificationContext,
     opts: &SandboxOptions,
+    patched_sha256: &str,
 ) -> VerificationStageEvidence {
     let spec = &context.binding.verification_spec;
     let Some(reproducer) = sandbox_path(&context.run_root, SANDBOX_EVIDENCE, &context.reproducer)
@@ -1155,6 +1303,9 @@ async fn stage_patched_replay(
         tracing::warn!("the reproducer is not retained in the run's evidence");
         return inconclusive("patched_replay_runtime_error", 1);
     };
+    if !patched_binary_unchanged(context, patched_sha256).await {
+        return inconclusive(PATCHED_BINARY_CHANGED, 1);
+    }
     match runtime
         .as_ref()
         .run_command_opts(
@@ -1165,10 +1316,14 @@ async fn stage_patched_replay(
         )
         .await
     {
-        Ok(result) => match replay_outcome(&result) {
+        Ok(result) => match replay_outcome(
+            &result,
+            input_name(&context.reproducer),
+            context.finding_is_memory_kill,
+        ) {
             ReplayOutcome::Crashed => failed("patched_replay_crashed", 1, 1),
             ReplayOutcome::Clean => passed("patched_replay_clean", 1),
-            ReplayOutcome::Inconclusive => inconclusive("patched_replay_timeout", 1),
+            ReplayOutcome::Unproven(why) => inconclusive(&why.detail("patched_replay"), 1),
         },
         Err(error) => {
             tracing::warn!(%error, "patched replay command failed");
@@ -1183,6 +1338,7 @@ async fn stage_regression(
     runtime: &Arc<dyn RuntimeAdapter>,
     context: &VerificationContext,
     opts: &SandboxOptions,
+    patched_sha256: &str,
 ) -> VerificationStageEvidence {
     let spec = &context.binding.verification_spec;
     let entries = list_corpus(&context.corpus_dir, spec.max_regression_cases);
@@ -1198,6 +1354,11 @@ async fn stage_regression(
             inconclusive_run = true;
             continue;
         };
+        // Each replay runs in the build directory and may rewrite the binary
+        // the next one executes.
+        if !patched_binary_unchanged(context, patched_sha256).await {
+            return inconclusive(PATCHED_BINARY_CHANGED, entries.len());
+        }
         match runtime
             .as_ref()
             .run_command_opts(
@@ -1208,11 +1369,13 @@ async fn stage_regression(
             )
             .await
         {
-            Ok(result) => match replay_outcome(&result) {
-                ReplayOutcome::Crashed => crashes += 1,
-                ReplayOutcome::Clean => {}
-                ReplayOutcome::Inconclusive => inconclusive_run = true,
-            },
+            Ok(result) => {
+                match replay_outcome(&result, input_name(entry), context.finding_is_memory_kill) {
+                    ReplayOutcome::Crashed => crashes += 1,
+                    ReplayOutcome::Clean => {}
+                    ReplayOutcome::Unproven(_) => inconclusive_run = true,
+                }
+            }
             Err(_) => inconclusive_run = true,
         }
     }
@@ -1232,6 +1395,7 @@ async fn stage_follow_up_fuzz(
     runtime: &Arc<dyn RuntimeAdapter>,
     context: &VerificationContext,
     opts: &SandboxOptions,
+    patched_sha256: &str,
 ) -> VerificationStageEvidence {
     let spec = &context.binding.verification_spec;
     let Some(retained_corpus) =
@@ -1276,19 +1440,23 @@ async fn stage_follow_up_fuzz(
     let opts = &opts;
     let mut limits = resource_limits(spec, spec.follow_up_fuzz_seconds + FOLLOW_UP_GRACE_SECS);
     limits.env = plan.env;
+    if !patched_binary_unchanged(context, patched_sha256).await {
+        return inconclusive(PATCHED_BINARY_CHANGED, 1);
+    }
     match runtime
         .as_ref()
         .run_command_opts(&plan.command, &context.follow_up_dir, &limits, opts)
         .await
     {
-        Ok(result) => match replay_outcome(&result) {
-            ReplayOutcome::Inconclusive => inconclusive("follow_up_inconclusive", 1),
-            outcome => match plan.findings {
+        Ok(result) => {
+            let outcome = replay_outcome(&result, None, context.finding_is_memory_kill);
+            match plan.findings {
                 // libFuzzer stops with a failing status on its first finding.
-                FollowUpFindings::ExitStatus if outcome == ReplayOutcome::Crashed => {
-                    failed("follow_up_crashed", 1, 1)
-                }
-                FollowUpFindings::ExitStatus => passed("follow_up_clean", 1),
+                FollowUpFindings::ExitStatus => match outcome {
+                    ReplayOutcome::Crashed => failed("follow_up_crashed", 1, 1),
+                    ReplayOutcome::Clean => passed("follow_up_clean", 1),
+                    ReplayOutcome::Unproven(_) => inconclusive("follow_up_inconclusive", 1),
+                },
                 // afl-fuzz keeps fuzzing after a finding and saves it; its own
                 // failing status means it did not fuzz.
                 FollowUpFindings::AflCrashDirectory => {
@@ -1299,14 +1467,14 @@ async fn stage_follow_up_fuzz(
                             .join(AFL_FOLLOW_UP_INSTANCE)
                             .join("crashes"),
                     );
-                    saved_findings_verdict(Some(saved), outcome)
+                    saved_findings_verdict(saved, outcome)
                 }
                 FollowUpFindings::SavedCrashes(engine) => saved_findings_verdict(
                     saved_engine_crashes(engine, &context.follow_up_dir.join(FOLLOW_UP_OUTPUT)),
                     outcome,
                 ),
-            },
-        },
+            }
+        }
         Err(error) => {
             tracing::warn!(%error, "follow-up fuzz command failed");
             inconclusive("follow_up_runtime_error", 1)
@@ -1315,15 +1483,19 @@ async fn stage_follow_up_fuzz(
 }
 
 /// The verdict of an engine that saves its findings and exits cleanly: any
-/// saved finding fails the stage; a pass also needs the engine's own clean
-/// exit, because a failing status means it did not fuzz.
+/// saved finding of a run that ended on its own fails the stage; a pass also
+/// needs the engine's own clean exit, because a failing status means it did
+/// not fuzz. A run the deadline or the sandbox ended proves nothing.
 fn saved_findings_verdict(
     saved: Option<usize>,
     outcome: ReplayOutcome,
 ) -> VerificationStageEvidence {
-    match saved {
-        Some(count) if count > 0 => failed("follow_up_crashed", 1, 1),
-        Some(_) if outcome == ReplayOutcome::Clean => passed("follow_up_clean", 1),
+    match (saved, outcome) {
+        (_, ReplayOutcome::Unproven(Unproven::TimedOut | Unproven::SandboxFailure)) => {
+            inconclusive("follow_up_inconclusive", 1)
+        }
+        (Some(count), _) if count > 0 => failed("follow_up_crashed", 1, 1),
+        (Some(_), ReplayOutcome::Clean) => passed("follow_up_clean", 1),
         _ => inconclusive("follow_up_inconclusive", 1),
     }
 }
@@ -1468,13 +1640,161 @@ fn saved_engine_crashes(engine: hf_core::engine::EngineKind, out: &Path) -> Opti
 }
 
 /// Findings afl-fuzz saved in `crashes`: its `id:...` files, not its README.
-fn saved_afl_crashes(crashes: &Path) -> usize {
-    std::fs::read_dir(crashes).map_or(0, |entries| {
-        entries
-            .flatten()
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with("id:"))
-            .count()
-    })
+/// `None` when the directory cannot be read: afl-fuzz creates it when it
+/// starts fuzzing, so a run without it did not fuzz.
+fn saved_afl_crashes(crashes: &Path) -> Option<usize> {
+    match std::fs::read_dir(crashes) {
+        Ok(entries) => Some(
+            entries
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("id:"))
+                .count(),
+        ),
+        Err(error) => {
+            tracing::warn!(path = %crashes.display(), %error, "follow-up crash directory unreadable");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod replay_outcome_tests {
+    use super::*;
+
+    fn completed(exit_code: i32, stderr: &str) -> CommandResult {
+        CommandResult {
+            exit_code,
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+            workspace: PathBuf::from("/work"),
+            termination: CommandTermination::Completed,
+        }
+    }
+
+    const ASAN_REPORT: &str = "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1\n\
+                               SUMMARY: AddressSanitizer: heap-buffer-overflow /work/parser.c:3:5\n";
+
+    #[test]
+    fn the_sandbox_reporting_its_own_failure_is_not_a_crash() {
+        for code in [-1, 125, 126, 127] {
+            assert_eq!(
+                replay_outcome(
+                    &completed(code, "docker: Error response from daemon"),
+                    None,
+                    false
+                ),
+                ReplayOutcome::Unproven(Unproven::SandboxFailure),
+                "exit {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kill_is_a_crash_only_when_the_finding_is_a_memory_limit_kill() {
+        assert_eq!(
+            replay_outcome(&completed(137, ""), None, false),
+            ReplayOutcome::Unproven(Unproven::Unattributed)
+        );
+        assert_eq!(
+            replay_outcome(&completed(137, ""), None, true),
+            ReplayOutcome::Crashed
+        );
+        assert_eq!(
+            replay_outcome(&completed(137, ASAN_REPORT), None, false),
+            ReplayOutcome::Crashed,
+            "a report printed before the kill is the crash"
+        );
+        assert!(is_memory_kill_finding(
+            &hf_crash::classify(hf_crash::OOM_KILL_MARKER).1
+        ));
+        assert!(!is_memory_kill_finding(&"1".repeat(64)));
+    }
+
+    #[test]
+    fn a_crash_is_a_fault_report_or_a_fault_signal() {
+        assert_eq!(
+            replay_outcome(&completed(1, ASAN_REPORT), None, false),
+            ReplayOutcome::Crashed
+        );
+        assert_eq!(
+            replay_outcome(&completed(139, ""), None, false),
+            ReplayOutcome::Crashed
+        );
+        assert_eq!(
+            replay_outcome(&completed(134, ""), None, false),
+            ReplayOutcome::Crashed
+        );
+        assert_eq!(
+            replay_outcome(&completed(1, "usage: parser FILE"), None, false),
+            ReplayOutcome::Unproven(Unproven::Unattributed)
+        );
+        assert_eq!(
+            replay_outcome(&completed(0, ""), None, false),
+            ReplayOutcome::Clean
+        );
+        let mut timed_out = completed(-1, "");
+        timed_out.termination = CommandTermination::TimedOut;
+        assert_eq!(
+            replay_outcome(&timed_out, None, false),
+            ReplayOutcome::Unproven(Unproven::TimedOut)
+        );
+    }
+
+    /// honggfuzz names a saved input after the signal of its run; a driver
+    /// that echoes that name has not reported a fault.
+    #[test]
+    fn the_input_name_is_not_a_fault_report() {
+        let name = "SIGSEGV.PC.aaaa.STACK.1f57aa010.CODE.1.ADDR.0.INSTR.mov.fuzz";
+        let echoed = completed(1, &format!("Running: /evidence/out/{name}\n"));
+        assert_eq!(
+            replay_outcome(&echoed, Some(name), false),
+            ReplayOutcome::Unproven(Unproven::Unattributed)
+        );
+    }
+
+    #[test]
+    fn only_the_tools_own_failure_statuses_fail_a_patch_or_build() {
+        let end = |code: i32| step_end(Ok(completed(code, "")), "build");
+        assert!(matches!(end(0), StepEnd::Succeeded));
+        assert!(matches!(end(1), StepEnd::Failed));
+        assert!(matches!(end(2), StepEnd::Failed));
+        for code in [-1, 125, 126, 127] {
+            assert!(
+                matches!(end(code), StepEnd::Unproven(Unproven::SandboxFailure)),
+                "exit {code}"
+            );
+        }
+        assert!(matches!(
+            end(137),
+            StepEnd::Unproven(Unproven::Unattributed)
+        ));
+        assert!(matches!(
+            step_end(Err(ClassifiedError::Sandbox("down".to_owned())), "build"),
+            StepEnd::Unproven(Unproven::SandboxFailure)
+        ));
+    }
+
+    #[test]
+    fn a_follow_up_the_sandbox_ended_does_not_count_its_saved_findings() {
+        let sandbox = ReplayOutcome::Unproven(Unproven::SandboxFailure);
+        assert_eq!(
+            saved_findings_verdict(Some(1), sandbox).status,
+            VerificationStageStatus::Inconclusive
+        );
+        let unattributed = ReplayOutcome::Unproven(Unproven::Unattributed);
+        assert_eq!(
+            saved_findings_verdict(Some(1), unattributed).status,
+            VerificationStageStatus::Failed
+        );
+        assert_eq!(
+            saved_findings_verdict(Some(0), unattributed).status,
+            VerificationStageStatus::Inconclusive
+        );
+        assert_eq!(
+            saved_findings_verdict(Some(0), ReplayOutcome::Clean).status,
+            VerificationStageStatus::Passed
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1665,10 +1985,20 @@ mod follow_up_tests {
     #[test]
     fn only_saved_afl_findings_count_as_crashes() {
         let directory = tempfile::tempdir().unwrap();
-        assert_eq!(saved_afl_crashes(&directory.path().join("missing")), 0);
         std::fs::write(directory.path().join("README.txt"), "").unwrap();
-        assert_eq!(saved_afl_crashes(directory.path()), 0);
+        assert_eq!(saved_afl_crashes(directory.path()), Some(0));
         std::fs::write(directory.path().join("id:000000,sig:06,src:000001"), "x").unwrap();
-        assert_eq!(saved_afl_crashes(directory.path()), 1);
+        assert_eq!(saved_afl_crashes(directory.path()), Some(1));
+    }
+
+    /// afl-fuzz creates its crash directory when it starts fuzzing. Without
+    /// it the run did not fuzz, so a clean exit proves nothing about the patch.
+    #[test]
+    fn a_follow_up_without_an_afl_crash_directory_is_not_clean() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = saved_afl_crashes(&directory.path().join("missing"));
+        assert_eq!(missing, None);
+        let verdict = saved_findings_verdict(missing, ReplayOutcome::Clean);
+        assert_eq!(verdict.status, VerificationStageStatus::Inconclusive);
     }
 }

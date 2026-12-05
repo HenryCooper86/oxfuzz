@@ -122,6 +122,8 @@ impl ProviderPool for ScriptedPool {
 struct TestBackend {
     pool: Option<Arc<dyn ProviderPool>>,
     approve: bool,
+    /// When set, only this tool is approved; every other approval is declined.
+    approve_only: Option<String>,
     tool_result: Option<String>,
     usage: Mutex<Vec<hf_core::types::TokenUsage>>,
     agents_dir: std::path::PathBuf,
@@ -133,6 +135,7 @@ impl TestBackend {
         Arc::new(Self {
             pool,
             approve: true,
+            approve_only: None,
             tool_result: None,
             usage: Mutex::new(Vec::new()),
             agents_dir: std::path::PathBuf::from("config/agents"),
@@ -144,6 +147,7 @@ impl TestBackend {
         Arc::new(Self {
             pool: Some(pool),
             approve: true,
+            approve_only: None,
             tool_result: Some(tool_result),
             usage: Mutex::new(Vec::new()),
             agents_dir: std::path::PathBuf::from("config/agents"),
@@ -159,6 +163,7 @@ impl TestBackend {
         Arc::new(Self {
             pool: Some(pool),
             approve: true,
+            approve_only: None,
             tool_result: Some(tool_result),
             usage: Mutex::new(Vec::new()),
             agents_dir: std::path::PathBuf::from("config/agents"),
@@ -170,6 +175,7 @@ impl TestBackend {
         Arc::new(Self {
             pool: Some(pool),
             approve: false,
+            approve_only: None,
             tool_result: None,
             usage: Mutex::new(Vec::new()),
             agents_dir: std::path::PathBuf::from("config/agents"),
@@ -181,6 +187,7 @@ impl TestBackend {
         Arc::new(Self {
             pool: Some(pool),
             approve: true,
+            approve_only: None,
             tool_result: None,
             usage: Mutex::new(Vec::new()),
             agents_dir,
@@ -204,8 +211,11 @@ impl AgentBackend for TestBackend {
         self.usage.lock().await.push(usage.clone());
     }
 
-    async fn approve_tool(&self, _tool: &str, _agent: &str) -> bool {
-        self.approve
+    async fn approve_tool(&self, tool: &str, _agent: &str) -> bool {
+        match &self.approve_only {
+            Some(only) => only == tool,
+            None => self.approve,
+        }
     }
 
     async fn dispatch_tool(
@@ -1508,4 +1518,119 @@ async fn a_delegated_sub_agent_observes_the_parent_turn_cancellation() {
         result,
         Err(hf_core::error::ClassifiedError::Cancelled)
     ));
+}
+
+fn final_of(events: &[AgentEvent]) -> String {
+    events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::Complete { content } => Some(content.clone()),
+            _ => None,
+        })
+        .expect("a completion was emitted")
+}
+
+#[tokio::test]
+async fn a_plain_answer_embedding_a_json_object_is_the_final_answer() {
+    let answer = r#"Found 2 crashes: {"kind":"heap-overflow","count":2}"#;
+    let agent = agent_with(vec![answer], Some(std::env::temp_dir()));
+    let sink = CollectingSink::new();
+    let out = agent.run_turn(vec![], "report", &sink).await.unwrap();
+    assert_eq!(out, answer);
+    assert_eq!(final_of(&sink.events().await), answer);
+}
+
+#[tokio::test]
+async fn a_fenced_json_block_and_a_bare_empty_object_are_final_answers() {
+    for answer in ["Result:\n```json\n{\"count\":2}\n```", "{}"] {
+        let agent = agent_with(vec![answer], Some(std::env::temp_dir()));
+        let sink = CollectingSink::new();
+        let out = agent.run_turn(vec![], "report", &sink).await.unwrap();
+        assert_eq!(out, answer);
+    }
+}
+
+#[tokio::test]
+async fn a_declined_required_tool_does_not_satisfy_the_completion_requirement() {
+    // The first harness call is schema-invalid (no `target`), so it never runs.
+    let pool = Arc::new(ScriptedPool::new(vec![
+        r#"{"tool":"harness","args":{}}"#,
+        r#"{"final":"early answer"}"#,
+        r#"{"tool":"harness","args":{"target":"x"}}"#,
+        r#"{"final":"real answer"}"#,
+    ]));
+    let dyn_pool: Arc<dyn ProviderPool> = pool;
+    let backend = TestBackend::with_tool_result(dyn_pool, "harness qualified".to_owned());
+    let mut def = hf_agent::AgentRegistry::builtin().default_agent();
+    def.completion_requirement = Some(hf_agent::CompletionRequirement {
+        tool: "harness".to_owned(),
+        reminder: "REMINDER: call harness before finishing".to_owned(),
+    });
+    let agent = Agent::with_definition(backend, Some(std::env::temp_dir()), def);
+    let sink = CollectingSink::new();
+    let out = agent.run_turn(vec![], "go", &sink).await.unwrap();
+    assert_eq!(out, "real answer");
+}
+
+#[tokio::test]
+async fn a_tool_step_without_args_runs_with_an_empty_object() {
+    let pool: Arc<dyn ProviderPool> = Arc::new(ScriptedPool::new(vec![
+        r#"{"tool":"discover"}"#,
+        r#"{"final":"done"}"#,
+    ]));
+    let backend = TestBackend::with_tool_result(pool, "discovered".to_owned());
+    let agent = Agent::new(backend, Some(std::env::temp_dir()));
+    let sink = CollectingSink::new();
+    agent.run_turn(vec![], "go", &sink).await.unwrap();
+    assert_eq!(last_tool_summary(&sink.events().await), "discovered");
+}
+
+#[tokio::test]
+async fn extra_json_steps_in_one_reply_are_reported_as_not_executed() {
+    let reply =
+        "{\"tool\":\"discover\",\"args\":{}}\n{\"tool\":\"triage\",\"args\":{\"target\":\"p\"}}";
+    let pool = Arc::new(ScriptedPool::new(vec![reply, r#"{"final":"done"}"#]));
+    let captured = Arc::clone(&pool);
+    let provider: Arc<dyn ProviderPool> = pool;
+    let backend = TestBackend::with_tool_result(provider, "ok".to_owned());
+    let agent = Agent::new(backend, Some(std::env::temp_dir()));
+    let sink = CollectingSink::new();
+    agent.run_turn(vec![], "go", &sink).await.unwrap();
+    let names: Vec<String> = tool_calls(&sink.events().await)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(names, ["discover"]);
+    let requests = captured.requests.lock().await;
+    let feedback = requests[1].messages.last().expect("tool result feedback");
+    assert!(
+        feedback.content.contains("triage") && feedback.content.contains("not executed"),
+        "the model must learn the extra step did not run: {}",
+        feedback.content
+    );
+}
+
+#[tokio::test]
+async fn a_delegated_agent_inherits_manual_autonomy() {
+    let pool = Arc::new(ScriptedPool::new(vec![
+        r#"{"tool":"delegate","args":{"agent":"target-scout","task":"scout"}}"#,
+        r#"{"tool":"discover","args":{}}"#,
+        r#"{"final":"scout done"}"#,
+        r#"{"final":"parent done"}"#,
+    ]));
+    let captured = Arc::clone(&pool);
+    let provider: Arc<dyn ProviderPool> = pool;
+    let mut backend = TestBackend::with_tool_result(provider, "ran".to_owned());
+    Arc::get_mut(&mut backend).unwrap().approve_only = Some("delegate".to_owned());
+    let mut def = hf_agent::AgentRegistry::builtin().default_agent();
+    def.autonomy = hf_agent::Autonomy::Manual;
+    let agent = Agent::with_definition(backend, Some(std::env::temp_dir()), def);
+    let sink = CollectingSink::new();
+    agent.run_turn(vec![], "go", &sink).await.unwrap();
+    let requests = captured.requests.lock().await;
+    let scout_feedback = &requests[2].messages.last().unwrap().content;
+    assert!(
+        scout_feedback.contains("approval declined"),
+        "the delegated agent must be gated like its Manual parent: {scout_feedback}"
+    );
 }

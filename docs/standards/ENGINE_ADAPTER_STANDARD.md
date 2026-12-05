@@ -115,6 +115,7 @@ on standard input, and is also given the input file wherever one exists:
 | --- | --- | --- |
 | Fuzz run | `<binary> <out>/<instance>/.cur_input` | the input (stdin mode) |
 | `afl-showmap` (batch) | `<binary> <input>` | `<input>` |
+| `afl-tmin` | `<binary>` | the input (stdin mode) |
 | `afl-cmin` | `<binary>` | the input (stdin mode) |
 | Reproduction | `<binary> <input>` | `<input>` |
 
@@ -124,7 +125,7 @@ name it: `-f` turns stdin mode off. A shared-memory harness (`__AFL_FUZZ_INIT`)
 still receives every input through shared memory in both modes (4.09c,
 afl-fuzz.c's `use_shmem_fuzz` switch). The delivery is derived from the
 harness source, recorded on the run as `FuzzRunConfig.stdin_input`, and a
-replayed run reuses the recorded value. The service derives all four forms
+replayed run reuses the recorded value. The service derives all five forms
 from one place (`CrashReplay`), so a harness is fed the same way by each.
 
 ### 3.3 Per-Input Timeout
@@ -154,6 +155,16 @@ Precedence over `extra_args`: an explicit `input_timeout` is emitted *after*
 repeated flag, so the configured timeout is never silently overridden by the
 escape hatch; when `input_timeout` is `None`, `extra_args` remains the only
 source of a timeout flag.
+
+A honggfuzz replay of a retained input (regression rerun) runs under the
+timeout recorded on the run, rounded up the same way; a run without a recorded
+timeout is replayed under 5 s.
+
+Memory: libFuzzer is given `-rss_limit_mb` derived from the sandbox limit the
+way honggfuzz derives `--rlimit_rss` (three quarters of the per-process share
+of `max_mem_mb`, one share per fork-mode child), so an out-of-memory input is
+reported and saved by libFuzzer instead of the kernel killing the container.
+It precedes `extra_args`, so an explicit `-rss_limit_mb` there wins.
 
 Hang findings surface as `EngineStats.hangs` (AFL++ `saved_hangs` from
 `fuzzer_stats`, honggfuzz's `Timeouts` tick) and in the run summary's `hangs`

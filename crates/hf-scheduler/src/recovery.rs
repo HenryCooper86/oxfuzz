@@ -134,8 +134,13 @@ impl RecoveryCheckpoint {
                 if expression != saved_expression || timezone != saved_timezone {
                     return false;
                 }
-                let cron = crate::cron::CronSchedule::new(expression).with_timezone(timezone);
-                if !cron.is_valid() || !cron.matches(&self.batch.first_fire) {
+                let Some(cron) = crate::cron::CronSchedule::new(expression)
+                    .with_timezone(timezone)
+                    .parse()
+                else {
+                    return false;
+                };
+                if !cron.matches(&self.batch.first_fire) {
                     return false;
                 }
                 let elapsed = self
@@ -246,13 +251,16 @@ pub(crate) fn recover_missed(store: &ScheduleStore, now: DateTime<Utc>) -> Recov
             }
         };
 
-        let Some((first_fire, cadence, missed_count, latest_due)) =
-            missed_occurrences(schedule, last_fire, now)
-        else {
+        let Some(missed) = missed_occurrences(
+            schedule,
+            last_fire,
+            now,
+            schedule.policies.effective_missed_policy(),
+        ) else {
             continue;
         };
-        match schedule.policies.effective_missed_policy() {
-            MissedPolicy::Skip => {
+        match missed {
+            Missed::Latest(latest_due) => {
                 info!(schedule_id = %schedule.id, "Missed schedule, advancing (policy=skip)");
                 plan.result.skipped.push(schedule.id.clone());
                 plan.advances.push(RecoveryAdvance {
@@ -260,7 +268,7 @@ pub(crate) fn recover_missed(store: &ScheduleStore, now: DateTime<Utc>) -> Recov
                     last_fire: latest_due,
                 });
             }
-            MissedPolicy::CatchUp => {
+            Missed::Any => {
                 info!(schedule_id = %schedule.id, "Missed schedule, catching up (policy=catch_up)");
                 plan.batches.push(RecoveryBatch::single(schedule, now));
                 plan.result.caught_up.push(schedule.id.clone());
@@ -269,7 +277,12 @@ pub(crate) fn recover_missed(store: &ScheduleStore, now: DateTime<Utc>) -> Recov
                     last_fire: now,
                 });
             }
-            MissedPolicy::Backfill => {
+            Missed::All {
+                first_fire,
+                cadence,
+                count: missed_count,
+                latest_due,
+            } => {
                 info!(
                     schedule_id = %schedule.id,
                     missed_count,
@@ -331,11 +344,30 @@ fn add_intervals(start: DateTime<Utc>, interval: Duration, count: u64) -> Option
     start.checked_add_signed(Duration::try_seconds(seconds)?)
 }
 
+/// What one missed-fire policy needs to know about the occurrences missed
+/// since a schedule's cursor.
+enum Missed {
+    /// `Skip`: the latest missed occurrence.
+    Latest(DateTime<Utc>),
+    /// `CatchUp`: at least one occurrence was missed.
+    Any,
+    /// `Backfill`: every missed occurrence.
+    All {
+        first_fire: DateTime<Utc>,
+        cadence: RecoveryCadence,
+        count: u64,
+        latest_due: DateTime<Utc>,
+    },
+}
+
+/// Describe the occurrences missed after `last_fire` up to `now`, computing
+/// only what `policy` uses: only `Backfill` walks each missed occurrence.
 fn missed_occurrences(
     schedule: &Schedule,
     last_fire: DateTime<Utc>,
     now: DateTime<Utc>,
-) -> Option<(DateTime<Utc>, RecoveryCadence, u64, DateTime<Utc>)> {
+    policy: MissedPolicy,
+) -> Option<Missed> {
     match &schedule.trigger {
         TriggerConfig::Interval { interval_secs } => {
             let interval = crate::interval::IntervalSchedule::new(*interval_secs).duration()?;
@@ -353,43 +385,83 @@ fn missed_occurrences(
             }
             let first_fire = last_fire.checked_add_signed(interval)?;
             let latest_due = add_intervals(last_fire, interval, missed_count)?;
-            Some((
-                first_fire,
-                RecoveryCadence::Fixed(interval),
-                missed_count,
-                latest_due,
-            ))
+            Some(match policy {
+                MissedPolicy::Skip => Missed::Latest(latest_due),
+                MissedPolicy::CatchUp => Missed::Any,
+                MissedPolicy::Backfill => Missed::All {
+                    first_fire,
+                    cadence: RecoveryCadence::Fixed(interval),
+                    count: missed_count,
+                    latest_due,
+                },
+            })
         }
         TriggerConfig::Cron {
             expression,
             timezone,
         } => {
-            let cron = crate::cron::CronSchedule::new(expression).with_timezone(timezone);
+            let cron = crate::cron::CronSchedule::new(expression)
+                .with_timezone(timezone)
+                .parse()?;
             let first_fire = cron.next_fire(last_fire)?;
             if first_fire > now {
                 return None;
             }
-            let mut latest_due = first_fire;
-            let mut missed_count = 1_u64;
-            while let Some(next) = cron.next_fire(latest_due) {
-                if next <= latest_due || next > now {
-                    break;
+            Some(match policy {
+                MissedPolicy::Skip => {
+                    Missed::Latest(latest_cron_occurrence(&cron, first_fire, now))
                 }
-                latest_due = next;
-                missed_count = missed_count.saturating_add(1);
-            }
-            Some((
-                first_fire,
-                RecoveryCadence::Cron {
-                    expression: expression.clone(),
-                    timezone: timezone.clone(),
-                },
-                missed_count,
-                latest_due,
-            ))
+                MissedPolicy::CatchUp => Missed::Any,
+                MissedPolicy::Backfill => {
+                    let (count, latest_due) = walk_cron_occurrences(&cron, first_fire, now);
+                    Missed::All {
+                        first_fire,
+                        cadence: RecoveryCadence::Cron {
+                            expression: expression.clone(),
+                            timezone: timezone.clone(),
+                        },
+                        count,
+                        latest_due,
+                    }
+                }
+            })
         }
         TriggerConfig::OneTime { .. } | TriggerConfig::Event { .. } => None,
     }
+}
+
+/// The latest occurrence from `first_fire` up to `now`, found by one backward
+/// search. The forward walk remains the fallback for a backward result the
+/// forward search would not reach from it, such as an ambiguous local time.
+fn latest_cron_occurrence(
+    cron: &crate::cron::ParsedCron,
+    first_fire: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> DateTime<Utc> {
+    cron.latest_at_or_before(now)
+        .filter(|latest| {
+            *latest >= first_fire && cron.next_fire(*latest).is_none_or(|next| next > now)
+        })
+        .unwrap_or_else(|| walk_cron_occurrences(cron, first_fire, now).1)
+}
+
+/// Count the occurrences from `first_fire` up to `now`, returning the count
+/// and the latest of them.
+fn walk_cron_occurrences(
+    cron: &crate::cron::ParsedCron,
+    first_fire: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> (u64, DateTime<Utc>) {
+    let mut latest_due = first_fire;
+    let mut missed_count = 1_u64;
+    while let Some(next) = cron.next_fire(latest_due) {
+        if next <= latest_due || next > now {
+            break;
+        }
+        latest_due = next;
+        missed_count = missed_count.saturating_add(1);
+    }
+    (missed_count, latest_due)
 }
 
 fn trigger_type(schedule: &Schedule) -> TriggerType {
@@ -545,6 +617,117 @@ mod tests {
             plan.advances[0].last_fire.to_rfc3339(),
             "2026-04-01T01:00:00+00:00"
         );
+    }
+
+    fn every_minute_cron(
+        policy: MissedPolicy,
+        down_for: Duration,
+    ) -> (ScheduleStore, DateTime<Utc>) {
+        let now = DateTime::parse_from_rfc3339("2026-09-10T12:34:56Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut schedule = Schedule::new(
+            "minutely",
+            "minutely",
+            TriggerConfig::Cron {
+                expression: "* * * * *".to_owned(),
+                timezone: "Europe/Berlin".to_owned(),
+            },
+            "wf",
+        )
+        .with_policies(SchedulePolicies {
+            missed_policy: Some(policy),
+            ..SchedulePolicies::default()
+        });
+        schedule.last_fire = Some(now - down_for);
+        let mut store = ScheduleStore::new();
+        store.register(schedule);
+        (store, now)
+    }
+
+    #[test]
+    fn skipping_a_long_cron_outage_does_not_walk_each_missed_occurrence() {
+        let (store, now) = every_minute_cron(MissedPolicy::Skip, Duration::days(365));
+        crate::cron::reset_evaluation_counts();
+
+        let plan = recover_missed(&store, now);
+
+        assert_eq!(plan.trigger_count(), 0);
+        assert_eq!(plan.result.skipped, ["minutely"]);
+        assert_eq!(
+            plan.advances[0].last_fire.to_rfc3339(),
+            "2026-09-10T12:34:00+00:00"
+        );
+        let (parses, searches) = crate::cron::evaluation_counts();
+        assert_eq!(parses, 1);
+        assert!(searches <= 4, "{searches} occurrence searches");
+    }
+
+    #[test]
+    fn catching_up_a_long_cron_outage_does_not_walk_each_missed_occurrence() {
+        let (store, now) = every_minute_cron(MissedPolicy::CatchUp, Duration::days(365));
+        crate::cron::reset_evaluation_counts();
+
+        let plan = recover_missed(&store, now);
+
+        assert_eq!(plan.trigger_count(), 1);
+        assert_eq!(plan.advances[0].last_fire, now);
+        let (parses, searches) = crate::cron::evaluation_counts();
+        assert_eq!(parses, 1);
+        assert!(searches <= 4, "{searches} occurrence searches");
+    }
+
+    #[test]
+    fn skip_finds_the_same_latest_occurrence_as_the_walk_across_daylight_saving() {
+        let at = |text: &str| {
+            DateTime::parse_from_rfc3339(text)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        for (expression, timezone) in [
+            ("*/30 * * * *", "Europe/Berlin"),
+            ("30 2 * * *", "Europe/Berlin"),
+            ("0 1 * * *", "America/New_York"),
+            ("15 * * * *", "Australia/Lord_Howe"),
+        ] {
+            let cron = crate::cron::CronSchedule::new(expression)
+                .with_timezone(timezone)
+                .parse()
+                .unwrap();
+            for now in [
+                "2026-03-29T00:59:00Z",
+                "2026-03-29T01:30:00Z",
+                "2026-03-08T06:59:00Z",
+                "2026-04-05T15:20:00Z",
+                "2026-10-25T00:45:00Z",
+                "2026-10-25T01:15:00Z",
+                "2026-11-01T05:30:00Z",
+                "2026-11-01T06:30:00Z",
+            ] {
+                let now = at(now);
+                let first_fire = cron.next_fire(now - Duration::days(2)).unwrap();
+                assert_eq!(
+                    latest_cron_occurrence(&cron, first_fire, now),
+                    walk_cron_occurrences(&cron, first_fire, now).1,
+                    "{expression} in {timezone} at {now}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cron_backfill_parses_its_expression_once() {
+        let (store, now) = every_minute_cron(MissedPolicy::Backfill, Duration::minutes(150));
+        crate::cron::reset_evaluation_counts();
+
+        let plan = recover_missed(&store, now);
+
+        assert_eq!(plan.result.backfilled, [("minutely".to_owned(), 150)]);
+        assert_eq!(
+            plan.advances[0].last_fire.to_rfc3339(),
+            "2026-09-10T12:34:00+00:00"
+        );
+        assert_eq!(crate::cron::evaluation_counts().0, 1);
     }
 
     #[test]

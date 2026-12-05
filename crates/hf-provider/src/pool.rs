@@ -512,18 +512,24 @@ const MAX_IN_CALL_BACKOFF: Duration = Duration::from_secs(2);
 
 /// Backoff before the `attempt`-th in-call retry: a provider-supplied
 /// `Retry-After` (rate limit) wins, otherwise exponential from a modest base,
-/// both capped at [`MAX_IN_CALL_BACKOFF`].
-fn in_call_backoff(attempt: usize, class: &error_classifier::StandardError) -> Duration {
+/// capped at [`MAX_IN_CALL_BACKOFF`].
+///
+/// `None` when the provider asked for longer than the cap: resending sooner
+/// than it said only gets refused again, so the caller freezes the provider and
+/// fails over instead of retrying in place.
+fn in_call_backoff(attempt: usize, class: &error_classifier::StandardError) -> Option<Duration> {
     if let error_classifier::StandardError::RateLimited {
         retry_after: Some(delay),
     } = class
     {
-        return (*delay).min(MAX_IN_CALL_BACKOFF);
+        return (*delay <= MAX_IN_CALL_BACKOFF).then_some(*delay);
     }
     let shift = u32::try_from(attempt.saturating_sub(1)).unwrap_or(0).min(4);
-    Duration::from_millis(250)
-        .saturating_mul(1u32 << shift)
-        .min(MAX_IN_CALL_BACKOFF)
+    Some(
+        Duration::from_millis(250)
+            .saturating_mul(1u32 << shift)
+            .min(MAX_IN_CALL_BACKOFF),
+    )
 }
 
 impl ProviderPoolImpl {
@@ -632,8 +638,10 @@ impl ProviderPoolImpl {
                     attempt += 1;
                     let class = error_classifier::classify_provider_error(&e);
                     if class.is_transient() && attempt < MAX_IN_CALL_ATTEMPTS {
-                        tokio::time::sleep(in_call_backoff(attempt, &class)).await;
-                        continue;
+                        if let Some(delay) = in_call_backoff(attempt, &class) {
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
                     }
                     break e;
                 }
@@ -1155,19 +1163,20 @@ mod tests {
                     retry_after: Some(Duration::from_millis(400))
                 }
             ),
-            Duration::from_millis(400)
+            Some(Duration::from_millis(400))
         );
         // Otherwise exponential from the base...
         assert_eq!(
             in_call_backoff(1, &StandardError::ServerError),
-            Duration::from_millis(250)
+            Some(Duration::from_millis(250))
         );
         assert_eq!(
             in_call_backoff(2, &StandardError::ServerError),
-            Duration::from_millis(500)
+            Some(Duration::from_millis(500))
         );
-        // ...capped, including an over-long Retry-After.
-        assert!(in_call_backoff(20, &StandardError::ServerError) <= MAX_IN_CALL_BACKOFF);
+        // ...capped.
+        assert!(in_call_backoff(20, &StandardError::ServerError) <= Some(MAX_IN_CALL_BACKOFF));
+        // A Retry-After beyond the cap is not retried in place.
         assert_eq!(
             in_call_backoff(
                 1,
@@ -1175,8 +1184,58 @@ mod tests {
                     retry_after: Some(Duration::from_secs(60))
                 }
             ),
-            MAX_IN_CALL_BACKOFF
+            None
         );
+    }
+
+    /// Fails every call with a rate limit that names a long retry delay.
+    struct LongRetryAfter {
+        meta: ProviderMetadata,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for LongRetryAfter {
+        async fn chat_completion(
+            &self,
+            _request: &ChatRequest,
+        ) -> Result<ChatResponse, ProviderError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Err(ProviderError::RateLimited {
+                provider: self.meta.id.to_string(),
+                retry_after_secs: 30,
+            })
+        }
+
+        async fn chat_completion_stream(
+            &self,
+            _request: &ChatRequest,
+        ) -> Result<ChatStreamResponse, ProviderError> {
+            unreachable!("not streamed")
+        }
+
+        fn metadata(&self) -> &ProviderMetadata {
+            &self.meta
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn long_retry_after_freezes_instead_of_retrying_in_place() {
+        let (donor, _) = MockProvider::flaky("p1", vec!["gen"], 0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn LlmProvider> = Arc::new(LongRetryAfter {
+            meta: donor.metadata().clone(),
+            calls: Arc::clone(&calls),
+        });
+        let pool = ProviderPoolImpl::from_providers(vec![provider], &test_config());
+        let route = RouteRequest {
+            required_tags: vec!["gen".into()],
+            ..Default::default()
+        };
+        let result = pool.chat_completion(&test_request(), &route).await;
+        assert!(matches!(result, Err(ProviderError::RateLimited { .. })));
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "no in-place retry");
+        assert!(pool.providers[0].freeze_manager.is_frozen());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1660,6 +1719,27 @@ mod tests {
 
         assert_eq!(thawed, 0);
         assert!(pool.provider_statuses().await[0].is_frozen);
+    }
+
+    #[tokio::test]
+    async fn failed_health_ping_keeps_a_long_retry_after_freeze() {
+        let pool = ProviderPoolImpl::from_providers(
+            vec![MockProvider::failing("p1", vec!["gen"])],
+            &test_config(),
+        );
+        pool.providers[0]
+            .freeze_manager
+            .freeze("rate limited".into(), Some(Duration::from_hours(1)));
+
+        assert_eq!(pool.thaw_frozen_providers().await, 0);
+
+        let status = &pool.provider_statuses().await[0];
+        assert!(status.is_frozen);
+        let remaining = status.thaw_at.expect("temporary freeze") - chrono::Utc::now();
+        assert!(
+            remaining > chrono::Duration::minutes(59),
+            "a failed ping shortened the freeze to {remaining}"
+        );
     }
 
     #[tokio::test]

@@ -7,17 +7,13 @@ description = "BM25 retrieval over chunked project source and documentation"
 
 [dependencies]
 hf-core = { workspace = true }
-async-trait = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
-thiserror = { workspace = true }
-uuid = { workspace = true }
 tracing = { workspace = true }
-chrono = { workspace = true }
 sha2 = { workspace = true }
 jieba-rs = "0.7"
 
 [dev-dependencies]
+serde_json = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

@@ -140,3 +140,56 @@ async fn a_full_concurrency_gate_reports_a_skipped_not_successful_fire() {
     );
     assert_eq!(state.snapshot("gate-full").runs_done, 0);
 }
+
+#[tokio::test]
+async fn a_fire_while_disarmed_is_skipped_before_the_rotation_moves() {
+    let _environment = service::ServiceContainer::workspace_environment_test_gate()
+        .lock()
+        .await;
+    let _restore_environment = SavedEnvironment::capture();
+    let fixture = Fixture::new(TestRuntime::new(Duration::ZERO, false)).await;
+    // Without the environment opt-in, only arming approves a scheduled run.
+    std::env::remove_var("HF_AUTO_APPROVE");
+    let state = Arc::new(
+        CampaignStateStore::try_load(fixture.root.path().join("campaign_state.json")).unwrap(),
+    );
+    let approval = super::run_approval::ScheduledRunApproval::new(
+        Arc::new(|| false),
+        Arc::new(hf_guardrails::EnvApprovalGate),
+    );
+    let dispatcher = FuzzCampaignDispatcher {
+        container: fixture
+            .service
+            .clone()
+            .without_provider_pool()
+            .with_guardrails(hf_guardrails::Guardrails::from_env_with_gate(Arc::new(
+                approval,
+            ))),
+        state: Arc::clone(&state),
+        gate: Arc::new(ConcurrencyGate::new(1)),
+        notifier: Arc::new(Mutex::new(None)),
+        schedules: Arc::new(ScheduleFileStore::new(
+            fixture.root.path().join("schedules.json"),
+        )),
+        manager: Weak::new(),
+    };
+    let mut params = fixture.params();
+    params.schedule_id = "disarmed".into();
+
+    let result = dispatcher
+        .dispatch(CAMPAIGN_KIND, serde_json::to_value(params).unwrap())
+        .await
+        .unwrap();
+
+    assert!(result.skipped, "{result:?}");
+    assert!(result.summary.contains("scheduler not armed"), "{result:?}");
+    assert_eq!(
+        state.snapshot("disarmed"),
+        super::CampaignRuntimeState::default(),
+        "a refused fire must not move the target rotation"
+    );
+    assert_eq!(
+        *fixture.runtime.durations.lock().unwrap(),
+        Vec::<u64>::new()
+    );
+}

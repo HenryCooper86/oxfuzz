@@ -111,7 +111,7 @@ max_duration_secs = 7200
 # qualification proceed without the mandatory independent LLM pre-execution
 # review -- the offline / no-provider-key path. Off by default and never
 # implied: the per-invocation `oxfuzz harness --no-llm-review` flag opts in
-# without this setting. Residual risk when enabled: only the 16-rule lexical
+# without this setting. Residual risk when enabled: only the 17-rule lexical
 # lint and the human promotion gate stand between generated harness code and
 # the sandbox. Every bypass is persisted as a marked review record
 # (verdict "bypassed", reviewer "none") and a guardrail policy-decision row;
@@ -178,11 +178,28 @@ min_similarity_threshold = 0.65
 retrieval_strategy = "hybrid" # hybrid | keyword; semantic needs embeddings
 bm25_weight = 1.0
 vector_weight = 1.0
+# Embedding pipeline, off by default (BM25-only retrieval works offline). When
+# enabled, chunks and queries are embedded through an OpenAI-compatible
+# endpoint; the base URL also covers Azure and Ollama. The key is read from the
+# environment variable named by embedding_api_key_env.
+embedding_enabled = false
+embedding_model = "text-embedding-3-small"
+embedding_dimensions = 1536
+embedding_base_url = "https://api.openai.com/v1"
+embedding_api_key_env = "OPENAI_API_KEY"
+embedding_max_tokens = 0 # 0 caps chunks at l2_max_tokens; else the model's context window
 
 # Embedding HTTP receive budgets, including failed responses.
 [knowledge.embedding_response_body_limits]
 success_bytes = 16777216 # 1..=268435456
 error_bytes = 65536 # 1..=1048576
+
+# Bounds for one concolic enrichment pass. Every value must be greater than zero.
+[concolic]
+max_inputs = 25 # corpus inputs explored per pass
+per_input_timeout_secs = 30
+max_solved_inputs = 200 # solved inputs retained per pass
+total_timeout_secs = 900
 
 # Session tree limits. Additional historical SessionConfig fields were removed
 # because no production lifecycle consumed them.
@@ -251,4 +268,5 @@ timeout_secs = 30
 # max_calls = 30
 # max_tokens = 2000000
 # max_cost_microusd = 5000000 # $5.00; requires positive configured token prices
+# Output cap written into every request; applied only while a limit above is set.
 max_output_tokens = 4096
