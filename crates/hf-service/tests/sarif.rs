@@ -180,15 +180,29 @@ fn absolute_host_paths_outside_project_are_redacted() {
     let doc = crashes_to_sarif(&crashes, "1.0.0", std::path::Path::new("/work"));
     assert_eq!(
         doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
-        "<redacted-host-path>"
+        "redacted-host-path"
     );
+}
+
+#[test]
+fn an_unknown_line_omits_the_region() {
+    let crashes = vec![crash(
+        CrashKind::Asan,
+        CrashSeverity::Exploitable,
+        "heap-buffer-overflow(write)",
+        "/work/src/utf8.c:0:0",
+    )];
+    let doc = crashes_to_sarif(&crashes, "1.0.0", std::path::Path::new("/work"));
+    let location = &doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
+    assert_eq!(location["artifactLocation"]["uri"], "src/utf8.c");
+    assert!(location.get("region").is_none(), "{location}");
 }
 
 #[test]
 fn sandbox_crash_lines_anchor_to_project_relative_files() {
     // The sanitizer reports the path it saw in the sandbox, where the project
     // is mounted at `/work`. That is not a host path and must not be redacted:
-    // a real export of the bundled example read `<redacted-host-path>` and
+    // a real export of the bundled example read `redacted-host-path` and
     // anchored nowhere in code scanning.
     let crashes = vec![crash(
         CrashKind::Asan,
