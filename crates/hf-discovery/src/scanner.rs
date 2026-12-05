@@ -1395,6 +1395,9 @@ fn extract_python_functions(src: &str, path: &Path, out: &mut Vec<TargetCandidat
     // a class; defs push a scope so deeper-nested defs stay non-candidates.
     let mut scopes: Vec<(usize, Option<String>)> = Vec::new();
     let harness_callback = atheris_callback(src);
+    // Open brackets of a `def` or `class` header still unclosed: its
+    // continuation lines carry no scope of their own.
+    let mut header_depth = 0_i32;
     let mut byte_off = 0usize;
     for (idx, raw) in src.split_inclusive('\n').enumerate() {
         let line_start = byte_off;
@@ -1402,6 +1405,10 @@ fn extract_python_functions(src: &str, path: &Path, out: &mut Vec<TargetCandidat
         let line = raw.trim_end_matches(['\n', '\r']);
         let trimmed = line.trim_start();
         if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if header_depth > 0 {
+            header_depth += bracket_balance(trimmed);
             continue;
         }
         let indent = line.len() - trimmed.len();
@@ -1414,6 +1421,7 @@ fn extract_python_functions(src: &str, path: &Path, out: &mut Vec<TargetCandidat
         }
         if let Some(after_class) = trimmed.strip_prefix("class ") {
             scopes.push((indent, Some(read_ident(after_class))));
+            header_depth = bracket_balance(trimmed);
             continue;
         }
         let Some(after_def) = trimmed
@@ -1422,6 +1430,7 @@ fn extract_python_functions(src: &str, path: &Path, out: &mut Vec<TargetCandidat
         else {
             continue;
         };
+        header_depth = bracket_balance(trimmed);
         let class = scopes.last().and_then(|(_, class)| class.as_ref()).cloned();
         let nested_in_def = scopes.last().is_some_and(|(_, class)| class.is_none());
         scopes.push((indent, None));
@@ -1537,16 +1546,31 @@ fn python_input_surface(params: &str) -> InputSurface {
     }
 }
 
+/// Opening minus closing brackets in `text`.
+fn bracket_balance(text: &str) -> i32 {
+    text.chars().fold(0, |depth, ch| match ch {
+        '(' | '[' | '{' => depth + 1,
+        ')' | ']' | '}' => depth - 1,
+        _ => depth,
+    })
+}
+
 /// Python cyclomatic estimate: 1 plus the control-flow keywords in the
 /// indented body. The body is every line indented past `def_indent`; the
 /// first non-blank line back at or left of it ends the block. Lexical, so it
 /// is an estimate, not exact.
 fn python_body_complexity(s: &str, def_indent: usize) -> u32 {
     let mut count = 1u32;
-    for raw in s.split_inclusive('\n').skip(1) {
+    let mut lines = s.split_inclusive('\n');
+    let mut header_depth = lines.next().map_or(0, bracket_balance);
+    for raw in lines {
         let line = raw.trim_end_matches(['\n', '\r']);
         let trimmed = line.trim_start();
         if trimmed.is_empty() {
+            continue;
+        }
+        if header_depth > 0 {
+            header_depth += bracket_balance(trimmed);
             continue;
         }
         if line.len() - trimmed.len() <= def_indent {
@@ -4264,5 +4288,15 @@ func Parse(data []byte) int { return 0 }
             .await
             .unwrap();
         assert!(inventory.candidates.is_empty());
+    }
+
+    #[test]
+    fn python_multi_line_signature_does_not_close_its_scope_or_zero_its_complexity() {
+        let src = "def outer(\n    data,\n    limit=0,\n):\n    def helper(x):\n        return x\n    if data:\n        for b in data:\n            pass\n    return helper(data)\n\n\nclass Codec:\n    def decode(\n        self,\n        data,\n    ):\n        def inner(y):\n            return y\n        if data:\n            return inner(data)\n";
+        let found = python_candidates(src);
+        let symbols: Vec<&str> = found.iter().map(|c| c.symbol.as_str()).collect();
+        assert_eq!(symbols, ["outer", "Codec.decode"]);
+        assert_eq!(found[0].complexity, 3, "if and for in the body");
+        assert_eq!(found[1].complexity, 2, "the if in the body");
     }
 }
