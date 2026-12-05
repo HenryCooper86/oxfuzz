@@ -1180,6 +1180,7 @@ fn atheris_and_jazzer_start_the_artifact_as_one_libfuzzer_process() {
                 "-artifact_prefix=/work/runs/r/out/",
                 "-use_value_profile=1",
                 "-print_final_stats=1",
+                "-rss_limit_mb=1536",
                 "/work/runs/r/corpus",
                 "-max_len=64",
                 "-seed=7",
@@ -1322,4 +1323,46 @@ fn afl_corpus_tools_feed_a_loop_owning_harness_on_stdin() {
         AflDelivery::File,
     );
     assert!(!plain[2].contains("<\"$input\""), "{}", plain[2]);
+}
+
+#[test]
+fn libfuzzer_rss_limit_is_derived_from_the_sandbox_memory_per_child() {
+    // The default sandbox limit equals libFuzzer's own 2048 MB rss limit, so
+    // the kernel would kill the container before libFuzzer could report an
+    // out-of-memory input. The limit is the per-process share honggfuzz uses.
+    let rss = |args: &[String]| -> Vec<String> {
+        args.iter()
+            .filter(|a| a.starts_with("-rss_limit_mb="))
+            .cloned()
+            .collect()
+    };
+    let mut run = cfg(EngineKind::LibFuzzer, 60);
+    run.max_mem_mb = 2048;
+    let args =
+        hf_engine::libfuzzer::build_run_args(&run, "/work/fuzz_bin", "/work/corpus", "/work/out")
+            .unwrap();
+    assert_eq!(rss(&args), ["-rss_limit_mb=1536"]);
+
+    // Fork mode: each of the children gets its share of the one cgroup.
+    run.max_mem_mb = 4096;
+    run.max_cpus = 2;
+    let args =
+        hf_engine::libfuzzer::build_run_args(&run, "/work/fuzz_bin", "/work/corpus", "/work/out")
+            .unwrap();
+    assert_eq!(rss(&args), ["-rss_limit_mb=1536"]);
+
+    // An explicit user value follows the derived one and wins.
+    run.extra_args = vec!["-rss_limit_mb=512".to_owned()];
+    let args =
+        hf_engine::libfuzzer::build_run_args(&run, "/work/fuzz_bin", "/work/corpus", "/work/out")
+            .unwrap();
+    assert_eq!(rss(&args), ["-rss_limit_mb=1536", "-rss_limit_mb=512"]);
+
+    // Single-process launchers get the same limit.
+    let mut run = cfg(EngineKind::Atheris, 60);
+    run.max_mem_mb = 2048;
+    let args =
+        hf_engine::atheris::build_run_args(&run, "/work/fuzz.py", "/work/corpus", "/work/out")
+            .unwrap();
+    assert_eq!(rss(&args), ["-rss_limit_mb=1536"]);
 }

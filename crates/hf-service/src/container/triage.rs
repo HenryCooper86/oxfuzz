@@ -949,6 +949,7 @@ impl ServiceContainer {
         binary_host: &Path,
         input: &Path,
         run_id: Uuid,
+        input_timeout: Option<std::time::Duration>,
     ) -> Option<String> {
         let root = workspace
             .join("runs")
@@ -956,7 +957,7 @@ impl ServiceContainer {
             .join("triage")
             .join("regress_replay");
         let trace = self
-            .run_honggfuzz_replay(workspace, binary_host, input, &root)
+            .run_honggfuzz_replay(workspace, binary_host, input, &root, input_timeout)
             .await;
         // Best effort: the directory is recreated empty by the next replay.
         let _ = std::fs::remove_dir_all(&root);
@@ -975,6 +976,7 @@ impl ServiceContainer {
         binary_host: &Path,
         input: &Path,
         root: &Path,
+        input_timeout: Option<std::time::Duration>,
     ) -> std::io::Result<Option<String>> {
         // A previous replay may have been interrupted; nothing in it is kept.
         let _ = std::fs::remove_dir_all(root);
@@ -988,6 +990,7 @@ impl ServiceContainer {
             &container_input_path(workspace, binary_host),
             &container_input_path(workspace, &input_dir),
             &out_container,
+            input_timeout,
         );
         let limits = hf_core::runtime::ResourceLimits {
             max_mem_mb: 2048,
@@ -1797,7 +1800,12 @@ impl ServiceContainer {
         let honggfuzz_run = latest_run
             .as_ref()
             .filter(|run| run.engine == EngineKind::Honggfuzz)
-            .map(|run| run.id);
+            .map(|run| {
+                (
+                    run.id,
+                    run.config.as_ref().and_then(|config| config.input_timeout),
+                )
+            });
         let mut results = Vec::with_capacity(inputs.len());
         for (crash_id, input) in inputs {
             if !is_regular_file(&input) {
@@ -1805,9 +1813,15 @@ impl ServiceContainer {
             }
             let binary = workspace.join(harness_binary_name(target));
             let trace = match honggfuzz_run {
-                Some(run_id) => {
-                    self.replay_through_honggfuzz_locked(&workspace, &binary, &input, run_id)
-                        .await
+                Some((run_id, input_timeout)) => {
+                    self.replay_through_honggfuzz_locked(
+                        &workspace,
+                        &binary,
+                        &input,
+                        run_id,
+                        input_timeout,
+                    )
+                    .await
                 }
                 None => {
                     self.reproduce_crash_locked(&workspace, &binary, &input)

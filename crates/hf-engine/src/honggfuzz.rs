@@ -194,11 +194,14 @@ pub fn build_run_args(
 /// allocation.
 #[must_use]
 pub fn target_memory_caps_mb(cfg: &FuzzRunConfig) -> Option<(u64, u64)> {
-    if cfg.max_mem_mb == 0 {
-        return None;
-    }
-    let share = cfg.max_mem_mb / u64::from(cfg.max_cpus.max(1));
+    let share = process_memory_share_mb(cfg.max_mem_mb, cfg.max_cpus)?;
     Some(((share * 3 / 4).max(1), (share / 2).max(1)))
+}
+
+/// The share of the sandbox allocation one of `processes` target processes
+/// gets, in MiB; `None` without a memory allocation.
+pub(crate) fn process_memory_share_mb(max_mem_mb: u64, processes: u32) -> Option<u64> {
+    (max_mem_mb != 0).then(|| max_mem_mb / u64::from(processes.max(1)))
 }
 
 /// Arguments that run one retained input once, unmutated, under honggfuzz.
@@ -207,8 +210,19 @@ pub fn target_memory_caps_mb(cfg: &FuzzRunConfig) -> Option<(u64, u64)> {
 /// larger than the input, so a short over-read exits cleanly there. Only
 /// honggfuzz poisons the bytes after the input. A fault is recorded in
 /// `<out>/HONGGFUZZ.REPORT.TXT`; honggfuzz itself exits 0 either way.
+///
+/// `input_timeout` is the per-input timeout the run was fuzzed under, so an
+/// input that hung or crashed there is judged by the same clock; `None` (a run
+/// persisted before timeouts were recorded) keeps
+/// [`REPLAY_DEFAULT_TIMEOUT_SECS`].
 #[must_use]
-pub fn build_replay_args(binary: &str, input_dir: &str, out: &str) -> Vec<String> {
+pub fn build_replay_args(
+    binary: &str,
+    input_dir: &str,
+    out: &str,
+    input_timeout: Option<std::time::Duration>,
+) -> Vec<String> {
+    let timeout = input_timeout.map_or(REPLAY_DEFAULT_TIMEOUT_SECS, crate::timeout_secs_ceil);
     [
         "honggfuzz",
         "--input",
@@ -228,7 +242,7 @@ pub fn build_replay_args(binary: &str, input_dir: &str, out: &str) -> Vec<String
         "--mutations_per_run",
         "0",
         "--timeout",
-        "5",
+        &timeout.to_string(),
         "--exit_upon_crash",
         "--linux_keep_aslr",
         "--",
@@ -237,6 +251,9 @@ pub fn build_replay_args(binary: &str, input_dir: &str, out: &str) -> Vec<String
     .map(str::to_owned)
     .to_vec()
 }
+
+/// The replay timeout in seconds when the run recorded none.
+pub const REPLAY_DEFAULT_TIMEOUT_SECS: u64 = 5;
 
 /// The honggfuzz engine adapter. See [`build_run_args`] and the
 /// [`EngineAdapter`](crate::registry::EngineAdapter) impl in `registry`.
@@ -248,7 +265,7 @@ mod replay_args_tests {
 
     #[test]
     fn a_replay_runs_the_input_once_without_mutating_it() {
-        let args = build_replay_args("/work/fuzz", "/work/replay/in", "/work/replay/out");
+        let args = build_replay_args("/work/fuzz", "/work/replay/in", "/work/replay/out", None);
         assert_eq!(args[0], "honggfuzz");
         let joined = args.join(" ");
         for expected in [
@@ -267,5 +284,28 @@ mod replay_args_tests {
             );
         }
         assert_eq!(&args[args.len() - 2..], ["--", "/work/fuzz"]);
+        let timeout = |args: &[String]| {
+            let at = args
+                .iter()
+                .position(|a| a == "--timeout")
+                .expect("--timeout");
+            args[at + 1].clone()
+        };
+        assert_eq!(timeout(&args), "5", "no recorded timeout keeps the default");
+    }
+
+    #[test]
+    fn a_replay_uses_the_timeout_the_run_was_fuzzed_under() {
+        let args = build_replay_args(
+            "/work/fuzz",
+            "/work/replay/in",
+            "/work/replay/out",
+            Some(std::time::Duration::from_millis(2500)),
+        );
+        let at = args
+            .iter()
+            .position(|a| a == "--timeout")
+            .expect("--timeout");
+        assert_eq!(args[at + 1], "3", "sub-second budgets round up");
     }
 }

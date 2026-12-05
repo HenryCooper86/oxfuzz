@@ -156,6 +156,16 @@ repeated flag, so the configured timeout is never silently overridden by the
 escape hatch; when `input_timeout` is `None`, `extra_args` remains the only
 source of a timeout flag.
 
+A honggfuzz replay of a retained input (regression rerun) runs under the
+timeout recorded on the run, rounded up the same way; a run without a recorded
+timeout is replayed under 5 s.
+
+Memory: libFuzzer is given `-rss_limit_mb` derived from the sandbox limit the
+way honggfuzz derives `--rlimit_rss` (three quarters of the per-process share
+of `max_mem_mb`, one share per fork-mode child), so an out-of-memory input is
+reported and saved by libFuzzer instead of the kernel killing the container.
+It precedes `extra_args`, so an explicit `-rss_limit_mb` there wins.
+
 Hang findings surface as `EngineStats.hangs` (AFL++ `saved_hangs` from
 `fuzzer_stats`, honggfuzz's `Timeouts` tick) and in the run summary's `hangs`
 count, which additionally counts libFuzzer's `timeout-*` artifacts.
