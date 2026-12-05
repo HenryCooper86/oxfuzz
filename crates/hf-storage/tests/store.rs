@@ -1333,7 +1333,7 @@ async fn remediation_terminal_evidence_is_queryable_and_running_work_recovers() 
         .unwrap();
     assert_eq!(
         store
-            .recover_interrupted_remediations(Utc::now())
+            .recover_interrupted_remediations_where(Utc::now(), |_| true)
             .await
             .unwrap(),
         1
@@ -2603,107 +2603,6 @@ async fn auto_revert_events_record_list_scope_and_order() {
     assert_eq!(
         store.list_auto_revert_events(None, 1).await.unwrap().len(),
         1
-    );
-}
-
-#[tokio::test]
-async fn append_message_assigns_monotonic_seq_and_orders_history() {
-    let (store, _dir) = temp_store().await;
-    let session = store.create_session(None, Utc::now()).await.unwrap();
-
-    store
-        .append_message(session, "user", "first", Utc::now())
-        .await
-        .unwrap();
-    store
-        .append_message(session, "assistant", "second", Utc::now())
-        .await
-        .unwrap();
-    store
-        .append_message(session, "user", "third", Utc::now())
-        .await
-        .unwrap();
-
-    let history = store.session_history(session).await.unwrap();
-    assert_eq!(
-        history,
-        vec![
-            ("user".to_owned(), "first".to_owned()),
-            ("assistant".to_owned(), "second".to_owned()),
-            ("user".to_owned(), "third".to_owned()),
-        ]
-    );
-}
-
-#[tokio::test]
-async fn concurrent_appends_get_distinct_seqs() {
-    // The atomic INSERT...SELECT must not assign duplicate seq under concurrency.
-    let (store, _dir) = temp_store().await;
-    let store = std::sync::Arc::new(store);
-    let session = store.create_session(None, Utc::now()).await.unwrap();
-
-    let mut handles = Vec::new();
-    for i in 0..20 {
-        let s = std::sync::Arc::clone(&store);
-        handles.push(tokio::spawn(async move {
-            s.append_message(session, "user", &format!("m{i}"), Utc::now())
-                .await
-        }));
-    }
-    for h in handles {
-        h.await.unwrap().unwrap();
-    }
-
-    // Every append got a distinct, gapless seq 0..20 (no collision, none lost).
-    let seqs: Vec<i64> =
-        sqlx::query_scalar("SELECT seq FROM messages WHERE session_id = ?1 ORDER BY seq ASC")
-            .bind(session.to_string())
-            .fetch_all(store.pool())
-            .await
-            .unwrap();
-    assert_eq!(
-        seqs,
-        (0..20).collect::<Vec<i64>>(),
-        "seqs must be distinct 0..20"
-    );
-}
-
-#[tokio::test]
-async fn append_message_waits_for_transient_write_contention() {
-    let (store, _dir) = temp_store().await;
-    let session = store.create_session(None, Utc::now()).await.unwrap();
-
-    // Keep two physical connections ready so the append immediately contends
-    // with the write transaction instead of waiting for pool setup.
-    let mut blocker = store.pool().acquire().await.unwrap();
-    let ready = store.pool().acquire().await.unwrap();
-    drop(ready);
-
-    sqlx::query("BEGIN IMMEDIATE")
-        .execute(&mut *blocker)
-        .await
-        .unwrap();
-
-    let append_store = store.clone();
-    let append = tokio::spawn(async move {
-        append_store
-            .append_message(session, "user", "after contention", Utc::now())
-            .await
-    });
-
-    tokio::time::sleep(StdDuration::from_secs(6)).await;
-    sqlx::query("ROLLBACK")
-        .execute(&mut *blocker)
-        .await
-        .unwrap();
-
-    append
-        .await
-        .unwrap()
-        .expect("a transient write lock must not lose the message");
-    assert_eq!(
-        store.session_history(session).await.unwrap(),
-        vec![("user".to_owned(), "after contention".to_owned())]
     );
 }
 
@@ -6789,7 +6688,6 @@ async fn build_inputs_atomic_retry_rolls_back_harness_changes_and_checks_ownersh
         .upsert_harness_with_build_inputs(&harness, &inputs)
         .await
         .unwrap();
-    store.set_harness_build_inputs(&inputs).await.unwrap();
     let mut changed = inputs.clone();
     changed.created_at += Duration::seconds(1);
     let mut advanced = harness.clone();
@@ -6804,7 +6702,10 @@ async fn build_inputs_atomic_retry_rolls_back_harness_changes_and_checks_ownersh
     );
     changed = inputs.clone();
     changed.compile_flags_sha256 = "a".repeat(64);
-    assert!(store.set_harness_build_inputs(&changed).await.is_err());
+    assert!(store
+        .upsert_harness_with_build_inputs(&harness, &changed)
+        .await
+        .is_err());
     assert_eq!(
         store.harness_build_inputs(harness.id).await.unwrap(),
         Some(inputs)
@@ -7385,7 +7286,10 @@ async fn build_inputs_reject_every_changed_immutable_field_on_retry() {
     changed.created_at += Duration::nanoseconds(1);
     retries.push(changed);
     for changed in retries {
-        assert!(store.set_harness_build_inputs(&changed).await.is_err());
+        assert!(store
+            .upsert_harness_with_build_inputs(&harness, &changed)
+            .await
+            .is_err());
     }
     assert_eq!(
         store.harness_build_inputs(harness.id).await.unwrap(),
@@ -7440,7 +7344,10 @@ async fn build_records_reject_corrupted_durable_digests_timestamps_enums_and_pro
             .execute(store.pool())
             .await
             .unwrap();
-        store.set_harness_build_inputs(&inputs).await.unwrap();
+        store
+            .upsert_harness_with_build_inputs(&harness, &inputs)
+            .await
+            .unwrap();
     }
     for (column, value) in [
         ("id", "not-a-uuid"),

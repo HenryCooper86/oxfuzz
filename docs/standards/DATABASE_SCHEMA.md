@@ -842,6 +842,11 @@ The table is evidence-only and has no API that promotes a retired schedule.
 
 ## 3. Conversation and session tables
 
+Legacy and unused: migration `0002` created `sessions` and `messages`, and no
+code reads or writes them. Conversation transcripts live in `hf-session` files.
+The tables stay so existing databases keep their rows and checksums; no
+migration drops them.
+
 ### `sessions`
 
 | column | SQLite declaration |
@@ -1204,7 +1209,7 @@ These typed storage records are always compiled, including when the service's
 `build-doctor` feature is disabled. Storage methods are
 `set_project_build_profile`, `project_build_profile`,
 `clear_project_build_profile`, `append_build_diagnosis`,
-`build_diagnosis_history`, `set_harness_build_inputs`, `harness_build_inputs`,
+`build_diagnosis_history`, `harness_build_inputs`,
 `upsert_harness_with_build_inputs`, and
 `promote_harness_with_approval_and_build_identity`. Profile normalization,
 readiness, and digest composition belong to `hf-service`; durable decoding in

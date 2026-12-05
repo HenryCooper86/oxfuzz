@@ -262,14 +262,6 @@ impl Store {
         Ok(result.rows_affected() == 1)
     }
 
-    /// Preserve scans and mark unfinished operations interrupted after restart.
-    ///
-    /// # Errors
-    /// Returns a storage error if updating fails.
-    pub async fn interrupt_active_ai_discoveries(&self) -> Result<u64, StorageError> {
-        self.interrupt_active_ai_discoveries_where(|_| true).await
-    }
-
     /// Mark the active operations `lost` selects interrupted. The caller
     /// spares operations another live process still owns: the database is
     /// shared by every `oxfuzz` process (desktop app, server, CLI), so an

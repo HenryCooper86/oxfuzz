@@ -308,15 +308,6 @@ impl Store {
         )
     }
 
-    /// Mark orphaned running attempts inconclusive during startup recovery.
-    pub async fn recover_interrupted_remediations(
-        &self,
-        now: DateTime<Utc>,
-    ) -> Result<u64, StorageError> {
-        self.recover_interrupted_remediations_where(now, |_| true)
-            .await
-    }
-
     /// Fail closed the running operations `lost` selects. The caller spares
     /// operations another live process still owns, since every `oxfuzz`
     /// process shares the database.
