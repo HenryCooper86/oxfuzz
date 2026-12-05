@@ -195,9 +195,11 @@ display-history cap is restored as those rows finish or age out.
 A newly created cron schedule waits for the first calendar occurrence strictly
 after its creation time. Recovery uses that same starting point and applies the
 configured missed-fire policy only to occurrences that were actually due.
-Re-enabling a cron schedule advances its cursor to activation time; disabled
-periods are not implicitly replayed. Interval schedules retain their immediate
-first-fire behavior. Operator and persisted intervals must be positive and
+Re-enabling a cron schedule advances its cursor to activation time; re-enabling
+an interval schedule that missed occurrences while disabled advances its cursor
+to the latest missed occurrence, keeping its interval grid. Disabled periods are
+not implicitly replayed. Interval schedules retain their immediate first-fire
+behavior, including one that is enabled for the first time. Operator and persisted intervals must be positive and
 representable as a Chrono duration; next-date calculation is checked and an
 unrepresentable future occurrence is never dispatched.
 

@@ -22,6 +22,24 @@ impl IntervalSchedule {
         after.checked_add_signed(self.duration()?)
     }
 
+    /// The latest occurrence `last_fire + n * interval` (`n >= 1`) at or
+    /// before `at`, or `None` when no occurrence after `last_fire` is due yet.
+    pub(crate) fn latest_due(
+        &self,
+        last_fire: DateTime<Utc>,
+        at: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
+        let interval = self.duration()?;
+        let elapsed = at.signed_duration_since(last_fire);
+        if elapsed < interval {
+            return None;
+        }
+        let count = elapsed.num_seconds() / interval.num_seconds();
+        last_fire.checked_add_signed(chrono::Duration::try_seconds(
+            interval.num_seconds().checked_mul(count)?,
+        )?)
+    }
+
     pub(crate) fn duration(&self) -> Option<chrono::Duration> {
         if self.interval_secs == 0 {
             return None;
@@ -64,5 +82,21 @@ mod tests {
         let now = Utc::now();
         let next = sched.next_fire(now).unwrap();
         assert_eq!((next - now).num_seconds(), 600);
+    }
+
+    #[test]
+    fn latest_due_stays_on_the_interval_grid() {
+        let sched = IntervalSchedule::new(60);
+        let last = Utc::now();
+        let seconds = chrono::Duration::seconds;
+        assert_eq!(sched.latest_due(last, last + seconds(59)), None);
+        assert_eq!(
+            sched.latest_due(last, last + seconds(60)),
+            Some(last + seconds(60))
+        );
+        assert_eq!(
+            sched.latest_due(last, last + seconds(200)),
+            Some(last + seconds(180))
+        );
     }
 }

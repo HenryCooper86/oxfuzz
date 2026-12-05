@@ -224,11 +224,27 @@ impl ScheduleStore {
     }
 
     /// Enable or disable a schedule.
+    ///
+    /// Re-enabling never replays the disabled period: a cron cursor moves to
+    /// activation time, and an interval cursor that missed occurrences moves
+    /// to the latest of them, keeping its grid. An interval that never fired
+    /// keeps its immediate first fire.
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> bool {
         if let Some(s) = self.schedules.iter_mut().find(|s| s.id == id) {
             let now = Utc::now();
-            if enabled && !s.enabled && matches!(s.trigger, TriggerConfig::Cron { .. }) {
-                s.last_fire = Some(now);
+            if enabled && !s.enabled {
+                match s.trigger {
+                    TriggerConfig::Cron { .. } => s.last_fire = Some(now),
+                    TriggerConfig::Interval { interval_secs } => {
+                        if let Some(missed) = s.last_fire.and_then(|last| {
+                            crate::interval::IntervalSchedule::new(interval_secs)
+                                .latest_due(last, now)
+                        }) {
+                            s.last_fire = Some(missed);
+                        }
+                    }
+                    TriggerConfig::Event { .. } | TriggerConfig::OneTime { .. } => {}
+                }
             }
             s.enabled = enabled;
             s.updated_at = now;
@@ -308,6 +324,53 @@ mod tests {
         let schedule = store.get("cron").unwrap();
         assert!(schedule.last_fire.unwrap() >= before);
         assert!(crate::trigger::evaluate_trigger(schedule, Utc::now()).is_none());
+    }
+
+    fn paused_interval(id: &str, last_fire: Option<DateTime<Utc>>) -> Schedule {
+        let mut schedule =
+            Schedule::new(id, id, TriggerConfig::Interval { interval_secs: 60 }, "wf");
+        schedule.enabled = false;
+        schedule.last_fire = last_fire;
+        schedule
+    }
+
+    #[test]
+    fn reenabled_interval_does_not_fire_a_missed_occurrence() {
+        let mut store = ScheduleStore::new();
+        let last_fire = Utc::now() - chrono::Duration::seconds(150);
+        store.register(paused_interval("interval", Some(last_fire)));
+
+        assert!(store.set_enabled("interval", true));
+
+        let schedule = store.get("interval").unwrap();
+        assert_eq!(
+            schedule.last_fire,
+            Some(last_fire + chrono::Duration::seconds(120)),
+            "cursor moves to the latest missed occurrence on the interval grid"
+        );
+        assert!(crate::trigger::evaluate_trigger(schedule, Utc::now()).is_none());
+    }
+
+    #[test]
+    fn reenabled_interval_keeps_a_cursor_that_missed_nothing() {
+        let mut store = ScheduleStore::new();
+        let last_fire = Utc::now() - chrono::Duration::seconds(10);
+        store.register(paused_interval("interval", Some(last_fire)));
+
+        assert!(store.set_enabled("interval", true));
+
+        assert_eq!(store.get("interval").unwrap().last_fire, Some(last_fire));
+    }
+
+    #[test]
+    fn reenabled_interval_that_never_fired_keeps_its_immediate_first_fire() {
+        let mut store = ScheduleStore::new();
+        store.register(paused_interval("interval", None));
+
+        assert!(store.set_enabled("interval", true));
+
+        let schedule = store.get("interval").unwrap();
+        assert!(crate::trigger::evaluate_trigger(schedule, Utc::now()).is_some());
     }
 
     #[test]
