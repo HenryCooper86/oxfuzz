@@ -331,7 +331,34 @@ fn extract_frames(log: &str, n: usize) -> Vec<String> {
     if log.lines().any(|line| jazzer_js_report(line).is_some()) {
         return extract_javascript_frames(log, n);
     }
-    extract_top_frames(log, n)
+    let top = extract_top_frames(log, n);
+    if !top.is_empty() {
+        return top;
+    }
+    extract_honggfuzz_frames(log, n)
+}
+
+/// Extract up to `n` ASLR-independent frames from a honggfuzz
+/// `HONGGFUZZ.REPORT.TXT` `STACK:` section.
+fn extract_honggfuzz_frames(log: &str, n: usize) -> Vec<String> {
+    crate::frames::parse_honggfuzz_frames(log)
+        .into_iter()
+        .filter_map(|frame| {
+            if !frame.function.is_empty() && frame.function != "UNKNOWN" {
+                match (frame.file, frame.line) {
+                    (Some(file), Some(line)) => Some(format!("{} {file}:{line}", frame.function)),
+                    (Some(file), None) => Some(format!("{} {file}", frame.function)),
+                    _ => Some(frame.function),
+                }
+            } else {
+                frame.module.map(|module| {
+                    let tail = module.rsplit_once('/').map_or(module.as_str(), |(_, t)| t);
+                    format!("({tail})")
+                })
+            }
+        })
+        .take(n)
+        .collect()
 }
 
 /// Extract the top `n` Go stack frames as `pkg.Func` names. Go prints a function
@@ -1461,12 +1488,31 @@ STACK:
 
     #[test]
     fn a_honggfuzz_report_is_summarized_by_its_description() {
-        let (kind, _, summary) = classify(HONGGFUZZ_ASAN_REPORT);
+        let (kind, sig, summary) = classify(HONGGFUZZ_ASAN_REPORT);
         assert_eq!(kind, CrashKind::Asan);
+        assert!(
+            !sig.is_empty(),
+            "symbolized honggfuzz report must produce a non-empty stack_signature"
+        );
         assert_eq!(
             summary,
             "AddressSanitizer: use-after-poison on address 0xffff91b00001 at pc 0xaaaac3242320"
         );
+    }
+
+    #[test]
+    fn honggfuzz_stack_signatures_ignore_aslr_and_separate_distinct_faults() {
+        let shifted = HONGGFUZZ_ASAN_REPORT.replace("0x0000aaaac324231c", "0x0000ffff11223344");
+        let different = HONGGFUZZ_ASAN_REPORT.replace(
+            "func:decode_utf8 file:/work/utf8.c line:31",
+            "func:parse_header file:/work/header.c line:88",
+        );
+        let (_, sig_a, _) = classify(HONGGFUZZ_ASAN_REPORT);
+        let (_, sig_b, _) = classify(&shifted);
+        let (_, sig_c, _) = classify(&different);
+        assert!(!sig_a.is_empty());
+        assert_eq!(sig_a, sig_b, "ASLR shift must not change stack signature");
+        assert_ne!(sig_a, sig_c, "distinct crash sites must not collide");
     }
 
     #[test]

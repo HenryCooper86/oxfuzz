@@ -987,6 +987,10 @@ async fn a_clean_replay_keeps_the_classification_of_the_engine_report() {
     assert_eq!(crashes.len(), 1);
     assert_eq!(crashes[0].kind, CrashKind::Asan);
     assert!(
+        !crashes[0].stack_signature.is_empty(),
+        "symbolized honggfuzz report must retain a non-empty stack_signature"
+    );
+    assert!(
         crashes[0].summary.contains("use-after-poison"),
         "the summary is the engine's own description, not replay noise: {}",
         crashes[0].summary

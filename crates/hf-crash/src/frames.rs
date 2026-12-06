@@ -25,7 +25,14 @@ const HARNESS_FILE_PREFIX: &str = "harness.";
 ///
 /// Matched exactly rather than by substring: a target function named
 /// `dns_free_message` contains `free` and is not the allocator.
-const RUNTIME_EXACT_FUNCTIONS: [&str; 5] = ["malloc", "calloc", "realloc", "free", "_start"];
+const RUNTIME_EXACT_FUNCTIONS: [&str; 6] = [
+    "malloc",
+    "calloc",
+    "realloc",
+    "free",
+    "_start",
+    "HonggfuzzMain",
+];
 
 /// Prefixes that mean a frame belongs to the sanitizer runtime, the C++
 /// allocator, or the libFuzzer driver.
@@ -92,6 +99,60 @@ fn tsan_frame_pattern() -> &'static Regex {
     })
 }
 
+/// The frame line honggfuzz 2.6 writes under `STACK:` in `HONGGFUZZ.REPORT.TXT`:
+/// `<0xADDR> [func:NAME file:PATH line:N module:MOD]`.
+fn honggfuzz_frame_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(
+            r"(?m)^\s*<0x[0-9a-fA-F]+>\s+\[func:(.*?)\s+file:(.*?)\s+line:(\d+)\s+module:(.*?)\]\s*$",
+        )
+        .expect("honggfuzz frame pattern is a compile-time constant")
+    })
+}
+
+/// One parsed line from a honggfuzz `HONGGFUZZ.REPORT.TXT` `STACK:` section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HonggfuzzFrame {
+    pub(crate) index: u32,
+    pub(crate) function: String,
+    pub(crate) file: Option<String>,
+    pub(crate) line: Option<u32>,
+    pub(crate) module: Option<String>,
+}
+
+/// Parse `<0xADDR> [func:... file:... line:... module:...]` lines in order.
+pub(crate) fn parse_honggfuzz_frames(log: &str) -> Vec<HonggfuzzFrame> {
+    honggfuzz_frame_pattern()
+        .captures_iter(log)
+        .enumerate()
+        .map(|(index, captures)| {
+            let raw_func = captures[1].trim();
+            let function = raw_func
+                .split_once(" (")
+                .map_or(raw_func, |(name, _)| name.trim())
+                .to_owned();
+            let raw_file = captures[2].trim();
+            let file = (raw_file.starts_with('/') || raw_file.contains('.'))
+                .then(|| raw_file.to_owned())
+                .filter(|path| !path.starts_with('('));
+            let line = captures[3]
+                .parse::<u32>()
+                .ok()
+                .filter(|number| *number > 0 && file.is_some());
+            let raw_module = captures[4].trim();
+            let module = (!raw_module.is_empty()).then(|| raw_module.to_owned());
+            HonggfuzzFrame {
+                index: u32::try_from(index).unwrap_or(u32::MAX),
+                function,
+                file,
+                line,
+                module,
+            }
+        })
+        .collect()
+}
+
 /// Parse `#N 0xADDR in FUNC FILE:LINE:COL` frames, in printed order.
 ///
 /// Frames without an `in <function>` clause are skipped. Those are
@@ -107,9 +168,33 @@ pub fn parse_frames(log: &str) -> Vec<StackFrame> {
     // `TSan` frames carry no address column, so the pattern above matches none
     // of them. A frame the first pattern would have matched starts with its
     // address and is not a `TSan` frame.
-    frames_matching(tsan_frame_pattern(), log)
+    let tsan: Vec<StackFrame> = frames_matching(tsan_frame_pattern(), log)
         .into_iter()
         .filter(|frame| !frame.function.starts_with("0x") && frame.function != "<null>")
+        .collect();
+    if !tsan.is_empty() {
+        return tsan;
+    }
+    parse_honggfuzz_frames(log)
+        .into_iter()
+        .filter(|frame| !frame.function.is_empty() && frame.function != "UNKNOWN")
+        .map(|frame| StackFrame {
+            index: frame.index,
+            function: frame.function,
+            file: frame.file.or_else(|| {
+                frame
+                    .module
+                    .as_deref()
+                    .and_then(|module| module.split_once("+0x").map(|(path, _)| path))
+                    .filter(|path| {
+                        RUNTIME_PATH_PREFIXES
+                            .iter()
+                            .any(|prefix| path.starts_with(prefix))
+                    })
+                    .map(str::to_owned)
+            }),
+            line: frame.line,
+        })
         .collect()
 }
 
@@ -453,5 +538,26 @@ SUMMARY: ThreadSanitizer: data race /work/tsan.c:5:35 in w
     #[test]
     fn a_harness_only_log_does_not_locate_a_target_fault() {
         assert_eq!(fault_location(HARNESS_FAULT, None), None);
+    }
+
+    #[test]
+    fn honggfuzz_report_frames_locate_target_and_classify_origin() {
+        let log = "\
+STACK:
+ <0x0000aaaac0ae2468> [func:FuzzMe file:/work/fuzz_me.c line:12 module:]
+ <0x0000aaaac0ae20c8> [func:LLVMFuzzerTestOneInput file:/work/harness.c line:11 module:]
+ <0x0000aaaac0aed00c> [func:HonggfuzzMain (/work/runs/r/input/harness+0x11d00c) file:(BuildId line:910 module:]
+";
+        let frames = parse_frames(log);
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].function, "FuzzMe");
+        assert_eq!(frames[0].file.as_deref(), Some("/work/fuzz_me.c"));
+        assert_eq!(frames[0].line, Some(12));
+        assert_eq!(frame_origin(&frames[2]), FrameOrigin::Runtime);
+        assert_eq!(
+            fault_location(log, None),
+            Some(("/work/fuzz_me.c".to_owned(), 12))
+        );
+        assert_eq!(crash_origin(log), CrashOrigin::Target);
     }
 }
