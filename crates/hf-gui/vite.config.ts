@@ -9,6 +9,13 @@ const { version } = JSON.parse(
   readFileSync(new URL("./package.json", import.meta.url), "utf8"),
 ) as { version: string };
 
+// Node 25+ exposes a stub global `localStorage` without `--localstorage-file`,
+// colliding with jsdom's own Storage in Vitest workers. Disable Node's built-in
+// webstorage in workers when the runtime supports the flag.
+const workerExecArgv = process.allowedNodeEnvironmentFlags?.has("--no-experimental-webstorage")
+  ? ["--no-experimental-webstorage"]
+  : [];
+
 export default defineConfig({
   plugins: [uno(), react()],
   define: {
@@ -17,6 +24,7 @@ export default defineConfig({
   test: {
     setupFiles: ["./src/__tests__/setup.ts"],
     environment: "node",
+    execArgv: workerExecArgv,
   },
   build: {
     target: "esnext",

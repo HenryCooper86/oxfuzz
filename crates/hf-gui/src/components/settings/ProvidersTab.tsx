@@ -261,7 +261,7 @@ function ProviderForm({ provider, onChange }: { provider: Provider; onChange: (p
           <div className="flex items-center gap-2">
             <Switch checked={provider.enabled} onChange={(v) => onChange({ enabled: v })} />
             <span className="text-xs" style={{ color: provider.enabled ? "var(--success)" : "var(--text-muted)" }}>
-              {provider.enabled ? t("settings.providers.active") : t("settings.providers.disabled")}
+              {provider.enabled ? t("settings.providers.enabled") : t("settings.providers.disabled")}
             </span>
           </div>
         </SettingsItem>

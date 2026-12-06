@@ -442,7 +442,7 @@ export function SettingsView({ onBack, onRunWizard }: { onBack?: () => void; onR
           </div>
         </header>
 
-        <div className="flex-1 overflow-y-auto" style={{ padding: "var(--space-lg)" }}>
+        <main className="flex-1 overflow-y-auto" style={{ padding: "var(--space-lg)" }}>
           {!hasConfig ? (
             renderForm()
           ) : loading ? (
@@ -483,7 +483,7 @@ export function SettingsView({ onBack, onRunWizard }: { onBack?: () => void; onR
           ) : (
             renderForm()
           )}
-        </div>
+        </main>
       </div>
     </div>
   );
