@@ -570,14 +570,14 @@ pub(super) fn write_current_harness_binary(
 /// host separator; `rel.display()` would embed `\` on Windows and hand the
 /// sandbox a malformed path.
 pub(super) fn container_input_path(workspace: &Path, host_path: &Path) -> String {
-    host_path.strip_prefix(workspace).map_or_else(
-        |_| {
+    super::workspace::strip_workspace_prefix(workspace, host_path).map_or_else(
+        || {
             format!(
                 "/work/out/{}",
                 host_path.file_name().unwrap_or_default().to_string_lossy()
             )
         },
-        |rel| format!("/work/{}", hf_core::runtime::posix_relative(rel)),
+        |rel| format!("/work/{}", hf_core::runtime::posix_relative(&rel)),
     )
 }
 
@@ -2313,6 +2313,27 @@ mod stale_staging_tests {
         assert_eq!(
             std::fs::read_to_string(outside.path().join("gone.c")).unwrap(),
             "precious"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_input_path_preserves_subpath_when_workspace_ancestor_is_symlinked() {
+        let root = tempfile::tempdir().unwrap();
+        let real_parent = root.path().join("real-parent");
+        let real_workspace = real_parent.join("workspace");
+        let staged = real_workspace.join("runs/run-1/input/harness");
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::write(&staged, b"bin").unwrap();
+        let canonical_staged = std::fs::canonicalize(&staged).unwrap();
+
+        let symlink_parent = root.path().join("symlink-parent");
+        std::os::unix::fs::symlink(&real_parent, &symlink_parent).unwrap();
+        let symlink_workspace = symlink_parent.join("workspace");
+
+        assert_eq!(
+            super::container_input_path(&symlink_workspace, &canonical_staged),
+            "/work/runs/run-1/input/harness"
         );
     }
 }

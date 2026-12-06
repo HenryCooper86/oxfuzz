@@ -210,6 +210,7 @@ pub type CampaignHealthDelivery =
     Arc<dyn Fn(RunOwnerView, crate::campaign_health::HealthEvent) + Send + Sync>;
 #[cfg(feature = "build-doctor")]
 pub(crate) use workspace::build_doctor_staging_dir;
+pub(crate) use workspace::strip_workspace_prefix;
 use workspace::{
     clear_managed_workspace_root, prepare_configured_workspace_root,
     prepare_managed_workspace_root_with_adoption, target_revision_gate, target_revision_lock_file,

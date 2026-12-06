@@ -347,7 +347,7 @@ fn require_below(root: &Path, path: &Path, label: &str) -> Result<(), Classified
 }
 
 fn container_path(workspace: &Path, host: &Path) -> Result<String, ClassifiedError> {
-    let relative = host.strip_prefix(workspace).map_err(|_| {
+    let relative = crate::container::strip_workspace_prefix(workspace, host).ok_or_else(|| {
         ClassifiedError::Validation(format!(
             "minimization path escapes workspace: {}",
             host.display()
@@ -365,7 +365,7 @@ fn container_path(workspace: &Path, host: &Path) -> Result<String, ClassifiedErr
     }
     Ok(format!(
         "/work/{}",
-        hf_core::runtime::posix_relative(relative)
+        hf_core::runtime::posix_relative(&relative)
     ))
 }
 
@@ -464,5 +464,26 @@ mod tests {
         let argv = command_with(None);
         let position = argv.iter().position(|arg| arg == "-t").expect("-t flag");
         assert_eq!(argv[position + 1], "1000");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_path_accepts_canonical_child_under_symlinked_workspace_ancestor() {
+        let root = tempfile::tempdir().unwrap();
+        let real_parent = root.path().join("real-parent");
+        let real_workspace = real_parent.join("workspace");
+        let staged = real_workspace.join("runs/run-1/input/harness");
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::write(&staged, b"bin").unwrap();
+        let canonical_staged = std::fs::canonicalize(&staged).unwrap();
+
+        let symlink_parent = root.path().join("symlink-parent");
+        std::os::unix::fs::symlink(&real_parent, &symlink_parent).unwrap();
+        let symlink_workspace = symlink_parent.join("workspace");
+
+        assert_eq!(
+            super::container_path(&symlink_workspace, &canonical_staged).unwrap(),
+            "/work/runs/run-1/input/harness"
+        );
     }
 }

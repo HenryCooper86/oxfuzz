@@ -32,6 +32,11 @@ static TARGET_REVISION_GATES: OnceLock<
     Mutex<std::collections::HashMap<PathBuf, Weak<TargetRevisionGate>>>,
 > = OnceLock::new();
 
+/// Serializes first-time `.oxfuzz-workspace.json` creation within a process so
+/// concurrent handlers targeting a fresh empty workspace do not mistake one
+/// another's temporary manifest file for unrelated operator data.
+static WORKSPACE_MANIFEST_INIT_GATE: OnceLock<Mutex<()>> = OnceLock::new();
+
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 struct WorkspaceOwnershipManifest {
     application: String,
@@ -228,6 +233,39 @@ fn protected_workspace_paths() -> Vec<PathBuf> {
     paths
 }
 
+/// Strip `base` from `path`, handling the case where one side passes through a
+/// symlinked ancestor (such as `/tmp` -> `/private/tmp` on macOS) and the other
+/// side was already canonicalized.
+///
+/// Only resolves symlinked ancestors at or above `base`; symlinks beneath
+/// `base` are never followed, preserving downstream `O_NOFOLLOW` and component
+/// checks.
+pub(crate) fn strip_workspace_prefix(base: &Path, path: &Path) -> Option<PathBuf> {
+    if let Ok(relative) = path.strip_prefix(base) {
+        return Some(relative.to_path_buf());
+    }
+    // Fall back to canonical base comparison only when `base` exists on disk;
+    // synthetic or missing roots cannot be canonicalized.
+    let Ok(canonical_base) = std::fs::canonicalize(base) else {
+        return None;
+    };
+    if let Ok(relative) = path.strip_prefix(&canonical_base) {
+        return Some(relative.to_path_buf());
+    }
+    // Handle the reverse direction (`base` is canonical while `path` goes
+    // through a symlinked ancestor) without following symlinks below `base`.
+    for ancestor in path.ancestors() {
+        if let Ok(canonical_ancestor) = std::fs::canonicalize(ancestor) {
+            if canonical_ancestor == canonical_base {
+                // `ancestor` comes directly from `path.ancestors()`, so
+                // stripping it from `path` always yields the un-followed suffix.
+                return path.strip_prefix(ancestor).ok().map(Path::to_path_buf);
+            }
+        }
+    }
+    None
+}
+
 fn comparable_path(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok().or_else(|| {
         let absolute = if path.is_absolute() {
@@ -410,19 +448,38 @@ pub(super) fn prepare_managed_workspace_root_with_adoption(
     match std::fs::symlink_metadata(workspace_manifest(&canonical)) {
         Ok(_) => validate_workspace_manifest(&canonical)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut entries = std::fs::read_dir(&canonical).map_err(|error| {
-                ClassifiedError::Internal(format!(
-                    "read workspace root {}: {error}",
-                    canonical.display()
-                ))
-            })?;
-            if entries.next().is_some() && !adopt_legacy_default {
-                return Err(ClassifiedError::Validation(format!(
-                    "workspace root is non-empty and has no ownership manifest: {}",
-                    canonical.display()
-                )));
+            let _init_guard = WORKSPACE_MANIFEST_INIT_GATE
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .map_err(|_| {
+                    ClassifiedError::Internal(
+                        "workspace manifest initialization gate is poisoned".to_owned(),
+                    )
+                })?;
+            match std::fs::symlink_metadata(workspace_manifest(&canonical)) {
+                Ok(_) => validate_workspace_manifest(&canonical)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let mut entries = std::fs::read_dir(&canonical).map_err(|error| {
+                        ClassifiedError::Internal(format!(
+                            "read workspace root {}: {error}",
+                            canonical.display()
+                        ))
+                    })?;
+                    if entries.next().is_some() && !adopt_legacy_default {
+                        return Err(ClassifiedError::Validation(format!(
+                            "workspace root is non-empty and has no ownership manifest: {}",
+                            canonical.display()
+                        )));
+                    }
+                    write_workspace_manifest(&canonical)?;
+                }
+                Err(error) => {
+                    return Err(ClassifiedError::Validation(format!(
+                        "inspect workspace ownership manifest {}: {error}",
+                        workspace_manifest(&canonical).display()
+                    )));
+                }
             }
-            write_workspace_manifest(&canonical)?;
         }
         Err(error) => {
             return Err(ClassifiedError::Validation(format!(
@@ -825,6 +882,32 @@ mod workspace_tests {
             .unwrap()
             .file_type()
             .is_file());
+    }
+
+    #[test]
+    fn concurrent_managed_workspace_preparation_never_races_on_its_own_temp_manifest() {
+        for _ in 0..8 {
+            let parent = tempfile::tempdir().unwrap();
+            let root = parent.path().join("concurrent-workspace");
+            std::fs::create_dir(&root).unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+            let handles: Vec<_> = (0..6)
+                .map(|_| {
+                    let root = root.clone();
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        prepare_managed_workspace_root(&root)
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle
+                    .join()
+                    .unwrap()
+                    .expect("concurrent workspace init must not race on temporary manifest");
+            }
+        }
     }
 
     #[test]
@@ -1414,6 +1497,69 @@ mod workspace_tests {
         assert!(
             workspace_manifest(&root).is_file(),
             "manifest written on adoption"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strip_workspace_prefix_handles_symlinked_ancestors_without_following_inner_links() {
+        let root = tempfile::tempdir().unwrap();
+        let real_parent = root.path().join("real-parent");
+        let real_workspace = real_parent.join("workspace");
+        let real_file = real_workspace.join("runs/run-1/out/crash-1");
+        std::fs::create_dir_all(real_file.parent().unwrap()).unwrap();
+        std::fs::write(&real_file, b"crash").unwrap();
+
+        let symlink_parent = root.path().join("symlink-parent");
+        std::os::unix::fs::symlink(&real_parent, &symlink_parent).unwrap();
+        let symlink_workspace = symlink_parent.join("workspace");
+        let canonical_workspace = std::fs::canonicalize(&real_workspace).unwrap();
+        let canonical_file = std::fs::canonicalize(&real_file).unwrap();
+
+        // Symlinked base, canonical child (existing and non-existing leaf).
+        assert_eq!(
+            super::strip_workspace_prefix(&symlink_workspace, &canonical_file),
+            Some(std::path::PathBuf::from("runs/run-1/out/crash-1"))
+        );
+        assert_eq!(
+            super::strip_workspace_prefix(
+                &symlink_workspace,
+                &canonical_workspace.join("runs/run-1/triage/minimized/out.bin")
+            ),
+            Some(std::path::PathBuf::from(
+                "runs/run-1/triage/minimized/out.bin"
+            ))
+        );
+
+        // Reverse direction: canonical base, symlinked-ancestor child.
+        assert_eq!(
+            super::strip_workspace_prefix(
+                &canonical_workspace,
+                &symlink_workspace.join("runs/run-1/out/crash-1")
+            ),
+            Some(std::path::PathBuf::from("runs/run-1/out/crash-1"))
+        );
+
+        // Symlink inside the workspace is returned as its link name, not followed.
+        let inner_link = real_workspace.join("runs/run-1/out/inner-link");
+        std::os::unix::fs::symlink(&real_file, &inner_link).unwrap();
+        assert_eq!(
+            super::strip_workspace_prefix(
+                &symlink_workspace,
+                &canonical_workspace.join("runs/run-1/out/inner-link")
+            ),
+            Some(std::path::PathBuf::from("runs/run-1/out/inner-link"))
+        );
+
+        // Paths outside the workspace are rejected.
+        let outside = root.path().join("outside");
+        std::fs::write(&outside, b"no").unwrap();
+        assert_eq!(
+            super::strip_workspace_prefix(
+                &symlink_workspace,
+                &std::fs::canonicalize(&outside).unwrap()
+            ),
+            None
         );
     }
 }

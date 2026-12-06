@@ -756,10 +756,10 @@ const SANDBOX_PATCHED: &str = "/patched";
 /// or `None` when `host` is not inside it. Only mounted directories exist in
 /// the sandbox: a host path on a command line names nothing there.
 fn sandbox_path(mounted: &Path, container_root: &str, host: &Path) -> Option<String> {
-    let relative = host.strip_prefix(mounted).ok()?;
+    let relative = crate::container::strip_workspace_prefix(mounted, host)?;
     Some(format!(
         "{container_root}/{}",
-        hf_core::runtime::posix_relative(relative)
+        hf_core::runtime::posix_relative(&relative)
     ))
 }
 

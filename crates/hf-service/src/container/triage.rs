@@ -64,7 +64,7 @@ pub(super) fn go_failing_input(workspace: &Path, input: &Path) -> Option<GoFaili
         return None;
     }
     let root = testdata.parent()?;
-    let relative = root.strip_prefix(workspace).ok()?;
+    let relative = super::workspace::strip_workspace_prefix(workspace, root)?;
     let mut header = [0_u8; hf_crash::go_corpus::HEADER.len()];
     std::fs::File::open(input)
         .ok()?
@@ -73,7 +73,7 @@ pub(super) fn go_failing_input(workspace: &Path, input: &Path) -> Option<GoFaili
     if header != hf_crash::go_corpus::HEADER.as_bytes() {
         return None;
     }
-    let relative = hf_core::runtime::posix_relative(relative);
+    let relative = hf_core::runtime::posix_relative(&relative);
     Some(GoFailingInput {
         fuzz_test: fuzz_test.to_owned(),
         name: name.to_owned(),

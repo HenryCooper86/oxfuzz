@@ -566,18 +566,19 @@ pub(crate) fn read_run_crash_file(
         .map_err(|_| {
             ClassifiedError::Validation("approved run root escapes managed workspace".to_owned())
         })?;
-    let crash_relative = recorded_path
-        .strip_prefix(&configured_run_root)
-        .map_err(|_| {
-            ClassifiedError::Validation(format!(
-                "crash reproducer escapes its approved run root: {}",
-                recorded_path.display()
-            ))
-        })?;
+    let crash_relative =
+        crate::container::strip_workspace_prefix(&configured_run_root, recorded_path).ok_or_else(
+            || {
+                ClassifiedError::Validation(format!(
+                    "crash reproducer escapes its approved run root: {}",
+                    recorded_path.display()
+                ))
+            },
+        )?;
     read_regular_file_bounded(
         managed_workspace_root,
         run_relative,
-        crash_relative,
+        &crash_relative,
         recorded_path,
     )
 }
