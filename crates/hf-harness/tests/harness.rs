@@ -841,3 +841,61 @@ fn build_command_for_afl_uses_afl_compiler() {
         "AFL++ libFuzzer-compatible harnesses need AFLDriver linked"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn smoke_preserves_staged_binary_subpath_when_workspace_is_symlinked() {
+    // On macOS, `/tmp` is a symlink to `/private/tmp`. When `HF_WORKSPACE_DIR`
+    // is given through a symlinked ancestor while the staged binary path is
+    // canonicalized, `strip_prefix(workspace)` must still recover
+    // `runs/smoke/input/harness` rather than truncating to `/work/harness`.
+    let root = tempfile::tempdir().expect("temp root");
+    let real_parent = root.path().join("real-parent");
+    let real_workspace = real_parent.join("workspace");
+    let staged_dir = real_workspace.join("runs/smoke/input");
+    std::fs::create_dir_all(&staged_dir).expect("create staged input dir");
+    let staged_binary = staged_dir.join("harness");
+    std::fs::write(&staged_binary, b"stub").expect("write staged binary");
+    let canonical_binary = std::fs::canonicalize(&staged_binary).expect("canonicalize binary");
+
+    let symlink_parent = root.path().join("symlink-parent");
+    std::os::unix::fs::symlink(&real_parent, &symlink_parent).expect("create symlink");
+    let symlink_workspace = symlink_parent.join("workspace");
+
+    let rt = SmokePolicyRuntime::default();
+    let harness = Harness {
+        id: Uuid::new_v4(),
+        target_id: Uuid::new_v4(),
+        engine: EngineKind::LibFuzzer,
+        source: String::new(),
+        language: TargetLanguage::C,
+        build_cmd: BuildCommand {
+            compiler: "clang".to_owned(),
+            args: vec![],
+            output: canonical_binary,
+            extra_flags: Vec::new(),
+        },
+        sanitizer: Sanitizer::Address,
+        status: HarnessStatus::Compiled,
+        smoke_run: None,
+        custom_mutator: None,
+        cmplog: None,
+    };
+
+    smoke_with_default_config(
+        harness,
+        &rt,
+        &symlink_workspace,
+        Path::new("runs/smoke/corpus"),
+        Path::new("runs/smoke/out"),
+    )
+    .await
+    .expect("smoke through symlinked workspace should succeed");
+
+    let command = rt.command.lock().unwrap().clone();
+    assert_eq!(
+        command.first().map(String::as_str),
+        Some("/work/runs/smoke/input/harness"),
+        "expected container path to preserve runs/smoke/input/harness, got: {command:?}"
+    );
+}

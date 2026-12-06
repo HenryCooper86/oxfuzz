@@ -1382,6 +1382,38 @@ pub fn repairable_smoke_failure(error: &ClassifiedError) -> Option<String> {
 /// Returns `ClassifiedError` when the configuration does not identify the
 /// harness, has zero duration/resources, either path escapes the workspace,
 /// the sandbox command fails, or no fuzzer activity is detected.
+fn resolve_workspace_binary_relative(output: &Path, workspace: &Path) -> PathBuf {
+    let normal_relative = |path: &Path| {
+        !path.as_os_str().is_empty()
+            && path
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+    };
+    if let Ok(rel) = output.strip_prefix(workspace) {
+        if normal_relative(rel) {
+            return rel.to_path_buf();
+        }
+    }
+    // When `workspace` reaches the host through a symlinked ancestor (such as
+    // `/tmp` -> `/private/tmp` on macOS) while `output` is canonicalized, a
+    // lexical `strip_prefix` misses the shared root and would drop the staged
+    // `runs/<id>/input/` prefix. Canonicalize both sides before falling back.
+    // Mocked unit tests may pass synthetic paths that do not exist on disk, so
+    // canonicalization failure is ignored here.
+    if let Ok(canonical_workspace) = std::fs::canonicalize(workspace) {
+        let canonical_output =
+            std::fs::canonicalize(output).unwrap_or_else(|_| output.to_path_buf());
+        if let Ok(rel) = canonical_output.strip_prefix(&canonical_workspace) {
+            if normal_relative(rel) {
+                return rel.to_path_buf();
+            }
+        }
+    }
+    output
+        .file_name()
+        .map_or_else(|| PathBuf::from("fuzz_target"), PathBuf::from)
+}
+
 pub async fn smoke_fuzz_in_paths_with_config_and_sandbox_image(
     mut harness: Harness,
     rt: &dyn RuntimeAdapter,
@@ -1409,18 +1441,7 @@ pub async fn smoke_fuzz_in_paths_with_config_and_sandbox_image(
     // Reference the binary by its container-internal path: the runtime mounts
     // the workspace at `/work` (matching `EngineRunner`), so the host path is
     // not valid inside the sandbox.
-    let binary_relative = harness
-        .build_cmd
-        .output
-        .strip_prefix(workspace)
-        .ok()
-        .filter(|path| {
-            path.components()
-                .all(|part| matches!(part, std::path::Component::Normal(_)))
-        })
-        .map(Path::to_path_buf)
-        .or_else(|| harness.build_cmd.output.file_name().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("fuzz_target"));
+    let binary_relative = resolve_workspace_binary_relative(&harness.build_cmd.output, workspace);
     let binary = format!(
         "/work/{}",
         hf_core::runtime::posix_relative(&binary_relative)
