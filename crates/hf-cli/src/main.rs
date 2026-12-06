@@ -242,7 +242,7 @@ async fn dispatch(command: Commands) -> anyhow::Result<()> {
                 project,
                 target.as_deref(),
                 engine.as_deref(),
-                &lang,
+                lang.as_deref(),
                 duration.as_deref(),
                 cpus,
                 timeout_ms,

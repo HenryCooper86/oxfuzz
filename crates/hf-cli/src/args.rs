@@ -373,11 +373,11 @@ pub(crate) struct RunArgs {
     /// Fuzzing engine. Required unless `--replay` is given.
     #[arg(long, required_unless_present = "replay")]
     pub(crate) engine: Option<String>,
-    /// Target language (c, cpp, rust, go, python, java, javascript). Defaults to c. An explicit
-    /// value cannot combine with `--replay`: the recorded run carries its own
-    /// language.
-    #[arg(long, default_value = "c", conflicts_with = "replay")]
-    pub(crate) lang: String,
+    /// Target language (c, cpp, rust, go, python, java, javascript). Omitted,
+    /// the run uses the active harness's own language. An explicit value cannot
+    /// combine with `--replay`: the recorded run carries its own language.
+    #[arg(long, conflicts_with = "replay")]
+    pub(crate) lang: Option<String>,
     /// Duration (e.g. 60m). Defaults to the configured fuzzing duration. A
     /// replay runs the recorded duration, so this cannot combine with
     /// `--replay`.
@@ -2530,8 +2530,9 @@ mod resume_cli_tests {
     #[test]
     fn replay_rejects_an_explicit_lang_but_keeps_the_default() {
         // The replay carries the recorded run's own language, so an explicit
-        // `--lang` cannot combine with it; the default (never passed on the
-        // command line) must stay accepted so `--replay` alone still parses.
+        // `--lang` cannot combine with it; omitting `--lang` must stay accepted
+        // so `--replay` alone parses, and non-replay runs resolve the language
+        // from the active harness.
         assert!(Cli::try_parse_from([
             "oxfuzz", "run", "/p", "--replay", "a1b2c3d4", "--lang", "cpp"
         ])
@@ -2540,7 +2541,24 @@ mod resume_cli_tests {
         let Commands::Run(crate::args::RunArgs { lang, .. }) = parsed.command else {
             panic!("expected run");
         };
-        assert_eq!(lang, "c");
+        assert_eq!(lang, None);
+
+        let explicit = Cli::try_parse_from([
+            "oxfuzz",
+            "run",
+            "/p",
+            "--target",
+            "ParseFrame",
+            "--engine",
+            "go-native",
+            "--lang",
+            "go",
+        ])
+        .unwrap();
+        let Commands::Run(crate::args::RunArgs { lang, .. }) = explicit.command else {
+            panic!("expected run");
+        };
+        assert_eq!(lang.as_deref(), Some("go"));
     }
 }
 

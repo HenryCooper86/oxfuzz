@@ -23,7 +23,10 @@ async fn a_run_is_refused_when_the_harness_is_for_another_engine() {
     fixture
         .prepare_promoted_harness(EngineKind::LibFuzzer)
         .await;
-    check(EngineKind::LibFuzzer).await.unwrap();
+    assert_eq!(
+        check(EngineKind::LibFuzzer).await.unwrap(),
+        hf_core::target::TargetLanguage::C
+    );
     let other = check(EngineKind::Honggfuzz).await.unwrap_err().to_string();
     assert!(other.contains("built for libfuzzer"), "{other}");
 }

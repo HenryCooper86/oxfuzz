@@ -636,7 +636,7 @@ mod tests {
                     assert_eq!(project, PathBuf::from("/tmp/project"));
                     assert_eq!(target.as_deref(), Some("src/parser.cpp::ns::parse_packet"));
                     assert_eq!(engine.as_deref(), Some("libfuzzer"));
-                    assert_eq!(lang, "cpp");
+                    assert_eq!(lang.as_deref(), Some("cpp"));
                     assert_eq!(duration.as_deref(), Some("300s"));
                     assert!(cpus.is_none());
                     assert!(timeout_ms.is_none());

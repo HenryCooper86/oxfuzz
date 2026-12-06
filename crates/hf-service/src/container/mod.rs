@@ -1470,15 +1470,18 @@ impl ServiceContainer {
     /// # Errors
     /// Returns `ClassifiedError` when there is no active harness, or it is
     /// built for another engine.
+    /// Check that an active promoted harness exists for `target` and `engine`
+    /// before starting run-only preparation (such as LLM seed generation), and
+    /// return the harness's recorded [`TargetLanguage`].
     pub async fn check_run_harness(
         &self,
         project: &Path,
         target: &str,
         engine: EngineKind,
-    ) -> Result<(), ClassifiedError> {
+    ) -> Result<TargetLanguage, ClassifiedError> {
         self.active_harness(project, target, engine)
             .await
-            .map(|_| ())
+            .map(|harness| harness.language)
     }
 
     /// Resolve the active harness while the caller retains the workspace

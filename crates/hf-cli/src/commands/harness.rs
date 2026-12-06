@@ -426,7 +426,7 @@ pub(crate) async fn cmd_run(
     project: PathBuf,
     target: Option<&str>,
     engine: Option<&str>,
-    lang: &str,
+    lang: Option<&str>,
     duration: Option<&str>,
     requested_cpus: Option<u32>,
     timeout_ms: Option<u64>,
@@ -464,8 +464,10 @@ pub(crate) async fn cmd_run(
         };
         let engine_kind = parse_engine(engine)?;
         // `run` drives the already-built harness, which carries its own
-        // language; the parsed value selects the target for seed generation.
-        let lang = parse_lang(lang)?;
+        // language; an explicit `--lang` overrides only seed-target lookup, and
+        // omitting it inherits the active harness's language so Go/Python/Java/
+        // JavaScript/Rust/C++ runs seed without a redundant `--lang`.
+        let explicit_lang = lang.map(parse_lang).transpose()?;
         let sanitizer = sanitizer.map(parse_sanitizer).transpose()?;
         let requested_duration = duration.map(parse_duration).transpose()?;
         // An absent flag defers to the configured `fuzzing.default_resume`;
@@ -500,9 +502,10 @@ pub(crate) async fn cmd_run(
         println!("Checking the active harness of {target} for a {engine} run for {duration_secs}s");
         // Before the seeds: a model draft for a harness this engine cannot run
         // costs minutes and calls for nothing.
-        container
+        let harness_lang = container
             .check_run_harness(&project, target, engine_kind)
             .await?;
+        let seed_lang = explicit_lang.unwrap_or(harness_lang);
         // Ensure a seed corpus exists before running: format-aware LLM seeds
         // when a provider is configured, the service's heuristic seeds
         // otherwise (the same seeding a campaign does). A failure here is not
@@ -517,7 +520,7 @@ pub(crate) async fn cmd_run(
             );
         }
         match container
-            .generate_seeds_llm(&project, target, lang, hf_service::LLM_SEED_COUNT)
+            .generate_seeds_llm(&project, target, seed_lang, hf_service::LLM_SEED_COUNT)
             .await
         {
             Ok(seeds) => println!("  {} seed input(s) written to the corpus", seeds.len()),
