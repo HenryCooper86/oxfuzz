@@ -152,8 +152,8 @@ no Windows package ships):
   root marker files and reports them as supported; its saved build profiles
   cover the same five systems (sandbox image 0.2.0 or later, which installs
   `meson`, `autoconf`/`automake`, and `bear`; Bazel 8.9.0 and 9.3.3 from
-  0.2.3). The CLI and REST API accept all five profile types; the desktop
-  profile editor currently offers CMake and plain Make. A successful build
+  0.2.3). The CLI, REST API, and desktop profile editor accept all five
+  profile types. A successful build
   publishes the build tree's generated headers and database-referenced
   generated sources alongside the compile database, so harness compiles
   resolve generated includes.

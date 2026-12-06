@@ -99,9 +99,10 @@ default_sanitizer = "address"
 # Resource limits for harness-based fuzzing campaigns. The service rejects a
 # requested duration or CPU allocation above this ceiling instead of silently
 # clamping it. max_cpus is also the engine worker count: libFuzzer runs
-# `-fork=N` and honggfuzz `--threads N` for an allocation above one (AFL++
-# still runs a single instance); `oxfuzz run --cpus N` requests a per-run
-# allocation within this ceiling.
+# `-fork=N`, honggfuzz runs `--threads N`, and AFL++ runs a primary/secondary
+# coordinator for an allocation above one; `oxfuzz run --cpus N` requests a
+# per-run allocation within this ceiling. Syzkaller kernel campaigns require
+# at least 3072 MiB (`max_mem_mb >= 3072`).
 [fuzzing.sandbox]
 max_mem_mb = 2048
 max_cpus = 1
