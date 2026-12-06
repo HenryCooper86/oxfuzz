@@ -75,6 +75,19 @@ retain only the current release; older entries remain here as the record.
   (`GET /chat/permission/pending` returns the open ones).
 - A binary-only session did not say how it ended.
 - Patch to Proof showed raw detail codes for most outcomes.
+- Harness smoke testing, crash triage, minimization, Go failing-input replay,
+  and evidence reads failed when `HF_WORKSPACE_DIR` resolved through a
+  symlinked ancestor (such as `/tmp` on macOS).
+- Concurrent first requests against an empty managed workspace could race on
+  temporary `.oxfuzz-workspace.json` creation and return a non-empty workspace
+  validation error.
+- Honggfuzz triage left `stack_signature` and fault location empty when the
+  crash report carried honggfuzz stack frames instead of sanitizer frames.
+- `oxfuzz run` defaulted corpus seeding to C when `--lang` was omitted,
+  skipping target lookup on Go, Python, Java, and JavaScript harnesses.
+- Settings -> Providers displayed `Active` instead of `Enabled` when a
+  provider's API key environment variable was unset, and Settings lacked a
+  `<main>` landmark.
 
 ### Removed
 
