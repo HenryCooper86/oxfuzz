@@ -133,7 +133,7 @@ pub fn run_independent_signature(signature: &str) -> &str {
 }
 
 /// `harness+0x111dfc`: a module name, `+0x`, and hex digits.
-fn is_module_offset(text: &str) -> bool {
+pub(crate) fn is_module_offset(text: &str) -> bool {
     text.split_once("+0x").is_some_and(|(module, offset)| {
         !module.is_empty() && !offset.is_empty() && offset.chars().all(|c| c.is_ascii_hexdigit())
     })
