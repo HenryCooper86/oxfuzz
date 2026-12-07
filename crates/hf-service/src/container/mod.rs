@@ -1466,14 +1466,12 @@ impl ServiceContainer {
 
     /// Check that `target` has an active harness `engine` can run, so a caller
     /// can refuse before work that only such a run would use, such as drafting
-    /// seeds with a model. The run itself checks everything again.
+    /// seeds with a model, and return the harness's recorded
+    /// [`TargetLanguage`]. The run itself checks everything again.
     ///
     /// # Errors
     /// Returns `ClassifiedError` when there is no active harness, or it is
     /// built for another engine.
-    /// Check that an active promoted harness exists for `target` and `engine`
-    /// before starting run-only preparation (such as LLM seed generation), and
-    /// return the harness's recorded [`TargetLanguage`].
     pub async fn check_run_harness(
         &self,
         project: &Path,
