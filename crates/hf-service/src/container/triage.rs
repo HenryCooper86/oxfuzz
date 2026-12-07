@@ -960,15 +960,12 @@ impl ServiceContainer {
         run_id: Uuid,
         input_timeout: Option<std::time::Duration>,
     ) -> Option<String> {
-        let root = workspace
-            .join("runs")
-            .join(run_id.to_string())
-            .join("triage")
-            .join("regress_replay");
+        let root = regress_replay_root(workspace, run_id);
         let trace = self
             .run_honggfuzz_replay(workspace, binary_host, input, &root, input_timeout)
             .await;
-        // Best effort: the directory is recreated empty by the next replay.
+        // Best effort: no later replay reads it. One left by an interrupted
+        // replay stays in the run's triage directory.
         let _ = std::fs::remove_dir_all(&root);
         match trace {
             Ok(trace) => trace,
@@ -987,8 +984,6 @@ impl ServiceContainer {
         root: &Path,
         input_timeout: Option<std::time::Duration>,
     ) -> std::io::Result<Option<String>> {
-        // A previous replay may have been interrupted; nothing in it is kept.
-        let _ = std::fs::remove_dir_all(root);
         let input_dir = root.join("in");
         let out_dir = root.join("out");
         std::fs::create_dir_all(&input_dir)?;
@@ -1854,19 +1849,7 @@ impl ServiceContainer {
                 .as_deref()
                 .is_some_and(|trace| replay_reports_a_fault(trace, &input));
             let summary = match trace.as_deref() {
-                Some(trace) if still_crashes => trace
-                    .lines()
-                    .find(|l| {
-                        let s = l.to_ascii_lowercase();
-                        s.starts_with("description:")
-                            || s.contains("error")
-                            || s.contains("summary")
-                    })
-                    .unwrap_or("still crashes")
-                    .trim()
-                    .chars()
-                    .take(200)
-                    .collect(),
+                Some(trace) if still_crashes => regression_summary(trace),
                 Some(_) => "no crash observed on replay; fix not verified".to_owned(),
                 None => "replay did not complete; result is inconclusive".to_owned(),
             };
@@ -2474,6 +2457,50 @@ fn reattribute_to_target(crashes: &mut [hf_core::crash::Crash]) {
     }
 }
 
+/// A directory no earlier replay of `run_id` staged under. File sharing on
+/// Docker Desktop and `OrbStack` can serve a deleted directory for a few seconds
+/// after a new one takes its path; reusing one path, the replay of the next
+/// crash read the previous crash's input.
+fn regress_replay_root(workspace: &Path, run_id: Uuid) -> PathBuf {
+    workspace
+        .join("runs")
+        .join(run_id.to_string())
+        .join("triage")
+        .join("regress_replay")
+        .join(Uuid::new_v4().to_string())
+}
+
+/// The line a still-crashing replay is summarized by, at most 200 characters.
+///
+/// A honggfuzz report's `DESCRIPTION:` carries the sanitizer's verdict, but is
+/// empty for a plain signal; its `SIGNAL:` line then names the fault. Lines
+/// honggfuzz starts with `!` are its own notes (an unwinder warning), not the
+/// fault, though they say `ERROR`.
+fn regression_summary(trace: &str) -> String {
+    let lines = || trace.lines().map(str::trim);
+    let description = lines().find_map(|line| {
+        line.strip_prefix("DESCRIPTION:")
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    });
+    let marked = || {
+        lines().find(|line| {
+            let lower = line.to_ascii_lowercase();
+            !line.starts_with('!')
+                && !lower.starts_with("description:")
+                && (lower.contains("error") || lower.contains("summary"))
+        })
+    };
+    let signal = || lines().find(|line| line.starts_with("SIGNAL:"));
+    description
+        .or_else(marked)
+        .or_else(signal)
+        .unwrap_or("still crashes")
+        .chars()
+        .take(200)
+        .collect()
+}
+
 fn replay_reports_a_fault(log: &str, input: &Path) -> bool {
     hf_crash::replay_reports_fault(log, input.file_name().and_then(|name| name.to_str()))
 }
@@ -2890,5 +2917,90 @@ mod coverage_unmeasured_tests {
         // No coverage build exists for a cargo-fuzz harness, so "compile a
         // harness" was advice a Rust project could not follow.
         assert!(super::coverage_unmeasured(TargetLanguage::Rust, EngineKind::LibFuzzer).is_some());
+    }
+}
+
+#[cfg(test)]
+mod regression_summary_tests {
+    /// The part of a honggfuzz `HONGGFUZZ.REPORT.TXT` that follows `CRASH:`.
+    fn honggfuzz_report(description: &str, signal: &str, stack: &str) -> String {
+        format!(
+            "FUZZER ARGS:\n fuzzTarget      : /work/harness \nCRASH:\n\
+             DESCRIPTION: {description}\nORIG_FNAME: input\nPID: 8\n\
+             SIGNAL: {signal}\nSTACK HASH: 0000000000000000\nSTACK:\n{stack}\n"
+        )
+    }
+
+    #[test]
+    fn a_sanitizer_description_is_the_summary_without_its_label() {
+        let report = honggfuzz_report(
+            "AddressSanitizer: stack-buffer-overflow on address 0xffff8e2004e0",
+            "SIGABRT (6)",
+            " <0x0000aaaabb4924f0> [func:output file:/work/targets/badcode1.c line:15 module:]",
+        );
+        assert_eq!(
+            super::regression_summary(&report),
+            "AddressSanitizer: stack-buffer-overflow on address 0xffff8e2004e0"
+        );
+    }
+
+    /// A plain SIGSEGV leaves the description empty, and honggfuzz notes that
+    /// it could not unwind the stack.
+    #[test]
+    fn a_fault_without_a_description_is_summarized_by_its_signal() {
+        let report = honggfuzz_report(
+            "",
+            "SIGSEGV (11)",
+            " !ERROR: If 32bit fuzz target in aarch64 system, try ARM 32bit build",
+        );
+        assert_eq!(super::regression_summary(&report), "SIGNAL: SIGSEGV (11)");
+    }
+
+    #[test]
+    fn a_sanitizer_log_is_summarized_by_its_error_line() {
+        let log =
+            "INFO: Seed: 1\n==12==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6\n\
+                   READ of size 1\nSUMMARY: AddressSanitizer: heap-buffer-overflow p.c:3:1";
+        assert_eq!(
+            super::regression_summary(log),
+            "==12==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6"
+        );
+    }
+
+    #[test]
+    fn a_trace_without_any_marker_still_reports_the_crash() {
+        assert_eq!(
+            super::regression_summary("Segmentation fault\n"),
+            "still crashes"
+        );
+    }
+
+    #[test]
+    fn a_long_line_is_cut_to_two_hundred_characters() {
+        let log = format!("ERROR: {}", "x".repeat(400));
+        assert_eq!(super::regression_summary(&log).chars().count(), 200);
+    }
+}
+
+#[cfg(test)]
+mod regress_replay_root_tests {
+    /// Docker Desktop and `OrbStack` file sharing can serve a deleted directory
+    /// for a few seconds after a new one takes its path, so a container
+    /// replaying the next crash read the previous crash's input. Every replay
+    /// stages under a path no earlier replay used.
+    #[test]
+    fn every_replay_stages_under_its_own_directory() {
+        let workspace = std::path::Path::new("/ws");
+        let run = uuid::Uuid::nil();
+        let first = super::regress_replay_root(workspace, run);
+        let second = super::regress_replay_root(workspace, run);
+        assert_ne!(first, second);
+        let parent = workspace
+            .join("runs")
+            .join(run.to_string())
+            .join("triage")
+            .join("regress_replay");
+        assert_eq!(first.parent(), Some(parent.as_path()));
+        assert_eq!(second.parent(), Some(parent.as_path()));
     }
 }

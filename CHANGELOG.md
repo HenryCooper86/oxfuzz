@@ -93,6 +93,13 @@ retain only the current release; older entries remain here as the record.
   in its title, signature, report, SARIF and DefectDojo location. It is now
   recorded at the first source line below it (`badcode1.c:15:8`). Scan the run
   again to update an existing finding.
+- Triage "Replay stored crashes" under honggfuzz staged every input at one
+  path. With Docker Desktop or OrbStack file sharing, a replay could read the
+  previous crash's input for a few seconds after it was replaced, so a crash
+  was reported from the wrong input or as inconclusive. Each replay now stages
+  under its own directory.
+- A regression replay of a plain signal (SIGSEGV) under honggfuzz was
+  summarized as an empty `DESCRIPTION:`. It now names the signal.
 - Triage "Replay stored crashes" reported every honggfuzz crash as no longer
   crashing: the replay ran one iteration, which honggfuzz spends on a 4-byte
   prefix of the input. It now runs enough iterations to reach the whole input.
