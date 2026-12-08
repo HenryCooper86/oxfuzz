@@ -35,7 +35,7 @@ approve every run. Desktop app, CLI, and REST API over one service core.
 
 | Target score | Campaign | Peak speed | Found after | Result |
 | :---: | :---: | :---: | :---: | :---: |
-| **83 / 100** | **1 minute, AFL++** | **10,095 runs per second** | **123 executions** | **4 crashing inputs, 1 finding** |
+| **73 / 100** | **1 minute, AFL++** | **43,041 runs per second** | **82 executions** | **7 crashing inputs, 1 finding** |
 
 </div>
 
@@ -90,7 +90,7 @@ and includes a glossary of every term.
 <table>
 <tr>
 <td width="50%" valign="top">
-<a href="website/src/screenshots/discover.jpg"><img src="website/src/screenshots/discover.jpg" alt="oxfuzz Discover screen listing nine ranked fuzz targets, with tlv_decode scored 100 out of 100 and recommended first"></a>
+<a href="website/src/screenshots/discover.jpg"><img src="website/src/screenshots/discover.jpg" alt="oxfuzz Discover screen listing nine ranked fuzz targets, with tlv_decode scored 92 out of 100 and recommended first"></a>
 
 **1. Discover.** oxfuzz scans the project and ranks the functions most worth
 fuzzing, with a score and a short reason for each.

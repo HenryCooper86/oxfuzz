@@ -34,7 +34,7 @@ AFL++、libFuzzer、honggfuzz 或 syzkaller，并把每个崩溃连同可复现�
 
 | 目标评分 | 测试时长 | 峰值速度 | 发现于 | 结果 |
 | :---: | :---: | :---: | :---: | :---: |
-| **83 / 100** | **1 分钟，AFL++** | **每秒 10,095 次执行** | **第 123 次执行** | **4 个崩溃输入，1 个发现** |
+| **73 / 100** | **1 分钟，AFL++** | **每秒 43,041 次执行** | **第 82 次执行** | **7 个崩溃输入，1 个发现** |
 
 </div>
 
@@ -83,7 +83,7 @@ oxfuzz 替你做完这些，把决定权留给你。
 <table>
 <tr>
 <td width="50%" valign="top">
-<a href="website/src/screenshots/discover.jpg"><img src="website/src/screenshots/discover.jpg" alt="oxfuzz 的发现界面，列出九个已排序的模糊测试目标，其中 tlv_decode 评分 100 分并被推荐优先测试"></a>
+<a href="website/src/screenshots/discover.jpg"><img src="website/src/screenshots/discover.jpg" alt="oxfuzz 的发现界面，列出九个已排序的模糊测试目标，其中 tlv_decode 评分 92 分并被推荐优先测试"></a>
 
 **1. 发现目标。** oxfuzz 扫描整个项目，给最值得测试的函数排序，并为每个函数给出评分和简短理由。
 
