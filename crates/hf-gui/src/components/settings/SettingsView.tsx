@@ -420,8 +420,7 @@ export function SettingsView({ onBack, onRunWizard }: { onBack?: () => void; onR
       <div className="app-main flex flex-1 flex-col min-w-0">
         <header
           data-tauri-drag-region
-          className="flex items-center justify-between flex-shrink-0 select-none"
-          style={{ height: "52px", padding: "0 var(--space-lg)" }}
+          className="hf-topbar flex items-center justify-between select-none"
         >
           <span
             style={{

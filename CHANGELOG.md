@@ -12,8 +12,8 @@ retain only the current release; older entries remain here as the record.
 
 ### Changed
 
-- The desktop window has a floating sidebar, side panels and status bar with
-  no lines joining them; the macOS window buttons sit inside the sidebar. No
+- The desktop window has a floating sidebar, top bar, side panels and status
+  bar with no lines joining them; the macOS window buttons sit inside the sidebar. No
   scrollbars are drawn; every area still scrolls.
 - The header shows the active project before the page title, and recent
   projects that share a folder name show their parent folder.

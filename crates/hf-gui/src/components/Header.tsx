@@ -17,22 +17,15 @@ interface HeaderProps {
   reserveLeftInset?: boolean;
 }
 
-// The header shares the window canvas with the content below it: no fill and
-// no bottom rule (the scrolling canvas fades under it instead), so it never
-// meets the floating sidebar in a hard joint.
+// The header floats like the sidebar and the status bar (`.hf-topbar`): an
+// inset, rounded bar with its own border, so content scrolls in its own area
+// below it instead of sliding under a frame.
 export function Header({ title, context, icon, theme, onThemeChange, actions, onToggleSidebar, reserveLeftInset }: HeaderProps) {
   return (
     <header
       data-tauri-drag-region
-      className="flex items-center justify-between flex-shrink-0 select-none"
-      style={{
-        height: "52px",
-        paddingTop: 0,
-        paddingBottom: 0,
-        paddingRight: "var(--space-md)",
-        paddingLeft: reserveLeftInset ? "88px" : "var(--space-md)",
-        background: "transparent",
-      }}
+      className="hf-topbar flex items-center justify-between select-none"
+      style={reserveLeftInset ? { paddingLeft: "80px" } : undefined}
     >
       <div className="flex items-center gap-2 min-w-0" data-tauri-drag-region>
         {onToggleSidebar && (

@@ -782,9 +782,9 @@ html[data-host="tauri"] .hf-sidebar-top {
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
-  /* Inset on every side: it floats between the header and the status bar
+  /* Inset on every side: it floats between the top bar and the status bar
      instead of resting on either. */
-  margin: 4px var(--space-shell) var(--space-shell) 0;
+  margin: var(--space-shell) var(--space-shell) var(--space-shell) 0;
   background: var(--surface-secondary);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-shell);
@@ -808,14 +808,26 @@ html[data-host="tauri"] .hf-sidebar-top {
 }
 
 /* Header toolbar: the panel toggles and theme switch as one quiet group. */
+/* Top bar: floats like the status bar, its top edge level with the
+   sidebar's. 40px tall so its controls line up with the macOS window buttons
+   (trafficLightPosition y 30 centres them 28px from the window top). */
+.hf-topbar {
+  flex-shrink: 0;
+  height: 40px;
+  margin: var(--space-shell) var(--space-shell) 0;
+  padding: 0 6px 0 8px;
+  background: var(--surface-secondary);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: var(--shadow-float);
+}
+
+/* Header toolbar: the panel toggles and theme switch as one group. The top
+   bar is already the frame, so the group adds none of its own. */
 .hf-toolbar {
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: 2px;
-  background: var(--surface-secondary);
-  border: 1px solid var(--border);
-  border-radius: 10px;
 }
 .hf-toolbar-divider {
   width: 1px;
