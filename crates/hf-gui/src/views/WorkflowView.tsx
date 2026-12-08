@@ -120,7 +120,7 @@ export function WorkflowView({ onNavigate }: { onNavigate?: (view: ViewType) => 
       {!gated && <OneClickFuzz onOpen={openSection} apiRef={setOneClickApi} />}
 
       {/* Core linear stages */}
-      {!gated && <Button variant="primary" className="self-start" onClick={() => {
+      {!gated && <Button variant="outline" className="self-start" onClick={() => {
         setExpanded(activeStage);
         sectionRefs.current[activeStage]?.scrollIntoView({ behavior: "smooth", block: "start" });
         sectionRefs.current[activeStage]?.querySelector("button")?.focus();
@@ -139,10 +139,8 @@ export function WorkflowView({ onNavigate }: { onNavigate?: (view: ViewType) => 
               sectionRefs.current[id] = el;
             }}
             className="workflow-stage"
-            style={{
-              overflow: "hidden",
-              borderLeft: `3px solid ${current ? "var(--accent)" : done ? "var(--success)" : "var(--border)"}`,
-            }}
+            data-current={current || undefined}
+            style={{ overflow: "hidden" }}
           >
             <button
               onClick={() => !gated && setExpanded(open ? null : id)}
@@ -190,7 +188,7 @@ export function WorkflowView({ onNavigate }: { onNavigate?: (view: ViewType) => 
           sectionRefs.current.corpus = el;
         }}
         className="workflow-stage"
-        style={{ overflow: "hidden", opacity: gated ? 0.5 : 1, borderLeft: "3px solid var(--border)" }}
+        style={{ overflow: "hidden", opacity: gated ? 0.5 : 1 }}
       >
         <button
           onClick={() => !gated && setExpanded(expanded === "corpus" ? null : "corpus")}

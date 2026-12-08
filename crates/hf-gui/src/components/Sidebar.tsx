@@ -4,6 +4,7 @@ import { useTarget } from "../providers/target";
 import { useI18n } from "../i18nContext";
 import { useDefectDojo } from "../lib";
 import { APP_VERSION } from "../lib/appVersion";
+import { recentLabels, type RecentLabel } from "../lib/recentLabels";
 import { IconButton } from "./ui/IconButton";
 import { Bot, BookOpen, Bug, Boxes, CarFront, Cpu, Crosshair, Database, FileCode, FileText, FolderOpen, History, LayoutDashboard, LifeBuoy, MessageSquare, Play, Plus, Puzzle, ScrollText, Settings, ShieldCheck, Workflow, X, Zap, GitCompare } from "lucide-react";
 
@@ -130,20 +131,29 @@ function NewTargetButton({ onNewTarget }: { onNewTarget: () => void }) {
 /** One entry in the TARGETS quick-switcher. */
 function TargetRow({
   path,
+  name,
   active,
   activeTarget,
   onSelect,
   onRemove,
 }: {
   path: string;
+  /** Display name, disambiguated against the other recents. */
+  name: RecentLabel;
   active: boolean;
   activeTarget: string;
   onSelect: (path: string) => void;
   onRemove: (path: string) => void;
 }) {
   const { t } = useI18n();
-  const name = basename(path);
-  const label = active && activeTarget ? `${name} / ${activeTarget}` : name;
+  // The folder name leads; a disambiguating parent follows, dimmed, so a
+  // truncated row loses the parent before the name.
+  const label = (
+    <>
+      {active && activeTarget ? `${name.name} / ${activeTarget}` : name.name}
+      {name.parent && <span style={{ color: "var(--text-muted)", marginLeft: 6 }}>{name.parent}</span>}
+    </>
+  );
   return (
     <div className="group flex items-center gap-0.5">
       <div className="flex-1 min-w-0">
@@ -174,14 +184,15 @@ export function Sidebar({ activeView, onNavigate, onNewTarget, onSelectTarget }:
   const { target } = useTarget();
   const { t } = useI18n();
   const { configured: defectDojoOn } = useDefectDojo();
+  const labels = recentLabels(recentProjects);
 
   return (
     <nav
-      className="flex flex-col h-full bg-surface-secondary border-r border-border flex-shrink-0 select-none"
-      style={{ width: "var(--sidebar-width, 240px)" }}
+      className="hf-sidebar"
+      style={{ width: "var(--sidebar-width, 232px)" }}
     >
-      {/* Drag region / macOS traffic-light safe area */}
-      <div style={{ height: "28px", flexShrink: 0 }} />
+      {/* Drag region; under Tauri it also holds the macOS traffic lights. */}
+      <div className="hf-sidebar-top" data-tauri-drag-region />
 
       {/* Brand: logo + wordmark. Sits below the traffic-light safe area above so
           it never collides with the macOS window controls. */}
@@ -223,6 +234,7 @@ export function Sidebar({ activeView, onNavigate, onNewTarget, onSelectTarget }:
             <TargetRow
               key={path}
               path={path}
+              name={labels.get(path) ?? { name: basename(path) }}
               active={path === activeProject}
               activeTarget={target}
               onSelect={onSelectTarget}
@@ -245,7 +257,7 @@ export function Sidebar({ activeView, onNavigate, onNewTarget, onSelectTarget }:
 
       {/* Footer: help and settings pinned at the bottom (Apple-style nav), then
           version. These meta entries sit apart from the working sections above. */}
-      <div className="border-t border-border" style={{ padding: "6px 8px 8px 8px" }}>
+      <div className="hf-sidebar-footer">
         <NavButton
           item={{ view: "help", icon: LifeBuoy }}
           active={activeView === "help"}

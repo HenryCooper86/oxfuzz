@@ -190,6 +190,30 @@ it("reports a missing measurement and tolerates a failing command", async () => 
   expect(host.querySelector('[role="alert"]')?.textContent).toContain("unknown command");
 });
 
+it("says a shared failure once instead of in both panels", async () => {
+  // A recent project whose folder was deleted showed the same "No such file or
+  // directory" error in both coverage cards.
+  mocks.invoke.mockRejectedValue(new Error("resolve project root /gone: No such file or directory"));
+  await mount(<SurfacePanels project="/gone" lang="c" />);
+  const alerts = host.querySelectorAll('[role="alert"]');
+  expect(alerts).toHaveLength(1);
+  expect(alerts[0].textContent).toContain("No such file or directory");
+  expect(host.querySelectorAll("section")).toHaveLength(0);
+});
+
+it("says the same missing measurement once", async () => {
+  mocks.invoke.mockResolvedValue({ measurement: { state: "unavailable", reason: "no_completed_coverage_measurement" }, candidates: [] });
+  await mount(<SurfacePanels project="/p" lang="c" />);
+  expect(host.textContent?.match(/No coverage has been measured/g)).toHaveLength(1);
+  expect(host.querySelectorAll("section")).toHaveLength(0);
+});
+
+it("says the never-measured language note once", async () => {
+  mocks.invoke.mockImplementation(async () => ({ measurement: { state: "unavailable", reason: "coverage_not_measured_for_language" }, candidates: [] }));
+  await mount(<SurfacePanels project="/p" lang="python" />);
+  expect(host.textContent?.match(/Coverage is measured for C and C\+\+ harnesses/g)).toHaveLength(1);
+});
+
 it("says a Go, Python, Java or JavaScript project is never measured", async () => {
   // tomli in the browser: the panels said "nothing can be reported until
   // something has been measured" for a Python project no coverage build

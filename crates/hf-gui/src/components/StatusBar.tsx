@@ -82,23 +82,13 @@ export function StatusBar() {
   }, [sandboxArch, retry]);
 
   return (
-    <footer
-      className="flex flex-wrap items-center justify-between gap-2 flex-shrink-0 select-none"
-      style={{
-        minHeight: "28px",
-        padding: "0 var(--space-lg)",
-        background: "var(--surface-secondary)",
-        borderTop: "1px solid var(--border)",
-        fontSize: "11px",
-        color: "var(--text-muted)",
-      }}
-    >
-      <div className="flex flex-wrap items-center gap-3">
+    <footer className="hf-statusbar flex flex-wrap items-center justify-between gap-2 select-none">
+      <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1">
         {status && (
           <>
             <StatusDot label="Docker" active={status.docker} icon={<Container size={11} />} />
             <StatusDot label="Sandbox" active={status.sandbox_image} icon={<Box size={11} />} />
-            <span style={{ width: "1px", height: "12px", background: "var(--border)" }} />
+            <StatusSeparator />
             {ENGINES.map((e) => (
               <StatusDot
                 key={e.runId}
@@ -109,7 +99,7 @@ export function StatusBar() {
             ))}
             {defectDojoOn && (
               <>
-                <span style={{ width: "1px", height: "12px", background: "var(--border)" }} />
+                <StatusSeparator />
                 <StatusDot label="DefectDojo" active={status.defectdojo} icon={<ShieldCheck size={11} />} />
               </>
             )}
@@ -123,15 +113,7 @@ export function StatusBar() {
       <div className="flex flex-wrap items-center gap-3">
         {activeEngine && (
           <span className="flex items-center gap-1.5" style={{ color: "var(--accent)" }}>
-            <span
-              style={{
-                width: "6px",
-                height: "6px",
-                borderRadius: "50%",
-                background: "var(--accent)",
-                animation: "pulse 1.2s ease-in-out infinite",
-              }}
-            />
+            <span className="hf-status-dot" data-state="running" />
             Fuzzing: {ENGINES.find((e) => e.runId === activeEngine)?.label ?? activeEngine}
           </span>
         )}
@@ -148,6 +130,16 @@ export function StatusBar() {
   );
 }
 
+function StatusSeparator() {
+  return <span aria-hidden="true" style={{ width: "1px", height: "12px", background: "var(--border-strong)" }} />;
+}
+
+/**
+ * One readiness entry. The label stays neutral (secondary when ready, muted
+ * when not) so a row of ready engines does not read as a wall of green; the
+ * dot carries the state: filled green ready, hollow unavailable, pulsing
+ * accent while that engine runs.
+ */
 function StatusDot({
   label,
   active,
@@ -159,29 +151,18 @@ function StatusDot({
   icon?: React.ReactNode;
   running?: boolean;
 }) {
-  const color = running ? "var(--accent)" : active ? "var(--success)" : "var(--text-muted)";
+  const color = running ? "var(--accent)" : active ? "var(--text-secondary)" : "var(--text-muted)";
+  const state = running ? "running" : active ? "on" : "off";
   const title = running
     ? `${label} (running)`
     : active
       ? label
       : `${label} (unavailable)`;
   return (
-    <div
-      className="flex items-center gap-1"
-      title={title}
-    >
-      {icon}
-      <span style={{ color }}>{label}</span>
-      <span
-        style={{
-          width: "6px",
-          height: "6px",
-          borderRadius: "50%",
-          background: color,
-          opacity: active || running ? 1 : 0.4,
-          animation: running ? "pulse 1.2s ease-in-out infinite" : undefined,
-        }}
-      />
+    <div className="flex items-center gap-1.5" title={title} style={{ color }}>
+      <span className="hf-status-dot" data-state={state} />
+      {icon && <span className="flex" style={{ opacity: 0.8 }}>{icon}</span>}
+      <span>{label}</span>
     </div>
   );
 }

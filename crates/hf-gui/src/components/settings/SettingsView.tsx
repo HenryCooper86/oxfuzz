@@ -381,8 +381,8 @@ export function SettingsView({ onBack, onRunWizard }: { onBack?: () => void; onR
   return (
     <div className="flex h-full w-full">
       {/* Left sub-nav */}
-      <nav className="flex flex-col h-full bg-surface-secondary border-r border-border flex-shrink-0 select-none" style={{ width: "240px" }}>
-        <div style={{ height: "28px", flexShrink: 0 }} />
+      <nav className="hf-sidebar" style={{ width: "232px" }}>
+        <div className="hf-sidebar-top" data-tauri-drag-region />
         <div style={{ padding: "6px 8px 0" }}>
           <button
             onClick={() => void goBack()}
@@ -419,8 +419,8 @@ export function SettingsView({ onBack, onRunWizard }: { onBack?: () => void; onR
       {/* Right pane */}
       <div className="app-main flex flex-1 flex-col min-w-0">
         <header
-          className="flex items-center justify-between flex-shrink-0 select-none"
-          style={{ height: "52px", padding: "0 var(--space-lg)", borderBottom: "1px solid var(--border)" }}
+          data-tauri-drag-region
+          className="hf-topbar flex items-center justify-between select-none"
         >
           <span
             style={{

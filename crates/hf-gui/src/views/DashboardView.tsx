@@ -1149,7 +1149,9 @@ function MetricGrid({ dashboard }: { dashboard: WorkbenchDashboard }) {
   const { t } = useI18n();
   const totals = dashboard.totals;
   return (
-    <div className="grid gap-3" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 150px), 1fr))" }}>
+    // Flex-wrap, not a grid: tiles on a short last row widen to fill it, so
+    // five tiles never leave an empty cell.
+    <div className="flex flex-wrap gap-3">
       <Metric icon={<Crosshair size={16} />} label={t("dashboard.metricTargets")} value={totals.targets} />
       <Metric icon={<FileCode size={16} />} label={t("dashboard.metricHarnesses")} value={totals.harnesses} accent={totals.harnesses_needing_review > 0} detail={t("dashboard.reviewCount", { count: totals.harnesses_needing_review })} />
       <Metric icon={<Play size={16} />} label={t("dashboard.metricRuns")} value={totals.runs} detail={t("dashboard.activeCount", { count: totals.active_runs })} />
@@ -1161,8 +1163,8 @@ function MetricGrid({ dashboard }: { dashboard: WorkbenchDashboard }) {
 
 function Metric({ icon, label, value, detail, accent }: { icon: React.ReactNode; label: string; value: number; detail?: string; accent?: boolean }) {
   return (
-    <div className="surface-card flex items-center gap-3" style={{ padding: "var(--space-md)" }}>
-      <span className="flex items-center justify-center rounded-md" style={{ width: 32, height: 32, background: accent ? "var(--error-subtle)" : "var(--accent-subtle)", color: accent ? "var(--error)" : "var(--accent)" }}>
+    <div className="surface-card flex items-center gap-3" style={{ padding: "var(--space-md)", flex: "1 1 140px", minWidth: 0 }}>
+      <span className="flex items-center justify-center rounded-md" style={{ width: 32, height: 32, background: accent ? "var(--error-subtle)" : "var(--surface-tertiary)", color: accent ? "var(--error)" : "var(--text-secondary)" }}>
         {icon}
       </span>
       <span className="min-w-0">

@@ -12,6 +12,15 @@ retain only the current release; older entries remain here as the record.
 
 ### Changed
 
+- The desktop window has a floating sidebar, top bar, side panels and status
+  bar with no lines joining them; the macOS window buttons sit inside the sidebar. No
+  scrollbars are drawn; every area still scrolls.
+- The header shows the active project before the page title, and recent
+  projects that share a folder name show their parent folder.
+- The status bar shows each engine's state by its dot alone; an unavailable
+  engine has a hollow dot.
+- When both Discover coverage panels have the same error or the same missing
+  measurement, it is shown once.
 - A Rust target without a configured model is refused with a message that says
   so. It was given a C template that could not build. With a model it is still
   offered by **Fuzz this project**.

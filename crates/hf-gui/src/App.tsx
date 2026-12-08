@@ -216,18 +216,19 @@ function AppInner() {
           <div className="app-main flex flex-1 flex-col min-w-0">
             <Header
               title={t(`title.${activeView}`)}
+              context={activeProject && PROJECT_VIEWS.has(activeView) ? activeProject.split("/").filter(Boolean).pop() : undefined}
               icon={viewIcons[activeView]}
               theme={theme}
               onToggleSidebar={() => setSidebarOpen((o) => !o)}
               reserveLeftInset={!sidebarVisible && platform === "macos"}
               onThemeChange={setTheme}
               actions={
-                <div className="flex items-center gap-1">
+                <>
                   <HeaderToggle active={showProgress} onClick={() => { setObservationPanel(null); setProgressOpen(open => ({ ...open, [progressScope]: !showProgress })); }} icon={<ListChecks size={16} />} label={t("header.progress")} />
                   <HeaderToggle active={showDiag} onClick={() => toggleObservation("diagnostics")} icon={<Activity size={16} />} label={t("header.diagnostics")} />
                   <HeaderToggle active={showObs} onClick={() => toggleObservation("providers")} icon={<Gauge size={16} />} label={t("header.observability")} />
                   <HeaderToggle active={showInfo} onClick={() => toggleObservation("info")} icon={<Info size={16} />} label={t("header.info")} />
-                </div>
+                </>
               }
             />
             <div className="flex flex-1 overflow-hidden">
@@ -463,10 +464,7 @@ export default function App() {
 
 function PanelShell({ children }: { title: string; children: React.ReactNode }) {
   return (
-    <div
-      className="flex-shrink-0 border-l border-border flex flex-col"
-      style={{ width: "320px", background: "var(--surface-secondary)", animation: "fadeIn 0.15s ease" }}
-    >
+    <div className="hf-side-panel" style={{ width: "320px", animation: "fadeIn 0.15s ease" }}>
       {children}
     </div>
   );
@@ -475,16 +473,9 @@ function PanelShell({ children }: { title: string; children: React.ReactNode }) 
 function HeaderToggle({ active, onClick, icon, label }: { active: boolean; onClick: () => void; icon: React.ReactNode; label: string }) {
   return (
     <button
+      type="button"
       onClick={onClick}
-      className="flex items-center justify-center rounded-md transition-all duration-150"
-      style={{
-        width: "32px",
-        height: "32px",
-        color: active ? "var(--accent)" : "var(--text-muted)",
-        background: active ? "var(--accent-subtle)" : "transparent",
-        border: "none",
-        cursor: "pointer",
-      }}
+      className="hf-toolbar-btn"
       title={label}
       aria-label={label}
       aria-pressed={active}
@@ -493,6 +484,12 @@ function HeaderToggle({ active, onClick, icon, label }: { active: boolean; onCli
     </button>
   );
 }
+
+/** Views that work on the active project; their header shows it as a breadcrumb. */
+const PROJECT_VIEWS = new Set<ViewType>([
+  "dashboard", "workflow", "discover", "harness", "run", "triage", "corpus", "binary",
+  "runs", "reports", "artifacts", "changes",
+]);
 
 // Screen titles are translated at render via `t(\`title.${view}\`)` (see i18n.tsx).
 
