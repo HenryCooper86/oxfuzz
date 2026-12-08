@@ -215,3 +215,79 @@ describe("deleted project caches", () => {
     expect(state().discovery).toBe("/a");
   });
 });
+
+async function remount() {
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  await act(async () => root.render(<StrictMode>
+    <ProjectProvider><DiscoveryProvider><RunOutputProvider><Probe /></RunOutputProvider></DiscoveryProvider></ProjectProvider>
+  </StrictMode>));
+}
+
+describe("stored run output the backend no longer has", () => {
+  it("drops a stored run card when the project's history has no runs", async () => {
+    addRun(A, "/a");
+    await click("open /a");
+    expect(state().run).toBe(A);
+    owners.clear();
+    histories.clear();
+    await remount();
+    await click("open /a");
+
+    expect(state().run).toBeNull();
+    expect(state().summary).toBeNull();
+    const persisted = JSON.parse(localStorage.getItem("hf_run_summary_v2")!);
+    expect(persisted.runs[A]).toBeUndefined();
+    expect(persisted.latest_run_by_project["/a"]).toBeUndefined();
+  });
+
+  it("selects the backend's newest run over a stored card it does not know, even an older one", async () => {
+    addRun(A, "/a");
+    await click("open /a");
+    owners.clear();
+    histories.clear();
+    const owner = addRun(B, "/a");
+    owners.set(B, { ...owner, started_at: "2026-10-12T00:00:00Z" });
+    await remount();
+    await click("open /a");
+
+    expect(state().run).toBe(B);
+    expect(JSON.parse(localStorage.getItem("hf_run_summary_v2")!).runs[A]).toBeUndefined();
+  });
+
+  it("keeps another project's stored card while dropping a stale one", async () => {
+    addRun(A, "/a");
+    addRun(B, "/b");
+    await click("open /b");
+    await click("open /a");
+    owners.delete(A);
+    histories.delete("/a");
+    await remount();
+    await click("open /a");
+
+    expect(state().run).toBeNull();
+    const persisted = JSON.parse(localStorage.getItem("hf_run_summary_v2")!);
+    expect(persisted.runs[B].owner.run_id).toBe(B);
+  });
+
+  it("keeps a stored card the history omits while its owner still resolves", async () => {
+    addRun(A, "/a");
+    await click("open /a");
+    histories.clear();
+    await remount();
+    await click("open /a");
+
+    expect(state().run).toBe(A);
+  });
+
+  it("keeps the stored card when the history read fails", async () => {
+    addRun(A, "/a");
+    await click("open /a");
+    invoke.mockImplementation((command, args) =>
+      command === "run_history" ? Promise.reject(new Error("offline")) : backend(command, args));
+    await remount();
+    await click("open /a");
+
+    expect(state().run).toBe(A);
+  });
+});

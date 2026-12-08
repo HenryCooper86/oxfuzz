@@ -323,6 +323,8 @@ export class RunOutputController {
       generation = ++this.discovery,
       epoch = this.epoch;
     const summaryVersions = new Map(this.summaryVersions);
+    const statusVersions = new Map(this.statusVersions);
+    const stored = this.storedRuns(project);
     if (!project || !this.mounted) return;
     try {
       const history = await this.transport.invoke<unknown>("run_history", { project });
@@ -333,6 +335,8 @@ export class RunOutputController {
         !Array.isArray(history)
       )
         return;
+      await this.dropUnknownRuns(project, history, stored, statusVersions);
+      if (!this.mounted || epoch !== this.epoch || generation !== this.discovery) return;
       // History is newest first. Only the selected/latest record needs live hydration.
       const item = history.find((value) => record(value) && uuid(value.id));
       if (!record(item) || !uuid(item.id)) return;
@@ -353,6 +357,58 @@ export class RunOutputController {
     } catch {
       // Discovery is best effort; the next connection, selection or terminal event retries it.
     }
+  }
+  /** Runs of `project` this window already holds, before a history read. */
+  private storedRuns(project: string): Set<string> {
+    return new Set(
+      Object.entries(this.state.runs)
+        .filter(([, run]) => run.owner?.project_root === project)
+        .map(([id]) => id),
+    );
+  }
+  /**
+   * The history read lists every run of the project. A held run it does not
+   * list, and whose owner the service no longer resolves, came from another
+   * database (a different app data directory, a restored or deleted one):
+   * drop it. A run that started, or changed status, while the reads were in
+   * flight is kept, and so is one whose owner read succeeds.
+   */
+  private async dropUnknownRuns(
+    project: string,
+    history: unknown[],
+    stored: Set<string>,
+    statusVersions: Map<string, number>,
+  ): Promise<void> {
+    const known = new Set(
+      history.flatMap((value) => (record(value) && uuid(value.id) ? [value.id] : [])),
+    );
+    const unchanged = (id: string) =>
+      this.state.runs[id]?.owner?.project_root === project &&
+      id !== this.state.foregroundId &&
+      !this.owners.has(id) &&
+      (statusVersions.get(id) ?? 0) === (this.statusVersions.get(id) ?? 0);
+    const candidates = [...stored].filter((id) => !known.has(id) && unchanged(id));
+    if (candidates.length === 0) return;
+    const epoch = this.epoch;
+    const reads = await Promise.allSettled(
+      candidates.map((runId) => this.transport.invoke<unknown>("run_owner", { runId })),
+    );
+    if (!this.mounted || epoch !== this.epoch) return;
+    const stale = candidates.filter(
+      (id, index) => reads[index].status === "rejected" && unchanged(id),
+    );
+    if (stale.length === 0) return;
+    const runs = { ...this.state.runs };
+    for (const id of stale) {
+      delete runs[id];
+      this.statusVersions.delete(id);
+      this.summaryVersions.delete(id);
+    }
+    const latest = { ...this.state.latest };
+    if (stale.includes(latest[project])) delete latest[project];
+    this.persistDirty = true;
+    this.state = { ...this.state, runs, latest };
+    this.emit();
   }
   private reconnect() {
     void this.discover();

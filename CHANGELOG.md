@@ -44,6 +44,11 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- The Run view no longer shows a run card the app's database does not have.
+  The window keeps each project's last run in its own storage, so a different
+  app data directory, or a restored or deleted database, left an old run on
+  screen. A card is dropped when the project's run history does not list it
+  and the run cannot be looked up.
 - A run stopped by the sandbox time limit was stored as failed and shown as
   done.
 - Stop waited for a coverage capture before it returned.
