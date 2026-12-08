@@ -67,13 +67,17 @@ async function recording() {
   let observed;
   const context = {
     document: {
-      documentElement: { classList: { add: (name) => classes.add(name) } },
+      documentElement: {
+        classList: { add: (name) => classes.add(name) },
+        style: { setProperty() {} },
+      },
       addEventListener(name, fn) {
         listeners[name] = fn;
       },
       querySelectorAll: (selector) =>
         selector === "[data-term]" ? [figure] : [],
     },
+    addEventListener() {},
     matchMedia: () => ({ matches: false }),
     IntersectionObserver: class {
       constructor(callback) {
@@ -110,4 +114,94 @@ test("a terminal recording plays its lines in order once it scrolls into view", 
   for (const timer of page.timers) timer.fn();
   assert.ok(page.lines.every((line) => !line.names.has("pending")));
   assert.equal(page.replay.hidden, false);
+});
+
+// A page with one revealed section, and the two observers that watch it.
+async function revealing() {
+  const names = new Set();
+  const section = {
+    classList: {
+      add: (name) => names.add(name),
+      remove: (name) => names.delete(name),
+    },
+  };
+  const listeners = {};
+  const observers = [];
+  const properties = {};
+  const context = {
+    document: {
+      documentElement: {
+        classList: { add() {} },
+        style: { setProperty: (name, value) => (properties[name] = value) },
+        scrollHeight: 3000,
+      },
+      addEventListener(name, fn) {
+        listeners[name] = fn;
+      },
+      querySelectorAll: (selector) =>
+        selector === "[data-reveal]" ? [section] : [],
+    },
+    matchMedia: () => ({ matches: false }),
+    IntersectionObserver: class {
+      constructor(callback, options) {
+        this.callback = callback;
+        this.options = options;
+        this.targets = [];
+        observers.push(this);
+      }
+      observe(target) {
+        this.targets.push(target);
+      }
+      unobserve() {
+        throw new Error("a revealed section must stay observed, to replay");
+      }
+    },
+    innerHeight: 1000,
+    scrollY: 0,
+    events: {},
+    addEventListener(name, fn) {
+      this.events[name] = fn;
+    },
+    requestAnimationFrame: (fn) => fn(),
+  };
+  context.window = context;
+  vm.runInNewContext(
+    await readFile(new URL("../src/motion.js", import.meta.url), "utf8"),
+    context,
+  );
+  listeners.DOMContentLoaded();
+  const watching = observers.filter((o) => o.targets.includes(section));
+  return { names, section, watching, properties, context };
+}
+
+test("a section arrives when it is scrolled to, and again after it has left", async () => {
+  const page = await revealing();
+  assert.equal(page.watching.length, 2, "one observer shows it, one resets it");
+  const [arrive, leave] = page.watching;
+  assert.equal(page.names.has("in"), false);
+  arrive.callback([{ isIntersecting: true, target: page.section }]);
+  assert.equal(page.names.has("in"), true);
+  // Still partly on screen: the wider reset margin has not let go of it.
+  arrive.callback([{ isIntersecting: false, target: page.section }]);
+  assert.equal(
+    page.names.has("in"),
+    true,
+    "leaving the show zone resets nothing",
+  );
+  leave.callback([{ isIntersecting: false, target: page.section }]);
+  assert.equal(page.names.has("in"), false);
+  arrive.callback([{ isIntersecting: true, target: page.section }]);
+  assert.equal(page.names.has("in"), true, "it arrives again");
+  assert.match(leave.options.rootMargin, /^1[0-9]% 0px 1[0-9]% 0px$/);
+});
+
+test("the reading line follows the scroll position, from 0 to 1", async () => {
+  const page = await revealing();
+  assert.equal(page.properties["--read"], 0);
+  page.context.scrollY = 1000;
+  page.context.events.scroll();
+  assert.equal(page.properties["--read"], 0.5);
+  page.context.scrollY = 5000;
+  page.context.events.scroll();
+  assert.equal(page.properties["--read"], 1, "never past the end");
 });
