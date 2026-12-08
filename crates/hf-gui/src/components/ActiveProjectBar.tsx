@@ -20,10 +20,12 @@ export function ActiveProjectBar() {
   }
 
   return (
-    <section className="surface-card" style={{ padding: "12px 14px", borderLeft: `3px solid ${activeProject ? "var(--success)" : "var(--accent)"}` }}>
+    <section className="surface-card" style={{ padding: "12px 14px" }}>
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
-          <FolderOpen size={16} style={{ color: activeProject ? "var(--success)" : "var(--accent)" }} />
+          <span className="flex items-center justify-center rounded-md shrink-0" style={{ width: 30, height: 30, background: "var(--surface-tertiary)", color: activeProject ? "var(--text-secondary)" : "var(--accent)" }}>
+            <FolderOpen size={15} />
+          </span>
           <div className="flex flex-col min-w-0">
             <span className="text-sm font-medium">{projectName ?? t("workflow.noProjectSelected")}</span>
             <span className="text-xs text-text-muted truncate" style={{ fontFamily: activeProject ? "var(--font-mono)" : undefined }}>

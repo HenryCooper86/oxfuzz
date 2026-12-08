@@ -35,11 +35,10 @@ export function ProgressPanel() {
 
   return (
     <div
-      className="flex-shrink-0 border-l border-border flex flex-col"
+      className="hf-side-panel"
       style={{
         width: getProgressPanelWidth(open),
-        background: "var(--surface-secondary)",
-        transition: "width 0.2s ease, background 0.2s ease",
+        transition: "width 0.2s ease",
       }}
     >
       <div hidden={!open} style={{ padding: "var(--space-md)" }}>

@@ -328,7 +328,7 @@ function OneClickSession({ onOpen, apiRef }: {
 
   const showSteps = (busy || phase.kind === "error") && steps.length > 0;
   return (
-    <section className="surface-card flex flex-col gap-2" style={{ padding: "12px 14px", borderLeft: "3px solid var(--accent)" }}>
+    <section className="surface-card flex flex-col gap-2" style={{ padding: "12px 14px" }}>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-xs text-text-secondary m-0 flex-1 min-w-[240px]">{t("oneClick.hint", { duration: durationText })}</p>
         {phase.kind !== "awaitingApproval" && phase.kind !== "ready" && (

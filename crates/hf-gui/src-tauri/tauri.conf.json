@@ -23,6 +23,7 @@
         "center": true,
         "visible": false,
         "titleBarStyle": "Overlay",
+        "trafficLightPosition": { "x": 20, "y": 28 },
         "hiddenTitle": true,
         "backgroundColor": "#0f0f0f"
       }

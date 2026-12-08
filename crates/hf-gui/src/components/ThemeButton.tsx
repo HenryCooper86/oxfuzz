@@ -9,12 +9,13 @@ const modes = {
   system: { next: "dark", label: "settings.general.themeSystem", icon: Monitor },
 } satisfies Record<Theme, { next: Theme; label: string; icon: typeof Moon }>;
 
-export function ThemeButton({ theme, onChange }: { theme: Theme; onChange: (theme: Theme) => void }) {
+/** `compact` sizes it to the header toolbar's buttons. */
+export function ThemeButton({ theme, onChange, compact }: { theme: Theme; onChange: (theme: Theme) => void; compact?: boolean }) {
   const { t } = useI18n();
   const { next, label, icon: Icon } = modes[theme];
   const description = `${t("settings.general.theme")}: ${t(label)} → ${t(modes[next].label)}`;
   return (
-    <Button type="button" variant="icon" className="w-8 !px-0" onClick={() => onChange(next)} title={description} aria-label={description}>
+    <Button type="button" variant="icon" className={compact ? "!h-7 !w-[30px] !px-0" : "w-8 !px-0"} onClick={() => onChange(next)} title={description} aria-label={description}>
       <Icon size={16} aria-hidden="true" />
     </Button>
   );

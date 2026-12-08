@@ -1,4 +1,4 @@
-import { PanelLeft } from "lucide-react";
+import { ChevronRight, PanelLeft } from "lucide-react";
 import type { ReactNode } from "react";
 import { ThemeButton } from "./ThemeButton";
 import type { Theme } from "../providers/prefs";
@@ -6,6 +6,8 @@ import { IconButton } from "./ui/IconButton";
 
 interface HeaderProps {
   title: string;
+  /** Active project name, shown as a breadcrumb before the title on project views. */
+  context?: string;
   icon?: ReactNode;
   theme: Theme;
   onThemeChange: (theme: Theme) => void;
@@ -15,7 +17,10 @@ interface HeaderProps {
   reserveLeftInset?: boolean;
 }
 
-export function Header({ title, icon, theme, onThemeChange, actions, onToggleSidebar, reserveLeftInset }: HeaderProps) {
+// The header shares the window canvas with the content below it: no fill and
+// no bottom rule (the scrolling canvas fades under it instead), so it never
+// meets the floating sidebar in a hard joint.
+export function Header({ title, context, icon, theme, onThemeChange, actions, onToggleSidebar, reserveLeftInset }: HeaderProps) {
   return (
     <header
       data-tauri-drag-region
@@ -24,38 +29,48 @@ export function Header({ title, icon, theme, onThemeChange, actions, onToggleSid
         height: "52px",
         paddingTop: 0,
         paddingBottom: 0,
-        paddingRight: "var(--space-lg)",
-        paddingLeft: reserveLeftInset ? "78px" : "var(--space-lg)",
-        background: "var(--surface-primary)",
-        borderBottom: "1px solid var(--border)",
+        paddingRight: "var(--space-md)",
+        paddingLeft: reserveLeftInset ? "88px" : "var(--space-md)",
+        background: "transparent",
       }}
     >
-      <div className="flex items-center gap-3" data-tauri-drag-region>
+      <div className="flex items-center gap-2 min-w-0" data-tauri-drag-region>
         {onToggleSidebar && (
-          <IconButton size={32} onClick={onToggleSidebar} title="Toggle sidebar" aria-label="Toggle sidebar">
-            <PanelLeft size={18} />
+          <IconButton size={30} onClick={onToggleSidebar} title="Toggle sidebar" aria-label="Toggle sidebar">
+            <PanelLeft size={17} />
           </IconButton>
         )}
+        {onToggleSidebar && <span className="hf-toolbar-divider" aria-hidden="true" style={{ margin: "0 2px" }} />}
         {icon && (
-          <span data-tauri-drag-region style={{ color: "var(--text-secondary)" }}>
+          <span data-tauri-drag-region className="flex" style={{ color: "var(--text-muted)" }}>
             {icon}
           </span>
         )}
+        {context && (
+          <>
+            <span data-tauri-drag-region className="truncate" style={{ fontSize: "13.5px", color: "var(--text-muted)", maxWidth: "220px" }} title={context}>
+              {context}
+            </span>
+            <ChevronRight size={14} aria-hidden="true" style={{ color: "var(--text-muted)" }} />
+          </>
+        )}
         <span
           data-tauri-drag-region
+          className="truncate"
           style={{
             fontFamily: "var(--font-display)",
-            fontSize: "14px",
+            fontSize: "13.5px",
             fontWeight: 500,
-            color: "var(--text-secondary)",
+            color: context ? "var(--text-primary)" : "var(--text-secondary)",
           }}
         >
           {title}
         </span>
       </div>
-      <div className="flex items-center gap-1">
+      <div className="hf-toolbar">
         {actions}
-        <ThemeButton theme={theme} onChange={onThemeChange} />
+        {actions && <span className="hf-toolbar-divider" aria-hidden="true" />}
+        <ThemeButton theme={theme} onChange={onThemeChange} compact />
       </div>
     </header>
   );

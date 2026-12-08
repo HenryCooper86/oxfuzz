@@ -73,6 +73,14 @@
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.04);
   --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.05);
+  /* Floating shell panels (sidebar, side panels): a soft lift plus a faint top
+     highlight so the panel edge reads against the canvas. */
+  --shadow-float: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 6px 20px rgba(0, 0, 0, 0.32);
+
+  /* Window shell: the inset of floating panels from the window edge, and
+     their corner radius. */
+  --space-shell: 8px;
+  --radius-shell: 12px;
 
   /* Spacing */
   --space-xs: 4px;
@@ -147,6 +155,7 @@
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05);
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.1), 0 0 0 1px rgba(0, 0, 0, 0.04);
   --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.14), 0 0 0 1px rgba(0, 0, 0, 0.05);
+  --shadow-float: 0 1px 0 rgba(255, 255, 255, 0.6) inset, 0 4px 16px rgba(0, 0, 0, 0.06);
 }
 
 * {
@@ -184,6 +193,11 @@ body {
   min-height: 0;
   overflow: auto;
   padding: var(--space-lg);
+  /* The header has no rule under it; content scrolling up fades out over a
+     few pixels instead of being cut on a hard edge. At rest the padding keeps
+     content clear of the fade. */
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 14px);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 14px);
 }
 
 .view-canvas {
@@ -192,8 +206,44 @@ body {
   padding-bottom: var(--space-xl);
 }
 
+/* Workflow stages are plain cards; the numbered badge carries done/current,
+   and the current stage only lifts its border toward the accent. */
 .workflow-stage {
-  border-bottom: 1px solid var(--border);
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  transition: border-color 150ms ease;
+}
+.workflow-stage[data-current] {
+  border-color: var(--accent-border);
+}
+
+/* Compact informational note: one quiet line with a leading icon. */
+.hf-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-secondary);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.hf-note > svg {
+  margin-top: 2px;
+  color: var(--text-muted);
+}
+.hf-note[data-tone="error"] {
+  border-color: color-mix(in srgb, var(--error) 35%, transparent);
+  background: var(--error-subtle);
+  color: var(--error);
+  overflow-wrap: anywhere;
+}
+.hf-note[data-tone="error"] > svg {
+  color: var(--error);
 }
 
 @media (max-width: 768px) {
@@ -202,26 +252,18 @@ body {
   }
 }
 
-/* Scrollbars -- slim, themed, with a transparent gutter so the thumb floats. */
+/* Scrollbars -- none are drawn anywhere. Every scroll area still scrolls by
+   wheel, trackpad, keyboard and touch; the bars themselves read as clutter on
+   the floating panels and cards. Scrolling content fades under the header
+   (.view-scroll) so the edge still signals there is more. The
+   --scrollbar-thumb tokens stay defined for any surface that opts back in. */
+* {
+  scrollbar-width: none;
+}
 ::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
-}
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-::-webkit-scrollbar-thumb {
-  background: var(--scrollbar-thumb);
-  background-clip: padding-box;
-  border: 3px solid transparent;
-  border-radius: 999px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: var(--scrollbar-thumb-hover);
-  background-clip: padding-box;
-}
-::-webkit-scrollbar-corner {
-  background: transparent;
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 ::selection {
@@ -265,17 +307,10 @@ html[data-host="tauri"][data-platform="macos"] .app-root {
   background: transparent;
 }
 
-/* The sidebar sits on the design-system `surface-secondary` with only a whisper
-   of the native vibrancy left translucent at the window edge. Keeping it nearly
-   opaque stops the frosted "sidebar" material (and the desktop wallpaper behind
-   it) from washing the tone out -- which read as an off, muddy color over bright
-   wallpapers in both themes. */
-html[data-host="tauri"][data-platform="macos"] .app-root nav {
-  background: color-mix(in srgb, var(--surface-secondary) 92%, transparent);
-}
-
-/* Main content column stays crisp and opaque so text rendering is sharp. */
-html[data-host="tauri"][data-platform="macos"] .app-main {
+/* The floating sidebar leaves a gap at the window edge, so the window canvas
+   itself is opaque: the native vibrancy would otherwise show through the gap
+   as a muddy band over bright wallpapers. */
+html[data-host="tauri"][data-platform="macos"] .app-root {
   background: var(--surface-primary);
 }
 
@@ -704,6 +739,125 @@ svg.lucide {
   width: 2px;
   border-radius: 2px;
   background: var(--accent);
+}
+
+/* ============================================================
+   Window shell
+   The sidebar and the right-hand panels float on the window canvas as inset,
+   rounded panels. The header, content and status bar share that canvas with
+   no rules between them, so no two frames meet in a T-junction.
+   ============================================================ */
+.hf-sidebar {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  align-self: stretch;
+  margin: var(--space-shell) 0 var(--space-shell) var(--space-shell);
+  background: var(--surface-secondary);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-shell);
+  box-shadow: var(--shadow-float);
+  overflow: hidden;
+  user-select: none;
+}
+
+/* Top of the sidebar: under Tauri on macOS it holds the traffic lights
+   (positioned inside the panel by trafficLightPosition in tauri.conf.json);
+   elsewhere it is only breathing room. */
+.hf-sidebar-top {
+  flex-shrink: 0;
+  height: 10px;
+}
+html[data-host="tauri"] .hf-sidebar-top {
+  height: 34px;
+}
+
+.hf-sidebar-footer {
+  margin: 0 8px;
+  padding: 6px 0 8px;
+  border-top: 1px solid var(--border);
+}
+
+.hf-side-panel {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  /* Inset on every side: it floats between the header and the status bar
+     instead of resting on either. */
+  margin: 4px var(--space-shell) var(--space-shell) 0;
+  background: var(--surface-secondary);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-shell);
+  box-shadow: var(--shadow-float);
+  overflow: hidden;
+}
+
+/* Status bar: a slim floating strip under the content, inset like the side
+   panels, its bottom edge level with the sidebar's. */
+.hf-statusbar {
+  flex-shrink: 0;
+  min-height: 32px;
+  margin: 0 var(--space-shell) var(--space-shell);
+  padding: 4px 14px;
+  background: var(--surface-secondary);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: var(--shadow-float);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* Header toolbar: the panel toggles and theme switch as one quiet group. */
+.hf-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--surface-secondary);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.hf-toolbar-divider {
+  width: 1px;
+  height: 16px;
+  margin: 0 4px;
+  background: var(--border-strong);
+}
+.hf-toolbar-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 28px;
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+  transition: background 120ms ease, color 120ms ease;
+}
+.hf-toolbar-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+.hf-toolbar-btn[aria-pressed="true"] {
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+
+/* Status bar readiness: neutral label, the dot alone carries the state. */
+.hf-status-dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: var(--success);
+}
+.hf-status-dot[data-state="off"] {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--text-muted);
+}
+.hf-status-dot[data-state="running"] {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-glow);
+  animation: pulse 1.2s ease-in-out infinite;
 }
 
 /* Themed icon/action button (row actions: edit, duplicate, reset, delete).
