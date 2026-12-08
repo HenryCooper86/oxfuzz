@@ -44,6 +44,15 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- Generate mutations accepts the canonical transcript a capture analysis or
+  scan retains, which the Automotive view asks for. It refused every such
+  transcript with "value must be an object with string keys". Mutations start
+  from the transcript's first request: for UDS, the request without its
+  ISO-TP framing, so the service and subfunction fields are the right bytes.
+- A UDS scan records each request as the single frame it sent, as it records
+  replies. A replay of a scan transcript sent the requests without their
+  framing, so an ECU ignored them and the replay failed waiting for a reply.
+  A scan's payload budget now counts the framing byte of each probe.
 - The Run view no longer shows a run card the app's database does not have.
   The window keeps each project's last run in its own storage, so a different
   app data directory, or a restored or deleted database, left an old run on

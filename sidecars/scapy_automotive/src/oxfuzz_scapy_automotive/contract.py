@@ -24,11 +24,12 @@ from .replay import (
     UnavailableTransport,
     build_replay_plan,
     execute_replay_plan,
+    first_uds_request,
     infer_uds_directions,
     physical_replay_scope_sha256,
 )
 from .state import uds_state_signatures
-from .transport import MAX_RECEIVE_TIMEOUT_SECONDS, classify_uds_reply
+from .transport import MAX_RECEIVE_TIMEOUT_SECONDS, classify_uds_reply, iso_tp_single_frame
 from .validation import validate_operation_config
 
 _ENVELOPE_KEYS = frozenset({"schema_version", "request_id", "operation", "payload"})
@@ -335,6 +336,62 @@ def _analyze_capture(
     )
 
 
+def _canonical_events(source_value: list[Any], source: Mapping[str, Any]) -> list[Any]:
+    """The events of a canonical `[1, "automotive-transcript", events]`
+    artifact, whose bytes must match the semantic digest it is named by."""
+    if (
+        len(source_value) != 3
+        or source_value[0] != SCHEMA_VERSION
+        or source_value[1] != "automotive-transcript"
+        or not isinstance(source_value[2], list)
+        or not source_value[2]
+    ):
+        raise SidecarError(
+            "pcap_decode_error",
+            "canonical transcript envelope is invalid",
+            field="payload.source",
+        )
+    events = source_value[2]
+    try:
+        digest = rust_transcript_sha256(events)
+    except (KeyError, TypeError, AttributeError) as error:
+        raise SidecarError(
+            "pcap_decode_error",
+            "canonical transcript events are malformed",
+            field="payload.source",
+        ) from error
+    if digest != source["sha256"]:
+        raise SidecarError(
+            "artifact_hash_mismatch",
+            "canonical transcript bytes do not match the semantic transcript digest",
+            field="payload.source.sha256",
+        )
+    return events
+
+
+def _first_request_hex(protocol: str, events: list[Any]) -> str:
+    """The payload a transcript's mutations start from: for UDS the first
+    request without its ISO-TP framing, otherwise the first event."""
+    if protocol == "uds":
+        request = first_uds_request(events)
+        if request is None:
+            raise SidecarError(
+                "pcap_decode_error",
+                "the transcript holds no UDS request to mutate",
+                field="payload.source",
+            )
+        return request.hex()
+    first = events[0]
+    payload_hex = first.get("payload_hex") if isinstance(first, Mapping) else None
+    if not isinstance(payload_hex, str):
+        raise SidecarError(
+            "pcap_decode_error",
+            "canonical transcript events are malformed",
+            field="payload.source",
+        )
+    return payload_hex
+
+
 def _generate_mutations(
     payload: Mapping[str, Any], artifact_store: ArtifactStore
 ) -> tuple[str, dict[str, Any], None]:
@@ -354,9 +411,12 @@ def _generate_mutations(
     fields: Any | None = None
     if source["media_type"].endswith("+json") or source["media_type"] == "application/json":
         source_value = _strict_json_bytes(source_bytes, "payload.source")
-        source_mapping = _mapping(source_value, "payload.source")
-        payload_hex = source_mapping.get("payload_hex")
-        fields = source_mapping.get("fields")
+        if isinstance(source_value, list):
+            payload_hex = _first_request_hex(protocol, _canonical_events(source_value, source))
+        else:
+            source_mapping = _mapping(source_value, "payload.source")
+            payload_hex = source_mapping.get("payload_hex")
+            fields = source_mapping.get("fields")
     else:
         payload_hex = source_bytes.hex()
     mutation_request: dict[str, Any] = {
@@ -417,17 +477,7 @@ def _build_replay_plan(
     source_value = _strict_json_bytes(_read_bytes(source_path), "payload.source")
     canonical_artifact = False
     if isinstance(source_value, list):
-        if (
-            len(source_value) != 3
-            or source_value[0] != SCHEMA_VERSION
-            or source_value[1] != "automotive-transcript"
-        ):
-            raise SidecarError(
-                "pcap_decode_error",
-                "canonical transcript envelope is invalid",
-                field="payload.source",
-            )
-        events = source_value[2]
+        events = _canonical_events(source_value, source)
         canonical_artifact = True
     else:
         source_mapping = _mapping(source_value, "payload.source")
@@ -441,12 +491,6 @@ def _build_replay_plan(
     if len(events) > limits["max_events"]:
         raise SidecarError(
             "limit_exceeded", "replay source exceeds max_events", field="limits.max_events"
-        )
-    if canonical_artifact and rust_transcript_sha256(events) != source["sha256"]:
-        raise SidecarError(
-            "artifact_hash_mismatch",
-            "canonical transcript bytes do not match the semantic transcript digest",
-            field="payload.source.sha256",
         )
     # Only the isolated virtual bus: a capture never becomes a physical send.
     if protocol == "uds" and target_mode == "virtual_can" and canonical_artifact:
@@ -957,7 +1001,7 @@ def _scan_uds(
     budget = _ScanBudget(
         limits,
         len(request_ids) * len(services),
-        len(request_ids) * sum(len(_UDS_PROBES[service]) for service in services),
+        len(request_ids) * sum(len(_UDS_PROBES[service]) + 1 for service in services),
     )
     ecus: list[dict[str, Any]] = []
     for request_id in request_ids:
@@ -965,7 +1009,8 @@ def _scan_uds(
         discovered: list[dict[str, Any]] = []
         for service in services:
             probe = _UDS_PROBES[service]
-            budget.before_probe(request_id, probe)
+            # Recorded as sent, like the reply, so the transcript replays as is.
+            budget.before_probe(request_id, iso_tp_single_frame(probe))
             response = transport.probe(request_id, response_id, probe)
             budget.elapsed()
             if response is None:
