@@ -156,7 +156,7 @@ export const locales = {
     videos_title:
       "See it in the desktop app",
     videos_intro:
-      "Screen recordings of the oxfuzz desktop app, version 0.9.11 or a build from main where noted, cut for length. Long waits are sped up and marked on screen; nothing else is changed. Captions explain each step.",
+      "Screen recordings of the oxfuzz desktop app, built from main after 0.9.14, cut for length. Long waits are sped up and marked on screen; nothing else is changed. Captions explain each step.",
     caption_lang:
       "en",
     caption_label:
@@ -166,25 +166,25 @@ export const locales = {
     vid_kernel_text:
       "A syzkaller campaign started from the Run view of the Linux app: choose the kernel image, the Debian rootfs and its SSH key, approve, and the guest boots under KVM inside the sandbox, which gets /dev/kvm as its only device.",
     vid_kernel_meta:
-      "Linux x86_64 GitHub-hosted runner with /dev/kvm, oxfuzz built from main after 0.9.11 (.deb), sandbox image 0.2.4, Linux 6.12.118 with KCOV and KASAN. Recorded 2026-11-26.",
+      "Linux x86_64 GitHub-hosted runner with /dev/kvm, oxfuzz built from main after 0.9.14 (commit 4159567a, .deb), sandbox image 0.2.4, Linux 6.12.118 with KCOV and KASAN. Recorded 2026-12-08.",
     vid_setup_title:
       "First launch and sandbox check",
     vid_setup_text:
-      "The setup screen finds the AI provider, checks Docker, the sandbox image and the four engines, then opens the fuzzing workflow.",
+      "The setup screen finds the AI provider, checks Docker, the sandbox image and the installed engines, then opens the fuzzing workflow.",
     vid_setup_meta:
-      "macOS arm64, oxfuzz built from main after 0.9.11, sandbox image 0.2.4. Recorded 2026-11-26.",
+      "macOS arm64, oxfuzz built from main after 0.9.14 (commit 4159567a), sandbox image 0.2.4. Recorded 2026-12-08.",
     vid_campaign_title:
       "From source folder to triaged crash",
     vid_campaign_text:
       "Fuzz this project on a small C decoder with a planted bug: the AI drafts a harness, the sandbox smoke-tests it, a person approves it, a libFuzzer run finds the crash, and triage classifies it without an AI call.",
     vid_campaign_meta:
-      "macOS arm64, oxfuzz built from main after 0.9.11, sandbox image 0.2.4, DeepSeek model, examples/utf8_decoder. Recorded 2026-11-26.",
+      "macOS arm64, oxfuzz built from main after 0.9.14 (commit 4159567a), sandbox image 0.2.4, DeepSeek model, examples/utf8_decoder. Recorded 2026-12-08.",
     vid_binary_title:
       "Fuzzing a binary without its source",
     vid_binary_text:
-      "AFL++ QEMU mode on an uninstrumented Linux ELF with a planted NULL read: seeds drafted by the model, CompCov and persistent mode on main, a one-minute run at 7,008 executions per second with 100% stability, one crash confirmed by replay, and a model note that reads the disassembly at the fault.",
+      "AFL++ QEMU mode on an uninstrumented Linux ELF with a planted NULL read: seeds drafted by the model, CompCov and persistent mode on main, a one-minute run at about 8,450 executions per second with 100% stability, one crash confirmed by replay, and a model note that reads the disassembly at the fault.",
     vid_binary_meta:
-      "macOS arm64 host, linux/arm64 sandbox image 0.2.4, oxfuzz built from main after 0.9.11 (commit 6fdb3aad), DeepSeek model. Recorded 2026-11-26.",
+      "macOS arm64 host, linux/arm64 sandbox image 0.2.4, oxfuzz built from main after 0.9.14 (commit 4159567a), DeepSeek model. Recorded 2026-12-08.",
     new_status:
       'These features are in the desktop packages below from v0.9.12; the post-0.9.14 fixes are on <code>main</code> and will ship in the next desktop release. The <code>oxfuzz</code> command-line tool is not in those packages; <a href="https://github.com/HenryCooper86/oxfuzz/blob/main/docs/guides/INSTALL.md" rel="noopener">install it from source</a> at the v0.9.14 tag (or <code>main</code>). The <a href="https://github.com/HenryCooper86/oxfuzz/blob/main/CHANGELOG.md" rel="noopener">changelog</a> lists every change.',
 
@@ -406,7 +406,7 @@ export const locales = {
     videos_title:
       "在桌面应用中观看",
     videos_intro:
-      "以下是 oxfuzz 桌面应用的录屏（0.9.11 版本，或注明的基于 main 的构建），仅为控制时长做了剪辑。较长的等待以加速播放，并在画面上标明；其余内容未作改动。字幕逐步说明操作。",
+      "以下是 oxfuzz 桌面应用的录屏（0.9.14 之后基于 main 的构建），仅为控制时长做了剪辑。较长的等待以加速播放，并在画面上标明；其余内容未作改动。字幕逐步说明操作。",
     caption_lang:
       "zh",
     caption_label:
@@ -416,25 +416,25 @@ export const locales = {
     vid_kernel_text:
       "在 Linux 应用的“运行”视图中启动 syzkaller 任务：选择内核镜像、Debian rootfs 及其 SSH 密钥并批准，客户机即在沙箱内借助 KVM 启动；沙箱只获得 /dev/kvm 这一个设备。",
     vid_kernel_meta:
-      "带 /dev/kvm 的 GitHub 托管 Linux x86_64 运行器，0.9.11 之后基于 main 构建的 oxfuzz（.deb），沙箱镜像 0.2.4，启用 KCOV 和 KASAN 的 Linux 6.12.118。录制于 2026-11-26。",
+      "带 /dev/kvm 的 GitHub 托管 Linux x86_64 运行器，0.9.14 之后基于 main 构建的 oxfuzz（提交 4159567a，.deb），沙箱镜像 0.2.4，启用 KCOV 和 KASAN 的 Linux 6.12.118。录制于 2026-12-08。",
     vid_setup_title:
       "首次启动与沙箱检查",
     vid_setup_text:
-      "设置界面找到 AI 服务，检查 Docker、沙箱镜像和四个引擎，然后打开模糊测试工作流。",
+      "设置界面找到 AI 服务，检查 Docker、沙箱镜像和已安装的引擎，然后打开模糊测试工作流。",
     vid_setup_meta:
-      "macOS arm64，0.9.11 之后基于 main 构建的 oxfuzz，沙箱镜像 0.2.4。录制于 2026-11-26。",
+      "macOS arm64，0.9.14 之后基于 main 构建的 oxfuzz（提交 4159567a），沙箱镜像 0.2.4。录制于 2026-12-08。",
     vid_campaign_title:
       "从源码目录到完成分诊的崩溃",
     vid_campaign_text:
       "对一个预埋缺陷的小型 C 解码器使用“一键模糊测试”：AI 起草 harness，沙箱进行冒烟测试，由人批准，libFuzzer 运行找到崩溃，分诊在不调用 AI 的情况下完成分类。",
     vid_campaign_meta:
-      "macOS arm64，0.9.11 之后基于 main 构建的 oxfuzz，沙箱镜像 0.2.4，DeepSeek 模型，examples/utf8_decoder。录制于 2026-11-26。",
+      "macOS arm64，0.9.14 之后基于 main 构建的 oxfuzz（提交 4159567a），沙箱镜像 0.2.4，DeepSeek 模型，examples/utf8_decoder。录制于 2026-12-08。",
     vid_binary_title:
       "在没有源码的情况下模糊测试二进制程序",
     vid_binary_text:
-      "用 AFL++ QEMU 模式测试一个未插桩、预埋空指针读取缺陷的 Linux ELF：由模型起草种子，开启 CompCov 并在 main 上使用持久模式，运行一分钟、每秒 7,008 次执行、稳定性 100%，得到一个经重放确认的崩溃，以及读取故障处反汇编的模型说明。",
+      "用 AFL++ QEMU 模式测试一个未插桩、预埋空指针读取缺陷的 Linux ELF：由模型起草种子，开启 CompCov 并在 main 上使用持久模式，运行一分钟、每秒约 8,450 次执行、稳定性 100%，得到一个经重放确认的崩溃，以及读取故障处反汇编的模型说明。",
     vid_binary_meta:
-      "macOS arm64 主机，linux/arm64 沙箱镜像 0.2.4，0.9.11 之后基于 main 构建的 oxfuzz（提交 6fdb3aad），DeepSeek 模型。录制于 2026-11-26。",
+      "macOS arm64 主机，linux/arm64 沙箱镜像 0.2.4，0.9.14 之后基于 main 构建的 oxfuzz（提交 4159567a），DeepSeek 模型。录制于 2026-12-08。",
     new_status:
       '从 v0.9.12 起，下方的桌面安装包已包含这些功能；0.9.14 之后的修复位于 <code>main</code> 分支，将随下一个桌面版本发布。<code>oxfuzz</code> 命令行工具不在安装包内，请在 v0.9.14 标签（或 <code>main</code> 分支）处<a href="https://github.com/HenryCooper86/oxfuzz/blob/main/docs/guides/INSTALL.md" rel="noopener">从源码安装</a>。全部改动见<a href="https://github.com/HenryCooper86/oxfuzz/blob/main/CHANGELOG.md" rel="noopener">更新日志</a>。',
 
