@@ -77,19 +77,52 @@
     whenVisible(figure, play);
   }
 
+  // How far down the page the reader is, for the line along the top of the
+  // window: --read runs from 0 to 1.
+  function progress() {
+    const root = document.documentElement;
+    let queued = false;
+    const measure = () => {
+      queued = false;
+      const most = root.scrollHeight - window.innerHeight;
+      root.style.setProperty(
+        "--read",
+        most > 0 ? Math.min(1, window.scrollY / most) : 0,
+      );
+    };
+    const ask = () => {
+      if (queued) return;
+      queued = true;
+      requestAnimationFrame(measure);
+    };
+    window.addEventListener("scroll", ask, { passive: true });
+    window.addEventListener("resize", ask);
+    measure();
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
-    const observer = new IntersectionObserver(
+    // Sections arrive as they are scrolled to, and again when they come back.
+    // One is reset only once it is clear of the window by a margin, so nothing
+    // blinks out at the edge while part of it is still in view.
+    const arrive = new IntersectionObserver(
       (entries) => {
-        for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
-          entry.target.classList.add("in");
-          observer.unobserve(entry.target);
-        }
+        for (const entry of entries)
+          if (entry.isIntersecting) entry.target.classList.add("in");
       },
       { rootMargin: "0px 0px -8% 0px", threshold: 0.08 },
     );
-    for (const element of document.querySelectorAll("[data-reveal]"))
-      observer.observe(element);
+    const leave = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries)
+          if (!entry.isIntersecting) entry.target.classList.remove("in");
+      },
+      { rootMargin: "12% 0px 12% 0px" },
+    );
+    for (const element of document.querySelectorAll("[data-reveal]")) {
+      arrive.observe(element);
+      leave.observe(element);
+    }
+    progress();
     for (const card of document.querySelectorAll("[data-fuzz]")) fuzz(card);
     const starts = new Map();
     const screens = new IntersectionObserver(

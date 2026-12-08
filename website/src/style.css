@@ -1187,6 +1187,63 @@ a.download:hover {
   animation: fade 0.35s ease;
 }
 
+/* A line along the top of the window fills as the page is read. */
+.motion body::before {
+  content: "";
+  position: fixed;
+  z-index: 50;
+  inset: 0 0 auto;
+  height: 2px;
+  background: var(--accent);
+  transform-origin: 0 50%;
+  transform: scaleX(var(--read, 0));
+  pointer-events: none;
+}
+
+/* A section heading's rule draws out as the heading arrives. */
+.motion h2[data-reveal]::after {
+  content: "";
+  display: block;
+  width: 56px;
+  height: 3px;
+  margin-top: 14px;
+  border-radius: 2px;
+  background: var(--accent);
+  transform-origin: 0 50%;
+  transform: scaleX(0);
+  transition: transform 0.8s cubic-bezier(0.2, 0.7, 0.2, 1) 0.25s;
+}
+.motion h2[data-reveal].in::after {
+  transform: none;
+}
+
+/* The recording and the clips swing in from an angle and settle flat. */
+.motion .window[data-reveal],
+.motion .video-card[data-reveal] {
+  transition:
+    opacity 0.5s ease,
+    transform 0.9s cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+.motion .window[data-reveal]:not(.in),
+.motion .video-card[data-reveal]:not(.in) {
+  transform: perspective(1200px) rotateY(-12deg) rotateX(4deg) scale(0.95);
+}
+
+/* The ways to take part slide in from the left, one after another. */
+.motion .ways[data-reveal="stagger"]:not(.in) > * {
+  transform: translateX(-24px);
+}
+
+/* The way into the source glows slowly until it is pointed at. */
+@keyframes beckon {
+  50% {
+    box-shadow: 0 0 24px color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+}
+.motion .open-source .button.primary:not(:hover) {
+  animation: beckon 2.6s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
