@@ -4,6 +4,7 @@ import { Badge, Button, Select, Textarea } from "./ui";
 import { getTransport } from "../lib";
 import { useI18n } from "../i18nContext";
 import { listAutomotiveOperations, type AutomotiveOperationSummary } from "../lib/automotive";
+import { straightQuotes } from "../lib/parityRun";
 import type {
   LabMode,
   PlanSimulation,
@@ -260,7 +261,7 @@ export function AutomotiveLabPanel({
             rows={4}
             value={scriptJson}
             placeholder={t("automotiveLab.scriptPlaceholder")}
-            onChange={(event) => setScriptJson(event.target.value)}
+            onChange={(event) => setScriptJson(straightQuotes(event.target.value))}
           />
           <Button
             variant="outline"

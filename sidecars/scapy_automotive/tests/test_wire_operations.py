@@ -8,7 +8,11 @@ from test_validation import physical_config, virtual_config
 
 from oxfuzz_scapy_automotive.artifacts import FilesystemArtifactStore
 from oxfuzz_scapy_automotive.contract import process_request
-from oxfuzz_scapy_automotive.hashing import sha256_bytes
+from oxfuzz_scapy_automotive.hashing import (
+    rust_transcript_bytes,
+    rust_transcript_sha256,
+    sha256_bytes,
+)
 from oxfuzz_scapy_automotive.replay import physical_replay_scope_sha256
 
 
@@ -281,6 +285,84 @@ class WireOperationTests(unittest.TestCase):
             )
             self.assertFalse(denied["ok"])
             self.assertEqual(denied["error"]["code"], "policy_denied")
+
+
+class CanonicalTranscriptMutationTest(unittest.TestCase):
+    """The GUI hands `generate_mutations` the canonical transcript a capture
+    analysis retained, the `[1, "automotive-transcript", events]` envelope."""
+
+    def events(self) -> list[dict[str, Any]]:
+        frames = [("2016", "021003"), ("2024", "065003003201f4"), ("2016", "0322f190")]
+        return [
+            {
+                "sequence": index,
+                "protocol": "uds",
+                "direction": "receive",
+                "offset_micros": index * 1000,
+                "payload_hex": payload,
+                "metadata": {"arbitration_id": arbitration_id, "layers": "CAN"},
+            }
+            for index, (arbitration_id, payload) in enumerate(frames)
+        ]
+
+    def generate(self, data: bytes, sha256: str | None = None) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inputs, outputs = root / "input", root / "output"
+            inputs.mkdir()
+            outputs.mkdir()
+            source = stage(
+                inputs,
+                "capture-transcript.json",
+                data,
+                "application/vnd.oxfuzz.automotive-transcript+json",
+            )
+            if sha256 is not None:
+                source["sha256"] = sha256
+            response = process_request(
+                {
+                    "schema_version": 1,
+                    "request_id": "mutations-canonical",
+                    "operation": "generate_mutations",
+                    "payload": {
+                        "protocol": "uds",
+                        "source": source,
+                        "deterministic_seed": 0,
+                        "mutation_count": 4,
+                        "limits": operation_limits(),
+                    },
+                },
+                artifact_store=FilesystemArtifactStore(inputs, outputs),
+            )
+            if response["ok"]:
+                artifact = response["result"]["data"]["artifacts"][0]
+                response["plan"] = json.loads((outputs / artifact["artifact_id"]).read_bytes())
+            return response
+
+    def test_mutates_the_first_uds_request_without_its_framing(self) -> None:
+        events = self.events()
+        data = rust_transcript_bytes(events)
+        self.assertEqual(sha256_bytes(data), rust_transcript_sha256(events))
+        response = self.generate(data)
+        self.assertTrue(response["ok"], response)
+        self.assertEqual(response["result"]["data"]["generated"], 4)
+        plan = response["plan"]
+        self.assertEqual(plan["source_sha256"], sha256_bytes(bytes.fromhex("1003")))
+        self.assertEqual(
+            [field["kind"] for field in plan["fields"]], ["service", "subfunction"]
+        )
+        for mutation in plan["mutations"]:
+            self.assertEqual(len(bytes.fromhex(mutation["payload_hex"])), 2)
+
+    def test_rejects_a_transcript_whose_bytes_do_not_match_its_digest(self) -> None:
+        response = self.generate(rust_transcript_bytes(self.events()), sha256="0" * 64)
+        self.assertFalse(response["ok"])
+
+    def test_rejects_a_transcript_without_a_request(self) -> None:
+        events = [event for event in self.events() if event["metadata"]["arbitration_id"] == "2024"]
+        response = self.generate(rust_transcript_bytes(events))
+        self.assertFalse(response["ok"])
+        self.assertIn("request", response["error"]["message"])
 
 
 if __name__ == "__main__":

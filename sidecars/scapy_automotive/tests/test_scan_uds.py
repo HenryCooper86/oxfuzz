@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -79,6 +80,47 @@ class ScanUdsTests(unittest.TestCase):
             self.assertIsNone(services[0x10]["nrc"])
             self.assertFalse(services[0x22]["supported"])
             self.assertEqual(services[0x22]["nrc"], 0x31)
+
+    def test_the_transcript_records_each_request_as_the_frame_on_the_wire(self) -> None:
+        # Responses are recorded as received frames, so a request must be too:
+        # a replay of the transcript sends its payloads as CAN frames verbatim.
+        with tempfile.TemporaryDirectory() as directory:
+            store = _store(Path(directory))
+            config = virtual_config()
+            transport = _ScanTransport(
+                {
+                    (0x7E0, 0x10): bytes([0x02, 0x50, 0x01]),
+                    (0x7E0, 0x22): bytes([0x03, 0x7F, 0x22, 0x31]),
+                }
+            )
+            response = process_request(
+                {
+                    "schema_version": 1,
+                    "request_id": "scan-frames",
+                    "operation": "scan_uds",
+                    "payload": {
+                        "mode": {"mode": "virtual_can", "interface": config["interface"]},
+                        "request_ids": [0x7E0],
+                        "services": [0x10, 0x22],
+                        "limits": config["limits"],
+                    },
+                },
+                artifact_store=store,
+                execution_config=config,
+                transport=transport,
+            )
+            self.assertTrue(response["ok"], response.get("error"))
+            artifact = response["result"]["data"]["transcript"]["artifact_id"]
+            envelope = json.loads((Path(directory) / "outputs" / artifact).read_bytes())
+            self.assertEqual(
+                [(event["direction"], event["payload_hex"]) for event in envelope[2]],
+                [
+                    ("transmit", "021001"),
+                    ("receive", "025001"),
+                    ("transmit", "0322f190"),
+                    ("receive", "037f2231"),
+                ],
+            )
 
     def test_scan_denies_a_service_outside_the_injected_allowlist(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

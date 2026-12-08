@@ -44,6 +44,23 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- Generate mutations accepts the canonical transcript a capture analysis or
+  scan retains, which the Automotive view asks for. It refused every such
+  transcript with "value must be an object with string keys". Mutations start
+  from the transcript's first request: for UDS, the request without its
+  ISO-TP framing, so the service and subfunction fields are the right bytes.
+- A UDS scan records each request as the single frame it sent, as it records
+  replies. A replay of a scan transcript sent the requests without their
+  framing, so an ECU ignored them and the replay failed waiting for a reply.
+  A scan's payload budget now counts the framing byte of each probe.
+- The responder script in the Stateful Lab, and other monospace boxes, no
+  longer get the curly quotes and corrections the macOS desktop app
+  substituted while typing, which made a typed script fail as invalid JSON.
+- The Run view no longer shows a run card the app's database does not have.
+  The window keeps each project's last run in its own storage, so a different
+  app data directory, or a restored or deleted database, left an old run on
+  screen. A card is dropped when the project's run history does not list it
+  and the run cannot be looked up.
 - A run stopped by the sandbox time limit was stored as failed and shown as
   done.
 - Stop waited for a coverage capture before it returned.

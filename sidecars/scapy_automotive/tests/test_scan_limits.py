@@ -91,8 +91,8 @@ class ScanLimitsTests(unittest.TestCase):
         self.assertEqual(transport.sent, [])
 
     def test_replies_are_counted_in_the_payload_budget_before_first_probe(self) -> None:
-        # Two probes of 2 and 3 bytes plus two replies of up to 8 bytes each.
-        response, transport, _ = self.run_scan(limits={"max_payload_bytes": 20})
+        # Two probe frames of 3 and 4 bytes plus two replies of up to 8 bytes each.
+        response, transport, _ = self.run_scan(limits={"max_payload_bytes": 22})
         self.assertFalse(response["ok"])
         self.assertEqual(response["error"]["field"], "limits.max_payload_bytes")
         self.assertEqual(transport.sent, [])
@@ -105,7 +105,7 @@ class ScanLimitsTests(unittest.TestCase):
 
     def test_a_scan_sized_for_its_worst_case_completes(self) -> None:
         response, transport, events = self.run_scan(
-            limits={"max_events": 4, "max_payload_bytes": 21, "max_duration_ms": 3_000},
+            limits={"max_events": 4, "max_payload_bytes": 23, "max_duration_ms": 3_000},
             reply=b"\x02\x50\x01",
         )
         self.assertTrue(response["ok"], response.get("error"))

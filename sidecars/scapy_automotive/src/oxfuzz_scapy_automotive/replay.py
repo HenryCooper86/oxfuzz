@@ -384,6 +384,22 @@ def infer_uds_directions(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+def first_uds_request(events: list[Any]) -> bytes | None:
+    """The UDS message of the first event that starts a request, framing
+    removed, or None when no event does."""
+    for event in events:
+        payload_hex = event.get("payload_hex") if isinstance(event, Mapping) else None
+        if not isinstance(payload_hex, str):
+            continue
+        try:
+            message = _uds_message_start(bytes.fromhex(payload_hex))
+        except ValueError:
+            continue
+        if message and message[0] < 0x40:
+            return message
+    return None
+
+
 def _validate_message_allowlists(
     config: dict[str, Any], message: dict[str, Any], *, validate_request_service: bool
 ) -> None:

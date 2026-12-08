@@ -28,6 +28,12 @@ CommandRunner = Callable[[tuple[str, ...]], int]
 CanLoader = Callable[[], Any]
 
 
+def iso_tp_single_frame(payload: bytes) -> bytes:
+    """The ISO-TP single frame that carries a short UDS request: the PCI byte
+    (length in the low nibble), then the payload."""
+    return bytes([len(payload)]) + payload
+
+
 @dataclass(frozen=True)
 class _FrameSpec:
     arbitration_id: int
@@ -476,8 +482,7 @@ class PythonCanTransport:
         can_module = self._load_can_module()
         bus = self._open_bus()
         self._drain(bus)
-        # ISO-TP single frame: PCI byte (length in low nibble) then the payload.
-        frame = bytes([len(payload)]) + payload
+        frame = iso_tp_single_frame(payload)
         try:
             outbound = can_module.Message(
                 arbitration_id=request_id,

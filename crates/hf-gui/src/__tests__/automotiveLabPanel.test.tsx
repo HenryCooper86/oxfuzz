@@ -103,3 +103,27 @@ it("sends the flat body the web routes read", async () => {
   }
   fetchMock.mockRestore();
 });
+
+it("walks a script typed with the curly quotes macOS substitutes", async () => {
+  // The desktop webview turns typed straight quotes into curly ones, which
+  // JSON refuses, so a hand-written script failed with a syntax error.
+  await act(async () => button("Explore states").click());
+  const field = host.querySelector("textarea")!;
+  expect(field.getAttribute("spellcheck")).toBe("false");
+  expect(field.getAttribute("autocorrect")).toBe("off");
+  const typed =
+    "{“name”: “uds-session”, “initial_state”: “default”, " +
+    "“rules”: []}";
+  const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+  await act(async () => {
+    setValue.call(field, typed);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => button("Walk the plan").click());
+  const simulated = io.invoke.mock.calls.find(([command]) => command === "automotive_lab_simulate");
+  expect(simulated?.[1].request.script).toEqual({
+    name: "uds-session",
+    initial_state: "default",
+    rules: [],
+  });
+});
