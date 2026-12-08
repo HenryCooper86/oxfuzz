@@ -145,13 +145,15 @@ pub fn severity_from_str(s: &str) -> CrashSeverity {
 /// Parse a CASR `.casrep` JSON document into a [`CasrReport`].
 ///
 /// Missing fields degrade gracefully (empty strings / `Undefined`); only
-/// malformed JSON is an error.
+/// malformed JSON is an error. A crash line CASR left as a module offset is
+/// replaced by the first source frame of the stack (see `source_crash_line`).
 ///
 /// # Errors
 /// Returns the `serde_json` error if `json` is not valid JSON.
 pub fn parse_casrep(json: &str) -> Result<CasrReport, serde_json::Error> {
     let raw: RawCasrep = serde_json::from_str(json)?;
     let severity_obj = raw.crash_severity;
+    let stack = raw.stacktrace.unwrap_or_default();
     Ok(CasrReport {
         severity: severity_obj
             .as_ref()
@@ -160,10 +162,43 @@ pub fn parse_casrep(json: &str) -> Result<CasrReport, serde_json::Error> {
         severity_short: severity_obj
             .and_then(|s| s.short_description)
             .unwrap_or_default(),
-        crashline: raw.crash_line.unwrap_or_default(),
-        stack: raw.stacktrace.unwrap_or_default(),
+        crashline: source_crash_line(raw.crash_line.unwrap_or_default(), &stack),
+        stack,
         cluster: None,
     })
+}
+
+/// CASR's crash line, or, when CASR could only name a module offset
+/// (`[dir/]module+0xOFF`), the source location of the first stack frame that
+/// names one and is not runtime code.
+///
+/// The offset is a faulting frame without debug info, such as an interceptor
+/// linked into the binary (`fgets` in honggfuzz' `badcode1.c`). It sits in the
+/// run's own directory and says nothing a reader can open; the caller's line
+/// is the bug.
+fn source_crash_line(crashline: String, stack: &[String]) -> String {
+    let tail = crashline.rsplit('/').next().unwrap_or(&crashline);
+    if !crate::dedup::is_module_offset(tail) {
+        return crashline;
+    }
+    stack
+        .iter()
+        .find_map(|frame| frame_source_location(frame))
+        .unwrap_or(crashline)
+}
+
+/// `file:line[:col]` of one stack frame line, as the frame printed it, when
+/// the frame names a source line outside the runtime.
+fn frame_source_location(text: &str) -> Option<String> {
+    let frame = crate::frames::parse_frames(text).into_iter().next()?;
+    if frame.line.is_none()
+        || crate::frames::frame_origin(&frame) == crate::frames::FrameOrigin::Runtime
+    {
+        return None;
+    }
+    let file = frame.file?;
+    let start = text.rfind(&file)?;
+    text[start..].split_whitespace().next().map(str::to_owned)
 }
 
 /// The sanitizer report fields of a `.casrep`, in the order CASR fills them.
@@ -227,6 +262,74 @@ mod tests {
         ],
         "Source": ["  18 |", "  19 |", "  20 |    memcpy(buf, data + 1, n);"]
     }"##;
+
+    /// A casrep whose crash line and stack are the given values.
+    fn report_with(crashline: &str, stack: &[&str]) -> CasrReport {
+        let json = serde_json::json!({ "CrashLine": crashline, "Stacktrace": stack });
+        parse_casrep(&json.to_string()).unwrap()
+    }
+
+    /// honggfuzz' `badcode1.c` overflow: the faulting frame is a statically
+    /// linked `fgets` interceptor without debug info, so CASR's crash line is a
+    /// module offset in the run's directory. The bug is the caller's line.
+    #[test]
+    fn an_unsymbolized_crash_line_becomes_the_first_source_frame() {
+        let report = report_with(
+            "/work/runs/4420eb53/input/harness+0x52f88",
+            &[
+                "    #0 0xaaaaaaaf2f88 in fgets (/work/runs/4420eb53/input/harness+0x52f88) (BuildId: af8d04a0)",
+                "    #1 0xaaaaaabb24f0 in output /work/targets/badcode1.c:15:8",
+                "    #2 0xaaaaaabb21dc in LLVMFuzzerTestOneInput /work/harness.c:43:5",
+            ],
+        );
+        assert_eq!(report.crashline, "/work/targets/badcode1.c:15:8");
+    }
+
+    #[test]
+    fn a_source_frame_without_a_column_keeps_its_line() {
+        let report = report_with(
+            "harness+0x52f88",
+            &[
+                "#0 0x1 in fgets (/w/harness+0x52f88)",
+                "#1 0x2 in parse /src/p.c:9",
+            ],
+        );
+        assert_eq!(report.crashline, "/src/p.c:9");
+    }
+
+    #[test]
+    fn runtime_frames_with_source_do_not_become_the_crash_line() {
+        let report = report_with(
+            "/work/runs/r/input/harness+0x10",
+            &[
+                "#0 0x1 in fgets (/work/runs/r/input/harness+0x10)",
+                "#1 0x2 in __asan_memcpy /build/llvm/asan_interceptors.cpp:63:3",
+                "#2 0x3 in decode /work/src/d.c:7:2",
+            ],
+        );
+        assert_eq!(report.crashline, "/work/src/d.c:7:2");
+    }
+
+    #[test]
+    fn a_crash_line_casr_symbolized_is_kept() {
+        let report = report_with(
+            "/work/src/a.c:3:1",
+            &[
+                "#0 0x1 in f /work/src/a.c:3:1",
+                "#1 0x2 in g /work/src/b.c:4:1",
+            ],
+        );
+        assert_eq!(report.crashline, "/work/src/a.c:3:1");
+    }
+
+    #[test]
+    fn an_offset_without_any_source_frame_is_kept() {
+        let report = report_with(
+            "/work/runs/r/input/harness+0x10",
+            &["#0 0x1 in fgets (/work/runs/r/input/harness+0x10)"],
+        );
+        assert_eq!(report.crashline, "/work/runs/r/input/harness+0x10");
+    }
 
     #[test]
     fn parses_severity_line_and_stack() {
