@@ -88,6 +88,9 @@ retain only the current release; older entries remain here as the record.
 - Settings -> Providers displayed `Active` instead of `Enabled` when a
   provider's API key environment variable was unset, and Settings lacked a
   `<main>` landmark.
+- Triage "Replay stored crashes" reported every honggfuzz crash as no longer
+  crashing: the replay ran one iteration, which honggfuzz spends on a 4-byte
+  prefix of the input. It now runs enough iterations to reach the whole input.
 
 ### Removed
 

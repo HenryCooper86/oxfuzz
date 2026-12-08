@@ -993,13 +993,14 @@ impl ServiceContainer {
         let out_dir = root.join("out");
         std::fs::create_dir_all(&input_dir)?;
         std::fs::create_dir_all(&out_dir)?;
-        std::fs::copy(input, input_dir.join("input"))?;
+        let input_len = std::fs::copy(input, input_dir.join("input"))?;
         let out_container = container_input_path(workspace, &out_dir);
         let cmd = hf_engine::honggfuzz::build_replay_args(
             &container_input_path(workspace, binary_host),
             &container_input_path(workspace, &input_dir),
             &out_container,
             input_timeout,
+            input_len,
         );
         let limits = hf_core::runtime::ResourceLimits {
             max_mem_mb: 2048,

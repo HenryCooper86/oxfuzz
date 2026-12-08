@@ -1375,13 +1375,9 @@ pub fn repairable_smoke_failure(error: &ClassifiedError) -> Option<String> {
         .then(|| message.clone())
 }
 
-/// Run a bounded smoke fuzz using one caller-resolved configuration and an
-/// optional immutable sandbox image reference.
-///
-/// # Errors
-/// Returns `ClassifiedError` when the configuration does not identify the
-/// harness, has zero duration/resources, either path escapes the workspace,
-/// the sandbox command fails, or no fuzzer activity is detected.
+/// Map the staged harness binary to its path relative to `workspace`, the
+/// part the sandbox sees under `/work`. Falls back to canonical paths when one
+/// side reaches the host through a symlinked ancestor, then to the file name.
 fn resolve_workspace_binary_relative(output: &Path, workspace: &Path) -> PathBuf {
     let normal_relative = |path: &Path| {
         !path.as_os_str().is_empty()
@@ -1414,6 +1410,13 @@ fn resolve_workspace_binary_relative(output: &Path, workspace: &Path) -> PathBuf
         .map_or_else(|| PathBuf::from("fuzz_target"), PathBuf::from)
 }
 
+/// Run a bounded smoke fuzz using one caller-resolved configuration and an
+/// optional immutable sandbox image reference.
+///
+/// # Errors
+/// Returns `ClassifiedError` when the configuration does not identify the
+/// harness, has zero duration/resources, either path escapes the workspace,
+/// the sandbox command fails, or no fuzzer activity is detected.
 pub async fn smoke_fuzz_in_paths_with_config_and_sandbox_image(
     mut harness: Harness,
     rt: &dyn RuntimeAdapter,

@@ -204,12 +204,18 @@ pub(crate) fn process_memory_share_mb(max_mem_mb: u64, processes: u32) -> Option
     (max_mem_mb != 0).then(|| max_mem_mb / u64::from(processes.max(1)))
 }
 
-/// Arguments that run one retained input once, unmutated, under honggfuzz.
+/// Arguments that run one retained input, unmutated, under honggfuzz.
 ///
 /// The standalone driver of a honggfuzz binary reads an input into a buffer
 /// larger than the input, so a short over-read exits cleanly there. Only
 /// honggfuzz poisons the bytes after the input. A fault is recorded in
 /// `<out>/HONGGFUZZ.REPORT.TXT`; honggfuzz itself exits 0 either way.
+///
+/// honggfuzz's dry run feeds a seed file as growing prefixes (4, 8, 16, ...
+/// bytes) before the whole file, one iteration each, so `input_len` (the
+/// input's size in bytes) sets the iteration count that reaches the whole
+/// input; see [`replay_iterations`]. A fault on a shorter prefix ends the
+/// replay early and counts as the input still crashing.
 ///
 /// `input_timeout` is the per-input timeout the run was fuzzed under, so an
 /// input that hung or crashed there is judged by the same clock; `None` (a run
@@ -221,8 +227,10 @@ pub fn build_replay_args(
     input_dir: &str,
     out: &str,
     input_timeout: Option<std::time::Duration>,
+    input_len: u64,
 ) -> Vec<String> {
     let timeout = input_timeout.map_or(REPLAY_DEFAULT_TIMEOUT_SECS, crate::timeout_secs_ceil);
+    let iterations = replay_iterations(input_len);
     [
         "honggfuzz",
         "--input",
@@ -238,7 +246,7 @@ pub fn build_replay_args(
         "--threads",
         "1",
         "--iterations",
-        "1",
+        &iterations.to_string(),
         "--mutations_per_run",
         "0",
         "--timeout",
@@ -252,6 +260,24 @@ pub fn build_replay_args(
     .to_vec()
 }
 
+/// The number of honggfuzz dry-run iterations that reach the whole of an
+/// input of `input_len` bytes.
+///
+/// The dry run reads a seed file as a 4-byte prefix first and doubles the
+/// prefix each iteration until a read is shorter than requested (honggfuzz
+/// `input_prepareStaticFile`), so the whole input first runs at the step whose
+/// prefix size reaches `input_len`.
+#[must_use]
+pub fn replay_iterations(input_len: u64) -> u64 {
+    let mut prefix: u64 = 4;
+    let mut steps = 1;
+    while prefix < input_len {
+        prefix = prefix.saturating_mul(2);
+        steps += 1;
+    }
+    steps
+}
+
 /// The replay timeout in seconds when the run recorded none.
 pub const REPLAY_DEFAULT_TIMEOUT_SECS: u64 = 5;
 
@@ -261,11 +287,11 @@ pub struct Honggfuzz;
 
 #[cfg(test)]
 mod replay_args_tests {
-    use super::build_replay_args;
+    use super::{build_replay_args, replay_iterations};
 
     #[test]
     fn a_replay_runs_the_input_once_without_mutating_it() {
-        let args = build_replay_args("/work/fuzz", "/work/replay/in", "/work/replay/out", None);
+        let args = build_replay_args("/work/fuzz", "/work/replay/in", "/work/replay/out", None, 4);
         assert_eq!(args[0], "honggfuzz");
         let joined = args.join(" ");
         for expected in [
@@ -273,7 +299,6 @@ mod replay_args_tests {
             "--crashdir /work/replay/out",
             "--report /work/replay/out/HONGGFUZZ.REPORT.TXT",
             "--threads 1",
-            "--iterations 1",
             "--mutations_per_run 0",
             "--exit_upon_crash",
             "--linux_keep_aslr",
@@ -301,11 +326,47 @@ mod replay_args_tests {
             "/work/replay/in",
             "/work/replay/out",
             Some(std::time::Duration::from_millis(2500)),
+            4,
         );
         let at = args
             .iter()
             .position(|a| a == "--timeout")
             .expect("--timeout");
         assert_eq!(args[at + 1], "3", "sub-second budgets round up");
+    }
+
+    #[test]
+    fn a_replay_runs_enough_dry_run_steps_to_reach_the_whole_input() {
+        // honggfuzz's dry run reads a seed as 4, 8, 16, ... byte prefixes,
+        // one iteration each, until a read is shorter than requested.
+        for (len, steps) in [
+            (0, 1),
+            (1, 1),
+            (4, 1),
+            (5, 2),
+            (64, 5),
+            (65, 6),
+            (71, 6),
+            (1 << 20, 19),
+            (u64::MAX, 63),
+        ] {
+            assert_eq!(replay_iterations(len), steps, "input of {len} bytes");
+        }
+    }
+
+    #[test]
+    fn a_replay_passes_the_iterations_its_input_needs() {
+        let args = build_replay_args(
+            "/work/fuzz",
+            "/work/replay/in",
+            "/work/replay/out",
+            None,
+            71,
+        );
+        let at = args
+            .iter()
+            .position(|a| a == "--iterations")
+            .expect("--iterations");
+        assert_eq!(args[at + 1], "6");
     }
 }
