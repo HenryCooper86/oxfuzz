@@ -53,13 +53,13 @@ export const locales = {
     demo_alt:
       "Recording of oxfuzz showing a generated harness, running a one-minute AFL++ campaign with live coverage and speed, and listing the resulting finding",
     demo_fact_score: "Target score",
-    demo_fact_score_value: "83 / 100",
+    demo_fact_score_value: "73 / 100",
     demo_fact_campaign: "Campaign",
     demo_fact_campaign_value: "1 minute, AFL++",
     demo_fact_speed: "Peak speed",
-    demo_fact_speed_value: "10,095 runs per second",
+    demo_fact_speed_value: "43,041 runs per second",
     demo_fact_result: "Result",
-    demo_fact_result_value: "4 crashing inputs, 1 finding",
+    demo_fact_result_value: "7 crashing inputs, 1 finding",
 
     why_title: "Fuzzing finds what tests miss. Setting it up is the hard part.",
     why_intro:
@@ -82,7 +82,7 @@ export const locales = {
     step_triage: "Triage",
     shot_open: "Open this screenshot at full size",
     discover_alt:
-      "oxfuzz Discover screen listing nine ranked fuzz targets, with tlv_decode scored 100 out of 100 and recommended first",
+      "oxfuzz Discover screen listing nine ranked fuzz targets, with tlv_decode scored 92 out of 100 and recommended first",
     discover_caption:
       "<strong>Discover.</strong> oxfuzz scans the project and ranks the functions most worth fuzzing, with a score and a short reason for each.",
     harness_alt:
@@ -304,13 +304,13 @@ export const locales = {
     demo_alt:
       "录屏：oxfuzz 展示生成的测试桩，运行一分钟的 AFL++ 测试并实时显示覆盖率和速度，然后列出得到的发现",
     demo_fact_score: "目标评分",
-    demo_fact_score_value: "83 / 100",
+    demo_fact_score_value: "73 / 100",
     demo_fact_campaign: "测试时长",
     demo_fact_campaign_value: "1 分钟，AFL++",
     demo_fact_speed: "峰值速度",
-    demo_fact_speed_value: "每秒 10,095 次执行",
+    demo_fact_speed_value: "每秒 43,041 次执行",
     demo_fact_result: "结果",
-    demo_fact_result_value: "4 个崩溃输入，1 个发现",
+    demo_fact_result_value: "7 个崩溃输入，1 个发现",
 
     why_title: "模糊测试能找到单元测试漏掉的问题，难的是把它搭起来。",
     why_intro:
@@ -333,7 +333,7 @@ export const locales = {
     step_triage: "崩溃分类",
     shot_open: "查看原图",
     discover_alt:
-      "oxfuzz 的发现界面，列出九个已排序的模糊测试目标，其中 tlv_decode 评分 100 分并被推荐优先测试",
+      "oxfuzz 的发现界面，列出九个已排序的模糊测试目标，其中 tlv_decode 评分 92 分并被推荐优先测试",
     discover_caption:
       "<strong>发现目标。</strong>oxfuzz 扫描整个项目，给最值得测试的函数排序，并为每个函数给出评分和简短理由。",
     harness_alt:

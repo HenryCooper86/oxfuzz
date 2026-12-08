@@ -8,29 +8,26 @@ Since 2026-11-12 the top-level `README.md` and `README.zh.md` no longer render
 `hero.png`. They show the recording and the four workflow captures in
 `website/src/screenshots/`, so the repository introduction and the website
 present the same real session. Retake those together with the website (see
-`website/README.md`); the set below still needs its own refresh for the current
-sidebar and version.
+`website/README.md`).
 
-## Status: seven of eight captured 2026-07-23, sanitized 2026-08-06
+## Status: recaptured 2026-12-08 for the floating window shell
 
-The 2026-07-16 set was removed before the public release: four images leaked an
-absolute path containing a developer username and the retired `hobot_fuzz`
-project name, and all eight predated the sidebar flattening (41ea503), the
-sidebar-only branding (4de6c9a), and the header typography fix (225e90a).
+All seven images (every required file except `automotive.png`) were retaken on
+2026-12-08 after the floating sidebar, top bar, side panels, and status bar
+landed. They come from one isolated session on the bundled examples
+(`examples/cmake_tlv_lib` for Discover, `examples/utf8_decoder` for the rest):
+target ranking, an approved AFL++ harness, 1 min sandboxed campaigns, and a
+crash scan. The same session produced the website and README captures.
 
-The current set was recaptured on 2026-07-23 from the native macOS app at
-1326 x 768, using the retained `honggfuzz_magic` campaign rather than starting a
-new one, per requirement 4 below.
+These were taken from the web build of the desktop frontend (`VITE_BACKEND=http`
+against `oxfuzz serve`) at 1440 x 900, not from the native window. The native
+app shares its WebKit storage with the installed app, so its Recent list would
+show the operator's own projects. The two differ only in the macOS window
+controls above the sidebar.
 
-On 2026-08-06, four displayed home-directory paths were replaced with the
-neutral demonstration path `/workspace/oxfuzz-demo`, and an unrelated overlay
-was removed from the top-right corner of `artifacts.png`. The campaign evidence,
-application state, and all other screenshot regions were preserved.
-
-**`automotive.png` is still missing.** The Automotive destination sits below the
-sidebar fold and was not reached in that session. `README.md` therefore renders
-no automotive image; add the reference to both language sections when the shot
-is taken.
+**`automotive.png` is still missing.** `README.md` therefore renders no
+automotive image; add the reference to both language sections when the shot is
+taken.
 
 Two hazards found while capturing, both worth avoiding next time:
 
