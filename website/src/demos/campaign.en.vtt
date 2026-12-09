@@ -1,33 +1,29 @@
 WEBVTT
 
 1
-00:00:00.000 --> 00:00:11.300
-Fuzz this project: oxfuzz picks decode_utf8, the AI drafts a libFuzzer harness, and the sandbox compiles and smoke-tests it.
+00:00:00.000 --> 00:00:13.500
+Fuzz this project: oxfuzz picks decode_utf8, drafts a libFuzzer harness, and the sandbox compiles and smoke-tests it.
 
 2
-00:00:11.300 --> 00:00:22.000
-The drafted harness cannot run until a person reviews and approves it.
+00:00:13.500 --> 00:00:27.500
+The smoke test already hit a crash. The harness cannot run until a person reviews and approves it.
 
 3
-00:00:22.000 --> 00:00:40.000
-Smoke-test evidence and an independent model review; the smoke test already hit a crash (sped up 1.5x).
-
-4
-00:00:40.000 --> 00:00:47.000
+00:00:27.500 --> 00:00:33.500
 A person approves the harness, and a one-minute run starts in the sandbox.
 
+4
+00:00:33.500 --> 00:00:46.500
+One minute of libFuzzer in the sandbox (sped up 6x).
+
 5
-00:00:47.000 --> 00:00:59.000
-libFuzzer stops at its first crash, so this run ends early (sped up 3x).
+00:00:46.500 --> 00:01:00.500
+Run finished: 209,116 executions and 474 retained crash inputs, waiting for review.
 
 6
-00:00:59.000 --> 00:01:13.333
-Run finished: one crash artifact retained for review (sped up 1.5x).
+00:01:00.500 --> 00:01:13.500
+Triage: Scan for Crashes replays and classifies them in the sandbox, with no AI call.
 
 7
-00:01:13.333 --> 00:01:35.833
-Triage: Scan for Crashes replays and classifies the crash in the sandbox, with no AI call.
-
-8
-00:01:35.833 --> 00:01:59.833
-heap-buffer-overflow (read) at utf8.c:31 with the AddressSanitizer stack; not called exploitable until reviewed.
+00:01:13.500 --> 00:01:33.800
+One finding: heap-buffer-overflow (read) at utf8.c:31 with its AddressSanitizer stack. The scan stopped at its safety limit after 128 of the 474 inputs.

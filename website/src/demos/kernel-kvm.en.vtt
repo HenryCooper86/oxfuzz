@@ -22,8 +22,8 @@ The campaign ends when its 10-minute budget runs out (sped up 2x).
 
 6
 00:00:54.000 --> 00:01:07.500
-Result: 40,566 coverage edges and 37,074 executions; this run retained no crash.
+Result: 34,170 coverage edges and 19,291 executions; this run retained no crash.
 
 7
-00:01:07.500 --> 00:01:11.300
+00:01:07.500 --> 00:01:09.500
 The dashboard after the campaign.
