@@ -802,6 +802,14 @@ async fn a_run_whose_evidence_cannot_be_removed_stays_deletable() {
     std::fs::create_dir_all(&locked).unwrap();
     std::fs::write(locked.join("file"), b"x").unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // Root (as in the GitLab CI container) ignores directory permissions, so
+    // the lock cannot make the removal fail there. Skip instead of asserting a
+    // failure that this environment cannot produce.
+    if std::fs::write(locked.join("probe"), b"x").is_ok() {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        eprintln!("skipped: directory permissions are not enforced for this user");
+        return;
+    }
 
     let first = container.delete_run(&fixture.run_id.to_string()).await;
 
