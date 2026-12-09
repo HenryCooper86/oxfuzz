@@ -10,6 +10,8 @@ retain only the current release; older entries remain here as the record.
 
 ## Unreleased
 
+## 0.9.15 - 2026-12-09
+
 ### Changed
 
 - The desktop window has a floating sidebar, top bar, side panels and status
