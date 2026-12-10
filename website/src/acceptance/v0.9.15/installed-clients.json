@@ -1,0 +1,42 @@
+{
+ "schema_version": 3,
+ "claim": "installed_clients",
+ "candidate_commit": "a10f4260004bbd56a0e71c4fa79e84ec2e716745",
+ "tag": "v0.9.15",
+ "local_build_commit": "a10f4260004bbd56a0e71c4fa79e84ec2e716745",
+ "production_delta": "The local build was made with scripts/build-app.sh in a separate worktree at the tag commit a10f4260. The final release installer below was built by the release workflow from the tag and is what was walked.",
+ "platform": "macOS arm64",
+ "version_observed": "0.9.15",
+ "local_executable_sha256": "db27defa9169f8634081e8ffb2214e523dc8cacb6e4b18b372f4c50fcff88a56",
+ "observed_on": "2026-12-10",
+ "observed": {
+  "local_build": "codesign --verify --deep --strict passed and the DMG passed hdiutil verify.",
+  "not_observed": [
+   "Any migration of earlier per-user data (the walk used a scratch database)",
+   "First-run setup wizard",
+   "A campaign, bisection or concolic enrichment completing from the desktop app",
+   "Draft issue and File issue for a binary finding",
+   "Go, Python, Java and JavaScript runs started from the desktop app",
+   "Physical-bench automotive operations",
+   "syzkaller campaigns from the desktop app",
+   "The Linux packages on a Linux host"
+  ]
+ },
+ "final_release_installer": {
+  "workflow_run": 48293739131,
+  "candidate_commit": "a10f4260004bbd56a0e71c4fa79e84ec2e716745",
+  "file": "oxfuzz_0.9.15_aarch64.dmg",
+  "sha256": "2e6c7a4e7dd4d0bfbe40c90f8d646b5b789b2a004db9259ec28dabb11d9da20d",
+  "executable_sha256": "4e62adba739bf627cdc497dd703064accacf58af9026a12014aa537800adcb5c",
+  "observed_on": "2026-12-10",
+  "checks": [
+   "Downloaded asset SHA-256 matches GitHub metadata, as do the other four installers and the two .app.tar.gz archives",
+   "DMG verification and read-only mount succeeded; the Intel DMG also passed verification",
+   "Copied app passes codesign --verify --deep --strict (ad-hoc signature); bundle version 0.9.15; arm64 executable",
+   "Started from the copy against empty scratch data with a termination request at the end: it stayed up, opened one 1200x800 window and applied all 56 migrations, then exited on the request",
+   "The Intel app, copied from its DMG (x86_64 executable, codesign passes), did the same under Rosetta on this host: one 1200x800 window, 56 migrations, exit on request",
+   "Not installed to /Applications"
+  ],
+  "window": "Walked on the maintainer's screen with the maintainer's agreement, from the unmodified copy, with HOME, HF_APP_DIR and HF_CONFIG_DIR pointing at a scratch folder and a copy of the desktop app's provider configuration (DeepSeek), deleted afterwards. The app shares its web storage with the installed app, so it reopened the last walk's project and reported only that its folder no longer resolved. It showed v0.9.15. A project folder holding the picinfo sample (an aarch64 file reader with a planted fault) was opened through the folder dialog. The Binary view read picinfo without running it (aarch64, dynamically linked, 69.2 KiB, 19 imports) and suggested the file-argument mode. Draft seeds returned 8 model-proposed seeds in the PIC1 format, which were used, and Refine with AI reduced the dictionary from 6 tokens to PIC1. With CompCov on and persistent mode on main (target+0xb18), pressing Start session ran a one-minute session: 495,926 executions at 8,264 per second, 100% stability, one distinct finding, a SEGV at target+0xcbc confirmed by replay and minimized to 8 bytes. The Triage view listed the binary session and its finding with four stack frames, and Explain with AI returned a note naming a likely null-pointer dereference through x22 at ldrb w2, [x22, x0], tying it to input bytes 7 and 4, with the disassembly sent available beside it. One click meant for Binary landed on Settings, which overlays the bottom of the sidebar when it is scrolled; the walk went back without changing anything. Midway Google Chrome came to the front; the walk paused without clicking and resumed on the maintainer's word. The window was then on another desktop Space, and Triage and Explain with AI were driven there in the background through accessibility without moving it."
+ }
+}

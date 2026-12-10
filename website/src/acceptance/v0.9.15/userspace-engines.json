@@ -1,0 +1,72 @@
+{
+ "schema_version": 3,
+ "claim": "userspace_engines",
+ "candidate_commit": "a10f4260004bbd56a0e71c4fa79e84ec2e716745",
+ "tag": "v0.9.15",
+ "qualification_commit": "a10f4260004bbd56a0e71c4fa79e84ec2e716745",
+ "qualification_patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+ "candidate_delta": "The isolation, qualification, binary-only session, objdump and model-assist tests ran in a separate worktree at a10f4260, the tag commit itself, with no other changes in it (the qualification recorded an empty working-tree patch).",
+ "source_sha256": "a21529ba223ec0a03b349e9f78b879eed69dc60d8d130dbac1b97fb7bf05a591",
+ "status": "passed",
+ "started_at": "2026-12-09T10:29:09.422729+00:00",
+ "ended_at": "2026-12-09T10:32:24.470141+00:00",
+ "platform": "macOS-27.2.1-arm64-arm-64bit",
+ "sandbox_image": {
+  "reference": "oxfuzz/fuzz-sandbox:0.2.4",
+  "id": "sha256:9d1332c6ef9824f1cd435333fc9440b64a95c47b6ecd9abf4e2d4c5abedbaee2",
+  "architecture": "linux/arm64",
+  "distribution": "The image published to GitHub Container Registry on 2026-12-02, built from the v0.9.14 tag (ghcr.io/henrycooper86/oxfuzz-fuzz-sandbox@sha256:19636b47c9e3d6974ca4773b7bf6e6d131c295041b75673bef6f126acbf23014), tagged with the local name. Nothing under docker/ changed between v0.9.14 and v0.9.15, so it is the image the 0.9.15 kit builds."
+ },
+ "cycles": 1,
+ "cpu_cores": 1,
+ "memory_mib": 2048,
+ "smoke_and_replay_duration_secs": 10,
+ "review": "Provider review passed before execution for all three engines, using a local Ollama model (qwen3:8b), as for 0.9.11 to 0.9.14. Explicit human approval covers this exact source pair, unchanged since 0.9.10 (digest a21529ba...a591).",
+ "cleanup": "verified_by_fixture",
+ "engines": {
+  "libfuzzer": {
+   "smoke_passed": true,
+   "smoke_duration_secs": 10,
+   "smoke_execs_per_sec": 1048576.0,
+   "smoke_crashes": 0,
+   "stop_ms": 688,
+   "campaign_run_id": "1ca399b1-824e-428d-9258-c3f7e8828aba",
+   "replay_run_id": "1b6958e4-dc04-4186-833c-aea9b7d41d61",
+   "binary_sha256": "4bf4a4056cdb4b02400bd74b21261ce2f00b543fd47c1231d3ed8116858d63a2"
+  },
+  "afl++": {
+   "smoke_passed": true,
+   "smoke_duration_secs": 10,
+   "smoke_execs_per_sec": 258455.65,
+   "smoke_crashes": 0,
+   "stop_ms": 325,
+   "campaign_run_id": "875d4a9e-4dd8-4185-a78f-0f9c15c06ea6",
+   "replay_run_id": "56f5bab1-d97e-45c4-908a-45f7bafe5e08",
+   "binary_sha256": "87bc80a92dc98d0a254692a4e3f796a8f483e425564ffd01cde09584cc6ffb04"
+  },
+  "honggfuzz": {
+   "smoke_passed": true,
+   "smoke_duration_secs": 10,
+   "smoke_execs_per_sec": 169845.0,
+   "smoke_crashes": 0,
+   "stop_ms": 338,
+   "campaign_run_id": "f3f12e08-384e-4ece-a5c5-b42a00a4c525",
+   "replay_run_id": "c0bad519-56cf-4a00-bbcb-ea077593222f",
+   "binary_sha256": "d815b8d237eaf4c3699cda2c00a9ff431990e030ec0206ba429c60e81f35cc74"
+  }
+ },
+ "related_records": {
+  "binary_only_engines": "https://oxfuzz.bionicloud.net/acceptance/v0.9.15/binary-only-engines.json",
+  "language_engines": "https://oxfuzz.bionicloud.net/acceptance/v0.9.8/language-and-binary-engines.json"
+ },
+ "limitations": [
+  "One short cycle per engine does not establish long-duration stability or a statistical latency percentile.",
+  "No crashes occurred; crash reproduction and symbolization are not claimed by this cycle.",
+  "The 0.9.15 fixes to honggfuzz crash replay and stack signatures are therefore not exercised by this cycle.",
+  "Executed on macOS arm64 with a Linux arm64 Docker sandbox; not a Linux desktop installation test. Windows is not supported.",
+  "The pre-execution review used a small local model rather than the provider configured for the desktop app.",
+  "This cycle covers C sources on libFuzzer, AFL++ and honggfuzz. The Go, Python, Java and JavaScript engines were not requalified for this record; the 2026-12-01 end-to-end check on main 9bc754e6 ran each of them, and their last published live results are the 0.9.8 related record.",
+  "The qualification drives the service operations from a test, not from the desktop app.",
+  "The Docker socket was named with DOCKER_HOST (OrbStack's socket), because this host has no /var/run/docker.sock and the runs redirect HOME."
+ ]
+}
