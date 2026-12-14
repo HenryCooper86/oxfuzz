@@ -74,8 +74,19 @@ pub fn classify(log: &str) -> (CrashKind, String, String) {
         );
     }
     let kind = detect_kind(log);
-    let frames = extract_frames(log, 3);
-    let sig = if frames.is_empty() {
+    let frames = abort_frames(log, SIGNATURE_FRAMES)
+        .unwrap_or_else(|| extract_frames(log, SIGNATURE_FRAMES));
+    let sig = sign_frames(kind, &frames);
+    let summary = extract_summary(log, kind);
+    (kind, sig, summary)
+}
+
+/// How many frames a signature is made of.
+const SIGNATURE_FRAMES: usize = 3;
+
+/// The digest of `frames` for a crash of `kind`; empty without frames.
+fn sign_frames(kind: CrashKind, frames: &[String]) -> String {
+    if frames.is_empty() {
         String::new()
     } else {
         let mut hasher = Sha256::new();
@@ -86,14 +97,78 @@ pub fn classify(log: &str) -> (CrashKind, String, String) {
         // dedup "no signature -> keep all" path is preserved.
         hasher.update(format!("{kind:?}").as_bytes());
         hasher.update(b"\n");
-        for frame in &frames {
+        for frame in frames {
             hasher.update(frame.as_bytes());
             hasher.update(b"\n");
         }
         hex::encode(hasher.finalize())
-    };
-    let summary = extract_summary(log, kind);
-    (kind, sig, summary)
+    }
+}
+
+/// What opens the stack of a fault that was raised inside the runtime: libFuzzer
+/// prints its own signal handler first, and a sanitizer starts at libc's `abort`.
+const RAISED_IN_RUNTIME: [&str; 2] = [
+    "ERROR: libFuzzer: deadly signal",
+    "Sanitizer: ABRT on unknown address",
+];
+
+/// The innermost `n` frames outside the runtime, down to the harness, of an abort.
+///
+/// The runtime's frames are the same for every abort, and for every Rust panic, so
+/// a signature made of them merges separate bugs into one finding. `None` for any
+/// other fault, and for an abort whose frames are all the runtime's.
+fn abort_frames(log: &str, n: usize) -> Option<Vec<String>> {
+    let start = RAISED_IN_RUNTIME
+        .iter()
+        .filter_map(|mark| log.find(mark))
+        .min()?;
+    let mut frames = Vec::new();
+    let stack = log[start..]
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| !is_sanitizer_frame_line(line))
+        .take_while(|line| !line.is_empty());
+    for line in stack.filter(|line| is_sanitizer_frame_line(line)) {
+        let Some(frame) = crate::frames::parse_frames(line).into_iter().next() else {
+            frames.extend(unsymbolized_module(line));
+            continue;
+        };
+        let origin = crate::frames::frame_origin(&frame);
+        if origin != crate::frames::FrameOrigin::Runtime {
+            let text = line.split_once(" in ").map_or(line, |(_, text)| text);
+            frames.push(strip_module_suffix(text));
+        }
+        if origin == crate::frames::FrameOrigin::Harness {
+            break;
+        }
+    }
+    frames.truncate(n);
+    (!frames.is_empty()).then_some(frames)
+}
+
+/// `(harness+0x1234)` of a frame without a function, unless the module is the
+/// system's. The directory is the run's own and is left out.
+fn unsymbolized_module(line: &str) -> Option<String> {
+    let (_, group) = line.split_once(" (")?;
+    let (module, _) = group.split_once(')')?;
+    let (path, _) = module.split_once("+0x")?;
+    let (_, name) = module.rsplit_once('/')?;
+    (!crate::frames::is_runtime_path(path)).then(|| format!("({name})"))
+}
+
+/// The signature an earlier release gave the abort `log` reports, which findings
+/// saved by it still carry. `None` when the signature has not changed.
+///
+/// Release 0.9.15 took an abort only libFuzzer reported for an `AddressSanitizer`
+/// error, and signed it as one. It never confirmed those, so that value is not
+/// reproduced here.
+#[must_use]
+pub fn earlier_signature(log: &str) -> Option<String> {
+    abort_frames(log, SIGNATURE_FRAMES)?;
+    Some(sign_frames(
+        detect_kind(log),
+        &extract_frames(log, SIGNATURE_FRAMES),
+    ))
 }
 
 /// Whether a replay's output reports a fault, judged without the input's own

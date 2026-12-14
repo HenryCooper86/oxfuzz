@@ -221,12 +221,13 @@ fn origin_agrees(stored: CrashOrigin, logged: CrashOrigin) -> bool {
 fn reference_identity(crash: &Crash, evidence: &CrashReproduction) -> Option<Reference> {
     let log = evidence.reference_log.as_deref()?;
     let identity = log_identity(log)?;
-    let classified_alike = match &crash.casr {
-        Some(casr) => describes_casr_classification(casr, &identity, log),
-        None => {
-            identity.signature == crash.stack_signature
-                && semantic_class(crash.kind, &crash.summary).as_ref() == Some(&identity.class)
-        }
+    let classified_alike = if let Some(casr) = &crash.casr {
+        describes_casr_classification(casr, &identity, log)
+    } else {
+        // A finding an earlier release saved is signed as that release did.
+        let signed_alike = identity.signature == crash.stack_signature
+            || hf_crash::earlier_signature(log).as_ref() == Some(&crash.stack_signature);
+        signed_alike && semantic_class(crash.kind, &crash.summary).as_ref() == Some(&identity.class)
     };
     let access = crash
         .casr
@@ -1193,7 +1194,6 @@ mod tests {
         };
         let assessment = finding(&own, &format!("INFO: Seed: 1\n{own}"));
         assert!(assessment.confirmed, "{}", assessment.reason);
-        assert_eq!(hf_crash::classify(&own).1, hf_crash::classify(&other).1);
         assert_eq!(finding(&own, &other).original_matches, 0);
         // A deadly signal that is not an abort, and a stack that names no
         // project code, establish nothing.
@@ -1207,8 +1207,7 @@ mod tests {
         assert!(log_identity(&stripped).is_none());
     }
 
-    /// Without CASR the finding is classified from the replay log itself, whose
-    /// innermost frames do not tell two aborts apart either.
+    /// Without CASR the finding is classified from the replay log itself.
     #[test]
     fn aborts_at_different_places_do_not_confirm_each_other_without_casr() {
         for abort in [libfuzzer_abort, asan_abort] {
@@ -1220,6 +1219,20 @@ mod tests {
                 assert_eq!(assessed(&crash).confirmed, confirmed, "{replay}");
             }
         }
+    }
+
+    /// A confirmation saved by an earlier release names the signature that
+    /// release computed, and stands until the run is triaged again.
+    #[test]
+    fn a_saved_abort_stays_confirmed_under_its_earlier_signature() {
+        let log = asan_abort("/work/parse.c:15:22");
+        let mut crash = casr_finding(Some(&log), &log);
+        crash.casr = None;
+        (crash.kind, _, crash.summary) = hf_crash::classify(&log);
+        crash.stack_signature = hf_crash::earlier_signature(&log).unwrap_or_default();
+        assert!(assessed(&crash).confirmed, "{}", assessed(&crash).reason);
+        crash.stack_signature = "another finding".to_owned();
+        assert!(!assessed(&crash).confirmed);
     }
 
     /// libexif's wild read minimized to an input with a different bug: the

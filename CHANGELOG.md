@@ -47,6 +47,12 @@ retain only the current release; older entries remain here as the record.
   somewhere else in the project.
 - An abort under libFuzzer that is triaged without CASR is listed as an abort. It was
   listed as a memory error.
+- Separate aborts of one run, and separate Rust panics, are separate findings when
+  triage runs without CASR's reports. They were merged into one. Triage a saved run
+  again to list them; the saved finding keeps its report and reviews. The signature
+  of an abort changes, so issue trackers, DefectDojo and SARIF consumers see it as a
+  new result, and comparing two runs needs both triaged by this release.
+- A Rust panic is located at the project's own line, not in Rust's standard library.
 
 ## 0.9.15 - 2026-12-09
 

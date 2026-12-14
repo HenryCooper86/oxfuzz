@@ -1,0 +1,15 @@
+AddressSanitizer:DEADLYSIGNAL
+=================================================================
+==267==ERROR: AddressSanitizer: ABRT on unknown address 0x00000000010b (pc 0xffffbbf574b8 bp 0xffffff0418c0 sp 0xffffff0418b0 T0)
+    #0 0xffffbbf574b8  (/lib/aarch64-linux-gnu/libc.so.6+0x874b8) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #1 0xffffbbf0cb38 in raise (/lib/aarch64-linux-gnu/libc.so.6+0x3cb38) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #2 0xffffbbef7dfc in abort (/lib/aarch64-linux-gnu/libc.so.6+0x27dfc) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #3 0xaaaab04b0518 in parse /work/parse.c:12:22
+    #4 0xaaaab04b0600 in LLVMFuzzerTestOneInput /work/harness.c:5:5
+    #5 0xffffbbef84c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #6 0xffffbbef8594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #7 0xaaaab03d406c in _start (/work/harness+0x3406c) (BuildId: 448846a9822d398db637f6e2ea6592fbbd87d683)
+
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: ABRT (/lib/aarch64-linux-gnu/libc.so.6+0x874b8) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3) 
+==267==ABORTING

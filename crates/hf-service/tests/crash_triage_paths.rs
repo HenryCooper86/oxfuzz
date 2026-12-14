@@ -576,6 +576,7 @@ async fn casr_clustered_triage_end_to_end() {
 /// signature, otherwise all replays share one signature.
 struct LegacyReplayRuntime {
     distinct: bool,
+    aborts: bool,
     reproduce_calls: AtomicUsize,
 }
 
@@ -583,11 +584,23 @@ impl LegacyReplayRuntime {
     fn new(distinct: bool) -> Self {
         Self {
             distinct,
+            aborts: false,
             reproduce_calls: AtomicUsize::new(0),
         }
     }
 
+    /// Every input aborts at a line of its own.
+    fn aborting() -> Self {
+        Self {
+            aborts: true,
+            ..Self::new(true)
+        }
+    }
+
     fn trace(&self, input: &str) -> String {
+        if self.aborts {
+            return abort_trace(input);
+        }
         let frame = if self.distinct {
             format!("frame_{input}")
         } else {
@@ -600,6 +613,18 @@ impl LegacyReplayRuntime {
              SUMMARY: AddressSanitizer: heap-buffer-overflow /work/parse.c:7:9\n"
         )
     }
+}
+
+/// An abort below libc's frames, as `ASan` reports it.
+fn abort_trace(input: &str) -> String {
+    format!(
+        "==1==ERROR: AddressSanitizer: ABRT on unknown address 0x1 (pc 0x2 T0)\n\
+         #0 0xb1  (/lib/aarch64-linux-gnu/libc.so.6+0x874b8)\n\
+         #1 0xb2 in raise (/lib/aarch64-linux-gnu/libc.so.6+0x3cb38)\n\
+         #2 0xb3 in abort (/lib/aarch64-linux-gnu/libc.so.6+0x27dfc)\n\
+         #3 0xb4 in check_{input} /work/parse.c:7:9\n\
+         #4 0xb5 in LLVMFuzzerTestOneInput /work/harness.c:6:5\n"
+    )
 }
 
 #[async_trait]
@@ -1488,6 +1513,73 @@ async fn a_fallback_rescan_of_the_same_input_does_not_add_a_second_finding() {
     assert!(retained[0].casr.is_some());
     assert_eq!(retained[0].stack_signature, classified.stack_signature);
     assert_eq!(retained[0].summary, classified.summary);
+}
+
+/// An earlier release merged a run's aborts into one finding. Triaging again
+/// lists them all, and the saved one keeps its id and its report, whether it
+/// still names the engine's input or the minimized one.
+#[tokio::test]
+async fn retriage_separates_merged_aborts_and_keeps_the_saved_finding() {
+    for minimized in [false, true] {
+        let inputs = ["crash-one".to_owned(), "crash-two".to_owned()];
+        let fixture = triage_fixture("merged-aborts", &inputs).await;
+        let container = ServiceContainer::new(Arc::new(LegacyReplayRuntime::aborting()), None)
+            .with_store(Arc::clone(&fixture.store));
+        let triage = || {
+            container.triage_run(
+                &fixture.project,
+                &fixture.symbol,
+                fixture.run_id,
+                hf_service::AiPolicy::Off,
+            )
+        };
+        let found = triage().await.unwrap();
+        assert_eq!(found.len(), 2, "{found:#?}");
+
+        // Put back what the earlier release had saved.
+        for crash in &found {
+            let id = crash.id.to_string();
+            fixture.store.delete_crash(&id).await.unwrap();
+        }
+        let mut saved = found[0].clone();
+        saved.id = Uuid::new_v4();
+        saved.stack_signature =
+            hf_crash::earlier_signature(&abort_trace("crash-one")).expect("an abort");
+        saved.bug_report = Some(serde_json::from_str(BUG_REPORT_JSON).unwrap());
+        if minimized {
+            let original_input = saved.input_path.clone();
+            saved.input_path = original_input.with_extension("minimized");
+            saved.minimized = true;
+            saved.reproduction = Some(hf_core::crash::CrashReproduction {
+                version: 1,
+                run_id: fixture.run_id,
+                crash_id: saved.id,
+                requested_runs: 1,
+                reference_log: None,
+                original_input,
+                original_sha256: "original digest".into(),
+                candidate_input: saved.input_path.clone(),
+                candidate_sha256: "candidate digest".into(),
+                binary_sha256: "binary digest".into(),
+                image: "retained image".into(),
+                original: vec![],
+                candidate: vec![],
+                confirmed: true,
+            });
+        }
+        fixture.store.upsert_crash(&saved).await.unwrap();
+
+        triage().await.unwrap();
+        let listed = fixture
+            .store
+            .list_crashes_by_run(fixture.run_id)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 2, "minimized {minimized}: {listed:#?}");
+        let kept = listed.iter().find(|crash| crash.id == saved.id).unwrap();
+        assert!(kept.bug_report.is_some());
+        assert_eq!(kept.stack_signature, found[0].stack_signature);
+    }
 }
 
 /// Docker went away between two passes: nothing can be replayed any more.

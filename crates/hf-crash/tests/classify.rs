@@ -307,3 +307,83 @@ fn a_libfuzzer_abort_is_not_an_address_sanitizer_finding() {
     assert!(log.contains("Combine libFuzzer with AddressSanitizer"));
     assert_eq!(classify(log).0, CrashKind::Abort);
 }
+
+const LIBFUZZER_ABORT: &str = include_str!("fixtures/sanitizer/libfuzzer_abort_first.txt");
+const ASAN_ABORT: &str = include_str!("fixtures/sanitizer/asan_abort.txt");
+const RUST_PANIC: &str = include_str!("fixtures/sanitizer/rust_panic.txt");
+
+/// An abort is raised in libc and reported from libFuzzer's handler, so its
+/// innermost frames are the same in every program. Four saved runs of two AFL++
+/// programs shared one signature, and their separate aborts one finding.
+#[test]
+fn separate_aborts_have_separate_signatures() {
+    let signature = |log: &str| classify(log).1;
+    assert_ne!(
+        signature(LIBFUZZER_ABORT),
+        signature(include_str!(
+            "fixtures/sanitizer/libfuzzer_abort_second.txt"
+        ))
+    );
+    for (log, place) in [
+        (LIBFUZZER_ABORT, "parse.c:15:22"),
+        (ASAN_ABORT, "parse.c:12:22"),
+        (RUST_PANIC, "lib.rs:48:18"),
+    ] {
+        assert!(log.contains(place));
+        let elsewhere = log.replace(place, "other.c:90:1");
+        assert_ne!(signature(log), signature(&elsewhere), "{place}");
+        // The same abort in another process and another run.
+        let replayed = log
+            .replace("0xaaaa", "0xbbbb")
+            .replace("0xffff", "0xeeee")
+            .replace("/work/harness+", "/work/runs/7/input/harness+");
+        assert_eq!(signature(log), signature(&replayed), "{place}");
+    }
+}
+
+/// Without symbols the offset in the harness still locates an abort; the run's
+/// directory in front of it must not.
+#[test]
+fn an_unsymbolized_abort_is_signed_by_its_harness_offset() {
+    let abort = |run: &str, offset: &str| {
+        let log = format!(
+            "==1==ERROR: AddressSanitizer: ABRT on unknown address 0x1 (pc 0x2 T0)\n    #0 0xb1  (/lib/aarch64-linux-gnu/libc.so.6+0x874b8)\n    #1 0xb2 in abort (/lib/aarch64-linux-gnu/libc.so.6+0x27dfc)\n    #2 0xb3  (/work/runs/{run}/input/harness+{offset}) (BuildId: 00)\n"
+        );
+        classify(&log).1
+    };
+    assert_eq!(abort("a", "0x100"), abort("b", "0x100"));
+    assert_ne!(abort("a", "0x100"), abort("a", "0x200"));
+    // With no frame outside the runtime there is nothing better to sign.
+    let bare = "==1==ERROR: AddressSanitizer: ABRT on unknown address 0x1\n    #0 0xb2 in abort (/lib/aarch64-linux-gnu/libc.so.6+0x27dfc)\n";
+    assert!(!classify(bare).1.is_empty());
+}
+
+/// Findings saved before carry the signature of the runtime's frames. These two
+/// are in the databases of earlier releases.
+#[test]
+fn the_earlier_signature_of_an_abort_is_still_known() {
+    assert_eq!(
+        hf_crash::earlier_signature(ASAN_ABORT).as_deref(),
+        Some("714fcbc6b0e502a7b7e2902393104ae6218f4f539855e12e37198318a57b9273")
+    );
+    assert_eq!(
+        hf_crash::earlier_signature(RUST_PANIC).as_deref(),
+        Some("69e8a4b44429b7b9b0c39d83938ebc204f5f3c372271ccc0bd196cf14fc0db34")
+    );
+    let overflow = "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1\n    #0 0x1 in parse /work/parse.c:1:1\n";
+    assert_eq!(hf_crash::earlier_signature(overflow), None);
+}
+
+/// A Rust panic unwinds through the standard library and aborts in the hook
+/// libfuzzer-sys installs.
+#[test]
+fn a_rust_panic_is_located_in_the_project() {
+    assert_eq!(
+        hf_crash::fault_location(RUST_PANIC, None),
+        Some(("/work/src/lib.rs".to_owned(), 48))
+    );
+    assert_eq!(
+        hf_crash::crash_origin(RUST_PANIC),
+        hf_core::crash::CrashOrigin::Target
+    );
+}

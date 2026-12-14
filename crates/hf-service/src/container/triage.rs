@@ -165,6 +165,10 @@ impl ServiceContainer {
                         .push_back(Arc::clone(&retained));
                 }
                 if let Some(evidence) = &retained.reproduction {
+                    // A minimized finding is still the engine's crash file.
+                    retained_by_input
+                        .entry(evidence.original_input.clone())
+                        .or_insert_with(|| Arc::clone(&retained));
                     retained_crashes.insert(
                         (
                             retained.stack_signature.clone(),

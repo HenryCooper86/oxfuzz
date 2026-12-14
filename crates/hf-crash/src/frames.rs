@@ -50,7 +50,12 @@ const RUNTIME_FUNCTION_PREFIXES: [&str; 7] = [
 const RUNTIME_FUNCTION_FRAGMENTS: [&str; 3] = ["FuzzerDriver", "ExecuteCallback", "RunOneTest"];
 
 /// Path prefixes holding toolchain and system code rather than project code.
-const RUNTIME_PATH_PREFIXES: [&str; 3] = ["/usr/", "/lib/", "/build/"];
+/// Rust's standard library names its sources below `/rustc/<commit>/`.
+const RUNTIME_PATH_PREFIXES: [&str; 4] = ["/usr/", "/lib/", "/build/", "/rustc/"];
+
+/// The crate that drives a Rust harness, wherever it is vendored. Its panic hook
+/// is what aborts a panicking harness.
+const RUST_DRIVER_PATH: &str = "/libfuzzer-sys";
 
 /// One parsed sanitizer stack frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,11 +191,7 @@ pub fn parse_frames(log: &str) -> Vec<StackFrame> {
                     .module
                     .as_deref()
                     .and_then(|module| module.split_once("+0x").map(|(path, _)| path))
-                    .filter(|path| {
-                        RUNTIME_PATH_PREFIXES
-                            .iter()
-                            .any(|prefix| path.starts_with(prefix))
-                    })
+                    .filter(|path| is_runtime_path(path))
                     .map(str::to_owned)
             }),
             line: frame.line,
@@ -222,10 +223,7 @@ fn frames_matching(pattern: &Regex, log: &str) -> Vec<StackFrame> {
 fn system_module(function: &str) -> Option<&str> {
     let (_, module) = function.split_once(" (")?;
     let (path, _) = module.split_once("+0x")?;
-    RUNTIME_PATH_PREFIXES
-        .iter()
-        .any(|prefix| path.starts_with(prefix))
-        .then_some(path)
+    is_runtime_path(path).then_some(path)
 }
 
 /// Whether a frame's source file is the generated harness.
@@ -251,11 +249,17 @@ fn is_runtime_frame(frame: &StackFrame) -> bool {
     {
         return true;
     }
-    frame.file.as_deref().is_some_and(|file| {
-        RUNTIME_PATH_PREFIXES
-            .iter()
-            .any(|prefix| file.starts_with(prefix))
-    })
+    frame
+        .file
+        .as_deref()
+        .is_some_and(|file| is_runtime_path(file) || file.contains(RUST_DRIVER_PATH))
+}
+
+/// Whether a source file or module belongs to the toolchain or the system.
+pub(crate) fn is_runtime_path(path: &str) -> bool {
+    RUNTIME_PATH_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
 }
 
 /// Which layer one frame belongs to.

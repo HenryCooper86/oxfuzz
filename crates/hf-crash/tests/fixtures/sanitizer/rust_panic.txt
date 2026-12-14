@@ -1,0 +1,46 @@
+/work/runs/f186cbe6-9a12-4377-986d-e28c56d10ae4/input/harness: Running 1 inputs 1 time(s) each.
+Running: /work/runs/f186cbe6-9a12-4377-986d-e28c56d10ae4/out/crash-af5fb2f4c56fe0074b28492780db1f7d1aec89ef
+
+thread '<unnamed>' (1) panicked at /work/src/lib.rs:48:18:
+attempt to shift left with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+==1== ERROR: libFuzzer: deadly signal
+/usr/bin/llvm-symbolizer: error: 'linux-vdso.so.1': No such file or directory
+    #0 0xaaaad63e958c in __sanitizer_print_stack_trace /rustc/llvm/src/llvm-project/compiler-rt/lib/asan/asan_stack.cpp:87:3
+    #1 0xaaaad642bca8 in fuzzer::PrintStackTrace() /opt/rust/vendor/libfuzzer-sys/libfuzzer/FuzzerUtil.cpp:210:38
+    #2 0xaaaad641a0ec in fuzzer::Fuzzer::CrashCallback() /opt/rust/vendor/libfuzzer-sys/libfuzzer/FuzzerLoop.cpp:231:18
+    #3 0xaaaad641a0ec in fuzzer::Fuzzer::CrashCallback() /opt/rust/vendor/libfuzzer-sys/libfuzzer/FuzzerLoop.cpp:226:6
+    #4 0xffffac96b8bc  (linux-vdso.so.1+0x8bc) (BuildId: 10ade0e5e46d3dec0baac7e5bee5a356bc3f7f96)
+    #5 0xffffac4774b4  (/lib/aarch64-linux-gnu/libc.so.6+0x874b4) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #6 0xffffac42cb38 in raise (/lib/aarch64-linux-gnu/libc.so.6+0x3cb38) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #7 0xffffac417dfc in abort (/lib/aarch64-linux-gnu/libc.so.6+0x27dfc) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #8 0xaaaad634fd0c in std::sys::pal::unix::abort_internal /rustc/beae781308e9ddef13074a03faf57ca2fac59a5b/library/std/src/sys/pal/unix/mod.rs:303:14
+    #9 0xaaaad634fcd0 in std::process::abort /rustc/beae781308e9ddef13074a03faf57ca2fac59a5b/library/std/src/process.rs:2632:5
+    #10 0xaaaad634ba64 in libfuzzer_sys::initialize::{closure#0} /opt/rust/vendor/libfuzzer-sys/src/lib.rs:94:9
+    #11 0xaaaad6475b78 in <alloc::boxed::Box<dyn for<'a, 'b> core::ops::function::Fn<(&'a std::panic::PanicHookInfo<'b>,), Output = ()> + core::marker::Sync + core::marker::Send> as core::ops::function::Fn<(&std::panic::PanicHookInfo,)>>::call /rustc/beae781308e9ddef13074a03faf57ca2fac59a5b/library/alloc/src/boxed.rs:2291:9
+    #12 0xaaaad6475b78 in std::panicking::panic_with_hook /rustc/beae781308e9ddef13074a03faf57ca2fac59a5b/library/std/src/panicking.rs:822:13
+    #13 0xaaaad64698f0 in std::panicking::panic_handler::{closure#0} /rustc/beae781308e9ddef13074a03faf57ca2fac59a5b/library/std/src/panicking.rs:680:13
+    #14 0xaaaad64632f0 in std::sys::backtrace::__rust_end_short_backtrace::<std::panicking::panic_handler::{closure#0}, !> /rustc/beae781308e9ddef13074a03faf57ca2fac59a5b/library/std/src/sys/backtrace.rs:182:18
+    #15 0xaaaad6469ed0 in __rustc::rust_begin_unwind /rustc/beae781308e9ddef13074a03faf57ca2fac59a5b/library/std/src/panicking.rs:678:5
+    #16 0xaaaad6350228 in core::panicking::panic_fmt /rustc/beae781308e9ddef13074a03faf57ca2fac59a5b/library/core/src/panicking.rs:80:14
+    #17 0xaaaad6350330 in core::panicking::panic_const::panic_const_shl_overflow /rustc/beae781308e9ddef13074a03faf57ca2fac59a5b/library/core/src/panicking.rs:175:17
+    #18 0xaaaad6412d08 in oxfuzz_example_varint::decode /work/src/lib.rs:48:18
+    #19 0xaaaad640f458 in fuzz_decode::_::__libfuzzer_sys_run /work/fuzz/fuzz_targets/fuzz_decode.rs:6:13
+    #20 0xaaaad6411e68 in rust_fuzzer_test_input /opt/rust/vendor/libfuzzer-sys/src/lib.rs:276:60
+    #21 0xaaaad6413798 in {closure#0} /opt/rust/vendor/libfuzzer-sys/src/lib.rs:62:9
+    #22 0xaaaad6413798 in std::panicking::catch_unwind::do_call::<libfuzzer_sys::test_input_wrap::{closure#0}, i32> /rustc/beae781308e9ddef13074a03faf57ca2fac59a5b/library/std/src/panicking.rs:575:43
+    #23 0xaaaad64144e4 in __rust_try libfuzzer_sys.351aa7f84b61150c-cgu.0
+    #24 0xaaaad6412ffc in catch_unwind<i32, libfuzzer_sys::test_input_wrap::{closure_env#0}> /rustc/beae781308e9ddef13074a03faf57ca2fac59a5b/library/std/src/panicking.rs:543:19
+    #25 0xaaaad6412ffc in catch_unwind<libfuzzer_sys::test_input_wrap::{closure_env#0}, i32> /rustc/beae781308e9ddef13074a03faf57ca2fac59a5b/library/std/src/panic.rs:359:14
+    #26 0xaaaad6412ffc in LLVMFuzzerTestOneInput /opt/rust/vendor/libfuzzer-sys/src/lib.rs:60:22
+    #27 0xaaaad641a61c in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /opt/rust/vendor/libfuzzer-sys/libfuzzer/FuzzerLoop.cpp:619:15
+    #28 0xaaaad643b768 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /opt/rust/vendor/libfuzzer-sys/libfuzzer/FuzzerDriver.cpp:335:21
+    #29 0xaaaad643fb84 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /opt/rust/vendor/libfuzzer-sys/libfuzzer/FuzzerDriver.cpp:871:19
+    #30 0xaaaad6350470 in main /opt/rust/vendor/libfuzzer-sys/libfuzzer/FuzzerMain.cpp:20:30
+    #31 0xffffac4184c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #32 0xffffac418594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #33 0xaaaad63505ec in _start (/work/runs/f186cbe6-9a12-4377-986d-e28c56d10ae4/input/harness+0x205ec) (BuildId: 0c9fac239030e0f76d1838d3c524ca2d6ce85f2e)
+
+NOTE: libFuzzer has rudimentary signal handlers.
+      Combine libFuzzer with AddressSanitizer or similar for better crash reports.
+SUMMARY: libFuzzer: deadly signal

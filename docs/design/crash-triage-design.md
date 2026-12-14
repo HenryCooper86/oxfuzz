@@ -61,6 +61,10 @@ pub struct Crash {
    the retained reference log. A sanitizer reports the first invalid address,
    not where a bulk operation began, so no text states an overflow length.
 3. **Dedup** -- group by `stack_signature`; keep one representative per group.
+   An abort is raised in libc and reported from libFuzzer's handler, and so is
+   every Rust panic, so its signature is made of the innermost frames outside the
+   runtime (the toolchain, Rust's standard library and the fuzzer's driver). A
+   saved finding is matched by its crash file when its signature changed.
 4. **Minimize** -- call `engine.minimize` (afl-tmin / libFuzzer `-minimize_crash`).
 5. **Draft report** -- LLM produces a bug report: title, summary, repro steps,
    stack, severity guess, root cause, and suggested fix. The prompt
@@ -235,11 +239,11 @@ finding's fix-verification determination.
   write, with `NearNull` in the zero page) where the sanitizer says `SEGV`; such
   a log must report a `SEGV` in the same direction, and so must every replay.
   `memory-leaks` is the leak `LeakSanitizer` reports, and `AbortSignal` a libFuzzer
-  `deadly signal` raised through `abort`. The innermost frames of an abort are the
-  runtime's and those of a leak can be an allocator's, so a signature made of them
-  fits every such failure of a program. An abort or a leak must therefore also show
-  the same project frames, and one that names none is not confirmed. An abort CASR
-  read from a debugger has no sanitizer log to compare. CASR
+  `deadly signal` raised through `abort`. CASR's name for an abort fits every abort
+  of a program, and the innermost frames of a leak can be an allocator's. An abort
+  or a leak must therefore also show the same project frames, and one that names
+  none is not confirmed. An abort CASR read from a debugger has no sanitizer log to
+  compare. CASR
   findings without a comparable original sanitizer log remain explicitly
   unconfirmed.
   Failure categories exclude variable process IDs, addresses, and operand values;
