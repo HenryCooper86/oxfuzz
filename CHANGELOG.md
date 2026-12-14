@@ -41,6 +41,12 @@ retain only the current release; older entries remain here as the record.
 - A finding CASR names `SourceAv` or `DestAv` can be confirmed by its replays and is
   stored as a segmentation fault. The sanitizer calls the same fault `SEGV`, so no
   replay could match it. Triage a saved run again to test its findings.
+- A memory leak, and an abort or failed assertion under libFuzzer, can be confirmed
+  by its replays. CASR and libFuzzer name both differently.
+- A leak or an abort is no longer confirmed by a replay that leaks or aborts
+  somewhere else in the project.
+- An abort under libFuzzer that is triaged without CASR is listed as an abort. It was
+  listed as a memory error.
 
 ## 0.9.15 - 2026-12-09
 

@@ -233,7 +233,13 @@ finding's fix-verification determination.
   report, and it must name the report's crash line and failure class. CASR names
   an access violation by its operand (`SourceAv` for a read, `DestAv` for a
   write, with `NearNull` in the zero page) where the sanitizer says `SEGV`; such
-  a log must report a `SEGV` in the same direction, and so must every replay. CASR
+  a log must report a `SEGV` in the same direction, and so must every replay.
+  `memory-leaks` is the leak `LeakSanitizer` reports, and `AbortSignal` a libFuzzer
+  `deadly signal` raised through `abort`. The innermost frames of an abort are the
+  runtime's and those of a leak can be an allocator's, so a signature made of them
+  fits every such failure of a program. An abort or a leak must therefore also show
+  the same project frames, and one that names none is not confirmed. An abort CASR
+  read from a debugger has no sanitizer log to compare. CASR
   findings without a comparable original sanitizer log remain explicitly
   unconfirmed.
   Failure categories exclude variable process IDs, addresses, and operand values;

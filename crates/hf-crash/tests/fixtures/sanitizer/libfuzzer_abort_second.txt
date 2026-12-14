@@ -1,0 +1,24 @@
+/work/harness: Running 1 inputs 1 time(s) each.
+Running: /work/out/crash-B
+==305== ERROR: libFuzzer: deadly signal
+/usr/bin/llvm-symbolizer-18: error: 'linux-vdso.so.1': No such file or directory
+    #0 0xaaaac62d5b10 in __sanitizer_print_stack_trace (/work/harness+0x115b10) (BuildId: d8a79f6fa31d782713ce19a80ecb67d9fbde7127)
+    #1 0xaaaac622b1c4 in fuzzer::PrintStackTrace() (/work/harness+0x6b1c4) (BuildId: d8a79f6fa31d782713ce19a80ecb67d9fbde7127)
+    #2 0xaaaac6211c78 in fuzzer::Fuzzer::CrashCallback() (/work/harness+0x51c78) (BuildId: d8a79f6fa31d782713ce19a80ecb67d9fbde7127)
+    #3 0xffffa787e8bc  (linux-vdso.so.1+0x8bc) (BuildId: 10ade0e5e46d3dec0baac7e5bee5a356bc3f7f96)
+    #4 0xffffa73574b4  (/lib/aarch64-linux-gnu/libc.so.6+0x874b4) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #5 0xffffa730cb38 in raise (/lib/aarch64-linux-gnu/libc.so.6+0x3cb38) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #6 0xffffa72f7dfc in abort (/lib/aarch64-linux-gnu/libc.so.6+0x27dfc) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #7 0xaaaac6308198 in parse /work/parse.c:16:22
+    #8 0xaaaac630829c in LLVMFuzzerTestOneInput /work/harness.c:5:5
+    #9 0xaaaac621324c in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/work/harness+0x5324c) (BuildId: d8a79f6fa31d782713ce19a80ecb67d9fbde7127)
+    #10 0xaaaac61fd654 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) (/work/harness+0x3d654) (BuildId: d8a79f6fa31d782713ce19a80ecb67d9fbde7127)
+    #11 0xaaaac6202c74 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/work/harness+0x42c74) (BuildId: d8a79f6fa31d782713ce19a80ecb67d9fbde7127)
+    #12 0xaaaac622bbd4 in main (/work/harness+0x6bbd4) (BuildId: d8a79f6fa31d782713ce19a80ecb67d9fbde7127)
+    #13 0xffffa72f84c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #14 0xffffa72f8594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #15 0xaaaac61f90ac in _start (/work/harness+0x390ac) (BuildId: d8a79f6fa31d782713ce19a80ecb67d9fbde7127)
+
+NOTE: libFuzzer has rudimentary signal handlers.
+      Combine libFuzzer with AddressSanitizer or similar for better crash reports.
+SUMMARY: libFuzzer: deadly signal

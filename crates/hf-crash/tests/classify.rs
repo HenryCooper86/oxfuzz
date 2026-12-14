@@ -298,3 +298,12 @@ Direct leak of 8 bytes in 1 object(s) allocated from:\n    #0 0x4f2a80 in malloc
     assert_eq!(kind, CrashKind::Leak);
     assert_ne!(sig, "out-of-memory-kill");
 }
+
+/// Captured in sandbox image 0.2.4. The footer libFuzzer prints below a signal
+/// advises `AddressSanitizer`, which did not report anything.
+#[test]
+fn a_libfuzzer_abort_is_not_an_address_sanitizer_finding() {
+    let log = include_str!("fixtures/sanitizer/libfuzzer_abort_first.txt");
+    assert!(log.contains("Combine libFuzzer with AddressSanitizer"));
+    assert_eq!(classify(log).0, CrashKind::Abort);
+}

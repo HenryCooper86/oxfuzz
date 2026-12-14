@@ -5,6 +5,7 @@ use std::path::Path;
 
 use hf_core::crash::{
     Crash, CrashKind, CrashOrigin, CrashReplayObservation, CrashReproduction, FaultAccess,
+    FaultFrame,
 };
 use hf_core::error::ClassifiedError;
 use hf_core::runtime::{CommandTermination, ResourceLimits, SandboxOptions};
@@ -23,6 +24,15 @@ struct FailureIdentity {
     signature: String,
     origin: CrashOrigin,
     class: String,
+    /// The project's frames, for a class whose signature does not locate it.
+    project_stack: Vec<FaultFrame>,
+}
+
+/// Whether the innermost frames of a `class` are the runtime's or an
+/// allocator's. The signature is made of those, so in one program it can be the
+/// same for every abort and every leak.
+fn needs_project_stack(class: &str) -> bool {
+    matches!(class, "sigabrt" | "abrt" | "memory-leak")
 }
 
 fn semantic_class(kind: CrashKind, log: &str) -> Option<String> {
@@ -107,7 +117,13 @@ fn semantic_class(kind: CrashKind, log: &str) -> Option<String> {
         CrashKind::Segv if lower.contains("sigsegv") || lower.contains("segv on") => {
             Some("segv".to_owned())
         }
-        CrashKind::Abort if lower.contains("sigabrt") => Some("sigabrt".to_owned()),
+        // libFuzzer does not name the signal it caught; the kind is `Abort`
+        // because the stack goes through `abort`.
+        CrashKind::Abort
+            if lower.contains("sigabrt") || lower.contains("libfuzzer: deadly signal") =>
+        {
+            Some("sigabrt".to_owned())
+        }
         _ => None,
     }
 }
@@ -120,11 +136,18 @@ fn log_identity(log: &str) -> Option<FailureIdentity> {
     if signature.is_empty() {
         return None;
     }
+    let class = semantic_class(kind, log)?;
+    let project_stack = if needs_project_stack(&class) {
+        Some(hf_crash::project_stack(log)).filter(|frames| !frames.is_empty())?
+    } else {
+        Vec::new()
+    };
     Some(FailureIdentity {
         kind,
         signature,
         origin: hf_crash::crash_origin(log),
-        class: semantic_class(kind, log)?,
+        class,
+        project_stack,
     })
 }
 
@@ -163,16 +186,21 @@ fn logged_access(log: &str) -> Option<FaultAccess> {
 /// names the class as `heap-buffer-overflow(read)` and the faulting source
 /// position as its crash line, and both must be what the log reports. An access
 /// violation is `SourceAv` or `DestAv` to CASR and `SEGV` to the sanitizer, which
-/// gives the direction on a line of its own.
+/// gives the direction on a line of its own. CASR's `AbortSignal` and
+/// `memory-leaks` are its names for the abort and the leak a log reports.
 fn describes_casr_classification(
     casr: &hf_core::crash::CasrReport,
     identity: &FailureIdentity,
     log: &str,
 ) -> bool {
-    let same_class = match hf_crash::access_violation(&casr.severity_short) {
-        Some(access) => identity.class == "segv" && logged_access(log) == Some(access),
-        None => casr.severity_short.split('(').next() == Some(identity.class.as_str()),
+    let access = hf_crash::access_violation(&casr.severity_short);
+    let class = match casr.severity_short.as_str() {
+        _ if access.is_some() => "segv",
+        "AbortSignal" => "sigabrt",
+        "memory-leaks" => "memory-leak",
+        short => short.split('(').next().unwrap_or(short),
     };
+    let same_class = identity.class == class && (access.is_none() || logged_access(log) == access);
     same_class && !casr.crashline.is_empty() && log.contains(&casr.crashline)
 }
 
@@ -1099,6 +1127,99 @@ mod tests {
         // A violation that names no direction has none to compare.
         let other = address_fault("CallAv", WILD_WRITE_LOG, WILD_WRITE_LOG);
         assert!(!assessed(&other).confirmed);
+    }
+
+    /// An abort as libFuzzer reports it: its own handler comes first, so the
+    /// innermost frames are the same for every abort in a program.
+    fn libfuzzer_abort(site: &str) -> String {
+        format!(
+            "==22== ERROR: libFuzzer: deadly signal\n    #0 0xa1 in __sanitizer_print_stack_trace (/work/h+0x1)\n    #1 0xa2 in fuzzer::PrintStackTrace() (/work/h+0x2)\n    #2 0xa3 in fuzzer::Fuzzer::CrashCallback() (/work/h+0x3)\n    #3 0xa4 in raise (/lib/aarch64-linux-gnu/libc.so.6+0x3cb38)\n    #4 0xa5 in abort (/lib/aarch64-linux-gnu/libc.so.6+0x27dfc)\n    #5 0xa6 in parse {site}\n    #6 0xa7 in LLVMFuzzerTestOneInput /work/harness.c:5:5\n\nNOTE: libFuzzer has rudimentary signal handlers.\n      Combine libFuzzer with AddressSanitizer or similar for better crash reports.\nSUMMARY: libFuzzer: deadly signal"
+        )
+    }
+
+    /// The same abort as `ASan` reports it with `handle_abort=1`.
+    fn asan_abort(site: &str) -> String {
+        format!(
+            "==1==ERROR: AddressSanitizer: ABRT on unknown address 0x1 (pc 0x2 T0)\n    #0 0xb1  (/lib/aarch64-linux-gnu/libc.so.6+0x874b8)\n    #1 0xb2 in raise (/lib/aarch64-linux-gnu/libc.so.6+0x3cb38)\n    #2 0xb3 in abort (/lib/aarch64-linux-gnu/libc.so.6+0x27dfc)\n    #3 0xb4 in parse {site}\n    #4 0xb5 in LLVMFuzzerTestOneInput /work/harness.c:5:5"
+        )
+    }
+
+    /// A leak of memory the project allocates through wrappers, as in libexif.
+    fn leak(caller: &str) -> String {
+        format!(
+            "==9==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 40 byte(s) in 1 object(s) allocated from:\n    #0 0xc1 in calloc (/work/h+0x1)\n    #1 0xc2 in mem_alloc_func /work/mem.c:15:9\n    #2 0xc3 in mem_alloc /work/mem.c:79:28\n    #3 0xc4 in {caller}\n    #4 0xc5 in LLVMFuzzerTestOneInput /work/harness.c:5:5\n\nSUMMARY: AddressSanitizer: 40 byte(s) leaked in 1 allocation(s)."
+        )
+    }
+
+    /// A finding CASR names `short` at `line`, replayed as `replay_log`.
+    fn casr_named(short: &str, line: &str, reference_log: &str, replay_log: &str) -> Crash {
+        let mut crash = address_fault(short, reference_log, replay_log);
+        line.clone_into(&mut crash.stack_signature);
+        crash.summary = format!("{short} at {line}");
+        line.clone_into(&mut crash.casr.as_mut().unwrap().crashline);
+        crash
+    }
+
+    #[test]
+    fn a_leak_is_confirmed_by_replays_that_leak_the_same_allocation() {
+        let (own, other) = (
+            leak("content_new /work/content.c:59:12"),
+            leak("tag_new /work/tag.c:20:7"),
+        );
+        let finding = |log: &str, replay: &str| {
+            assessed(&casr_named("memory-leaks", "/work/mem.c:15:9", log, replay))
+        };
+        let assessment = finding(&own, &own.replace("==9==", "==77=="));
+        assert!(assessment.confirmed, "{}", assessment.reason);
+        // The allocator's frames are the innermost three, and the same.
+        assert_eq!(hf_crash::classify(&own).1, hf_crash::classify(&other).1);
+        assert_eq!(finding(&own, &other).original_matches, 0);
+        assert!(!finding(WILD_WRITE_LOG, WILD_WRITE_LOG).confirmed);
+    }
+
+    #[test]
+    fn a_libfuzzer_abort_is_confirmed_by_replays_that_abort_at_the_same_place() {
+        let (own, other) = (
+            libfuzzer_abort("/work/parse.c:15:22"),
+            libfuzzer_abort("/work/parse.c:16:22"),
+        );
+        let finding = |log: &str, replay: &str| {
+            assessed(&casr_named(
+                "AbortSignal",
+                "/work/parse.c:15:22",
+                log,
+                replay,
+            ))
+        };
+        let assessment = finding(&own, &format!("INFO: Seed: 1\n{own}"));
+        assert!(assessment.confirmed, "{}", assessment.reason);
+        assert_eq!(hf_crash::classify(&own).1, hf_crash::classify(&other).1);
+        assert_eq!(finding(&own, &other).original_matches, 0);
+        // A deadly signal that is not an abort, and a stack that names no
+        // project code, establish nothing.
+        let other_signal = own.replace(" in abort (", " in handler (");
+        assert!(!finding(&other_signal, &other_signal).confirmed);
+        let stripped = own
+            .lines()
+            .filter(|line| !line.contains("/work/parse.c") && !line.contains("/work/harness.c"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(log_identity(&stripped).is_none());
+    }
+
+    /// Without CASR the finding is classified from the replay log itself, whose
+    /// innermost frames do not tell two aborts apart either.
+    #[test]
+    fn aborts_at_different_places_do_not_confirm_each_other_without_casr() {
+        for abort in [libfuzzer_abort, asan_abort] {
+            let (own, other) = (abort("/work/parse.c:15:22"), abort("/work/parse.c:16:22"));
+            for (replay, confirmed) in [(&own, true), (&other, false)] {
+                let mut crash = casr_finding(Some(&own), replay);
+                crash.casr = None;
+                (crash.kind, crash.stack_signature, crash.summary) = hf_crash::classify(&own);
+                assert_eq!(assessed(&crash).confirmed, confirmed, "{replay}");
+            }
+        }
     }
 
     /// libexif's wild read minimized to an input with a different bug: the

@@ -21,7 +21,7 @@ pub use casr::{
 };
 pub use classify::{classify, looks_like_crash, replay_reports_fault, OOM_KILL_MARKER};
 pub use dedup::{bug_keys, dedup, identity_keys, run_independent_signature};
-pub use fault_facts::{fault_facts, readable_report, sanitizer_report};
+pub use fault_facts::{fault_facts, project_stack, readable_report, sanitizer_report};
 pub use frames::{
     crash_origin, fault_location, frame_origin, parse_frames, root_target_frame, FrameOrigin,
     StackFrame,

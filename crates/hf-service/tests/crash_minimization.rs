@@ -32,17 +32,60 @@ enum MinimizeOutcome {
     DifferentUbsanClass,
     /// The image the run was pinned to no longer exists.
     ImageMissing,
-    /// CASR classifies a wild read, and every replay repeats it.
-    WildRead,
-    /// The minimized input writes through the same wild pointer instead.
-    WildReadBecomesWrite,
+    /// CASR classifies the failure, and every replay repeats it.
+    Classified(CasrFault),
+    /// The minimized input fails in another way of the same class.
+    ClassifiedThenOther(CasrFault),
 }
 
-/// The sanitizer output of a wild access, whose address differs every time.
-fn wild_access(address: usize, direction: &str) -> String {
-    format!(
-        "==1==ERROR: AddressSanitizer: SEGV on unknown address 0x5031{address:08x} (pc 0x4f2a80 T0)\n==1==The signal is caused by a {direction} memory access.\n    #0 0x4f2a80 in parse_input /work/parse.c:1:2"
-    )
+/// A failure CASR and the sanitizer call by different names.
+#[derive(Debug, Clone, Copy)]
+enum CasrFault {
+    WildRead,
+    Leak,
+    Abort,
+}
+
+impl CasrFault {
+    /// CASR's class and crash line.
+    fn classification(self) -> (&'static str, &'static str) {
+        match self {
+            Self::WildRead => ("SourceAv", "/work/parse.c:1:2"),
+            Self::Leak => ("memory-leaks", "/work/mem.c:15:9"),
+            Self::Abort => ("AbortSignal", "/work/parse.c:1:2"),
+        }
+    }
+
+    /// What the program prints in process `pid`. Another failure of the same
+    /// class has the same innermost frames.
+    fn log(self, pid: usize, other: bool) -> String {
+        match self {
+            Self::WildRead => {
+                let direction = if other { "WRITE" } else { "READ" };
+                format!("=={pid}==ERROR: AddressSanitizer: SEGV on unknown address 0x5031{pid:08x} (pc 0x4f2a80 T0)\n=={pid}==The signal is caused by a {direction} memory access.\n    #0 0x4f2a80 in parse_input /work/parse.c:1:2")
+            }
+            Self::Leak => {
+                let caller = if other { "tag_new" } else { "content_new" };
+                format!("=={pid}==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 40 byte(s) in 1 object(s) allocated from:\n    #0 0xc1 in calloc (/work/h+0x1)\n    #1 0xc2 in mem_alloc_func /work/mem.c:15:9\n    #2 0xc3 in mem_alloc /work/mem.c:79:28\n    #3 0xc4 in {caller} /work/parse.c:1:2\n\nSUMMARY: AddressSanitizer: 40 byte(s) leaked in 1 allocation(s).")
+            }
+            Self::Abort => {
+                let line = if other { 9 } else { 1 };
+                format!("=={pid}== ERROR: libFuzzer: deadly signal\n    #0 0xa1 in __sanitizer_print_stack_trace (/work/h+0x1)\n    #1 0xa2 in fuzzer::PrintStackTrace() (/work/h+0x2)\n    #2 0xa3 in fuzzer::Fuzzer::CrashCallback() (/work/h+0x3)\n    #3 0xa4 in abort (/lib/aarch64-linux-gnu/libc.so.6+0x27dfc)\n    #4 0xa5 in parse_input /work/parse.c:{line}:2\n\nNOTE: libFuzzer has rudimentary signal handlers.\n      Combine libFuzzer with AddressSanitizer or similar for better crash reports.\nSUMMARY: libFuzzer: deadly signal")
+            }
+        }
+    }
+
+    /// A `.casrep` CASR writes for it.
+    fn report(self) -> String {
+        let (class, line) = self.classification();
+        serde_json::json!({
+            "CrashSeverity": {"Type": "NOT_EXPLOITABLE", "ShortDescription": class},
+            "CrashLine": line,
+            "Stacktrace": [format!("#0 0x4f2a80 in parse_input {line}")],
+            "AsanReport": self.log(9, false).lines().collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
 }
 
 struct MinimizeRuntime {
@@ -88,25 +131,23 @@ impl RuntimeAdapter for MinimizeRuntime {
         options: &SandboxOptions,
     ) -> Result<CommandResult, hf_core::error::ClassifiedError> {
         self.commands.lock().unwrap().push(cmd.to_vec());
-        let wild = matches!(
-            self.outcome,
-            MinimizeOutcome::WildRead | MinimizeOutcome::WildReadBecomesWrite
-        );
-        if wild && cmd.first().is_some_and(|part| part.starts_with("casr-")) {
+        let classified = match self.outcome {
+            MinimizeOutcome::Classified(fault) | MinimizeOutcome::ClassifiedThenOther(fault) => {
+                Some(fault)
+            }
+            _ => None,
+        };
+        if let Some(fault) =
+            classified.filter(|_| cmd.first().is_some_and(|part| part.starts_with("casr-")))
+        {
             let output = options
                 .extra_mounts
                 .iter()
                 .find(|mount| !mount.read_only)
                 .expect("CASR triage exposes a writable output mount");
-            let report = serde_json::json!({
-                "CrashSeverity": {"Type": "NOT_EXPLOITABLE", "ShortDescription": "SourceAv"},
-                "CrashLine": "/work/parse.c:1:2",
-                "Stacktrace": ["#0 0x4f2a80 in parse_input /work/parse.c:1:2"],
-                "AsanReport": wild_access(0, "READ").lines().collect::<Vec<_>>(),
-            });
             std::fs::write(
                 output.host_path.join("crash-original.casrep"),
-                report.to_string(),
+                fault.report(),
             )
             .unwrap();
             return Ok(CommandResult {
@@ -182,11 +223,10 @@ impl RuntimeAdapter for MinimizeRuntime {
         Ok(CommandResult {
             exit_code: i32::from(!clean),
             stdout: String::new(),
-            stderr: if wild {
-                let writes = minimized_replay
-                    && matches!(self.outcome, MinimizeOutcome::WildReadBecomesWrite);
-                let access = wild_access(count, if writes { "WRITE" } else { "READ" });
-                format!("AddressSanitizer:DEADLYSIGNAL\n{access}")
+            stderr: if let Some(fault) = classified {
+                let other = minimized_replay
+                    && matches!(self.outcome, MinimizeOutcome::ClassifiedThenOther(_));
+                fault.log(count, other)
             } else if matches!(self.outcome, MinimizeOutcome::LeakPids) {
                 format!("=={count}==ERROR: LeakSanitizer: detected memory leaks\n    #0 0x4f2a80 in parse_input /work/parse.c:1:2")
             } else if matches!(
@@ -428,44 +468,57 @@ async fn triage_persists_verified_run_owned_minimized_artifact() {
     assert!(!options[0].extra_mounts[0].read_only);
 }
 
-/// CASR calls a wild read `SourceAv` and the sanitizer calls it `SEGV`, so such a
-/// finding was stored as `Other` and no replay of it ever counted.
+/// CASR's names for these failures are in no sanitizer log, so no replay of such
+/// a finding ever counted. Matching the names alone would accept a minimized
+/// input that fails elsewhere.
 #[tokio::test]
-async fn a_wild_read_casr_classified_is_confirmed_by_its_replays() {
-    for (outcome, confirmed) in [
-        (MinimizeOutcome::WildRead, true),
-        (MinimizeOutcome::WildReadBecomesWrite, false),
-    ] {
-        let fixture = fixture("minimize-wild-read").await;
-        let service = ServiceContainer::new(Arc::new(MinimizeRuntime::new(outcome)), None)
-            .with_store(Arc::clone(&fixture.store));
-        service
-            .triage_run(
-                &fixture.project,
-                &fixture.target.symbol,
-                fixture.run.id,
-                hf_service::AiPolicy::Off,
-            )
-            .await
-            .unwrap();
+async fn a_failure_casr_names_differently_is_confirmed_by_its_own_replays() {
+    use hf_core::crash::CrashKind;
 
-        let persisted = fixture
-            .store
-            .list_crashes_by_run(fixture.run.id)
-            .await
-            .unwrap();
-        assert_eq!(persisted.len(), 1);
-        let crash = &persisted[0];
-        assert_eq!(crash.casr.as_ref().unwrap().severity_short, "SourceAv");
-        assert_eq!(crash.kind, hf_core::crash::CrashKind::Segv);
-        let evidence = crash.reproduction.as_ref().unwrap();
-        assert!(evidence.original.iter().all(|seen| seen.matches_reference));
-        assert_eq!(evidence.confirmed, confirmed);
-        assert_eq!(crash.minimized, confirmed);
-        assert!(evidence
-            .candidate
-            .iter()
-            .all(|seen| seen.matches_reference == confirmed));
+    for (fault, kind) in [
+        (CasrFault::WildRead, CrashKind::Segv),
+        (CasrFault::Leak, CrashKind::Leak),
+        (CasrFault::Abort, CrashKind::Abort),
+    ] {
+        for (outcome, confirmed) in [
+            (MinimizeOutcome::Classified(fault), true),
+            (MinimizeOutcome::ClassifiedThenOther(fault), false),
+        ] {
+            let fixture = fixture("minimize-classified").await;
+            let service = ServiceContainer::new(Arc::new(MinimizeRuntime::new(outcome)), None)
+                .with_store(Arc::clone(&fixture.store));
+            service
+                .triage_run(
+                    &fixture.project,
+                    &fixture.target.symbol,
+                    fixture.run.id,
+                    hf_service::AiPolicy::Off,
+                )
+                .await
+                .unwrap();
+
+            let persisted = fixture
+                .store
+                .list_crashes_by_run(fixture.run.id)
+                .await
+                .unwrap();
+            assert_eq!(persisted.len(), 1);
+            let crash = &persisted[0];
+            let (class, _) = fault.classification();
+            assert_eq!(crash.casr.as_ref().unwrap().severity_short, class);
+            assert_eq!(crash.kind, kind);
+            let evidence = crash.reproduction.as_ref().unwrap();
+            assert!(
+                evidence.original.iter().all(|seen| seen.matches_reference),
+                "{fault:?}"
+            );
+            assert_eq!(evidence.confirmed, confirmed, "{fault:?}");
+            assert_eq!(crash.minimized, confirmed, "{fault:?}");
+            assert!(evidence
+                .candidate
+                .iter()
+                .all(|seen| seen.matches_reference == confirmed));
+        }
     }
 }
 

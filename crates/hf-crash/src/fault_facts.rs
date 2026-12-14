@@ -103,6 +103,24 @@ pub fn sanitizer_report(log: &str) -> Option<&str> {
     .map(|found| &log[found.start()..])
 }
 
+/// The project's own frames of the failure `log` reports, innermost first and
+/// down to the harness: where a leak was allocated, and otherwise where the
+/// program was stopped. Empty when the report names none, or there is none.
+///
+/// An abort is raised inside the runtime and a leaked object is allocated
+/// there, so the innermost frames of the raw stack say little about either.
+#[must_use]
+pub fn project_stack(log: &str) -> Vec<FaultFrame> {
+    const LIBFUZZER_SIGNAL: &str = "ERROR: libFuzzer: deadly signal";
+    let stack = match sanitizer_report(log) {
+        Some(report) => leak_record(report).unwrap_or_else(|| access_section(report)),
+        None => log
+            .find(LIBFUZZER_SIGNAL)
+            .map_or("", |start| paragraph(&log[start..])),
+    };
+    project_frames(stack)
+}
+
 /// The sanitizer's report in `log` as another reader needs it: through its
 /// summary line, at most `max_lines` long, without frames that name no source.
 ///

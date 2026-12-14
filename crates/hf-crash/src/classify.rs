@@ -176,8 +176,14 @@ fn is_jazzer_hook_note(line: &str) -> bool {
 /// does not export.
 const MISSING_SANITIZER_HOOK_WARNING: &str = "WARNING: Failed to find function \"__sanitizer_";
 
+/// libFuzzer's advice below a signal it caught itself. It names a sanitizer
+/// that did not report the signal.
+const LIBFUZZER_SIGNAL_ADVICE: &str = "Combine libFuzzer with AddressSanitizer or similar";
+
 fn detect_kind(log: &str) -> CrashKind {
-    let lower = log.to_ascii_lowercase();
+    let lower = log
+        .replace(LIBFUZZER_SIGNAL_ADVICE, "")
+        .to_ascii_lowercase();
     // A genuine timeout is reported as an error class ("libFuzzer: timeout",
     // a "SUMMARY: ... timeout"), so key on that rather than any "timeout"/
     // "alarm" substring -- a frame like `connect_timeout` or an incidental

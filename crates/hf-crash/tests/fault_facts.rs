@@ -276,3 +276,35 @@ fn a_readable_report_drops_frames_that_name_no_source() {
     );
     assert_eq!(hf_crash::readable_report("exited 0", 40), None);
 }
+
+/// Both aborts are raised below the same three libFuzzer frames.
+#[test]
+fn the_project_stack_tells_aborts_and_leaks_apart() {
+    let lines = |log: &str| {
+        hf_crash::project_stack(log)
+            .iter()
+            .map(|frame| format!("{}:{}", frame.function, frame.line))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        lines(include_str!("fixtures/sanitizer/libfuzzer_abort_first.txt")),
+        ["parse:15", "LLVMFuzzerTestOneInput:5"]
+    );
+    assert_eq!(
+        lines(include_str!(
+            "fixtures/sanitizer/libfuzzer_abort_second.txt"
+        )),
+        ["parse:16", "LLVMFuzzerTestOneInput:5"]
+    );
+    assert_eq!(
+        lines(include_str!("fixtures/sanitizer/libfuzzer_leak.txt")),
+        ["leak:8", "parse:13", "LLVMFuzzerTestOneInput:5"]
+    );
+    // Text the program printed before the report is not part of it.
+    let echoed = format!(
+        "    #0 0x1 in fake /work/fake.c:1:1\n{}",
+        include_str!("fixtures/sanitizer/libfuzzer_abort_first.txt")
+    );
+    assert_eq!(lines(&echoed)[0], "parse:15");
+    assert!(lines("#0 0x1 in parse /work/parse.c:1:1\nAborted\n").is_empty());
+}
