@@ -21,6 +21,10 @@ pub use finding_repair::{
     FINDING_REPAIR_PROMPT_VERSION, MAX_FINDING_REPAIR_LOG_CHARS,
 };
 
+pub mod crash_verify;
+
+pub use crash_verify::{render_crash_verify_prompt, CrashVerifyEvidence};
+
 mod clang_compact;
 
 pub mod render;
@@ -30,17 +34,18 @@ mod builtins;
 
 pub use render::{
     clang_context_wrapper_bytes, clang_renderer_version, render_accepted_examples_section,
-    render_ai_ranking_prompt, render_build_context_section, render_crash_verify_prompt,
-    render_dictionary_prompt, render_harness_pre_execution_review_prompt, render_harness_prompt,
+    render_ai_ranking_prompt, render_build_context_section, render_dictionary_prompt,
+    render_harness_pre_execution_review_prompt, render_harness_prompt,
     render_harness_prompt_with_examples, render_harness_refine_prompt,
     render_harness_repair_prompt, render_persistent_harness_prompt,
     render_persistent_harness_prompt_with_examples, render_persistent_harness_refine_prompt,
     render_persistent_harness_repair_prompt, render_related_context_section,
-    render_seed_prompt_with_context, render_target_crate_note, render_target_header_note,
-    render_target_source_section, AcceptedExample, HarnessReviewFacts, ProjectHarness,
-    PromptSizeError, RelatedContext, SeedFrontier, SeedPromptContext, MAX_ACCEPTED_EXAMPLE_CHARS,
+    render_seed_prompt_with_context, render_target_calls_section, render_target_crate_note,
+    render_target_header_note, render_target_source_section, render_target_usage_section,
+    AcceptedExample, HarnessReviewFacts, ProjectHarness, PromptSizeError, RelatedContext,
+    SeedFrontier, SeedPromptContext, TargetCall, TargetUsage, MAX_ACCEPTED_EXAMPLE_CHARS,
     MAX_RELATED_CONTEXT_CHARS, MAX_SEED_FRONTIER, MAX_SEED_SAMPLE_BYTES, MAX_SEED_SAMPLE_COUNT,
-    MAX_TARGET_SOURCE_CHARS, SEED_PROMPT_VERSION,
+    MAX_TARGET_SOURCE_CHARS, MAX_TARGET_USAGE_CHARS, SEED_PROMPT_VERSION,
 };
 
 pub use agent::{build_agent_system_prompt, AgentPromptInput, AGENT_SYSTEM_PROMPT_TOKEN_BUDGET};

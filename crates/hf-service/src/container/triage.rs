@@ -85,6 +85,45 @@ pub(super) fn go_failing_input(workspace: &Path, input: &Path) -> Option<GoFaili
     })
 }
 
+/// Put a crash back on the minimized input an earlier pass confirmed, when this
+/// pass could not test it again.
+///
+/// A crash of this pass starts from its original input. It carries confirmed
+/// evidence without being minimized only when that evidence came from an earlier
+/// pass and no replay of this one replaced it. Evidence whose minimized file is
+/// gone or changed is dropped: nothing is left for it to describe.
+fn restore_confirmed_minimization(
+    crash: &mut hf_core::crash::Crash,
+    logs: &mut std::collections::HashMap<PathBuf, String>,
+) {
+    let Some(evidence) = &crash.reproduction else {
+        return;
+    };
+    if crash.minimized || !evidence.confirmed {
+        return;
+    }
+    let candidate = evidence.candidate_input.clone();
+    let unchanged = crate::finding_evidence::InputPreview::read(&candidate)
+        .and_then(|input| input.sha256)
+        .is_some_and(|sha256| sha256 == evidence.candidate_sha256);
+    if !unchanged {
+        crash.reproduction = None;
+        return;
+    }
+    let log = evidence
+        .candidate
+        .iter()
+        .map(|replay| &replay.log)
+        .find(|log| hf_crash::looks_like_crash(log))
+        .or_else(|| logs.get(&crash.input_path))
+        .cloned();
+    if let Some(log) = log {
+        logs.entry(candidate.clone()).or_insert(log);
+    }
+    crash.input_path = candidate;
+    crash.minimized = true;
+}
+
 impl ServiceContainer {
     async fn assign_triaged_crash_ids(
         &self,
@@ -209,6 +248,24 @@ impl ServiceContainer {
                 // classification write does not erase it and the drafting
                 // phase skips what is already there.
                 crash.bug_report.clone_from(&retained.bug_report);
+                // Nor does a pass whose replay described no fault, or whose
+                // source is gone, unmeasure what an earlier one recorded.
+                if crash.fault.is_none() {
+                    crash.fault.clone_from(&retained.fault);
+                }
+                if crash.source_excerpts.is_empty() {
+                    crash.source_excerpts.clone_from(&retained.source_excerpts);
+                }
+                // Confirmed replays stay until later ones replace them; the full
+                // pass decides that after its own replays (see
+                // `restore_confirmed_minimization`).
+                if retained
+                    .reproduction
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.confirmed)
+                {
+                    crash.reproduction.clone_from(&retained.reproduction);
+                }
                 if self.scan_control.is_some() {
                     // A classification-only scan runs no minimizer, so it also
                     // keeps the earlier pass's minimization. A full pass
@@ -370,6 +427,8 @@ impl ServiceContainer {
             }
         };
 
+        super::fault_sources::attach_fault_evidence(&workspace, run_id, &logs, &mut deduped);
+
         self.attribute_shipped_harness(target_id, &mut deduped)
             .await?;
 
@@ -420,6 +479,11 @@ impl ServiceContainer {
             )
             .await?;
         }
+        for crash in &mut deduped {
+            restore_confirmed_minimization(crash, &mut logs);
+        }
+        // A minimized input faults at its own sizes, not the original's.
+        super::fault_sources::attach_fault_evidence(&workspace, run_id, &logs, &mut deduped);
 
         // Draft an LLM bug report for each unique crash when a provider is
         // configured. Each prompt is retained before dispatch, so without a
@@ -453,14 +517,23 @@ impl ServiceContainer {
                     .list_all_targets()
                     .await
                     .map_err(|error| ClassifiedError::Storage(error.to_string()))?;
+                let mut evidence_by_target = None;
                 let unique = deduped.len();
                 let mut skipped_for_budget = 0_usize;
-                for crash in deduped.iter_mut().take(MAX_BUG_REPORT_DRAFTS) {
+                for index in 0..unique.min(MAX_BUG_REPORT_DRAFTS) {
                     // A report retained from an earlier pass is kept, so a
                     // rerun after a budget stop drafts only what is missing.
-                    if crash.bug_report.is_some() {
+                    if deduped[index].bug_report.is_some() {
                         continue;
                     }
+                    // Searched for the first report that needs it.
+                    if evidence_by_target.is_none() {
+                        evidence_by_target = Some(
+                            super::target_usage::evidence_by_target(&root, &targets, &deduped)
+                                .await,
+                        );
+                    }
+                    let crash = &mut deduped[index];
                     let Some(window) = enrichment_window(deadline, tokio::time::Instant::now())
                     else {
                         skipped_for_budget += 1;
@@ -477,7 +550,10 @@ impl ServiceContainer {
                         target,
                         log: &log,
                         harness_source: source_context.as_deref(),
-                        candidate: targets.iter().find(|t| t.id == crash.target_id),
+                        target_evidence: evidence_by_target
+                            .as_ref()
+                            .and_then(|evidence| evidence.get(&crash.target_id))
+                            .map(String::as_str),
                     };
                     let drafted = tokio::time::timeout(
                         window,
@@ -705,6 +781,13 @@ impl ServiceContainer {
                         logs.get(&original).map(String::as_str),
                     )
                     .await?;
+                if !evidence.any_replay_ran() && crash.reproduction.is_some() {
+                    tracing::warn!(
+                        crash_id = %crash.id,
+                        "no confirmation replay could run; keeping the earlier confirmation"
+                    );
+                    continue;
+                }
                 if evidence.confirmed {
                     if let Some(observation) = evidence.candidate.first() {
                         logs.insert(path.clone(), observation.log.clone());
@@ -721,6 +804,11 @@ impl ServiceContainer {
                         .map_err(|e| ClassifiedError::Storage(e.to_string()))?;
                 }
             }
+        }
+        // Controls are judged against the input the finding ends up naming.
+        #[cfg(feature = "control-replay")]
+        for crash in crashes.iter_mut() {
+            restore_confirmed_minimization(crash, logs);
         }
         #[cfg(feature = "control-replay")]
         self.replay_triaged_controls(workspace, run, engine, binary, &image, &policy, crashes)
@@ -1248,6 +1336,8 @@ impl ServiceContainer {
                 let (signature, summary) = casr_identity(&casr);
                 hf_core::crash::Crash {
                     control_replay: None,
+                    fault: None,
+                    source_excerpts: Vec::new(),
                     reproduction: None,
                     id: Uuid::new_v4(),
                     run_id,
@@ -1352,7 +1442,15 @@ impl ServiceContainer {
             } else if let Some(log) = log.as_deref() {
                 let (kind, sig, summary) = hf_crash::classify(log);
                 crash.kind = kind;
-                crash.summary = summary;
+                // Only an unclassified log without a fault marker is the
+                // program's ordinary output; its wording names no defect.
+                crash.summary = if kind == hf_core::crash::CrashKind::Other
+                    && !replay_reports_a_fault(log, &crash.input_path)
+                {
+                    NO_FAULT_ON_REPLAY.to_owned()
+                } else {
+                    summary
+                };
                 // The origin comes from the same log as the classification. A
                 // replay without symbolized frames keeps the ingested origin.
                 let replay_origin = hf_crash::crash_origin(log);
@@ -1617,32 +1715,24 @@ impl ServiceContainer {
         let provider = LlmProviderBridge::new(pool)
             .with_diagnostics(Arc::clone(&self.diagnostics), "crash_verify");
 
+        // The target list only adds the definition and callers to the prompt;
+        // a verdict without them is still worth having.
+        let candidates = store.list_all_targets().await.unwrap_or_default();
+        let evidence = super::target_usage::evidence_by_target(&root, &candidates, crashes).await;
         let mut verdicts = Vec::with_capacity(crashes.len());
         for (index, crash) in crashes.iter().enumerate() {
             if index >= MAX_CRASH_VERIFICATIONS {
                 verdicts.push(None);
                 continue;
             }
-            let (severity, crashline, stack) = crash.casr.as_ref().map_or_else(
-                || (None, None, Vec::new()),
-                |casr| {
-                    (
-                        Some(casr.severity_short.as_str()),
-                        Some(casr.crashline.as_str()),
-                        casr.stack.clone(),
-                    )
-                },
-            );
-            let kind = format!("{:?}", crash.kind);
-            let prompt = hf_prompt::render_crash_verify_prompt(
+            let prompt = Self::crash_verify_prompt(
+                store,
+                project_root,
                 target,
-                &kind,
-                &crash.summary,
-                severity,
-                crashline,
-                &stack,
-                crash.minimized,
-            );
+                crash,
+                evidence.get(&crash.target_id).map(String::as_str),
+            )
+            .await;
             let record = hf_storage::CrashVerifyDraftRecord {
                 id: Uuid::new_v4(),
                 crash_id: crash.id,
@@ -1653,7 +1743,7 @@ impl ServiceContainer {
                 created_at: Utc::now(),
                 completed_at: None,
             };
-            match verify_crash_with_retention(store, &provider, record).await {
+            match verify_crash_with_retention(store, &provider, crash, record).await {
                 Ok(verdict) => verdicts.push(verdict),
                 Err(error) if policy == AiPolicy::Require => {
                     return Err(ClassifiedError::Provider(format!(
@@ -2062,6 +2152,7 @@ impl ServiceContainer {
 async fn verify_crash_with_retention(
     store: &hf_storage::Store,
     provider: &LlmProviderBridge,
+    crash: &hf_core::crash::Crash,
     record: hf_storage::CrashVerifyDraftRecord,
 ) -> Result<Option<crate::verification::CrashVerdict>, ClassifiedError> {
     use hf_core::provider::{ChatRequest, LlmProvider as _};
@@ -2103,7 +2194,7 @@ async fn verify_crash_with_retention(
                     "crash-verify response not retained"
                 );
             }
-            Ok(crate::verification::parse_crash_verdict(text))
+            Ok(super::crash_verify::verdict_on(crash, text))
         }
         Err(error) => Err(ClassifiedError::Provider(error.to_string())),
     }
@@ -2207,6 +2298,12 @@ pub(super) fn replay_log(stdout: &str, stderr: &str, exit_code: i32) -> String {
     log
 }
 
+/// Title of a saved crash input whose engine left no report and whose replay
+/// ended without a fault. The input stays listed: the fault may depend on state
+/// an earlier input left behind.
+const NO_FAULT_ON_REPLAY: &str =
+    "saved by the engine as a crash, but replaying it alone did not fault";
+
 /// Whether CASR wrote a report without observing a crash.
 fn casr_report_is_unobserved(casr: &hf_core::crash::CasrReport) -> bool {
     casr.stack.is_empty()
@@ -2265,6 +2362,8 @@ mod unobserved_casr_retirement_tests {
             minimized: false,
             reproduction: None,
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             bug_report: None,
             casr: casr_short.map(|short| hf_core::crash::CasrReport {
                 severity: hf_core::crash::CrashSeverity::default(),
@@ -2823,6 +2922,8 @@ mod replay_command_tests {
             minimized: false,
             reproduction: None,
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             bug_report: None,
             casr: None,
             origin,

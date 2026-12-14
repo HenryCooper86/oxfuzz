@@ -64,12 +64,14 @@ use coverage_feedback::CoverageFeedback;
 pub(crate) mod crash_confirmation;
 mod crash_inputs;
 mod crash_scan;
+mod crash_verify;
 pub use crash_scan::{ScanPhase, ScanProgress};
 mod crash_owner;
 mod discovery;
 #[cfg(feature = "run-closeout")]
 mod edge_sets;
 mod export;
+mod fault_sources;
 #[cfg(feature = "finding-repair")]
 mod finding_repair;
 #[cfg(feature = "triage-disposition")]
@@ -134,6 +136,7 @@ mod staging;
 mod stop_resume_tests;
 mod system;
 mod target_source;
+mod target_usage;
 mod triage;
 #[cfg(feature = "unreached-surface")]
 mod unreached_surface;

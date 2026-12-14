@@ -19,6 +19,8 @@ async fn store_with_crash(project: &str) -> (tempfile::TempDir, Store, Crash) {
     store.insert_run(&run).await.unwrap();
     let crash = Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id: run.id,
@@ -152,4 +154,35 @@ async fn deleting_the_crash_the_project_or_knowledge_removes_its_drafts() {
         .await
         .unwrap()
         .is_empty());
+}
+
+/// Asking again must not hide the answer already recorded while the new one is
+/// still pending.
+#[tokio::test]
+async fn the_newest_recorded_reply_is_read_past_a_pending_draft() {
+    let (_dir, store, crash) = store_with_crash("/project").await;
+    assert_eq!(
+        store.latest_crash_verify_response(crash.id).await.unwrap(),
+        None
+    );
+    let now = chrono::Utc::now();
+    for (minute, reply) in [(1, Some("first")), (2, Some("second")), (3, None)] {
+        let mut record = draft(&crash, "/project");
+        record.created_at = now + chrono::Duration::minutes(minute);
+        store.begin_crash_verify_draft(&record).await.unwrap();
+        if let Some(reply) = reply {
+            store
+                .complete_crash_verify_draft(record.id, reply, record.created_at)
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        store
+            .latest_crash_verify_response(crash.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("second")
+    );
 }

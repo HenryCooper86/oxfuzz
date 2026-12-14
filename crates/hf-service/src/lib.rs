@@ -8,6 +8,7 @@
 //! business logic out of presentation crates (Engineering Protocol 2.9) and routing every
 //! build/run through `hf-runtime` sandboxing (Engineering Protocol 2.12).
 
+pub mod advisory;
 mod advisory_lock;
 pub mod agent;
 pub mod approval;
@@ -49,6 +50,7 @@ pub mod defectdojo_lifecycle;
 pub mod diagnostics;
 #[cfg(feature = "proof-carrying")]
 pub mod evidence;
+pub mod finding_evidence;
 pub mod finding_proof;
 #[cfg(feature = "finding-repair")]
 pub mod finding_repair;

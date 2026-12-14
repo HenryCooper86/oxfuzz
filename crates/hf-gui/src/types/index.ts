@@ -291,12 +291,25 @@ export interface Crash {
   bug_report: { title: string; summary: string; repro_steps: string; stack: string; severity_guess: string; suggested_fix?: string | null } | null;
   casr: CasrReport | null;
   origin: "target" | "harness" | "runtime" | "unknown";
+  /** Source around the fault, its allocation and its free, as the run compiled it. */
+  source_excerpts?: SourceExcerpt[];
 }
 
-/** On-demand LLM verdict for a triaged crash (matches hf-service CrashVerdict). */
+export interface SourceExcerpt {
+  site: "access" | "allocation" | "free";
+  function?: string | null;
+  file: string;
+  first_line: number;
+  line: number;
+  text: string;
+}
+
+/** LLM verdict for a triaged crash (matches hf-service CrashVerdict). */
 export interface CrashVerdict {
   reproduces_deterministically: boolean;
   likely_target_bug: boolean;
+  /** The condition of the target's API the harness breaks, when one is named. */
+  broken_precondition?: string | null;
   confidence: "low" | "medium" | "high";
   reasons: string[];
 }
@@ -772,6 +785,8 @@ export interface SmokeEvidence {
   verdict: VerdictLevel;
   execs_per_sec: number;
   crashes: number;
+  /** Whether the smoke run entered the target; null when it was not measured. */
+  target_entered?: boolean | null;
 }
 
 export interface HarnessCandidateEvidence {
@@ -1038,6 +1053,10 @@ export interface FindingReviewItem {
   latest_scoped_action_reason: string | null;
   /** Equal for findings of this target that are the same bug (service-derived). */
   bug_key?: string;
+  /** What the sanitizer measured, in words (service-derived). */
+  fault_statement?: { en: string; zh: string };
+  /** The newest retained model verdict. Advisory. */
+  verdict?: CrashVerdict;
 }
 
 /** A localizable readiness/next-action note: a stable code plus a count. */

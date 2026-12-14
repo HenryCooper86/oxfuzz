@@ -48,6 +48,8 @@ struct ControlRuntime {
     fault: &'static str,
     baseline_clean: bool,
     candidate_replays: Mutex<usize>,
+    /// Replays that still fail to start before the sandbox works again.
+    failing_replays: Mutex<usize>,
     observed: Mutex<Vec<(Vec<u8>, SandboxOptions)>>,
 }
 
@@ -59,6 +61,7 @@ impl ControlRuntime {
             fault: TARGET_FAULT,
             baseline_clean: false,
             candidate_replays: Mutex::new(0),
+            failing_replays: Mutex::new(0),
             observed: Mutex::new(Vec::new()),
         }
     }
@@ -138,6 +141,13 @@ impl RuntimeAdapter for ControlRuntime {
                 .extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("min"))
         });
+        if options.image.is_some() {
+            let mut failing = self.failing_replays.lock().unwrap();
+            if *failing > 0 {
+                *failing -= 1;
+                return Err(ClassifiedError::Sandbox("No such image".to_owned()));
+            }
+        }
         if self.baseline_clean && replays_candidate {
             // Confirmation takes three replays; the control baseline follows.
             let mut replays = self.candidate_replays.lock().unwrap();
@@ -732,6 +742,31 @@ async fn a_retriage_that_cannot_repeat_the_experiment_keeps_the_hold() {
         FindingUsageReviewState::Held
     );
     assert_eq!(exported_counts(&retriaged, &fixture.project), (0, 0));
+}
+
+/// The sandbox comes back between the confirmation replays and the controls:
+/// the earlier minimized input is kept, and the controls describe that input.
+#[tokio::test]
+async fn controls_describe_the_minimized_input_an_earlier_pass_confirmed() {
+    let fixture = fixture("controls-after-restore").await;
+    let first = fixture
+        .triage(Arc::new(ControlRuntime::new(Controls::Clean)))
+        .await;
+    assert!(first.minimized);
+
+    let runtime = ControlRuntime::new(Controls::Clean);
+    *runtime.failing_replays.lock().unwrap() = 6;
+    let again = fixture.triage(Arc::new(runtime)).await;
+
+    assert!(again.minimized);
+    assert_eq!(
+        again.control_replay.as_ref().unwrap().input_path,
+        again.input_path
+    );
+    assert_eq!(
+        finding_proof_card(&again).input_dependence.determination,
+        InputDependenceDetermination::InputDependent
+    );
 }
 
 #[tokio::test]

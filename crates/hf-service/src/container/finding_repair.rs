@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use super::harness::HarnessBuildObserver;
 use super::project_identity::select_target_candidate;
-use super::target_source::{read_crash_site, read_target_definition};
+use super::target_source::read_crash_site;
 use super::{require_fuzzing_harness_engine, AiPolicy, LlmProviderBridge, ServiceContainer};
 use crate::finding_repair::FindingHarnessRepair;
 use crate::triage_disposition::Disposition;
@@ -158,13 +158,9 @@ impl ServiceContainer {
         let log = retained_log(&owner.crash);
         let root = std::fs::canonicalize(&candidate.project_root)
             .map_err(|error| ClassifiedError::Validation(format!("resolve project: {error}")))?;
-        let target_definition = read_target_definition(&root, &candidate).map(|definition| {
-            hf_prompt::render_target_source_section(
-                &definition.relative_file,
-                candidate.location.line,
-                &definition.excerpt,
-            )
-        });
+        // A harness that misuses its target is repaired from how the project
+        // calls it.
+        let target_definition = super::target_usage::target_evidence(&root, &candidate).await;
         let crash_site = hf_crash::fault_location(&log, owner.crash.casr.as_ref())
             .and_then(|(file, line)| read_crash_site(&root, &file, line))
             .map(|site| {

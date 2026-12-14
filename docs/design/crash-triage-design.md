@@ -45,14 +45,32 @@ pub struct Crash {
    always `harness.<ext>` and the engine entry points are fixed -- so it is a
    lookup, not a heuristic. A report with no symbolized frames is `Unknown`
    rather than guessed.
+   A replay that ends without a fault marker, for an input whose engine left no
+   report, titles the finding with that fact. The program's ordinary output is
+   not a title: libtiff prints an IO error for every malformed file.
+   From the same log, triage keeps what the sanitizer measured
+   (`hf_crash::fault_facts`, `Crash.fault`): the access and its size, the memory
+   object's kind, size, name and position relative to the address, and the
+   project frames of the access, the allocation and the free. It then copies a
+   few source lines around each of those sites from the sources the run retained
+   (`runs/<id>/input/source-context`, kept as `Crash.source_excerpts`). The
+   project and the target's shared workspace can both change before anyone reads
+   the finding. A run that retained no sources gets no excerpt. Facts and
+   excerpts are taken again after minimization, because a smaller input faults
+   at its own sizes. Both are absent on older records; the facts are then read from
+   the retained reference log. A sanitizer reports the first invalid address,
+   not where a bulk operation began, so no text states an overflow length.
 3. **Dedup** -- group by `stack_signature`; keep one representative per group.
 4. **Minimize** -- call `engine.minimize` (afl-tmin / libFuzzer `-minimize_crash`).
 5. **Draft report** -- LLM produces a bug report: title, summary, repro steps,
    stack, severity guess, root cause, and suggested fix. The prompt
-   (`hf_prompt::render_bug_report_prompt`, version 2) shows the code under
-   test: the target's definition and the source lines around the faulting
-   line (the log's innermost project frame, else CASR's crashline; `/work/`
-   maps to the project root, read with containment checks). It carries the
+   (`hf_prompt::render_bug_report_prompt`, version 3) shows the measured fault
+   with its source and the input bytes, and the code under test: the target's
+   definition and the project's own callers. It asks for one cause derived from
+   that evidence, or none. When the crash has no stored excerpt, the source
+   lines around the faulting line are read from the project instead (the log's
+   innermost project frame, else CASR's crashline; `/work/` maps to the project
+   root, read with containment checks). It carries the
    fault origin, CASR crash class, crashline and normalized frames, and the
    log fenced and bounded as untrusted output. The run's harness is labelled
    as the driver, not the code under test; the dedup hash is not sent. The
@@ -62,7 +80,18 @@ pub struct Crash {
    classification for every target finding, or states that CASR evidence is
    unavailable; it does not treat that classification as independent proof
    that the crash is a target vulnerability.
-6. **HITL** -- human reviews, edits, and approves/closes.
+6. **Verify (advisory)** -- on request, and after a CLI triage, a model judges
+   whether a real caller could trigger the fault. The prompt
+   (`hf_prompt::render_crash_verify_prompt`) holds the measured fault, the replay
+   counts, the conclusive control replays, the run's harness, the target's
+   definition and the project's callers, and asks for the precondition the
+   harness breaks, if any. The prompt and the raw reply are retained in
+   `crash_verify_drafts`. Every reader parses the newest reply from there, so a
+   verdict outlives the view that asked for it. Two rules bound it: a replay
+   that ran overrides the model's opinion on reproducibility, and a verdict that
+   calls the crash genuine while blaming the harness is reduced to low
+   confidence. It never changes a disposition, an export, or a hold.
+7. **HITL** -- human reviews, edits, and approves/closes.
 
 ### Interactive crash scans
 
@@ -94,7 +123,36 @@ per-input timeouts. Sandbox image 0.2.2 patches gdb-command 0.7.8 to drain both 
 pipes while waiting, with bounded capture, and to reap GDB on timeout; otherwise
 a symbolized stack plus process mappings can fill a pipe and falsely time out.
 
-## 4. Reporting Origin
+### Re-triage when replays cannot run
+
+A replay that never started (the run's pinned sandbox image is gone, the daemon
+is down) is not evidence against a finding. Re-triage then keeps the earlier
+reproduction record and the minimized input, and the report says how many
+replays could not run instead of counting them as clean.
+
+## 4. Finding Evidence
+
+`hf_service::finding_evidence` renders one finding's evidence in English and
+Chinese: a statement of the fault, the marked source at each site, and the input
+as a hexdump with its digest. The same text goes to the campaign report, the
+issue draft, the advisory, and the prompts above. A model-composed report that
+drops a finding's evidence gets it back in a `Finding Evidence` section.
+
+A reproduction bundle also carries `ADVISORY.md` and `ADVISORY.html`
+(`hf_service::advisory`), written for a maintainer who has no oxfuzz: the
+evidence, the replay counts (or, when no retained log identifies the original
+fault, how many replays ended in any fault), the drafted cause and fix labelled as model output,
+the build and run commands, the expected sanitizer report without fuzzer frames,
+the harness source, and, for an input of at most 1024 bytes, a POSIX `printf`
+that recreates it. The bundle names the project, never a host path. Exporting
+over an earlier bundle removes that bundle's advisory when none is written. No
+advisory is written for a harness fault or a finding held for usage review, which is the
+rule SARIF and `DefectDojo` apply.
+
+Rejected alternative: a separate `advisory` command. The bundle is what a
+maintainer is sent, and the advisory's commands need the bundle's files.
+
+## 5. Reporting Origin
 
 A `CrashOrigin::Harness` crash is a harness bug to fix, not a statement about
 the project under test, so it is excluded from the findings list, every severity
@@ -150,7 +208,7 @@ exact-scope human approval, and start the service-owned sandbox workflow
 described in `patch-to-proof-design.md`. Draft or running state never changes a
 finding's fix-verification determination.
 
-## 5. Safety
+## 6. Safety
 
 - Crash inputs are untrusted; minimization runs in sandbox.
 - Minimization accepts only a bounded regular crash artifact owned by the exact
@@ -208,7 +266,17 @@ finding's fix-verification determination.
   report count, per-report bytes, and aggregate bytes.
 - Bug reports never auto-publish; HITL gate mandatory.
 
-## 6. Tests
+## 7. Tests
+
+- Unit: fault facts are parsed from real ASan, MSan, UBSan and LSan reports, and
+  text a program prints before the sanitizer header is ignored.
+- Unit: the command that recreates an input reproduces all 256 byte values
+  through `sh`.
+- Integration: re-triage keeps a confirmed reproduction when no replay can run.
+- Integration: the verifier's prompt holds the target and its callers, and a
+  measured replay overrides its opinion.
+- Integration: a bundle for a harness fault has no advisory, and no bundle file
+  names a host path.
 
 - Unit: dedup groups two crashes with the same top-3 frames.
 - Unit: classify parses an ASan log into `CrashKind::Asan`.

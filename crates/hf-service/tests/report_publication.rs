@@ -144,6 +144,8 @@ async fn project(label: &str, symbol: &str) -> ProjectFixture {
     store
         .upsert_crash(&Crash {
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: None,
             id: Uuid::new_v4(),
             run_id: latest.id,

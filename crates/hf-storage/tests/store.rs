@@ -1195,6 +1195,8 @@ async fn remediation_fixture(store: &Store, project: &str) -> RemediationOperati
     store
         .upsert_crash(&Crash {
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: None,
             id: finding_id,
             run_id: run.id,
@@ -2614,6 +2616,8 @@ async fn dedupe_crashes_collapses_same_run_and_signature() {
     let target = Uuid::new_v4();
     let mk = |sig: &str| Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id: run.id,
@@ -2667,6 +2671,8 @@ async fn list_all_crashes_is_newest_first_by_insertion_order() {
     let target_id = Uuid::new_v4();
     let crash = |id: &str, summary: &str| Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::parse_str(id).unwrap(),
         run_id: run.id,
@@ -2703,6 +2709,8 @@ async fn list_all_crashes_is_newest_first_by_insertion_order() {
     store
         .upsert_crash(&Crash {
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: None,
             summary: "oldest-retriaged".to_owned(),
             ..oldest.clone()
@@ -3004,6 +3012,8 @@ async fn crash_batch_persistence_is_atomic() {
     let target_id = Uuid::new_v4();
     let crash = |summary: &str| Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id: run.id,
@@ -3553,6 +3563,8 @@ async fn clear_knowledge_empties_all_domain_tables() {
     store.insert_run(&run).await.unwrap();
     let crash = Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id: run.id,
@@ -3728,6 +3740,8 @@ async fn delete_project_cascades_and_isolates_other_projects() {
             store
                 .upsert_crash(&Crash {
                     control_replay: None,
+                    fault: None,
+                    source_excerpts: Vec::new(),
                     reproduction: None,
                     id: Uuid::new_v4(),
                     run_id,
@@ -3851,6 +3865,8 @@ async fn delete_orphans_removes_dangling_children_keeps_valid() {
     store
         .upsert_crash(&Crash {
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: None,
             id: Uuid::new_v4(),
             run_id,
@@ -3892,6 +3908,8 @@ async fn reconnecting_keeps_the_crashes_of_a_kernel_campaign() {
     let derived_target = Uuid::new_v4();
     let crash = |run_id: Uuid| Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id,
@@ -3937,6 +3955,8 @@ async fn crash_and_corpus_roundtrip() {
     let target_id = Uuid::new_v4();
     let crash = Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id,
@@ -8028,6 +8048,8 @@ async fn crashes_by_target_span_runs_newest_run_first() {
     store.insert_run(&newer).await.unwrap();
     let crash_for = |run: &RunRecord, target_id: Uuid, signature: &str| Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id: run.id,

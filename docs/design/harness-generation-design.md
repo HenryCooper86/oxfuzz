@@ -98,6 +98,23 @@ engine is refused with the setting that enables it.
    one, the project's real include directories, defines, and standard. Without
    those the model guesses header paths and guesses whether a configuration
    macro is set, and each wrong guess costs a repair round through the provider.
+   For a C or C++ target the draft also shows how the project itself uses it
+   (`hf_discovery::usage`, gathered by `hf-service` under the same containment
+   and size rules as the target definition): up to three callers with the
+   function around each call, the definitions of the target's parameter types,
+   and the declared functions that create and release them. A test or example is
+   preferred first, because it sets the target up from nothing, then library
+   code, because it shows which arguments really arrive. The prompt asks the
+   draft to keep what every caller does. The section is part of the retained
+   target-source record (`harness_target_sources`); when the two do not fit its
+   16 KiB together, the definition alone is kept.
+   Every later model step on the same harness -- compile and smoke repair, the
+   undeclared-target correction, and coverage refinement -- receives the same
+   build context, analysis, definition and callers, retained again before its
+   dispatch. Without them a repair knew less than the draft it corrected.
+   Callers are found by parsing, so a name in a comment or a string is not a
+   call, and a recursive call is left out. Calls made through a macro or a
+   function pointer are not found.
    A project with neither a saved build profile nor a compile database gets
    inferred include directories instead
    (`hf_discovery::include_roots`): for every project `#include` that does
@@ -500,8 +517,9 @@ candidate, not only the winner:
 
 - source digest, so a candidate is reconstructable;
 - whether it compiled, and how many repair passes it needed;
-- the compile diagnostics when it did not; and
-- the smoke verdict, executions per second, and crash count when it did.
+- the compile diagnostics when it did not;
+- the smoke verdict, executions per second, and crash count when it did; and
+- whether the smoke profile shows the target entered, when one was collected.
 
 A tournament that produces no compiling candidate is a result with its
 diagnostics, not an error.
@@ -511,10 +529,13 @@ diagnostics, not an error.
 Ranking is deterministic and objective. Candidates are ordered by, in sequence:
 
 1. compiled before not compiled;
-2. smoke verdict `Pass` before `Suspect` before `Fail` or absent;
-3. fewer repair passes;
-4. higher executions per second; and
-5. lower candidate index, so equal evidence yields a stable order.
+2. a candidate whose smoke profile shows the target was never entered, after
+   every other one that compiled: it cannot be promoted;
+3. smoke verdict `Pass` before `Suspect` before `Fail` or absent;
+4. target entry measured before not measured;
+5. fewer repair passes;
+6. higher executions per second; and
+7. lower candidate index, so equal evidence yields a stable order.
 
 No model opinion enters the ranking. Executions per second is a tie-break among
 candidates that already passed, never a primary signal: a harness that does

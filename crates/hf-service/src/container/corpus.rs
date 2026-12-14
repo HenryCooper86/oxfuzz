@@ -1290,6 +1290,8 @@ mod resource_exhaustion_tests {
             minimized: false,
             reproduction: None,
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             bug_report: None,
             casr: None,
             origin: hf_core::crash::CrashOrigin::default(),

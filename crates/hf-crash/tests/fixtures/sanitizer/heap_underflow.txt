@@ -1,0 +1,21 @@
+=================================================================
+==25==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x50200000000e at pc 0xaaaadeb80794 bp 0xffffc8868c90 sp 0xffffc8868c88
+READ of size 1 at 0x50200000000e thread T0
+    #0 0xaaaadeb80790 in before /work/t.c:16:93
+    #1 0xaaaadeb80af4 in main /work/t.c:26:20
+    #2 0xffffa21984c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #3 0xffffa2198594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #4 0xaaaadeaa3eac in _start (/work/ta+0x33eac) (BuildId: 4608aeef34c534e838de994a50a2f11a9f7729f6)
+
+0x50200000000e is located 2 bytes before 8-byte region [0x502000000010,0x502000000018)
+allocated by thread T0 here:
+    #0 0xaaaadeb42ac4 in malloc (/work/ta+0xd2ac4) (BuildId: 4608aeef34c534e838de994a50a2f11a9f7729f6)
+    #1 0xaaaadeb80574 in make /work/t.c:11:56
+    #2 0xaaaadeb80730 in before /work/t.c:16:56
+    #3 0xaaaadeb80af4 in main /work/t.c:26:20
+    #4 0xffffa21984c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #5 0xffffa2198594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #6 0xaaaadeaa3eac in _start (/work/ta+0x33eac) (BuildId: 4608aeef34c534e838de994a50a2f11a9f7729f6)
+
+SUMMARY: AddressSanitizer: heap-buffer-overflow /work/t.c:16:93 in before
+==25==ABORTING

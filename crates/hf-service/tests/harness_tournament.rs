@@ -22,6 +22,7 @@ fn candidate(index: usize) -> HarnessCandidateEvidence {
             verdict: VerdictLevel::Pass,
             execs_per_sec: 1000.0,
             crashes: 0,
+            target_entered: None,
         }),
     }
 }
@@ -39,6 +40,7 @@ fn a_compiling_candidate_always_outranks_one_that_never_built() {
         verdict: VerdictLevel::Suspect,
         execs_per_sec: 1.0,
         crashes: 0,
+        target_entered: None,
     });
 
     assert_eq!(rank_candidates(&[unbuilt, built]), vec![0, 1]);
@@ -51,12 +53,14 @@ fn a_better_smoke_verdict_outranks_higher_throughput() {
         verdict: VerdictLevel::Pass,
         execs_per_sec: 10.0,
         crashes: 0,
+        target_entered: None,
     });
     let mut fast_but_suspect = candidate(1);
     fast_but_suspect.smoke = Some(SmokeEvidence {
         verdict: VerdictLevel::Suspect,
         execs_per_sec: 100_000.0,
         crashes: 0,
+        target_entered: None,
     });
 
     // A harness that does nothing quickly is not better than one that works.
@@ -76,12 +80,14 @@ fn equal_verdicts_prefer_fewer_repairs_then_throughput_then_index() {
         verdict: VerdictLevel::Pass,
         execs_per_sec: 10.0,
         crashes: 0,
+        target_entered: None,
     });
     let mut fast = candidate(1);
     fast.smoke = Some(SmokeEvidence {
         verdict: VerdictLevel::Pass,
         execs_per_sec: 20.0,
         crashes: 0,
+        target_entered: None,
     });
     assert_eq!(rank_candidates(&[slow, fast]), vec![1, 0]);
 
@@ -96,12 +102,14 @@ fn a_smoke_failure_ranks_below_a_suspect_result_but_above_a_failed_build() {
         verdict: VerdictLevel::Fail,
         execs_per_sec: 0.0,
         crashes: 0,
+        target_entered: None,
     });
     let mut suspect = candidate(1);
     suspect.smoke = Some(SmokeEvidence {
         verdict: VerdictLevel::Suspect,
         execs_per_sec: 0.0,
         crashes: 1,
+        target_entered: None,
     });
     let mut unbuilt = candidate(2);
     unbuilt.compiled = false;
@@ -132,4 +140,27 @@ fn the_candidate_count_is_bounded_because_each_costs_a_model_call_and_two_sandbo
 #[test]
 fn an_empty_tournament_ranks_nothing_rather_than_panicking() {
     assert!(rank_candidates(&[]).is_empty());
+}
+
+/// A harness that returns at once is the fastest and cleanest of all. The
+/// profile is what shows it never called the target.
+#[test]
+fn a_candidate_measured_to_miss_the_target_ranks_behind_one_that_reached_it() {
+    let with = |index, verdict, execs_per_sec, target_entered| HarnessCandidateEvidence {
+        smoke: Some(SmokeEvidence {
+            verdict,
+            execs_per_sec,
+            crashes: 0,
+            target_entered,
+        }),
+        ..candidate(index)
+    };
+    let hollow = with(0, VerdictLevel::Pass, 900_000.0, Some(false));
+    let unmeasured = with(1, VerdictLevel::Pass, 500_000.0, None);
+    let suspect = with(2, VerdictLevel::Suspect, 10.0, Some(true));
+    let entered = with(3, VerdictLevel::Pass, 10.0, Some(true));
+    assert_eq!(
+        rank_candidates(&[hollow, unmeasured, suspect, entered]),
+        [3, 1, 2, 0]
+    );
 }

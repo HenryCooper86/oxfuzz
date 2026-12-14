@@ -170,6 +170,8 @@ async fn fixture_with_source(
     store.insert_run(&run).await.unwrap();
     let crash = Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: uuid::Uuid::new_v4(),
         run_id: run.id,

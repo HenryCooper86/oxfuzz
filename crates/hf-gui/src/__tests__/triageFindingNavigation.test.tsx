@@ -225,6 +225,32 @@ describe("retained finding navigation", () => {
     expect(container.textContent).toContain("third-hi");
   });
 
+  it("shows what happened, the source it happened in, and the retained verdict", async () => {
+    const evidenced: FindingReviewItem = {
+      ...older,
+      fault_statement: { en: "A write of 1 byte, 0 bytes past a heap block.", zh: "写入 1 字节。" },
+      verdict: { reproduces_deterministically: true, likely_target_bug: false, broken_precondition: "text ends in NUL", confidence: "high", reasons: ["no caller passes it"] },
+      crash: { ...older.crash, source_excerpts: [{ site: "allocation", function: "make", file: "src/buffer.c", first_line: 3, line: 4, text: "int n = len;\nbuf = malloc(n);" }] },
+    };
+    invoke.mockImplementation((command: string) => {
+      if (command === "finding_review_queue") return Promise.resolve([newer, evidenced]);
+      if (command === "finding_review") return Promise.resolve(evidenced);
+      if (command === "binary_sessions") return Promise.resolve([]);
+      throw new Error(`unexpected command ${command}`);
+    });
+    const translate = (key: string, params?: Record<string, string | number>) => params ? `${key}:${Object.values(params).join("/")}` : key;
+    await act(async () => root.render(<Providers translate={translate}><TriageView /></Providers>));
+    await flush();
+    expect(container.querySelector('[data-testid="fault-statement"]')?.textContent).toBe("A write of 1 byte, 0 bytes past a heap block.");
+    const source = container.querySelector('[data-testid="fault-source"]');
+    expect(source?.textContent).toContain("src/buffer.c:4");
+    expect(source?.querySelector('[aria-current="location"]')?.textContent).toContain("buf = malloc(n);");
+    // The verdict was read back, not asked for.
+    expect(container.textContent).toContain("triage.brokenPrecondition:text ends in NUL");
+    expect(container.textContent).toContain("triage.verifyAgain");
+    expect(invoke.mock.calls.some(([command]) => command === "verify_crash")).toBe(false);
+  });
+
   it("drafts a GitHub or GitLab issue for the open finding", async () => {
     invoke.mockImplementation((command: string, args?: Record<string, unknown>) => {
       if (command === "finding_review_queue") return Promise.resolve([newer, older]);

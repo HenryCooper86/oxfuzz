@@ -38,6 +38,10 @@ pub struct SmokeEvidence {
     pub verdict: VerdictLevel,
     pub execs_per_sec: f64,
     pub crashes: u32,
+    /// Whether the smoke run's function profile shows the target entered.
+    /// `None` when no profile was retained: collecting one is an operator
+    /// choice, so its absence says nothing about the harness.
+    pub target_entered: Option<bool>,
 }
 
 /// Everything retained about one candidate, win or lose. An operator cannot
@@ -88,9 +92,10 @@ pub struct HarnessTournamentResult {
 /// values rather than positions in the slice, so a ranking identifies candidates
 /// however the caller ordered them.
 ///
-/// Deterministic and objective, in sequence: compiled before not compiled;
-/// smoke verdict `Pass` before `Suspect` before `Fail` or absent; fewer repair
-/// passes; higher executions per second; then lower candidate index so equal
+/// Deterministic and objective, in sequence: compiled before not compiled; a
+/// candidate measured to miss the target after every other one that compiled;
+/// smoke verdict `Pass` before `Suspect` before `Fail` or absent; target entry
+/// measured before not measured; fewer repair passes; higher executions per second; then lower candidate index so equal
 /// evidence yields a stable order.
 ///
 /// Throughput is a tie-break among candidates that already passed, never a
@@ -102,7 +107,9 @@ pub fn rank_candidates(candidates: &[HarnessCandidateEvidence]) -> Vec<usize> {
     order.sort_by(|a, b| {
         b.compiled
             .cmp(&a.compiled)
+            .then_with(|| missed_target(a).cmp(&missed_target(b)))
             .then_with(|| verdict_rank(b).cmp(&verdict_rank(a)))
+            .then_with(|| entered_target(b).cmp(&entered_target(a)))
             .then_with(|| a.repairs_used.cmp(&b.repairs_used))
             .then_with(|| {
                 throughput(b)
@@ -123,6 +130,16 @@ fn verdict_rank(candidate: &HarnessCandidateEvidence) -> u8 {
         Some(VerdictLevel::Fail) => 1,
         None => 0,
     }
+}
+
+/// A harness that never called the target cannot be promoted, however cleanly
+/// and quickly it ran.
+fn missed_target(candidate: &HarnessCandidateEvidence) -> bool {
+    candidate.smoke.and_then(|smoke| smoke.target_entered) == Some(false)
+}
+
+fn entered_target(candidate: &HarnessCandidateEvidence) -> bool {
+    candidate.smoke.and_then(|smoke| smoke.target_entered) == Some(true)
 }
 
 fn throughput(candidate: &HarnessCandidateEvidence) -> f64 {

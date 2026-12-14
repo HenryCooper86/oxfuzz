@@ -1,0 +1,14 @@
+AddressSanitizer:DEADLYSIGNAL
+=================================================================
+==23==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000008 (pc 0xaaaabe700714 bp 0xffffc513b310 sp 0xffffc513b2f0 T0)
+==23==The signal is caused by a READ memory access.
+==23==Hint: address points to the zero page.
+    #0 0xaaaabe700714 in null_field /work/t.c:15:59
+    #1 0xaaaabe700ae8 in main /work/t.c:25:20
+    #2 0xffffb17c84c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #3 0xffffb17c8594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #4 0xaaaabe623eac in _start (/work/ta+0x33eac) (BuildId: 4608aeef34c534e838de994a50a2f11a9f7729f6)
+
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /work/t.c:15:59 in null_field
+==23==ABORTING

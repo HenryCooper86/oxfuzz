@@ -46,6 +46,7 @@ async fn complete_draft(
     target: &TargetCandidate,
     engine: EngineKind,
     prompt: String,
+    evidence: &str,
     sanitizer: hf_core::target::Sanitizer,
     llm: Box<dyn LlmProvider>,
 ) -> Result<HarnessDraft, ClassifiedError> {
@@ -55,7 +56,7 @@ async fn complete_draft(
     let source = extract_code_block(resp.text()).ok_or_else(|| {
         ClassifiedError::Harness("LLM response contained no fenced code block".to_owned())
     })?;
-    let source = declare_target_if_missing(target, engine, source, llm.as_ref()).await;
+    let source = declare_target_if_missing(target, engine, source, evidence, llm.as_ref()).await;
     Ok(HarnessDraft {
         target_id: target.id,
         engine,
@@ -115,6 +116,7 @@ async fn declare_target_if_missing(
     target: &TargetCandidate,
     engine: EngineKind,
     source: String,
+    evidence: &str,
     llm: &dyn LlmProvider,
 ) -> String {
     if !target_call_lacks_declaration(&source, target) {
@@ -127,7 +129,10 @@ async fn declare_target_if_missing(
          the project header that declares it.",
         symbol = target.symbol
     );
-    let prompt = render_harness_repair_prompt(target, engine, &source, &diagnostics);
+    let prompt = format!(
+        "{}{evidence}",
+        render_harness_repair_prompt(target, engine, &source, &diagnostics)
+    );
     let request = ChatRequest::from_messages(vec![Message::user(prompt)]);
     // Swallowed: a failed correction call leaves the original draft, and the
     // compile step then reports the undeclared call itself.
@@ -152,6 +157,31 @@ async fn declare_target_if_missing(
 /// bounded slice keeps the prompt inside the model's context budget.
 pub const MAX_REPAIR_DIAGNOSTICS_CHARS: usize = 4000;
 
+/// The project evidence a repair or refinement carries over from the draft:
+/// how the project builds, the target's definition, its declaring header, and
+/// its callers.
+///
+/// Without it a repair knows less than the draft it corrects and can only guess
+/// at a header or a type. Retrieved snippets and accepted examples are left
+/// out: the source under revision already settles the form of the harness.
+fn revision_context(target: &TargetCandidate, context: &HarnessDraftContext<'_>) -> String {
+    let mut out = String::new();
+    if let Some(build) = context.build {
+        let section = hf_prompt::render_build_context_section(build, &target.project_root);
+        if !section.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(&section);
+        }
+    }
+    for section in [context.analysis, context.target_source]
+        .into_iter()
+        .flatten()
+    {
+        out.push_str(section);
+    }
+    out
+}
+
 /// Re-draft a harness that failed to build, given the failing source and the
 /// compiler/smoke diagnostics. This is one repair step; the caller decides how
 /// many attempts to make.
@@ -168,6 +198,7 @@ pub async fn repair(
     engine: EngineKind,
     failing_source: &str,
     diagnostics: &str,
+    context: &HarnessDraftContext<'_>,
     sanitizer: hf_core::target::Sanitizer,
     llm: Box<dyn LlmProvider>,
 ) -> Result<HarnessDraft, ClassifiedError> {
@@ -175,7 +206,7 @@ pub async fn repair(
     // A persistent-structured source is repaired toward the persistent
     // contract: the stock prompt's entry-point rule would contradict the
     // custom main the source carries.
-    let prompt = if crate::persistent::is_persistent_source(failing_source) {
+    let mut prompt = if crate::persistent::is_persistent_source(failing_source) {
         hf_prompt::render_persistent_harness_repair_prompt(
             target,
             failing_source,
@@ -185,6 +216,7 @@ pub async fn repair(
     } else {
         render_harness_repair_prompt(target, engine, failing_source, &diagnostics)
     };
+    prompt.push_str(&revision_context(target, context));
     let messages = vec![Message::user(prompt)];
     let req = ChatRequest::from_messages(messages);
     let resp = llm.chat_completion(&req).await?;
@@ -397,12 +429,13 @@ pub async fn refine(
     engine: EngineKind,
     current_source: &str,
     uncovered: &[String],
+    context: &HarnessDraftContext<'_>,
     sanitizer: hf_core::target::Sanitizer,
     llm: Box<dyn LlmProvider>,
 ) -> Result<HarnessDraft, ClassifiedError> {
     // Same shape rule as repair: a persistent harness is refined toward the
     // persistent contract, never back to the stock driver entry point.
-    let prompt = if crate::persistent::is_persistent_source(current_source) {
+    let mut prompt = if crate::persistent::is_persistent_source(current_source) {
         hf_prompt::render_persistent_harness_refine_prompt(
             target,
             current_source,
@@ -412,6 +445,7 @@ pub async fn refine(
     } else {
         render_harness_refine_prompt(target, engine, current_source, uncovered)
     };
+    prompt.push_str(&revision_context(target, context));
     let req = ChatRequest::from_messages(vec![Message::user(prompt)]);
     let resp = llm.chat_completion(&req).await?;
     let source = extract_code_block(resp.text()).ok_or_else(|| {
@@ -2649,6 +2683,7 @@ fn rooted_at_bundle(flag: &str) -> String {
 }
 
 /// Explicit context sections for an analysis-conditioned draft.
+#[derive(Default, Clone, Copy)]
 pub struct HarnessDraftContext<'a> {
     /// Retrieved project examples.
     pub related: &'a [RelatedContext],
@@ -2762,7 +2797,8 @@ pub async fn draft_analyzed(
     if let Some(section) = context.target_source {
         prompt.push_str(section);
     }
-    complete_draft(target, engine, prompt, sanitizer, llm).await
+    let evidence = revision_context(target, context);
+    complete_draft(target, engine, prompt, &evidence, sanitizer, llm).await
 }
 
 #[cfg(test)]
@@ -3337,9 +3373,14 @@ mod tests {
     async fn a_draft_that_calls_the_target_undeclared_gets_one_correction() {
         let target = sample_target();
         let llm = MockProvider::fixed(format!("```c\n{DECLARED}```"));
-        let source =
-            declare_target_if_missing(&target, EngineKind::LibFuzzer, UNDECLARED.to_owned(), &llm)
-                .await;
+        let source = declare_target_if_missing(
+            &target,
+            EngineKind::LibFuzzer,
+            UNDECLARED.to_owned(),
+            "",
+            &llm,
+        )
+        .await;
         assert_eq!(source, DECLARED);
     }
 
@@ -3351,9 +3392,14 @@ mod tests {
         let llm = CaptureProvider {
             seen: Arc::clone(&seen),
         };
-        let source =
-            declare_target_if_missing(&target, EngineKind::LibFuzzer, UNDECLARED.to_owned(), &llm)
-                .await;
+        let source = declare_target_if_missing(
+            &target,
+            EngineKind::LibFuzzer,
+            UNDECLARED.to_owned(),
+            "",
+            &llm,
+        )
+        .await;
         assert_eq!(source, UNDECLARED);
         let prompt = seen.lock().expect("capture lock").clone();
         assert!(
@@ -3362,9 +3408,14 @@ mod tests {
         );
         // A draft that already declares the target costs no extra model call.
         seen.lock().expect("capture lock").clear();
-        let untouched =
-            declare_target_if_missing(&target, EngineKind::LibFuzzer, DECLARED.to_owned(), &llm)
-                .await;
+        let untouched = declare_target_if_missing(
+            &target,
+            EngineKind::LibFuzzer,
+            DECLARED.to_owned(),
+            "",
+            &llm,
+        )
+        .await;
         assert_eq!(untouched, DECLARED);
         assert!(seen.lock().expect("capture lock").is_empty());
     }
@@ -3381,6 +3432,7 @@ mod tests {
             EngineKind::LibFuzzer,
             "int LLVMFuzzerTestOneInput(){ frobnicate(); }",
             "error: implicit declaration of function 'frobnicate'",
+            &HarnessDraftContext::default(),
             hf_core::target::Sanitizer::Address,
             Box::new(llm),
         )
@@ -3392,6 +3444,61 @@ mod tests {
         assert_eq!(draft.rationale, "repair");
     }
 
+    /// A repair that cannot see the target's header or its callers knows less
+    /// than the draft it corrects.
+    #[tokio::test]
+    async fn repair_and_refine_carry_the_evidence_of_the_draft() {
+        let target = sample_target();
+        let build = BuildContext {
+            defines: vec!["HAVE_CONFIG_H".to_owned()],
+            ..BuildContext::default()
+        };
+        let context = HarnessDraftContext {
+            build: Some(&build),
+            analysis: Some("\n\nANALYSIS SECTION"),
+            target_source: Some("\n\nTARGET AND CALLERS"),
+            ..HarnessDraftContext::default()
+        };
+        let current = "int main(void) { while (__AFL_LOOP(100)) { } return 0; }";
+        for source in [current, "int LLVMFuzzerTestOneInput(void);"] {
+            let seen = Arc::new(Mutex::new(String::new()));
+            let capture = || {
+                Box::new(PersistentCaptureProvider {
+                    seen: Arc::clone(&seen),
+                })
+            };
+            repair(
+                &target,
+                EngineKind::AflPlusPlus,
+                source,
+                "error: unknown type name",
+                &context,
+                hf_core::target::Sanitizer::Address,
+                capture(),
+            )
+            .await
+            .unwrap();
+            let repaired = seen.lock().unwrap().clone();
+            refine(
+                &target,
+                EngineKind::AflPlusPlus,
+                source,
+                &["decode_frame".to_owned()],
+                &context,
+                hf_core::target::Sanitizer::Address,
+                capture(),
+            )
+            .await
+            .unwrap();
+            let refined = seen.lock().unwrap().clone();
+            for prompt in [repaired, refined] {
+                for section in ["HAVE_CONFIG_H", "ANALYSIS SECTION", "TARGET AND CALLERS"] {
+                    assert!(prompt.contains(section), "{section}: {prompt}");
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn repair_errors_when_no_code_block() {
         let target = sample_target();
@@ -3401,6 +3508,7 @@ mod tests {
             EngineKind::LibFuzzer,
             "bad source",
             "some error",
+            &HarnessDraftContext::default(),
             hf_core::target::Sanitizer::Address,
             Box::new(llm),
         )
@@ -3811,6 +3919,7 @@ mod tests {
             EngineKind::AflPlusPlus,
             failing,
             "error: expected expression",
+            &HarnessDraftContext::default(),
             hf_core::target::Sanitizer::Address,
             Box::new(PersistentCaptureProvider {
                 seen: Arc::clone(&seen),
@@ -3845,6 +3954,7 @@ mod tests {
             EngineKind::AflPlusPlus,
             current,
             &["decode_frame".to_owned()],
+            &HarnessDraftContext::default(),
             hf_core::target::Sanitizer::Address,
             Box::new(PersistentCaptureProvider {
                 seen: Arc::clone(&seen),
@@ -4110,6 +4220,7 @@ mod tests {
             EngineKind::LibFuzzer,
             "int LLVMFuzzerTestOneInput(const uint8_t*d,size_t n){return 0;}",
             &["decode_frame".to_owned()],
+            &HarnessDraftContext::default(),
             hf_core::target::Sanitizer::Address,
             Box::new(llm),
         )

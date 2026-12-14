@@ -126,6 +126,24 @@ impl Store {
         Ok(())
     }
 
+    /// The newest recorded reply about a crash, when it has one.
+    ///
+    /// # Errors
+    /// Returns a SQL failure.
+    pub async fn latest_crash_verify_response(
+        &self,
+        crash_id: Uuid,
+    ) -> Result<Option<String>, StorageError> {
+        Ok(sqlx::query_scalar(
+            "SELECT response FROM crash_verify_drafts
+             WHERE crash_id = ?1 AND response IS NOT NULL
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(crash_id.to_string())
+        .fetch_optional(self.pool())
+        .await?)
+    }
+
     /// A crash's verification drafts, newest first.
     ///
     /// # Errors

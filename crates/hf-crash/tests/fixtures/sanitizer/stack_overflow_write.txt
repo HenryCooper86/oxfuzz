@@ -1,0 +1,19 @@
+=================================================================
+==17==ERROR: AddressSanitizer: stack-buffer-overflow on address 0xffff87300070 at pc 0xaaaae2eb0a2c bp 0xfffff848a340 sp 0xfffff8489b30
+WRITE of size 20 at 0xffff87300070 thread T0
+    #0 0xaaaae2eb0a28 in __asan_memset (/work/ta+0xd0a28) (BuildId: 4608aeef34c534e838de994a50a2f11a9f7729f6)
+    #1 0xaaaae2ef0488 in fill_stack /work/t.c:8:3
+    #2 0xaaaae2ef0a94 in main /work/t.c:22:20
+    #3 0xffff892e84c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #4 0xffff892e8594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #5 0xaaaae2e13eac in _start (/work/ta+0x33eac) (BuildId: 4608aeef34c534e838de994a50a2f11a9f7729f6)
+
+Address 0xffff87300070 is located in stack of thread T0 at offset 48 in frame
+    #0 0xaaaae2ef0394 in fill_stack /work/t.c:6
+
+  This frame has 1 object(s):
+    [32, 48) 'name' (line 7) <== Memory access at offset 48 overflows this variable
+HINT: this may be a false positive if your program uses some custom stack unwind mechanism, swapcontext or vfork
+      (longjmp and C++ exceptions *are* supported)
+SUMMARY: AddressSanitizer: stack-buffer-overflow (/work/ta+0xd0a28) (BuildId: 4608aeef34c534e838de994a50a2f11a9f7729f6) in __asan_memset
+==17==ABORTING

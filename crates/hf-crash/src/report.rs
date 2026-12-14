@@ -133,6 +133,8 @@ mod tests {
     fn an_unparseable_answer_is_titled_by_the_crash_itself() {
         let crash = Crash {
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: None,
             id: uuid::Uuid::nil(),
             run_id: uuid::Uuid::nil(),
@@ -162,6 +164,8 @@ mod tests {
         // meant for an issue tracker.
         let crash = Crash {
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: None,
             id: uuid::Uuid::nil(),
             run_id: uuid::Uuid::nil(),

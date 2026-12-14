@@ -226,6 +226,8 @@ async fn crash_attribution_reaches_the_triage_gate() {
     for origin in [CrashOrigin::Target, CrashOrigin::Unknown] {
         let crash = Crash {
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: None,
             id: Uuid::new_v4(),
             run_id: record.id,

@@ -78,6 +78,8 @@ async fn crash_with_log(log: &str) -> (ServiceContainer, Uuid, tempfile::TempDir
     store
         .upsert_crash(&Crash {
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: None,
             id: crash_id,
             run_id: run.id,

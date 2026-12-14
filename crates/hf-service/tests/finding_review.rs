@@ -129,6 +129,8 @@ fn run(project: &str, harness_id: Uuid, engine: EngineKind, offset_minutes: i64)
 fn crash(run: &RunRecord, target: &TargetCandidate, origin: CrashOrigin) -> Crash {
     Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id: run.id,
@@ -344,6 +346,115 @@ async fn a_reproduction_bundle_carries_the_harness_the_run_used() {
     assert_eq!(
         std::fs::read_to_string(bundle.join("harness.c")).unwrap(),
         harness.source
+    );
+    // The bundle is sent to people outside this machine.
+    let host = directory.path().to_string_lossy().into_owned();
+    for name in ["ADVISORY.md", "ADVISORY.html", "REPRODUCE.md"] {
+        let text = std::fs::read_to_string(bundle.join(name)).unwrap();
+        assert!(text.contains("fuzz_bin crash_input"), "{name}: {text}");
+        assert!(!text.contains(&host), "{name}: {text}");
+    }
+}
+
+/// A fault of the generated harness is nothing to tell the project's
+/// maintainer about, so its bundle holds only the reproducer.
+#[tokio::test]
+async fn a_harness_fault_gets_a_bundle_without_an_advisory() {
+    let (container, directory, mut target, harness) = fixture().await;
+    target.project_root = directory.path().to_path_buf();
+    let store = container.store().unwrap();
+    store.upsert_target(&target, Utc::now()).await.unwrap();
+    let retained = run(
+        directory.path().to_str().unwrap(),
+        harness.id,
+        EngineKind::LibFuzzer,
+        0,
+    );
+    store.insert_run(&retained).await.unwrap();
+    let mut finding = crash(&retained, &target, CrashOrigin::Harness);
+    finding.input_path = directory.path().join("crash-input");
+    std::fs::write(&finding.input_path, b"crash bytes").unwrap();
+    store.upsert_crash(&finding).await.unwrap();
+    let bundle = container
+        .export_repro_bundle_for_latest(
+            directory.path(),
+            &target.symbol,
+            EngineKind::LibFuzzer,
+            TargetLanguage::C,
+            None,
+            &directory.path().join("reproduction"),
+        )
+        .await
+        .unwrap();
+    assert!(bundle.join("REPRODUCE.md").is_file());
+    assert!(!bundle.join("ADVISORY.md").exists());
+
+    // Exported over the bundle of a reportable crash, it takes that crash's
+    // advisory away with its input and harness.
+    for name in ["ADVISORY.md", "ADVISORY.html"] {
+        std::fs::write(bundle.join(name), "another crash").unwrap();
+    }
+    container
+        .export_repro_bundle_for_latest(
+            directory.path(),
+            &target.symbol,
+            EngineKind::LibFuzzer,
+            TargetLanguage::C,
+            None,
+            &bundle,
+        )
+        .await
+        .unwrap();
+    assert!(!bundle.join("ADVISORY.md").exists());
+    assert!(!bundle.join("ADVISORY.html").exists());
+}
+
+/// A verdict outlives the view that asked for it.
+#[tokio::test]
+async fn a_review_item_carries_the_newest_retained_verdict() {
+    let (container, _directory, target, harness) = fixture().await;
+    let store = container.store().unwrap();
+    let latest = run("/project-a", harness.id, EngineKind::LibFuzzer, 0);
+    store.insert_run(&latest).await.unwrap();
+    let finding = crash(&latest, &target, CrashOrigin::Target);
+    store.upsert_crash(&finding).await.unwrap();
+    let project = Path::new("/project-a");
+    let item = container
+        .finding_review_for_project(project, finding.id)
+        .await
+        .unwrap();
+    assert!(item.verdict.is_none());
+
+    let draft = hf_storage::CrashVerifyDraftRecord {
+        id: Uuid::new_v4(),
+        crash_id: finding.id,
+        run_id: latest.id,
+        project_root: "/project-a".to_owned(),
+        prompt: "judge".to_owned(),
+        response: None,
+        created_at: Utc::now(),
+        completed_at: None,
+    };
+    store.begin_crash_verify_draft(&draft).await.unwrap();
+    store
+        .complete_crash_verify_draft(
+            draft.id,
+            "{\"likely_target_bug\": false, \"confidence\": \"medium\", \
+             \"broken_precondition\": \"data must end in NUL\"}",
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let verdict = container
+        .finding_review_for_project(project, finding.id)
+        .await
+        .unwrap()
+        .verdict
+        .expect("the retained reply is read back");
+    assert!(!verdict.likely_target_bug);
+    assert_eq!(
+        verdict.broken_precondition.as_deref(),
+        Some("data must end in NUL")
     );
 }
 
@@ -588,6 +699,8 @@ async fn queue_names_a_missing_run_referenced_by_a_project_finding() {
     let (container, _directory, target, _harness) = fixture().await;
     let orphan = Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id: Uuid::new_v4(),
@@ -624,6 +737,8 @@ async fn queue_names_a_missing_target_referenced_by_a_project_run() {
     let missing_target = Uuid::new_v4();
     let retained = Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id: run.id,

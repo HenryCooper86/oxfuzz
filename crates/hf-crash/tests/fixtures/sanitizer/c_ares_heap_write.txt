@@ -1,0 +1,28 @@
+==9==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x50300000011d at pc 0xaaaaaabb71fc bp 0xffffffffeed0 sp 0xffffffffe6c0
+WRITE of size 11 at 0x50300000011d thread T0
+    #0 0xaaaaaabb71f8 in __asan_memset (/work/runs/64a8aab6-3802-48c9-94cb-963c8ebd8aeb/input/harness+0x1171f8) (BuildId: 2fe38db3125795479711df05a4b8803e9d8911e2)
+    #1 0xaaaaaabfd460 in ares_create_query /work/ares_create_query.c:201:7
+    #2 0xaaaaaabf6d44 in LLVMFuzzerTestOneInput /work/harness.c:26:5
+    #3 0xaaaaaab01dcc in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/work/runs/64a8aab6-3802-48c9-94cb-963c8ebd8aeb/input/harness+0x61dcc) (BuildId: 2fe38db3125795479711df05a4b8803e9d8911e2)
+    #4 0xaaaaaaaec1d4 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) (/work/runs/64a8aab6-3802-48c9-94cb-963c8ebd8aeb/input/harness+0x4c1d4) (BuildId: 2fe38db3125795479711df05a4b8803e9d8911e2)
+    #5 0xaaaaaaaf17f4 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/work/runs/64a8aab6-3802-48c9-94cb-963c8ebd8aeb/input/harness+0x517f4) (BuildId: 2fe38db3125795479711df05a4b8803e9d8911e2)
+    #6 0xaaaaaab1a754 in main (/work/runs/64a8aab6-3802-48c9-94cb-963c8ebd8aeb/input/harness+0x7a754) (BuildId: 2fe38db3125795479711df05a4b8803e9d8911e2)
+    #7 0xfffff7a784c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #8 0xfffff7a78594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #9 0xaaaaaaae7c2c in _start (/work/runs/64a8aab6-3802-48c9-94cb-963c8ebd8aeb/input/harness+0x47c2c) (BuildId: 2fe38db3125795479711df05a4b8803e9d8911e2)
+
+0x50300000011d is located 0 bytes after 29-byte region [0x503000000100,0x50300000011d)
+allocated by thread T0 here:
+    #0 0xaaaaaabb9294 in malloc (/work/runs/64a8aab6-3802-48c9-94cb-963c8ebd8aeb/input/harness+0x119294) (BuildId: 2fe38db3125795479711df05a4b8803e9d8911e2)
+    #1 0xaaaaaabfc428 in ares_create_query /work/ares_create_query.c:133:10
+    #2 0xaaaaaabf6d44 in LLVMFuzzerTestOneInput /work/harness.c:26:5
+    #3 0xaaaaaab01dcc in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/work/runs/64a8aab6-3802-48c9-94cb-963c8ebd8aeb/input/harness+0x61dcc) (BuildId: 2fe38db3125795479711df05a4b8803e9d8911e2)
+    #4 0xaaaaaaaec1d4 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) (/work/runs/64a8aab6-3802-48c9-94cb-963c8ebd8aeb/input/harness+0x4c1d4) (BuildId: 2fe38db3125795479711df05a4b8803e9d8911e2)
+    #5 0xaaaaaaaf17f4 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/work/runs/64a8aab6-3802-48c9-94cb-963c8ebd8aeb/input/harness+0x517f4) (BuildId: 2fe38db3125795479711df05a4b8803e9d8911e2)
+    #6 0xaaaaaab1a754 in main (/work/runs/64a8aab6-3802-48c9-94cb-963c8ebd8aeb/input/harness+0x7a754) (BuildId: 2fe38db3125795479711df05a4b8803e9d8911e2)
+    #7 0xfffff7a784c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #8 0xfffff7a78594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #9 0xaaaaaaae7c2c in _start (/work/runs/64a8aab6-3802-48c9-94cb-963c8ebd8aeb/input/harness+0x47c2c) (BuildId: 2fe38db3125795479711df05a4b8803e9d8911e2)
+
+SUMMARY: AddressSanitizer: heap-buffer-overflow (/work/runs/64a8aab6-3802-48c9-94cb-963c8ebd8aeb/input/harness+0x1171f8) (BuildId: 2fe38db3125795479711df05a4b8803e9d8911e2) in __asan_memset
+==9==ABORTING

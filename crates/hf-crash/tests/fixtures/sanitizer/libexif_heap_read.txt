@@ -1,0 +1,27 @@
+==9==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x502000000038 at pc 0xaaaaaac1cf90 bp 0xffffffffed60 sp 0xffffffffed58
+READ of size 1 at 0x502000000038 thread T0
+    #0 0xaaaaaac1cf8c in exif_data_load_data /work/libexif/exif-data.c:726:12
+    #1 0xaaaaaac1cb70 in exif_data_new_from_data /work/libexif/exif-data.c:151:2
+    #2 0xaaaaaac0efa0 in LLVMFuzzerTestOneInput /work/harness.c:11:26
+    #3 0xaaaaaab1a24c in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/work/runs/8cf97a16-7d59-4169-b4ad-ce242dcc942c/input/harness+0x7a24c) (BuildId: 0d0d9c8b1675991beb223c3ebfdd0250c754f27f)
+    #4 0xaaaaaab04654 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) (/work/runs/8cf97a16-7d59-4169-b4ad-ce242dcc942c/input/harness+0x64654) (BuildId: 0d0d9c8b1675991beb223c3ebfdd0250c754f27f)
+    #5 0xaaaaaab09c74 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/work/runs/8cf97a16-7d59-4169-b4ad-ce242dcc942c/input/harness+0x69c74) (BuildId: 0d0d9c8b1675991beb223c3ebfdd0250c754f27f)
+    #6 0xaaaaaab32bd4 in main (/work/runs/8cf97a16-7d59-4169-b4ad-ce242dcc942c/input/harness+0x92bd4) (BuildId: 0d0d9c8b1675991beb223c3ebfdd0250c754f27f)
+    #7 0xfffff7a784c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #8 0xfffff7a78594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #9 0xaaaaaab000ac in _start (/work/runs/8cf97a16-7d59-4169-b4ad-ce242dcc942c/input/harness+0x600ac) (BuildId: 0d0d9c8b1675991beb223c3ebfdd0250c754f27f)
+
+0x502000000038 is located 0 bytes after 8-byte region [0x502000000030,0x502000000038)
+allocated by thread T0 here:
+    #0 0xaaaaaabd1714 in malloc (/work/runs/8cf97a16-7d59-4169-b4ad-ce242dcc942c/input/harness+0x131714) (BuildId: 0d0d9c8b1675991beb223c3ebfdd0250c754f27f)
+    #1 0xfffff7ddafdc in operator new(unsigned long) (/lib/aarch64-linux-gnu/libstdc++.so.6+0xaafdc) (BuildId: 7c239d1743727054caa3df1ab866bfa72cd4dd93)
+    #2 0xaaaaaab1a160 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/work/runs/8cf97a16-7d59-4169-b4ad-ce242dcc942c/input/harness+0x7a160) (BuildId: 0d0d9c8b1675991beb223c3ebfdd0250c754f27f)
+    #3 0xaaaaaab04654 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) (/work/runs/8cf97a16-7d59-4169-b4ad-ce242dcc942c/input/harness+0x64654) (BuildId: 0d0d9c8b1675991beb223c3ebfdd0250c754f27f)
+    #4 0xaaaaaab09c74 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/work/runs/8cf97a16-7d59-4169-b4ad-ce242dcc942c/input/harness+0x69c74) (BuildId: 0d0d9c8b1675991beb223c3ebfdd0250c754f27f)
+    #5 0xaaaaaab32bd4 in main (/work/runs/8cf97a16-7d59-4169-b4ad-ce242dcc942c/input/harness+0x92bd4) (BuildId: 0d0d9c8b1675991beb223c3ebfdd0250c754f27f)
+    #6 0xfffff7a784c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #7 0xfffff7a78594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #8 0xaaaaaab000ac in _start (/work/runs/8cf97a16-7d59-4169-b4ad-ce242dcc942c/input/harness+0x600ac) (BuildId: 0d0d9c8b1675991beb223c3ebfdd0250c754f27f)
+
+SUMMARY: AddressSanitizer: heap-buffer-overflow /work/libexif/exif-data.c:726:12 in exif_data_load_data
+==9==ABORTING

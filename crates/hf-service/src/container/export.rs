@@ -342,6 +342,7 @@ impl ServiceContainer {
         engine: EngineKind,
         lang: TargetLanguage,
         crash: &hf_core::crash::Crash,
+        candidate: Option<&hf_core::target::TargetCandidate>,
         dest: &Path,
     ) -> Result<PathBuf, ClassifiedError> {
         let _workspace_operation = self.acquire_workspace_operation().await?;
@@ -445,7 +446,12 @@ impl ServiceContainer {
             )
         };
         let manifest = crate::repro::ReproManifest {
-            project: project_root.to_string_lossy().into_owned(),
+            // The bundle is made to be sent: it names the project, not where
+            // this machine keeps it.
+            project: project_root.file_name().map_or_else(
+                || target.to_owned(),
+                |name| name.to_string_lossy().into_owned(),
+            ),
             target: target.to_owned(),
             language: format!("{lang:?}"),
             engine: engine.as_str().to_owned(),
@@ -457,12 +463,51 @@ impl ServiceContainer {
             omitted_sources,
             binary_name: "fuzz_bin".to_owned(),
             crash_kind: format!("{:?}", crash.kind),
-            crash_summary: crash.summary.clone(),
+            crash_summary: crate::advisory::public_text(&crash.summary, crash, candidate),
             stack_signature: crash.stack_signature.clone(),
             minimized: crash.minimized,
         };
-        crate::repro::write_repro_bundle(dest, &manifest, &harness_source, &input, &sources)
-            .map_err(|e| ClassifiedError::Internal(format!("write repro bundle: {e}")))
+        // Read before the bundle is written: only a directory that already held
+        // a bundle can hold an advisory of ours.
+        let replaces_bundle = is_regular_file(&dest.join("REPRODUCE.md"));
+        let dir =
+            crate::repro::write_repro_bundle(dest, &manifest, &harness_source, &input, &sources)
+                .map_err(|e| ClassifiedError::Internal(format!("write repro bundle: {e}")))?;
+        if crate::advisory::is_reportable(crash) {
+            let advisory = crate::advisory::render_advisory(
+                crash,
+                candidate,
+                &manifest,
+                &harness_source,
+                &input,
+                crate::finding_evidence::InputPreview::read(&crash.input_path).as_ref(),
+            );
+            for (name, format) in [
+                ("ADVISORY.md", crate::report_export::ReportFormat::Md),
+                ("ADVISORY.html", crate::report_export::ReportFormat::Html),
+            ] {
+                crate::report_export::write_report(
+                    &advisory,
+                    &format!("{}: {}", manifest.project, manifest.target),
+                    format,
+                    &dir.join(name),
+                    crate::report::ReportLanguage::En,
+                )?;
+            }
+        } else if replaces_bundle {
+            // The earlier crash's advisory would describe files that are gone.
+            for name in ["ADVISORY.md", "ADVISORY.html"] {
+                match std::fs::remove_file(dir.join(name)) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(ClassifiedError::Internal(format!(
+                            "remove the previous {name}: {error}"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(dir)
     }
 
     /// Export a reproduction bundle for a crash from the target's most recent
@@ -533,8 +578,16 @@ impl ServiceContainer {
             )));
         }
         let retained_selector = retained_run_target_selector(&run, &candidate)?;
-        self.export_repro_bundle(project, &retained_selector, engine, lang, crash, dest)
-            .await
+        self.export_repro_bundle(
+            project,
+            &retained_selector,
+            engine,
+            lang,
+            crash,
+            Some(&candidate),
+            dest,
+        )
+        .await
     }
 
     /// Export the latest run's crashes as a SARIF 2.1.0 document (string),
@@ -646,6 +699,16 @@ impl ServiceContainer {
             .collect_corpus_stats(project, target, target_id)
             .await?;
 
+        let inputs = crashes
+            .iter()
+            .chain(&earlier_findings)
+            .filter_map(|crash| {
+                crate::finding_evidence::InputPreview::read(&crash.input_path)
+                    .map(|input| (crash.id, input))
+            })
+            .collect();
+        let mut verdicts = self.crash_verdicts(&crashes).await;
+        verdicts.extend(self.crash_verdicts(&earlier_findings).await);
         let data = ReportData {
             generated_at: Utc::now().to_rfc3339(),
             project: project.to_string_lossy().to_string(),
@@ -655,6 +718,8 @@ impl ServiceContainer {
             run,
             crashes,
             earlier_findings,
+            inputs,
+            verdicts,
             coverage,
             covered_functions,
             corpus,

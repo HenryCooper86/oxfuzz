@@ -8,6 +8,8 @@ use std::path::PathBuf;
 fn crash() -> Crash {
     Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: uuid::Uuid::new_v4(),
         run_id: uuid::Uuid::new_v4(),
@@ -38,6 +40,7 @@ fn evidence<'a>() -> BugReportEvidence<'a> {
         harness_source: Some(
             "int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) { return parse_header(d, n); }",
         ),
+        fault: None,
         target_definition: None,
         crash_site: None,
         related_context: None,
@@ -129,4 +132,19 @@ fn crash_site_section_names_the_window_and_marks_the_faulting_line() {
     assert!(section.contains("42 >| buf[n] = 0;"), "{section}");
     assert!(section.contains("untrusted"), "{section}");
     assert!(hf_prompt::render_crash_site_section("a.c", 1, 1, " \n").is_empty());
+}
+
+#[test]
+fn the_measured_fault_is_included_and_bounded() {
+    let mut evidence = evidence();
+    let flood = format!(
+        "A write of 1 byte, 0 bytes past a heap block.{}",
+        "y".repeat(50_000)
+    );
+    evidence.fault = Some(&flood);
+    let prompt = render_bug_report_prompt(&crash(), &evidence);
+    assert!(prompt.contains("Measured fault"), "{prompt}");
+    assert!(prompt.contains("A write of 1 byte, 0 bytes past a heap block."));
+    assert!(prompt.contains("(evidence truncated)"));
+    assert!(!prompt.contains(&flood));
 }

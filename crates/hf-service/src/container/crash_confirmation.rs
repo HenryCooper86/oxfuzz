@@ -235,6 +235,75 @@ fn valid_artifact_paths(crash: &Crash, evidence: &CrashReproduction) -> bool {
             .as_path()
 }
 
+/// The replays of one input that ran, counted for a reader.
+pub(crate) struct ReplayTally {
+    pub(crate) ran: usize,
+    /// How many ended in a fault of any kind.
+    pub(crate) faulted: usize,
+    /// How many showed the finding's own fault. `None` when no retained log
+    /// identifies that fault, so a replay cannot be compared with it.
+    pub(crate) same: Option<usize>,
+}
+
+impl ReplayTally {
+    /// `3 of 3 replays showed the same fault`, or what can be said without a
+    /// log to compare with. `None` when no replay ran.
+    pub(crate) fn describe(&self) -> Option<String> {
+        let Self { ran, faulted, same } = self;
+        match same {
+            _ if *ran == 0 => None,
+            Some(same) => Some(format!("{same} of {ran} replays showed the same fault")),
+            None => Some(format!(
+                "{faulted} of {ran} replays ended in a fault; no retained log identifies the \
+                 original one to compare them with"
+            )),
+        }
+    }
+}
+
+/// Count the replays of `observations`, one of the two sets `crash` retains.
+pub(crate) fn tally_replays(
+    crash: &Crash,
+    evidence: &CrashReproduction,
+    observations: &[CrashReplayObservation],
+) -> ReplayTally {
+    let reference = reference_identity(crash, evidence);
+    let ran = || observations.iter().filter(|seen| seen.error.is_none());
+    ReplayTally {
+        ran: ran().count(),
+        faulted: ran()
+            .filter(|seen| hf_crash::looks_like_crash(&seen.log))
+            .count(),
+        same: reference.map(|reference| {
+            ran()
+                .filter(|seen| failure_identity(seen).as_ref() == Some(&reference))
+                .count()
+        }),
+    }
+}
+
+/// Whether the input a finding names faults every time it is replayed.
+///
+/// `None` leaves the question open: no replay ran, some could not run, or every
+/// replay faulted and nothing identifies the original fault.
+pub(crate) fn measured_reproduction(crash: &Crash) -> Option<bool> {
+    let evidence = crash.reproduction.as_ref()?;
+    let replayed = evidence.candidate.iter().any(|seen| seen.error.is_none());
+    let observations = if crash.minimized && replayed {
+        &evidence.candidate
+    } else {
+        &evidence.original
+    };
+    let tally = tally_replays(crash, evidence, observations);
+    if tally.ran == 0 {
+        return None;
+    }
+    if tally.same.unwrap_or(tally.faulted) < tally.ran {
+        return Some(false);
+    }
+    (tally.same.is_some() && tally.ran == observations.len()).then_some(true)
+}
+
 /// Recomputed support for retained observations; saved flags never establish a match.
 pub(crate) struct ReproductionAssessment {
     pub(crate) original_matches: usize,
@@ -290,6 +359,8 @@ pub(crate) fn assess_reproduction(
         "The requested replay observations are incomplete."
     } else if !consistent_flags {
         "Saved matching flags contradict the actual replay outcomes."
+    } else if !evidence.any_replay_ran() {
+        "No replay could run, so reproduction was not tested."
     } else if original_matches != count || candidate_matches != count {
         "At least one replay did not reproduce the classified reference failure."
     } else if !evidence.confirmed {
@@ -371,6 +442,14 @@ pub(crate) fn assess_controls(crash: &Crash) -> Option<ControlAssessment> {
         ));
     }
     Some(assess_control_evidence(crash, controls))
+}
+
+/// What the control inputs established about `crash`, in words. `None` when no
+/// control ran or the controls settled nothing.
+pub(crate) fn control_finding(crash: &Crash) -> Option<&'static str> {
+    assess_controls(crash)
+        .filter(|controls| controls.outcome != ControlOutcome::Inconclusive)
+        .map(|controls| controls.reason)
 }
 
 /// Assess one control record on its own terms. A hold reads this rather than
@@ -836,6 +915,8 @@ mod tests {
         };
         Crash {
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: Some(CrashReproduction {
                 version: 1,
                 run_id,

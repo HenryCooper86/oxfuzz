@@ -1,0 +1,17 @@
+==29==WARNING: MemorySanitizer: use-of-uninitialized-value
+    #0 0xaaaae3af1a28 in uninit /work/t.c:18:82
+    #1 0xaaaae3af1f8c in main /work/t.c:28:20
+    #2 0xffffa48284c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #3 0xffffa4828594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #4 0xaaaae3a5c36c in _start (/work/tm+0x3c36c) (BuildId: 478baed04df5c93905b6b31124028e9c01eef25c)
+
+  Uninitialized value was created by a heap allocation
+    #0 0xaaaae3a97974 in malloc (/work/tm+0x77974) (BuildId: 478baed04df5c93905b6b31124028e9c01eef25c)
+    #1 0xaaaae3af1944 in uninit /work/t.c:18:55
+    #2 0xaaaae3af1f8c in main /work/t.c:28:20
+    #3 0xffffa48284c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #4 0xffffa4828594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #5 0xaaaae3a5c36c in _start (/work/tm+0x3c36c) (BuildId: 478baed04df5c93905b6b31124028e9c01eef25c)
+
+SUMMARY: MemorySanitizer: use-of-uninitialized-value /work/t.c:18:82 in uninit
+Exiting

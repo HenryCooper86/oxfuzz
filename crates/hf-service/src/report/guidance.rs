@@ -103,7 +103,7 @@ pub(super) fn location(crash: &Crash) -> String {
 }
 
 /// `CWE-125 Out-of-bounds Read`.
-pub(super) fn weakness_label(crash: &Crash) -> String {
+pub(crate) fn weakness_label(crash: &Crash) -> String {
     let (id, name) = classify(crash).cwe();
     format!("{id} {name}")
 }

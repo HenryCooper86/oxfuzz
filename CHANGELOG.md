@@ -10,6 +10,35 @@ retain only the current release; older entries remain here as the record.
 
 ## Unreleased
 
+### Added
+
+- A finding states what the sanitizer measured: the access and its size, the
+  memory object, and where it was allocated and freed, with the project's own
+  source at each place and the input as a hexdump. The report, issue drafts and
+  the Triage view show it.
+- A reproduction bundle for a fault in the target carries `ADVISORY.md` and
+  `ADVISORY.html`, for a maintainer who does not have oxfuzz.
+- The tournament shows whether a candidate's smoke run entered the target, when
+  function coverage is collected, and ranks one that never did last.
+
+### Changed
+
+- C and C++ harness drafts see how the project calls the target, its parameter
+  types, and the functions that create and release them. Repairs and refinements
+  now receive the same evidence as the draft.
+- The AI verdict on a crash is judged from the fault, the harness, the target and
+  its callers, names the precondition a harness breaks, is kept after a reload,
+  and appears in the report as an opinion. A replay result overrides it.
+- A reproduction bundle and an issue draft name the project, not its path on this
+  computer.
+
+### Fixed
+
+- Triaging again when the run's sandbox image is gone no longer replaces a
+  confirmed reproduction and its minimized input with zero of three replays.
+- A crash input that replays without a fault is titled as such. It was titled
+  with the program's own output.
+
 ## 0.9.15 - 2026-12-09
 
 ### Changed

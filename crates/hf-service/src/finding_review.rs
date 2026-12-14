@@ -35,6 +35,31 @@ pub struct FindingReviewFilter {
     pub severity: Option<CasrExploitabilityDetermination>,
 }
 
+/// The fault statement in each language the presentations offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaultStatement {
+    pub en: String,
+    pub zh: String,
+}
+
+impl FaultStatement {
+    /// The statement for `crash`, when a sanitizer described its fault.
+    #[must_use]
+    pub fn of(crash: &Crash) -> Option<Self> {
+        use crate::finding_evidence::{fault_of, fault_statement};
+        use crate::report::ReportLanguage;
+
+        // The report marks names as inline code; a view shows plain text.
+        let plain = |language, fault: &hf_core::crash::FaultFacts| {
+            fault_statement(fault, language).replace('`', "")
+        };
+        fault_of(crash).map(|fault| Self {
+            en: plain(ReportLanguage::En, &fault),
+            zh: plain(ReportLanguage::Zh, &fault),
+        })
+    }
+}
+
 /// Exact retained evidence and service-derived review state for one finding.
 #[derive(Debug, Clone, Serialize)]
 pub struct FindingReviewItem {
@@ -59,4 +84,10 @@ pub struct FindingReviewItem {
     /// the raw stack signature, which names each run's directory when a
     /// replay was not symbolized.
     pub bug_key: String,
+    /// What the sanitizer measured, in words. Absent when it described nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_statement: Option<FaultStatement>,
+    /// The newest retained model verdict on this finding. Advisory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<crate::verification::CrashVerdict>,
 }

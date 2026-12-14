@@ -105,6 +105,127 @@ pub enum CrashOrigin {
     Unknown,
 }
 
+/// Whether a faulting memory access read or wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaultAccess {
+    Read,
+    Write,
+}
+
+/// What kind of memory object a faulting address belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaultRegionKind {
+    Heap,
+    Stack,
+    Global,
+}
+
+/// Where a faulting address lies relative to its memory object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaultPosition {
+    Before,
+    Inside,
+    After,
+}
+
+/// The memory object a faulting address was measured against.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaultRegion {
+    pub kind: FaultRegionKind,
+    /// Variable name, for a stack or global object.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Size of the object in bytes.
+    pub size: u64,
+    pub position: FaultPosition,
+    /// Bytes between the address and the object's nearer end, or from its
+    /// start when the address is inside.
+    pub distance: u64,
+    /// The object is the fuzzing engine's own copy of the input: no project or
+    /// harness code allocated it.
+    #[serde(default)]
+    pub engine_input: bool,
+}
+
+/// One project or harness frame of a fault, allocation or free stack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaultFrame {
+    pub function: String,
+    /// Source path as the sanitizer printed it (`/work/...` in the sandbox).
+    pub file: String,
+    pub line: u32,
+    /// The frame is the fuzz harness rather than the project.
+    #[serde(default)]
+    pub harness: bool,
+}
+
+/// What a sanitizer measured about a fault, parsed from its report.
+///
+/// Every field is printed by the sanitizer itself. Nothing here is inferred,
+/// so a report can state it without qualification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaultFacts {
+    /// The sanitizer's own class name, such as `heap-buffer-overflow`.
+    pub class: String,
+    #[serde(default)]
+    pub access: Option<FaultAccess>,
+    /// Bytes the faulting operation accessed.
+    #[serde(default)]
+    pub access_size: Option<u64>,
+    #[serde(default)]
+    pub region: Option<FaultRegion>,
+    /// The faulting address is in the zero page.
+    #[serde(default)]
+    pub near_null: bool,
+    /// The sanitizer's one-line explanation, where the class alone does not
+    /// say what happened (`UBSan`, leaks, rejected allocation sizes).
+    #[serde(default)]
+    pub detail: Option<String>,
+    /// Innermost project frames of the faulting access.
+    #[serde(default)]
+    pub access_frames: Vec<FaultFrame>,
+    /// Innermost project frames that allocated the object.
+    #[serde(default)]
+    pub allocation_frames: Vec<FaultFrame>,
+    /// Innermost project frames that freed the object.
+    #[serde(default)]
+    pub free_frames: Vec<FaultFrame>,
+}
+
+/// Which part of a fault a source excerpt shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaultSite {
+    /// The faulting operation.
+    Access,
+    /// Where the memory object was allocated.
+    Allocation,
+    /// Where the memory object was freed.
+    Free,
+}
+
+/// Project source around one line of a fault, as the run compiled it.
+///
+/// Copied at triage, so a later edit of the project cannot move the marked
+/// line away from the code that faulted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceExcerpt {
+    pub site: FaultSite,
+    /// Function the line belongs to, when the stack named it.
+    #[serde(default)]
+    pub function: Option<String>,
+    /// Path relative to the project root.
+    pub file: String,
+    /// Line number of the first line of `text`.
+    pub first_line: u32,
+    /// The line the stack named.
+    pub line: u32,
+    pub text: String,
+}
+
 /// One observed sandbox replay, distinct from a model's advisory assessment.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrashReplayObservation {
@@ -255,6 +376,18 @@ pub struct CrashReproduction {
     pub confirmed: bool,
 }
 
+impl CrashReproduction {
+    /// Whether any replay executed. When none did (the run's image is gone,
+    /// the sandbox is down), the evidence says nothing about the crash.
+    #[must_use]
+    pub fn any_replay_ran(&self) -> bool {
+        self.original
+            .iter()
+            .chain(&self.candidate)
+            .any(|observation| observation.error.is_none())
+    }
+}
+
 /// A crash artifact from a fuzz run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Crash {
@@ -280,4 +413,12 @@ pub struct Crash {
     /// persisted before this field existed decode unchanged.
     #[serde(default)]
     pub origin: CrashOrigin,
+    /// What the sanitizer measured about the fault. Absent when no sanitizer
+    /// described it, and on crashes persisted before this field existed.
+    #[serde(default)]
+    pub fault: Option<FaultFacts>,
+    /// Source around the fault, its allocation and its free. Empty when the
+    /// stack named no readable project line, and on older records.
+    #[serde(default)]
+    pub source_excerpts: Vec<SourceExcerpt>,
 }

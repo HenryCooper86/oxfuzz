@@ -156,6 +156,8 @@ async fn dashboard_summarizes_targets_harnesses_runs_and_crashes() {
     let run = sample_run("/proj", harness.id);
     let crash = Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id: run.id,
@@ -233,6 +235,8 @@ async fn the_agent_is_told_what_the_store_retains_for_a_project() {
     let run = sample_run("/proj", harness.id);
     let crash = Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id: run.id,
@@ -282,6 +286,8 @@ async fn finding_proof_preserves_harness_origin_and_undefined_casr() {
     let run = sample_run("/proj", harness.id);
     let crash = Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id: run.id,
@@ -350,6 +356,8 @@ async fn finding_proof_preserves_harness_origin_and_undefined_casr() {
 fn finding_proof_maps_every_persisted_origin_and_casr_classification() {
     let mut crash = Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id: Uuid::new_v4(),
@@ -592,6 +600,8 @@ async fn dashboard_asks_to_scan_only_what_a_scan_covers() {
     // The scan of the newest run stored its finding.
     let crash = Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id: campaign.id,
@@ -798,6 +808,8 @@ async fn run_history_counts_deduped_crashes_for_legacy_runs() {
     for input in ["crash-1", "crash-2"] {
         let crash = Crash {
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: None,
             id: Uuid::new_v4(),
             run_id: run.id,
@@ -847,6 +859,8 @@ async fn run_history_dedups_legacy_crashes_within_each_run_not_across_runs() {
     for (run, input) in [(&first_run, "crash-a"), (&second_run, "crash-b")] {
         let crash = Crash {
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: None,
             id: Uuid::new_v4(),
             run_id: run.id,
@@ -887,6 +901,8 @@ async fn dashboard_project_filter_does_not_leak_other_project_reviews() {
     let run = RunRecord::new("/other", EngineKind::LibFuzzer, None, Utc::now());
     let crash = Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id: run.id,
@@ -979,6 +995,8 @@ async fn issue_export_returns_reviewable_payload() {
     let run = RunRecord::new("/proj", EngineKind::LibFuzzer, None, Utc::now());
     let crash = Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id: run.id,
@@ -1114,6 +1132,8 @@ async fn the_crash_queue_is_ordered_by_disposition_and_carries_one_next_action()
     ] {
         let crash = Crash {
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: None,
             id: Uuid::new_v4(),
             run_id: run.id,
@@ -1183,6 +1203,8 @@ async fn actual_workbench_enrichment_places_three_actionable_findings_before_one
     for index in 0..103_u128 {
         let crash = Crash {
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: None,
             id: Uuid::from_u128(index + 1),
             run_id: run.id,

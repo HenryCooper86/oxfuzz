@@ -329,7 +329,7 @@ All of these take the same `<project>` and `--target` you fuzzed with:
 | Command | Output |
 | --- | --- |
 | `oxfuzz triage <project> --target T` | Ingests, minimizes, and deduplicates crash artifacts; prints the unique count and bug-report drafts (`--ai off` skips the drafts) |
-| `oxfuzz repro <project> --target T --engine E --out DIR` | A bundle with the harness, the crash input, the project translation units, and `REPRODUCE.md` (build and run commands). `--crash <id prefix>` picks a crash |
+| `oxfuzz repro <project> --target T --engine E --out DIR` | A bundle with the harness, the crash input, the project translation units, `REPRODUCE.md` (build and run commands), and an `ADVISORY.md`/`.html` to send to the maintainer. `--crash <id prefix>` picks a crash |
 | `oxfuzz sarif <project> --target T --out f.sarif` | SARIF 2.1.0 for code scanning, from the latest run |
 | `oxfuzz report <project> --target T --out report.md` | Markdown campaign report (`--report-lang en` or `zh`) |
 | `oxfuzz regress <project> --target T` | Replays stored crashes against the current harness |

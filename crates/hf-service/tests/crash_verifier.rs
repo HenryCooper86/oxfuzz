@@ -123,6 +123,8 @@ impl hf_core::provider::ProviderPool for CapturingPool {
 fn asan_crash(run_id: Uuid) -> Crash {
     Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id,
@@ -450,5 +452,129 @@ async fn verify_crash_by_id_yields_no_verdict_for_unknown_or_mismatched_ids() {
         fixture.drafts(fixture.crash.id).await.is_empty()
             && fixture.drafts(foreign_crash.id).await.is_empty(),
         "no draft rows are written for rejected ids"
+    );
+}
+
+/// A verifier that cannot see the harness or how the project calls the target
+/// can only restate the crash class.
+#[tokio::test]
+async fn the_verifier_sees_the_harness_the_target_and_its_callers() {
+    use hf_core::target::{
+        InputSurface, SourceLocation, TargetCandidate, TargetKind, TargetLanguage,
+    };
+
+    let fixture = CrashFixture::new().await;
+    std::fs::create_dir_all(fixture.project.join("src")).unwrap();
+    std::fs::write(
+        fixture.project.join("src/parse.c"),
+        "int parse_header(const char *text) { return text[0]; }\n\
+         int load(const char *line) { return parse_header(strdup(line)); }\n",
+    )
+    .unwrap();
+    let root = std::fs::canonicalize(&fixture.project).unwrap();
+    let mut crash = asan_crash(fixture.run_id);
+    crash.summary = "ERROR: AddressSanitizer: heap-buffer-overflow".to_owned();
+    fixture
+        .store
+        .upsert_target(
+            &TargetCandidate {
+                id: crash.target_id,
+                project_root: root.clone(),
+                language: TargetLanguage::C,
+                symbol: "parse_header".to_owned(),
+                kind: TargetKind::Parser,
+                location: SourceLocation {
+                    file: PathBuf::from("src/parse.c"),
+                    line: 1,
+                    col: 1,
+                    end_line: Some(1),
+                    end_col: None,
+                },
+                signature: Some("parse_header(const char *text)".to_owned()),
+                input_surface: InputSurface::Bytes,
+                complexity: 1,
+                fit_score: 0.5,
+                sanitizers: Vec::new(),
+                rationale: String::new(),
+                reachable_functions: Vec::new(),
+                accumulated_complexity: 1,
+            },
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+    fixture.persist(&crash).await;
+    let container = fixture.container(Arc::new(FixedVerdictPool {
+        calls: AtomicUsize::new(0),
+    }) as _);
+    container
+        .verify_crashes(
+            "parse_header",
+            &root,
+            std::slice::from_ref(&crash),
+            hf_service::AiPolicy::Auto,
+        )
+        .await
+        .unwrap();
+    let prompt = fixture.drafts(crash.id).await.remove(0).prompt;
+    for expected in [
+        "Target definition (src/parse.c, line 1",
+        "How the project itself calls the target",
+        "parse_header(strdup(line))",
+    ] {
+        assert!(prompt.contains(expected), "{expected}: {prompt}");
+    }
+}
+
+/// The model's opinion cannot overrule a replay that was actually run.
+#[tokio::test]
+async fn a_measured_reproduction_overrides_the_verdicts_opinion() {
+    use hf_core::crash::{CrashReplayObservation, CrashReproduction};
+
+    let fixture = CrashFixture::new().await;
+    let mut crash = asan_crash(fixture.run_id);
+    crash.reproduction = Some(CrashReproduction {
+        version: 1,
+        run_id: crash.run_id,
+        crash_id: crash.id,
+        requested_runs: 1,
+        reference_log: None,
+        original_input: crash.input_path.clone(),
+        original_sha256: "a".repeat(64),
+        candidate_input: crash.input_path.clone(),
+        candidate_sha256: "a".repeat(64),
+        binary_sha256: "b".repeat(64),
+        image: format!("sha256:{}", "c".repeat(64)),
+        original: vec![CrashReplayObservation {
+            exit_code: Some(0),
+            termination: Some(hf_core::runtime::CommandTermination::Completed),
+            log: String::new(),
+            matches_reference: false,
+            error: None,
+        }],
+        candidate: Vec::new(),
+        confirmed: false,
+    });
+    fixture.persist(&crash).await;
+    let container = fixture.container(Arc::new(FixedVerdictPool {
+        calls: AtomicUsize::new(0),
+    }) as _);
+    let verdict = container
+        .verify_crashes(
+            "parse_header",
+            &fixture.project,
+            std::slice::from_ref(&crash),
+            hf_service::AiPolicy::Auto,
+        )
+        .await
+        .unwrap()
+        .remove(0)
+        .expect("the reply holds a verdict");
+    assert!(!verdict.reproduces_deterministically, "{verdict:?}");
+    assert!(verdict.likely_target_bug);
+    let prompt = fixture.drafts(crash.id).await.remove(0).prompt;
+    assert!(
+        prompt.contains("original input: 0 of 1 replays"),
+        "{prompt}"
     );
 }

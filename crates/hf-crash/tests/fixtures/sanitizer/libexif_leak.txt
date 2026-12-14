@@ -1,0 +1,89 @@
+==9==ERROR: LeakSanitizer: detected memory leaks
+
+Indirect leak of 160 byte(s) in 5 object(s) allocated from:
+    #0 0xaaaaaabd18e8 in calloc (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x1318e8) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #1 0xaaaaaac43ab0 in exif_mem_alloc_func /work/libexif/exif-mem.c:15:9
+    #2 0xaaaaaac4376c in exif_mem_alloc /work/libexif/exif-mem.c:79:28
+    #3 0xaaaaaac18b48 in exif_content_new_mem /work/libexif/exif-content.c:59:12
+    #4 0xaaaaaac1be44 in exif_data_new_mem /work/libexif/exif-data.c:127:18
+    #5 0xaaaaaac1babc in exif_data_new /work/libexif/exif-data.c:97:16
+    #6 0xaaaaaac1cb1c in exif_data_new_from_data /work/libexif/exif-data.c:150:10
+    #7 0xaaaaaac0efa0 in LLVMFuzzerTestOneInput /work/harness.c:11:5
+    #8 0xaaaaaab1a24c in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x7a24c) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #9 0xaaaaaab04654 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x64654) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #10 0xaaaaaab09c74 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x69c74) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #11 0xaaaaaab32bd4 in main (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x92bd4) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #12 0xfffff7a784c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #13 0xfffff7a78594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #14 0xaaaaaab000ac in _start (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x600ac) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+
+Indirect leak of 120 byte(s) in 5 object(s) allocated from:
+    #0 0xaaaaaabd18e8 in calloc (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x1318e8) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #1 0xaaaaaac43ab0 in exif_mem_alloc_func /work/libexif/exif-mem.c:15:9
+    #2 0xaaaaaac4376c in exif_mem_alloc /work/libexif/exif-mem.c:79:28
+    #3 0xaaaaaac18b88 in exif_content_new_mem /work/libexif/exif-content.c:62:18
+    #4 0xaaaaaac1be44 in exif_data_new_mem /work/libexif/exif-data.c:127:18
+    #5 0xaaaaaac1babc in exif_data_new /work/libexif/exif-data.c:97:16
+    #6 0xaaaaaac1cb1c in exif_data_new_from_data /work/libexif/exif-data.c:150:10
+    #7 0xaaaaaac0efa0 in LLVMFuzzerTestOneInput /work/harness.c:11:5
+    #8 0xaaaaaab1a24c in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x7a24c) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #9 0xaaaaaab04654 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x64654) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #10 0xaaaaaab09c74 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x69c74) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #11 0xaaaaaab32bd4 in main (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x92bd4) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #12 0xfffff7a784c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #13 0xfffff7a78594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #14 0xaaaaaab000ac in _start (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x600ac) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+
+Indirect leak of 64 byte(s) in 1 object(s) allocated from:
+    #0 0xaaaaaabd18e8 in calloc (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x1318e8) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #1 0xaaaaaac43ab0 in exif_mem_alloc_func /work/libexif/exif-mem.c:15:9
+    #2 0xaaaaaac4376c in exif_mem_alloc /work/libexif/exif-mem.c:79:28
+    #3 0xaaaaaac1bb80 in exif_data_new_mem /work/libexif/exif-data.c:113:9
+    #4 0xaaaaaac1babc in exif_data_new /work/libexif/exif-data.c:97:16
+    #5 0xaaaaaac1cb1c in exif_data_new_from_data /work/libexif/exif-data.c:150:10
+    #6 0xaaaaaac0efa0 in LLVMFuzzerTestOneInput /work/harness.c:11:5
+    #7 0xaaaaaab1a24c in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x7a24c) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #8 0xaaaaaab04654 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x64654) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #9 0xaaaaaab09c74 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x69c74) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #10 0xaaaaaab32bd4 in main (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x92bd4) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #11 0xfffff7a784c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #12 0xfffff7a78594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #13 0xaaaaaab000ac in _start (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x600ac) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+
+Indirect leak of 48 byte(s) in 1 object(s) allocated from:
+    #0 0xaaaaaabd18e8 in calloc (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x1318e8) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #1 0xaaaaaac43ab0 in exif_mem_alloc_func /work/libexif/exif-mem.c:15:9
+    #2 0xaaaaaac4376c in exif_mem_alloc /work/libexif/exif-mem.c:79:28
+    #3 0xaaaaaac1bbc0 in exif_data_new_mem /work/libexif/exif-data.c:116:15
+    #4 0xaaaaaac1babc in exif_data_new /work/libexif/exif-data.c:97:16
+    #5 0xaaaaaac1cb1c in exif_data_new_from_data /work/libexif/exif-data.c:150:10
+    #6 0xaaaaaac0efa0 in LLVMFuzzerTestOneInput /work/harness.c:11:5
+    #7 0xaaaaaab1a24c in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x7a24c) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #8 0xaaaaaab04654 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x64654) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #9 0xaaaaaab09c74 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x69c74) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #10 0xaaaaaab32bd4 in main (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x92bd4) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #11 0xfffff7a784c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #12 0xfffff7a78594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #13 0xaaaaaab000ac in _start (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x600ac) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+
+Indirect leak of 32 byte(s) in 1 object(s) allocated from:
+    #0 0xaaaaaabd18e8 in calloc (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x1318e8) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #1 0xaaaaaac43ab0 in exif_mem_alloc_func /work/libexif/exif-mem.c:15:9
+    #2 0xaaaaaac43020 in exif_mem_new /work/libexif/exif-mem.c:37:21
+    #3 0xaaaaaac43a28 in exif_mem_new_default /work/libexif/exif-mem.c:93:9
+    #4 0xaaaaaac1bab0 in exif_data_new /work/libexif/exif-data.c:96:17
+    #5 0xaaaaaac1cb1c in exif_data_new_from_data /work/libexif/exif-data.c:150:10
+    #6 0xaaaaaac0efa0 in LLVMFuzzerTestOneInput /work/harness.c:11:5
+    #7 0xaaaaaab1a24c in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x7a24c) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #8 0xaaaaaab04654 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x64654) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #9 0xaaaaaab09c74 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x69c74) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #10 0xaaaaaab32bd4 in main (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x92bd4) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+    #11 0xfffff7a784c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #12 0xfffff7a78594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #13 0xaaaaaab000ac in _start (/work/runs/df168f1a-b21e-4d4e-b27d-b52882d55f4d/input/harness+0x600ac) (BuildId: c84b8f95699b689c562d7c39ae01f457658e5ea8)
+
+SUMMARY: AddressSanitizer: 424 byte(s) leaked in 13 allocation(s).
+
+INFO: a leak has been found in the initial corpus.
+
+INFO: to ignore leaks on libFuzzer side use -detect_leaks=0.

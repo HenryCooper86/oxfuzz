@@ -1,0 +1,31 @@
+=================================================================
+==21==ERROR: AddressSanitizer: attempting double-free on 0x502000000010 in thread T0:
+    #0 0xaaaae5c82828 in free (/work/ta+0xd2828) (BuildId: 4608aeef34c534e838de994a50a2f11a9f7729f6)
+    #1 0xaaaae5cc05f4 in drop /work/t.c:12:48
+    #2 0xaaaae5cc06a0 in twice /work/t.c:14:73
+    #3 0xaaaae5cc0aac in main /work/t.c:24:13
+    #4 0xffff83c284c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #5 0xffff83c28594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #6 0xaaaae5be3eac in _start (/work/ta+0x33eac) (BuildId: 4608aeef34c534e838de994a50a2f11a9f7729f6)
+
+0x502000000010 is located 0 bytes inside of 8-byte region [0x502000000010,0x502000000018)
+freed by thread T0 here:
+    #0 0xaaaae5c82828 in free (/work/ta+0xd2828) (BuildId: 4608aeef34c534e838de994a50a2f11a9f7729f6)
+    #1 0xaaaae5cc05f4 in drop /work/t.c:12:48
+    #2 0xaaaae5cc0698 in twice /work/t.c:14:64
+    #3 0xaaaae5cc0aac in main /work/t.c:24:13
+    #4 0xffff83c284c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #5 0xffff83c28594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #6 0xaaaae5be3eac in _start (/work/ta+0x33eac) (BuildId: 4608aeef34c534e838de994a50a2f11a9f7729f6)
+
+previously allocated by thread T0 here:
+    #0 0xaaaae5c82ac4 in malloc (/work/ta+0xd2ac4) (BuildId: 4608aeef34c534e838de994a50a2f11a9f7729f6)
+    #1 0xaaaae5cc0574 in make /work/t.c:11:56
+    #2 0xaaaae5cc068c in twice /work/t.c:14:56
+    #3 0xaaaae5cc0aac in main /work/t.c:24:13
+    #4 0xffff83c284c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #5 0xffff83c28594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #6 0xaaaae5be3eac in _start (/work/ta+0x33eac) (BuildId: 4608aeef34c534e838de994a50a2f11a9f7729f6)
+
+SUMMARY: AddressSanitizer: double-free (/work/ta+0xd2828) (BuildId: 4608aeef34c534e838de994a50a2f11a9f7729f6) in free
+==21==ABORTING

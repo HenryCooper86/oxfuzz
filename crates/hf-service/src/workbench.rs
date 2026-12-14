@@ -1407,7 +1407,7 @@ fn issue_description(crash: &Crash, target: Option<&TargetCandidate>) -> String 
     if crash.summary.is_empty() {
         body.push_str("Crash found by oxfuzz.\n\n");
     } else {
-        body.push_str(&crash.summary);
+        body.push_str(&crate::advisory::public_text(&crash.summary, crash, target));
         body.push_str("\n\n");
     }
     body.push_str("## Fuzzing Context\n\n");
@@ -1415,6 +1415,7 @@ fn issue_description(crash: &Crash, target: Option<&TargetCandidate>) -> String 
     if !project_root.is_empty() {
         let _ = writeln!(body, "- Project: `{project_root}`");
     }
+    let _ = writeln!(body, "- Weakness: {}", crate::report::weakness_label(crash));
     let _ = writeln!(body, "- Crash kind: `{:?}`", crash.kind);
     let _ = writeln!(body, "- Severity: `{severity}`");
     let _ = writeln!(body, "- Crash id: `{}`", crash.id);
@@ -1424,15 +1425,12 @@ fn issue_description(crash: &Crash, target: Option<&TargetCandidate>) -> String 
     if !crash.stack_signature.is_empty() {
         let _ = writeln!(body, "- Stack signature: `{}`", crash.stack_signature);
     }
-    // A drafted report may quote the host path of the input or the project
-    // (an older fallback did); the tracker gets their last components.
-    let public = |text: &str| {
-        let mut text = text.replace(&crash.input_path.display().to_string(), &input_name);
-        if let Some(target) = target {
-            text = text.replace(&target.project_root.display().to_string(), "<project>");
-        }
-        text
-    };
+    let public = |text: &str| crate::advisory::public_text(text, crash, target);
+    let input = crate::finding_evidence::InputPreview::read(&crash.input_path);
+    let sections = crate::advisory::finding_sections(crash, target, input.as_ref());
+    if !sections.is_empty() {
+        let _ = write!(body, "\n{}\n", sections.trim_end());
+    }
     if let Some(report) = &crash.bug_report {
         body.push_str("\n## Draft Bug Report\n\n");
         body.push_str(&public(&report.summary));
@@ -1449,13 +1447,14 @@ fn issue_description(crash: &Crash, target: Option<&TargetCandidate>) -> String 
         let _ = writeln!(
             body,
             "\n## Reproduce\n\n`oxfuzz repro <project> --target {} --crash {}` exports a \
-             self-contained bundle: the harness, the input and the build.",
+             self-contained bundle: the harness, the input, the build, and an advisory that \
+             needs no oxfuzz to follow.",
             target.symbol, crash.id
         );
     }
     if let Some(casr) = &crash.casr {
         body.push_str("\n## CASR Stack\n\n```text\n");
-        body.push_str(&casr.stack.join("\n"));
+        body.push_str(&public(&casr.stack.join("\n")));
         body.push_str("\n```\n");
     }
     // Hidden dedup marker (HTML comment, invisible in rendered markdown) so a
@@ -1877,6 +1876,8 @@ mod tests {
             summary: "heap-buffer-overflow".to_owned(),
             minimized: false,
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: None,
             bug_report: None,
             casr: None,
@@ -1908,7 +1909,7 @@ mod tests {
         assert!(!body.contains("/Users/someone"), "{body}");
         assert!(body.contains("crash-abc"), "{body}");
         assert!(
-            body.contains("### Stack\n\n```text\n#0 parse_widget /work/widget.c:12\n```"),
+            body.contains("### Stack\n\n```text\n#0 parse_widget widget.c:12\n```"),
             "{body}"
         );
         assert!(
@@ -1934,6 +1935,8 @@ mod tests {
             summary: "frameless fault".to_owned(),
             minimized: false,
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: None,
             bug_report: None,
             casr: None,
@@ -2139,6 +2142,8 @@ mod one_finding_per_bug_tests {
     fn crash(target: Uuid, run: u128, line: &str) -> Crash {
         Crash {
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: None,
             id: Uuid::new_v4(),
             run_id: Uuid::from_u128(run),

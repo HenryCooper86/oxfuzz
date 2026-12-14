@@ -174,6 +174,8 @@ mod tests {
     fn crash(crashline: &str, frames: &[&str]) -> Crash {
         Crash {
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: None,
             id: Uuid::new_v4(),
             run_id: Uuid::nil(),

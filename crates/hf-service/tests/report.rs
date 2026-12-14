@@ -42,6 +42,8 @@ fn sample_target() -> TargetCandidate {
 fn sample_crash() -> Crash {
     Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::nil(),
         run_id: Uuid::nil(),
@@ -101,6 +103,8 @@ fn populated() -> ReportData {
         }),
         crashes: vec![sample_crash()],
         earlier_findings: vec![],
+        inputs: std::collections::HashMap::new(),
+        verdicts: std::collections::HashMap::new(),
         coverage: Some(CoverageSummary {
             lines_covered: 120,
             lines_total: 200,
@@ -563,6 +567,8 @@ fn empty_report_is_honest_not_fabricated() {
         run: None,
         crashes: vec![],
         earlier_findings: vec![],
+        inputs: std::collections::HashMap::new(),
+        verdicts: std::collections::HashMap::new(),
         coverage: None,
         covered_functions: 0,
         corpus: CorpusStats::default(),
@@ -686,6 +692,8 @@ fn zero_crash_narrative_sentence_is_assembled_correctly() {
         run: None,
         crashes: vec![],
         earlier_findings: vec![],
+        inputs: std::collections::HashMap::new(),
+        verdicts: std::collections::HashMap::new(),
         coverage: None,
         covered_functions: 0,
         corpus: CorpusStats::default(),
@@ -1179,4 +1187,163 @@ fn untriaged_crashing_inputs_are_named_rather_than_reported_as_clean() {
         .unwrap();
     assert!(first.contains("Triage"), "{first}");
     assert!(first.contains("1 crashing input"), "{first}");
+}
+
+/// A report whose one finding carries the retained c-ares evidence.
+fn with_evidence() -> ReportData {
+    use hf_core::crash::{FaultSite, SourceExcerpt};
+    let mut data = populated();
+    let crash = &mut data.crashes[0];
+    crash.run_id = data.run.as_ref().unwrap().id;
+    crash.fault = hf_crash::fault_facts(include_str!(
+        "../../hf-crash/tests/fixtures/sanitizer/c_ares_heap_write.txt"
+    ));
+    crash.source_excerpts = vec![SourceExcerpt {
+        site: FaultSite::Access,
+        function: Some("ares_create_query".to_owned()),
+        file: "ares_create_query.c".to_owned(),
+        first_line: 200,
+        line: 201,
+        text: "      q += QFIXEDSZ;\n      memset(q, 0, EDNSFIXEDSZ);".to_owned(),
+    }];
+    data.inputs.insert(
+        crash.id,
+        hf_service::finding_evidence::InputPreview {
+            name: "crash-1.min".to_owned(),
+            size: 2,
+            sha256: Some("ab".repeat(32)),
+            head: b"\\.".to_vec(),
+        },
+    );
+    data
+}
+
+const MARKED_LINE: &str = ">   201 |       memset(q, 0, EDNSFIXEDSZ);";
+
+#[test]
+fn a_finding_shows_the_fault_the_source_the_input_and_a_command() {
+    let md = render_markdown(&with_evidence(), &Labels::english());
+    for expected in [
+        "a write of 11 bytes in `ares_create_query`",
+        "directly after the end of a heap block of 29 bytes",
+        MARKED_LINE,
+        "00000000  5c 2e",
+        "oxfuzz repro /proj --target parse_header --engine libfuzzer --lang c --crash ",
+    ] {
+        assert!(md.contains(expected), "missing {expected:?}: {md}");
+    }
+}
+
+#[test]
+fn a_chinese_report_states_the_same_evidence() {
+    let md = render_markdown(&with_evidence(), &Labels::for_language(ReportLanguage::Zh));
+    for expected in ["29 字节的堆内存块", MARKED_LINE, "00000000  5c 2e"] {
+        assert!(md.contains(expected), "missing {expected:?}: {md}");
+    }
+    assert!(!md.contains("What happened."), "{md}");
+}
+
+#[test]
+fn evidence_a_model_drops_is_restored_once() {
+    let data = with_evidence();
+    let labels = Labels::english();
+    let fixed = ensure_required_evidence("# Report\n\nAll good.", &data, &labels);
+    assert_eq!(fixed.matches(MARKED_LINE).count(), 1, "{fixed}");
+    assert!(fixed.contains("## Finding Evidence"), "{fixed}");
+
+    let facts = render_markdown(&data, &labels);
+    let kept = ensure_required_evidence(&facts, &data, &labels);
+    assert_eq!(kept.matches(MARKED_LINE).count(), 1, "{kept}");
+    assert!(!kept.contains("## Finding Evidence"), "{kept}");
+}
+
+#[test]
+fn a_replay_command_quotes_a_path_with_spaces() {
+    let mut data = with_evidence();
+    data.project = "/Users/a b/it's".to_owned();
+    let md = render_markdown(&data, &Labels::english());
+    assert!(
+        md.contains(r"oxfuzz repro '/Users/a b/it'\''s' --target"),
+        "{md}"
+    );
+}
+
+/// The composer once answered a missing root cause with three candidates.
+#[test]
+fn the_composer_is_told_to_derive_one_cause_from_the_evidence() {
+    let data = with_evidence();
+    let facts = render_markdown(&data, &Labels::english());
+    let prompt = report_user_prompt(&facts, &data, ReportLanguage::En);
+    assert!(prompt.contains("instead of listing possible ones"));
+    assert!(prompt.contains(MARKED_LINE));
+}
+
+/// "original 0/3" claims three replays that did not crash. None had started.
+#[test]
+fn replays_that_never_started_are_not_counted_as_clean() {
+    use hf_core::crash::{CrashReplayObservation, CrashReproduction};
+    let observation = |error: Option<&str>| CrashReplayObservation {
+        exit_code: error.is_none().then_some(0),
+        termination: None,
+        log: String::new(),
+        matches_reference: false,
+        error: error.map(str::to_owned),
+    };
+    let render = |original: Vec<CrashReplayObservation>| {
+        let mut data = populated();
+        data.crashes[0].reproduction = Some(CrashReproduction {
+            version: 1,
+            run_id: data.crashes[0].run_id,
+            crash_id: data.crashes[0].id,
+            requested_runs: 2,
+            reference_log: None,
+            original_input: PathBuf::new(),
+            original_sha256: String::new(),
+            candidate_input: PathBuf::new(),
+            candidate_sha256: String::new(),
+            binary_sha256: String::new(),
+            image: String::new(),
+            original,
+            candidate: vec![],
+            confirmed: false,
+        });
+        render_markdown(&data, &Labels::english())
+    };
+    let none = render(vec![observation(Some("No such image")); 2]);
+    assert!(
+        none.contains("not tested, because no replay could run"),
+        "{none}"
+    );
+    assert!(!none.contains("0/2"), "{none}");
+    let some = render(vec![observation(None), observation(Some("No such image"))]);
+    assert!(some.contains("original 0/1"), "{some}");
+    assert!(some.contains("1 more could not run"), "{some}");
+}
+
+#[test]
+fn a_model_verdict_is_shown_as_an_opinion() {
+    let mut data = with_evidence();
+    let id = data.crashes[0].id;
+    data.verdicts.insert(
+        id,
+        hf_service::CrashVerdict {
+            reproduces_deterministically: true,
+            likely_target_bug: false,
+            broken_precondition: Some("text must end in NUL".to_owned()),
+            confidence: hf_service::Confidence::Medium,
+            reasons: vec!["No caller passes an unterminated buffer.".to_owned()],
+        },
+    );
+    let md = render_markdown(&data, &Labels::english());
+    assert!(
+        md.contains(
+            "**Model review (advisory).** Judged an artifact of the harness or its setup, with \
+             medium confidence. Precondition the harness breaks: text must end in NUL. No caller \
+             passes an unterminated buffer."
+        ),
+        "{md}"
+    );
+    let zh = render_markdown(&data, &Labels::chinese());
+    assert!(zh.contains("模型评审（仅供参考）"), "{zh}");
+    assert!(zh.contains("测试驱动违反的前置条件：text must end in NUL。"));
 }

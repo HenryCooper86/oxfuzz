@@ -1,0 +1,30 @@
+=================================================================
+==19==ERROR: AddressSanitizer: heap-use-after-free on address 0x502000000013 at pc 0xaaaae380066c bp 0xffffe5da5740 sp 0xffffe5da5738
+READ of size 1 at 0x502000000013 thread T0
+    #0 0xaaaae3800668 in use_after /work/t.c:13:83
+    #1 0xaaaae3800aa0 in main /work/t.c:23:20
+    #2 0xffffb2cc84c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #3 0xffffb2cc8594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #4 0xaaaae3723eac in _start (/work/ta+0x33eac) (BuildId: 4608aeef34c534e838de994a50a2f11a9f7729f6)
+
+0x502000000013 is located 3 bytes inside of 8-byte region [0x502000000010,0x502000000018)
+freed by thread T0 here:
+    #0 0xaaaae37c2828 in free (/work/ta+0xd2828) (BuildId: 4608aeef34c534e838de994a50a2f11a9f7729f6)
+    #1 0xaaaae38005f4 in drop /work/t.c:12:48
+    #2 0xaaaae380061c in use_after /work/t.c:13:67
+    #3 0xaaaae3800aa0 in main /work/t.c:23:20
+    #4 0xffffb2cc84c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #5 0xffffb2cc8594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #6 0xaaaae3723eac in _start (/work/ta+0x33eac) (BuildId: 4608aeef34c534e838de994a50a2f11a9f7729f6)
+
+previously allocated by thread T0 here:
+    #0 0xaaaae37c2ac4 in malloc (/work/ta+0xd2ac4) (BuildId: 4608aeef34c534e838de994a50a2f11a9f7729f6)
+    #1 0xaaaae3800574 in make /work/t.c:11:56
+    #2 0xaaaae3800610 in use_after /work/t.c:13:59
+    #3 0xaaaae3800aa0 in main /work/t.c:23:20
+    #4 0xffffb2cc84c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #5 0xffffb2cc8594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #6 0xaaaae3723eac in _start (/work/ta+0x33eac) (BuildId: 4608aeef34c534e838de994a50a2f11a9f7729f6)
+
+SUMMARY: AddressSanitizer: heap-use-after-free /work/t.c:13:83 in use_after
+==19==ABORTING

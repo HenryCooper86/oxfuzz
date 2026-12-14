@@ -22,6 +22,8 @@ async fn store_with_crash() -> (tempfile::TempDir, Store, Crash) {
     store.insert_run(&run).await.unwrap();
     let crash = Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id: run.id,

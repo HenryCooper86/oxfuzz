@@ -139,6 +139,8 @@ fn ingest_with_mode(
             .map_or(CrashOrigin::Unknown, crate::frames::crash_origin);
         crashes.push(Crash {
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: None,
             id: Uuid::new_v4(),
             run_id,
@@ -260,6 +262,8 @@ pub fn ingest_syzkaller(
         let summary = read_description(&bug_dir).unwrap_or_else(|| parsed.title.clone());
         result.crashes.push(Crash {
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: None,
             id: Uuid::new_v4(),
             run_id,

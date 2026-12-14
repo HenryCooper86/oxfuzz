@@ -30,6 +30,8 @@ enum MinimizeOutcome {
     LeakPids,
     UbsanAddresses,
     DifferentUbsanClass,
+    /// The image the run was pinned to no longer exists.
+    ImageMissing,
 }
 
 struct MinimizeRuntime {
@@ -79,6 +81,9 @@ impl RuntimeAdapter for MinimizeRuntime {
             return Err(hf_core::error::ClassifiedError::Sandbox(
                 "CASR unavailable in test".to_owned(),
             ));
+        }
+        if matches!(self.outcome, MinimizeOutcome::ImageMissing) && options.image.is_some() {
+            return Err(ClassifiedError::Sandbox("No such image".to_owned()));
         }
         if let Some(output) = cmd
             .iter()
@@ -157,11 +162,11 @@ impl RuntimeAdapter for MinimizeRuntime {
                 "ERROR: AddressSanitizer: heap-buffer-overflow\n    #0 0x4f2b10 in different_failure /work/parse.c:9:2".to_owned()
             } else {
                 format!(
-                    "ERROR: AddressSanitizer: heap-buffer-overflow\n    #0 0x4f2a80 in parse_input /work/parse.c:1:2\n{}",
+                    "ERROR: AddressSanitizer: heap-buffer-overflow\nREAD of size 1 at 0x10\n    #0 0x4f2a80 in parse_input /work/parse.c:1:2\n\n{}\n",
                     if minimized_replay {
-                        "candidate replay"
+                        "0x10 is located 0 bytes after 1-byte region [0x0f,0x10)\ncandidate replay"
                     } else {
-                        "original replay"
+                        "0x10 is located 0 bytes after 16-byte region [0x00,0x10)\noriginal replay"
                     }
                 )
             },
@@ -586,4 +591,63 @@ async fn distinct_ubsan_categories_do_not_confirm_each_other() {
         .unwrap();
     assert!(!crashes[0].minimized);
     assert!(!crashes[0].reproduction.as_ref().unwrap().confirmed);
+}
+
+/// Re-triaging c-ares on 2026-12-14, after its sandbox image had been rebuilt,
+/// replaced a confirmed two-byte reproducer with "original 0/3".
+#[tokio::test]
+async fn replays_that_cannot_run_keep_an_earlier_confirmation() {
+    let fixture = fixture("minimize-image-missing").await;
+    for outcome in [MinimizeOutcome::Success, MinimizeOutcome::ImageMissing] {
+        let service = ServiceContainer::new(Arc::new(MinimizeRuntime::new(outcome)), None)
+            .with_store(Arc::clone(&fixture.store));
+        service
+            .triage_run(
+                &fixture.project,
+                &fixture.target.symbol,
+                fixture.run.id,
+                hf_service::AiPolicy::Off,
+            )
+            .await
+            .unwrap();
+        let persisted = fixture
+            .store
+            .list_crashes_by_run(fixture.run.id)
+            .await
+            .unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert!(persisted[0].reproduction.as_ref().unwrap().confirmed);
+        assert!(persisted[0].minimized);
+        assert_eq!(std::fs::read(&persisted[0].input_path).unwrap(), b"x");
+        // The facts describe the one-byte input, not the one it came from.
+        let region = persisted[0].fault.as_ref().unwrap().region.as_ref();
+        assert_eq!(region.unwrap().size, 1);
+    }
+}
+
+/// Replays that did run still overrule an earlier confirmation.
+#[tokio::test]
+async fn a_later_clean_replay_replaces_an_earlier_confirmation() {
+    let fixture = fixture("minimize-later-clean").await;
+    for (outcome, confirmed) in [
+        (MinimizeOutcome::Success, true),
+        (MinimizeOutcome::CleanReplay, false),
+    ] {
+        let service = ServiceContainer::new(Arc::new(MinimizeRuntime::new(outcome)), None)
+            .with_store(Arc::clone(&fixture.store));
+        let crashes = service
+            .triage_run(
+                &fixture.project,
+                &fixture.target.symbol,
+                fixture.run.id,
+                hf_service::AiPolicy::Off,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            crashes[0].reproduction.as_ref().unwrap().confirmed,
+            confirmed
+        );
+        assert_eq!(crashes[0].minimized, confirmed);
+    }
 }

@@ -193,6 +193,10 @@ pub enum Confidence {
 pub struct CrashVerdict {
     pub reproduces_deterministically: bool,
     pub likely_target_bug: bool,
+    /// The condition of the target's API the harness breaks, when the verifier
+    /// blames the harness for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broken_precondition: Option<String>,
     pub confidence: Confidence,
     pub reasons: Vec<String>,
 }
@@ -211,21 +215,35 @@ pub fn parse_crash_verdict(text: &str) -> Option<CrashVerdict> {
         #[serde(default)]
         likely_target_bug: bool,
         #[serde(default)]
+        broken_precondition: Option<String>,
+        #[serde(default)]
         confidence: String,
         #[serde(default)]
         reasons: Vec<String>,
     }
 
     let raw: Raw = serde_json::from_str(extract_json_object(text)?).ok()?;
+    let broken_precondition = raw
+        .broken_precondition
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
     let confidence = match raw.confidence.trim().to_ascii_lowercase().as_str() {
         "high" => Confidence::High,
         "medium" | "med" => Confidence::Medium,
         // Unknown or missing confidence is conservatively the lowest.
         _ => Confidence::Low,
     };
+    // A verdict that calls the crash genuine and blames the harness for it
+    // contradicts itself, so it carries no weight.
+    let confidence = if raw.likely_target_bug && broken_precondition.is_some() {
+        Confidence::Low
+    } else {
+        confidence
+    };
     Some(CrashVerdict {
         reproduces_deterministically: raw.reproduces_deterministically,
         likely_target_bug: raw.likely_target_bug,
+        broken_precondition,
         confidence,
         reasons: raw.reasons,
     })
@@ -254,6 +272,29 @@ mod tests {
             binary_sha256: None,
             run_id: None,
         }
+    }
+
+    #[test]
+    fn a_broken_precondition_is_kept_and_a_contradiction_weighs_nothing() {
+        let verdict = |genuine: bool, precondition: &str| {
+            parse_crash_verdict(&format!(
+                "{{\"likely_target_bug\": {genuine}, \"broken_precondition\": \
+                 \"{precondition}\", \"confidence\": \"high\"}}"
+            ))
+            .unwrap()
+        };
+        let artifact = verdict(false, "text must end in NUL");
+        assert_eq!(
+            artifact.broken_precondition.as_deref(),
+            Some("text must end in NUL")
+        );
+        assert_eq!(artifact.confidence, Confidence::High);
+        assert_eq!(verdict(true, "  ").broken_precondition, None);
+        assert_eq!(verdict(true, "").confidence, Confidence::High);
+        assert_eq!(
+            verdict(true, "text must end in NUL").confidence,
+            Confidence::Low
+        );
     }
 
     #[test]

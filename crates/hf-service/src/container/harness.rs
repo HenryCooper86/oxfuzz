@@ -1166,11 +1166,16 @@ impl ServiceContainer {
         };
         let provider = LlmProviderBridge::new(pool)
             .with_diagnostics(Arc::clone(&self.diagnostics), "harness_repair");
+        // The same evidence the draft had, retained again for this dispatch.
+        let inputs = self
+            .draft_inputs(&candidate.project_root, candidate)
+            .await?;
         match hf_harness::repair(
             candidate,
             engine,
             source,
             diagnostics,
+            &inputs.context(),
             sanitizer,
             Box::new(provider),
         )
@@ -2184,11 +2189,13 @@ impl ServiceContainer {
         })?;
         let provider = LlmProviderBridge::new(pool)
             .with_diagnostics(Arc::clone(&self.diagnostics), "harness_refine");
+        let inputs = self.draft_inputs(project, &candidate).await?;
         let refined = hf_harness::refine(
             &candidate,
             engine,
             &current_source,
             &uncovered,
+            &inputs.context(),
             active_sanitizer,
             Box::new(provider),
         )
@@ -2894,6 +2901,21 @@ impl ServiceContainer {
             }),
         )
         .await
+    }
+
+    /// Whether one smoke run entered the target, or `None` when that was not
+    /// measured.
+    #[cfg(feature = "harness-tournament")]
+    async fn measured_target_entry(&self, target: &str, run_id: Option<Uuid>) -> Option<bool> {
+        use super::function_coverage::TargetEntryEvidence;
+
+        // An unreadable profile ranks as an unmeasured one; promotion reads the
+        // same evidence again and reports the failure.
+        match self.target_entry_evidence(target, run_id?).await.ok()? {
+            TargetEntryEvidence::Entered => Some(true),
+            TargetEntryEvidence::NotEntered => Some(false),
+            TargetEntryEvidence::Unverified => None,
+        }
     }
 
     /// Refuse promotion when the exact smoke run's retained profile shows the
@@ -3838,6 +3860,9 @@ impl ServiceContainer {
                             verdict: outcome.verdict.level,
                             execs_per_sec: outcome.summary.execs_per_sec,
                             crashes: outcome.summary.crashes,
+                            target_entered: self
+                                .measured_target_entry(&req.target, outcome.summary.run_id)
+                                .await,
                         }),
                         Err(error) => {
                             tracing::warn!(%error, index, "harness tournament smoke failed");

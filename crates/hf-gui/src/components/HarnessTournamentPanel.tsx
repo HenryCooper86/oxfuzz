@@ -113,6 +113,11 @@ export function HarnessTournamentPanel({
                       {t(`harnessTournament.verdict.${candidate.smoke.verdict}`)}
                     </Badge>
                   )}
+                  {candidate.smoke?.target_entered != null && (
+                    <Badge variant={candidate.smoke.target_entered ? "success" : "error"}>
+                      {t(candidate.smoke.target_entered ? "harnessTournament.targetEntered" : "harnessTournament.targetMissed")}
+                    </Badge>
+                  )}
                 </div>
                 <div className="flex flex-wrap gap-x-4 gap-y-1 mt-1 text-xs text-text-muted font-mono">
                   <span>

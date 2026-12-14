@@ -4,6 +4,7 @@ import { groupFindings } from "../lib/findingGroups";
 import { IssueDraft } from "../components/IssueDraft";
 import { Bug, ChevronDown, ChevronRight, Download, FileText, Share2 } from "lucide-react";
 import { Button, Input, SeverityBadge, ViewHeader } from "../components/ui";
+import { FaultSources } from "../components/FaultSources";
 import { FindingProofCard } from "../components/FindingProofCard";
 import { PatchToProofPanel } from "../components/PatchToProofPanel";
 import { PathActions } from "../components/PathActions";
@@ -594,7 +595,7 @@ function ScopedTriageView({ embedded, initialRunId, onNavigate }: { embedded: bo
         <div className="surface-card flex-1 min-w-0" style={{ padding: "var(--space-md)" }}>
           {detailLoading && <div role="status" className="text-xs text-text-muted">{t("triage.loadingFinding")}</div>}
           {detailError && <div role="alert" className="text-xs" style={{ color: "var(--error)" }}>{t("triage.findingUnavailable", { id: selection?.findingId ?? "", error: detailError })}</div>}
-          {activeFinding && <CrashDetail item={activeFinding} verdict={verdicts[activeFinding.crash.id]} onVerify={() => void verifyCrash(activeFinding)} onUsageReview={(accepted) => void reviewUsage(activeFinding, accepted)} reviewingUsage={reviewingUsage} actionBusy={actionsBusy} />}
+          {activeFinding && <CrashDetail item={activeFinding} verdict={verdicts[activeFinding.crash.id] ?? activeFinding.verdict} onVerify={() => void verifyCrash(activeFinding)} onUsageReview={(accepted) => void reviewUsage(activeFinding, accepted)} reviewingUsage={reviewingUsage} actionBusy={actionsBusy} />}
         </div>
       </div>}
       {reportMd !== null && <Suspense fallback={null}><ReportPreview markdown={reportMd} onClose={() => setReportMd(null)} onExport={(format) => void exportReport(format)} formats={formats} /></Suspense>}
@@ -605,7 +606,7 @@ function ScopedTriageView({ embedded, initialRunId, onNavigate }: { embedded: bo
 }
 
 function CrashDetail({ item, verdict, onVerify, onUsageReview, reviewingUsage, actionBusy }: { item: FindingReviewItem; verdict: CrashVerdict | "loading" | "none" | undefined; onVerify: () => void; onUsageReview: (accepted: boolean) => void; reviewingUsage: boolean; actionBusy: boolean }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { crash } = item;
   // Fix verification is a deliberate next step, not part of reading a crash.
   const [verifyingFix, setVerifyingFix] = useState(false);
@@ -630,6 +631,8 @@ function CrashDetail({ item, verdict, onVerify, onUsageReview, reviewingUsage, a
     <div className="flex items-center gap-2"><span className="text-xs px-2 py-1 rounded-sm font-medium" style={{ background: "var(--error-subtle)", color: "var(--error)" }}>{crash.kind}</span>{crash.casr && <SeverityBadge severity={crash.casr.severity} title={crash.casr.severity_short || crash.casr.severity} />}{isRedactedPath(crash.input_path) && !crash.name ? <span className="flex-1" /> : <span className="text-xs text-text-muted font-mono truncate min-w-0 flex-1" title={crash.input_path}>{fileRowName(crash.name, crash.input_path)}</span>}{!isRedactedPath(crash.input_path) && <PathActions path={crash.input_path} />}</div>
     {crash.bug_report ? <div><p className="text-sm font-medium text-accent m-0">{crash.bug_report.title}</p><p className="text-xs text-text-secondary">{crash.bug_report.summary}</p></div>
       : crash.summary && <p className="text-sm text-text-secondary">{crash.summary}</p>}
+    {item.fault_statement && <p data-testid="fault-statement" className="text-sm text-text-primary m-0" style={{ overflowWrap: "anywhere" }}>{item.fault_statement[locale]}</p>}
+    <FaultSources excerpts={crash.source_excerpts ?? []} />
     <div className="text-xs text-text-muted font-mono">{item.target_symbol} · {crash.run_id}</div>
     {/* One finding status: where it stands, what to do next, what it does not show yet. */}
     <div data-testid="finding-status" className="rounded-md text-xs flex flex-col gap-0.5" style={{ padding: "var(--space-sm)", background: "var(--surface-secondary)" }}>
@@ -664,9 +667,11 @@ function CrashDetail({ item, verdict, onVerify, onUsageReview, reviewingUsage, a
           <span className="text-text-muted">{t("triage.confidence", { level: verdict.confidence })}</span>
           {verdict.reproduces_deterministically && <span className="text-text-muted">· {t("triage.reproduces")}</span>}
         </div>
+        {verdict.broken_precondition && <span className="text-text-secondary">{t("triage.brokenPrecondition", { text: verdict.broken_precondition })}</span>}
         {verdict.reasons.length > 0 && <ul className="text-text-secondary" style={{ paddingLeft: 16, listStyleType: "disc" }}>
           {verdict.reasons.map((reason) => <li key={reason}>{reason}</li>)}
         </ul>}
+        <div><Button size="sm" variant="ghost" onClick={onVerify} disabled={actionBusy || !item.latest_scoped_actions_allowed} title={item.latest_scoped_action_reason ?? undefined}>{t("triage.verifyAgain")}</Button></div>
       </div>}
     </div>
     <div className="border-t border-border pt-3 flex flex-col gap-2">

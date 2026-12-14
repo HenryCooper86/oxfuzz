@@ -11,6 +11,8 @@ use uuid::Uuid;
 fn crash(kind: CrashKind, severity: CrashSeverity, short: &str) -> Crash {
     Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::nil(),
         run_id: Uuid::nil(),

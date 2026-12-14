@@ -14,6 +14,7 @@ mod reachability;
 pub mod scanner;
 #[cfg(feature = "semgrep-enrichment")]
 pub mod semgrep;
+pub mod usage;
 
 pub use main_language::main_language;
 pub use scanner::{discover, discover_with_signals, discoverable_source_files};

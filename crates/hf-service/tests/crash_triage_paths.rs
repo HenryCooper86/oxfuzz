@@ -914,8 +914,9 @@ Usage for fuzzing: honggfuzz -P [flags] -- /work/runs/input/harness
 LLVM Profile Error: Failed to write file \"default.profraw\": Read-only file system
 ";
 
-/// Replays every crash input cleanly, with CASR unavailable.
-struct CleanReplayRuntime;
+/// Replays every crash input cleanly, printing the given text, with CASR
+/// unavailable.
+struct CleanReplayRuntime(&'static str);
 
 #[async_trait]
 impl RuntimeAdapter for CleanReplayRuntime {
@@ -960,7 +961,7 @@ impl RuntimeAdapter for CleanReplayRuntime {
             return Ok(timed_out(cwd));
         }
         if cmd.len() == 2 {
-            return Ok(completed(0, "", HONGGFUZZ_CLEAN_REPLAY, cwd));
+            return Ok(completed(0, "", self.0, cwd));
         }
         Ok(completed(0, "", "", cwd))
     }
@@ -979,8 +980,9 @@ async fn a_clean_replay_keeps_the_classification_of_the_engine_report() {
         .join(fixture.run_id.to_string())
         .join("out");
     std::fs::write(out_dir.join("HONGGFUZZ.REPORT.TXT"), HONGGFUZZ_REPORT).unwrap();
-    let container = ServiceContainer::new(Arc::new(CleanReplayRuntime), None)
-        .with_store(Arc::clone(&fixture.store));
+    let container =
+        ServiceContainer::new(Arc::new(CleanReplayRuntime(HONGGFUZZ_CLEAN_REPLAY)), None)
+            .with_store(Arc::clone(&fixture.store));
 
     let crashes = container
         .triage_run(
@@ -1824,4 +1826,130 @@ async fn an_afl_run_without_crashes_does_not_start_casr() {
 
     assert!(crashes.is_empty(), "{crashes:?}");
     assert_eq!(runtime.casr_runs.load(Ordering::SeqCst), 0);
+}
+
+/// CASR reports one crash whose casrep carries the sanitizer output it saw.
+struct CasrWithSanitizerReportRuntime;
+
+#[async_trait]
+impl RuntimeAdapter for CasrWithSanitizerReportRuntime {
+    async fn resolve_image_reference(
+        &self,
+        _image: &str,
+    ) -> Result<Option<hf_core::runtime::ImmutableImageReference>, ClassifiedError> {
+        Ok(Some(hf_test_utils::immutable_test_image()?))
+    }
+
+    async fn run_command(
+        &self,
+        cmd: &[String],
+        cwd: &Path,
+        limits: &ResourceLimits,
+    ) -> Result<CommandResult, ClassifiedError> {
+        self.run_command_opts(cmd, cwd, limits, &SandboxOptions::default())
+            .await
+    }
+
+    async fn write_file(&self, _path: &Path, _content: &str) -> Result<(), ClassifiedError> {
+        Ok(())
+    }
+
+    async fn read_file(&self, _path: &Path) -> Result<String, ClassifiedError> {
+        Ok(String::new())
+    }
+
+    async fn run_command_opts(
+        &self,
+        cmd: &[String],
+        cwd: &Path,
+        _limits: &ResourceLimits,
+        opts: &SandboxOptions,
+    ) -> Result<CommandResult, ClassifiedError> {
+        if is_casr(cmd) {
+            let report: Vec<&str> =
+                include_str!("../../hf-crash/tests/fixtures/sanitizer/c_ares_heap_write.txt")
+                    .lines()
+                    .collect();
+            let casrep = serde_json::json!({
+                "CrashSeverity": {
+                    "Type": "EXPLOITABLE",
+                    "ShortDescription": "heap-buffer-overflow(write)",
+                },
+                "CrashLine": "/work/ares_create_query.c:201:7",
+                "Stacktrace": report.iter().filter(|line| line.trim_start().starts_with('#'))
+                    .take(9).collect::<Vec<_>>(),
+                "AsanReport": report,
+            });
+            let host = &casr_out_mount(opts).host_path;
+            std::fs::write(host.join("crash-a.casrep"), casrep.to_string()).unwrap();
+            return Ok(completed(0, "", "", cwd));
+        }
+        if is_minimize(cmd) {
+            return Ok(timed_out(cwd));
+        }
+        Ok(completed(0, "", "", cwd))
+    }
+}
+
+/// The c-ares report of 2026-11-27 listed three guesses for a root cause whose
+/// sizes and allocation site CASR had already handed over.
+#[tokio::test]
+async fn triage_keeps_what_the_sanitizer_measured() {
+    let fixture = triage_fixture("casr-fault-facts", &["crash-a".to_owned()]).await;
+    let container = ServiceContainer::new(Arc::new(CasrWithSanitizerReportRuntime), None)
+        .with_store(Arc::clone(&fixture.store));
+    container
+        .triage_run(
+            &fixture.project,
+            &fixture.symbol,
+            fixture.run_id,
+            hf_service::AiPolicy::Off,
+        )
+        .await
+        .unwrap();
+
+    let persisted = fixture
+        .store
+        .list_crashes_by_run(fixture.run_id)
+        .await
+        .unwrap();
+    let fault = persisted[0].fault.as_ref().expect("facts are persisted");
+    assert_eq!(fault.access_size, Some(11));
+    assert_eq!(fault.region.as_ref().map(|region| region.size), Some(29));
+    assert_eq!(fault.allocation_frames[0].line, 133);
+}
+
+/// libtiff, 2026-12-01: an input that replayed cleanly became the finding
+/// `TIFFReadDirectory: IO error during reading of "Compression"`, a message the
+/// parser prints about every malformed file.
+#[tokio::test]
+async fn program_output_of_a_clean_replay_does_not_title_a_finding() {
+    let fixture = triage_fixture("clean-replay-title", &["crash-a".to_owned()]).await;
+    let container = ServiceContainer::new(
+        Arc::new(CleanReplayRuntime(
+            "TIFFReadDirectory: IO error during reading of \"Compression\".\n",
+        )),
+        None,
+    )
+    .with_store(Arc::clone(&fixture.store));
+    let crashes = container
+        .triage_run(
+            &fixture.project,
+            &fixture.symbol,
+            fixture.run_id,
+            hf_service::AiPolicy::Off,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        crashes.len(),
+        1,
+        "the input is kept for a person to look at"
+    );
+    assert!(
+        crashes[0].summary.contains("did not fault"),
+        "{}",
+        crashes[0].summary
+    );
+    assert!(!crashes[0].summary.contains("TIFFReadDirectory"));
 }

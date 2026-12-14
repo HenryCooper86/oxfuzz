@@ -19,6 +19,8 @@ async fn store_with_crash(project: &str) -> (tempfile::TempDir, Store, Crash) {
     store.insert_run(&run).await.unwrap();
     let crash = Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id: run.id,
@@ -69,6 +71,8 @@ async fn reconnecting_keeps_the_duplicate_crash_that_has_a_draft() {
     // crashes as orphans.
     let crash = |id: &str| Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::parse_str(id).unwrap(),
         run_id: run.id,

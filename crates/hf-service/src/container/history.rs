@@ -1097,6 +1097,8 @@ mod project_artifact_tests {
             run_ids.push(run.id);
             let crash = Crash {
                 control_replay: None,
+                fault: None,
+                source_excerpts: Vec::new(),
                 reproduction: None,
                 id: Uuid::new_v4(),
                 run_id: run.id,

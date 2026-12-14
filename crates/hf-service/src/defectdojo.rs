@@ -628,6 +628,8 @@ mod tests {
     fn base_crash() -> Crash {
         Crash {
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: None,
             id: Uuid::nil(),
             run_id: Uuid::nil(),

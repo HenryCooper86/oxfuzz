@@ -35,13 +35,13 @@ pub(super) struct TargetDefinition {
 }
 
 /// One project file read for prompt context.
-struct ProjectFile {
+pub(super) struct ProjectFile {
     /// Path relative to the canonical project root.
-    relative_file: String,
+    pub(super) relative_file: String,
     /// SHA-256 of the complete file.
     sha256: String,
     /// The file as text (invalid UTF-8 replaced).
-    text: String,
+    pub(super) text: String,
 }
 
 /// Read `path` (relative to `canonical_root`, or absolute) as prompt context.
@@ -49,7 +49,7 @@ struct ProjectFile {
 /// Returns `None` when the file resolves outside the project (including
 /// through a symlink or `..`), is not a regular file, exceeds
 /// [`MAX_TARGET_SOURCE_FILE_BYTES`], or cannot be read.
-fn read_project_file(canonical_root: &Path, path: &Path) -> Option<ProjectFile> {
+pub(super) fn read_project_file(canonical_root: &Path, path: &Path) -> Option<ProjectFile> {
     let path = canonical_root.join(path);
     let resolved = std::fs::canonicalize(&path).ok()?;
     if !resolved.starts_with(canonical_root) {
@@ -135,7 +135,7 @@ pub(super) struct DeclaringHeader {
 }
 
 /// Whether `extension` names a C or C++ header.
-fn is_header_extension(extension: &str) -> bool {
+pub(super) fn is_header_extension(extension: &str) -> bool {
     matches!(extension, "h" | "hh" | "hpp" | "hxx")
 }
 
@@ -255,7 +255,7 @@ pub(super) struct CrashSite {
     pub(super) first_line: u32,
     /// The faulting line.
     pub(super) crash_line: u32,
-    /// Lines `first_line` through `crash_line + CRASH_SITE_RADIUS`.
+    /// The lines from `first_line` through the radius past `crash_line`.
     pub(super) excerpt: String,
 }
 
@@ -264,13 +264,23 @@ pub(super) struct CrashSite {
 /// `canonical_root`. `None` when the file is outside the project, unreadable,
 /// or shorter than `line`.
 pub(super) fn read_crash_site(canonical_root: &Path, file: &str, line: u32) -> Option<CrashSite> {
+    read_source_site(canonical_root, file, line, CRASH_SITE_RADIUS)
+}
+
+/// [`read_crash_site`] with `radius` lines shown on each side.
+pub(super) fn read_source_site(
+    canonical_root: &Path,
+    file: &str,
+    line: u32,
+    radius: u32,
+) -> Option<CrashSite> {
     let path = file.strip_prefix(SANDBOX_PROJECT_PREFIX).unwrap_or(file);
     let project_file = read_project_file(canonical_root, Path::new(path))?;
     if usize::try_from(line).ok()? > project_file.text.lines().count() {
         return None;
     }
-    let first = line.saturating_sub(CRASH_SITE_RADIUS).max(1);
-    let last = line.saturating_add(CRASH_SITE_RADIUS);
+    let first = line.saturating_sub(radius).max(1);
+    let last = line.saturating_add(radius);
     Some(CrashSite {
         excerpt: line_window(&project_file.text, first, last)?,
         relative_file: project_file.relative_file,
@@ -323,6 +333,14 @@ impl ServiceContainer {
         }
         if rendered.is_empty() || rendered.len() > hf_storage::MAX_TARGET_SOURCE_SECTION_BYTES {
             return Ok(None);
+        }
+        // Callers are extra evidence: when they do not fit beside the
+        // definition, the definition alone is kept.
+        let usage = hf_prompt::render_target_usage_section(
+            &super::target_usage::target_usage(&root, candidate).await,
+        );
+        if rendered.len() + usage.len() <= hf_storage::MAX_TARGET_SOURCE_SECTION_BYTES {
+            rendered.push_str(&usage);
         }
         let record = hf_storage::HarnessTargetSourceRecord {
             id: uuid::Uuid::new_v4(),

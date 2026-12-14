@@ -313,6 +313,8 @@ async fn fixture_with(
     std::fs::write(&crash_path, b"crash").unwrap();
     let crash = Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::new_v4(),
         run_id: run.id,

@@ -1,0 +1,12 @@
+=================================================================
+==15==ERROR: AddressSanitizer: global-buffer-overflow on address 0xaaaadf082b94 at pc 0xaaaadf03036c bp 0xffffc9761ea0 sp 0xffffc9761e98
+READ of size 4 at 0xaaaadf082b94 thread T0
+    #0 0xaaaadf030368 in read_global /work/t.c:5:59
+    #1 0xaaaadf030a7c in main /work/t.c:21:20
+    #2 0xffff921c84c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #3 0xffff921c8594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #4 0xaaaadef53eac in _start (/work/ta+0x33eac) (BuildId: 4608aeef34c534e838de994a50a2f11a9f7729f6)
+
+0xaaaadf082b94 is located 4 bytes after global variable 'table' defined in '/work/t.c:4' (0xaaaadf082b80) of size 16
+SUMMARY: AddressSanitizer: global-buffer-overflow /work/t.c:5:59 in read_global
+==15==ABORTING

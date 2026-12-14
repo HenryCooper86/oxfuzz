@@ -14,6 +14,7 @@
 use std::fmt::Write as _;
 
 mod guidance;
+pub(crate) use guidance::weakness_label;
 
 use hf_core::crash::{Crash, CrashOrigin, CrashSeverity};
 use hf_core::error::ClassifiedError;
@@ -122,6 +123,11 @@ pub struct ReportData {
     /// not re-observe (deduplicated by stack signature, newest run first).
     /// Absent from a run is not fixed, so they stay in the report.
     pub earlier_findings: Vec<Crash>,
+    /// The crash inputs of `crashes` and `earlier_findings` that could be
+    /// read, by crash id.
+    pub inputs: std::collections::HashMap<uuid::Uuid, crate::finding_evidence::InputPreview>,
+    /// The newest model verdict on each crash that has one. Advisory.
+    pub verdicts: std::collections::HashMap<uuid::Uuid, crate::verification::CrashVerdict>,
     /// Line/function/region coverage, if it could be computed.
     pub coverage: Option<CoverageSummary>,
     /// Number of project functions covered by the corpus.
@@ -272,12 +278,22 @@ pub struct Labels {
     pub reproduction_original: &'static str,
     pub reproduction_candidate: &'static str,
     pub reproduction_confirmation: &'static str,
+    /// Stated instead of counts when no replay could start.
+    pub reproduction_not_tested: &'static str,
+    /// Appended to the counts; `{n}` replays could not start.
+    pub reproduction_some_failed: &'static str,
     pub bool_yes: &'static str,
     pub bool_no: &'static str,
     pub stack_trace: &'static str,
     pub bug_report_heading: &'static str,
     pub severity_guess_label: &'static str,
     pub reproduction: &'static str,
+    /// Introduces the command that exports a finding's reproduction bundle.
+    pub replay_bundle: &'static str,
+    /// Heading of the evidence re-appended to a model-composed report.
+    pub finding_evidence_section: &'static str,
+    /// What sets that section apart from the composed text.
+    pub finding_evidence_note: &'static str,
     pub root_cause: &'static str,
     pub suggested_fix: &'static str,
     // CASR exploitability terms. Scaffolding, not data: these are literals the
@@ -475,12 +491,19 @@ impl Labels {
             reproduction_original: "original",
             reproduction_candidate: "candidate",
             reproduction_confirmation: "Confirmation",
+            reproduction_not_tested: "not tested, because no replay could run in the sandbox",
+            reproduction_some_failed: "; {n} more could not run",
             bool_yes: "yes",
             bool_no: "no",
             stack_trace: "Stack trace:",
             bug_report_heading: "Bug report",
             severity_guess_label: "severity guess: ",
             reproduction: "Reproduction:",
+            replay_bundle: "Export a bundle with the harness, this input and the build command:",
+            finding_evidence_section: "Finding Evidence",
+            finding_evidence_note: "Measured by the sanitizer or copied from the run. No model \
+                                    wrote this section; where the text above disagrees with it, \
+                                    this section is right.",
             root_cause: "Root cause:",
             suggested_fix: "Suggested fix:",
             casr_exploitable: "Exploitable",
@@ -673,10 +696,16 @@ impl Labels {
             reproduction_original: "原始输入",
             reproduction_candidate: "候选输入",
             reproduction_confirmation: "确认",
+            reproduction_not_tested: "未测试，沙箱中未能执行任何复现",
+            reproduction_some_failed: "；另有 {n} 次未能执行",
             stack_trace: "堆栈：",
             no_crashes_found: "未发现崩溃，无需分类定级。",
             bug_report_heading: "缺陷报告",
             reproduction: "复现步骤：",
+            replay_bundle: "导出包含测试驱动、该输入与构建命令的复现包：",
+            finding_evidence_section: "发现项证据",
+            finding_evidence_note: "以下内容由检测器测得或直接取自本次运行，并非模型撰写；\
+                                    如与上文不一致，以本节为准。",
             root_cause: "根本原因：",
             suggested_fix: "修复建议：",
             casr_exploitable: "可利用 (Exploitable)",
@@ -1444,7 +1473,7 @@ fn longest_run(value: &str, needle: char) -> usize {
         .0
 }
 
-fn escape_markdown_text(value: &str) -> String {
+pub(crate) fn escape_markdown_text(value: &str) -> String {
     let normalized = normalize_inline(value);
     let mut escaped = String::with_capacity(normalized.len());
     for (index, character) in normalized.chars().enumerate() {
@@ -1459,7 +1488,7 @@ fn escape_markdown_text(value: &str) -> String {
     escaped
 }
 
-fn inline_code(value: &str) -> String {
+pub(crate) fn inline_code(value: &str) -> String {
     let normalized = normalize_inline(value);
     let delimiter = "`".repeat(longest_run(&normalized, '`') + 1);
     let needs_padding = normalized.starts_with('`') || normalized.ends_with('`');
@@ -1471,7 +1500,7 @@ fn table_inline_code(value: &str) -> String {
     inline_code(&normalize_inline(value).replace('|', "\\|"))
 }
 
-fn fenced_code_block(info: &str, value: &str) -> String {
+pub(crate) fn fenced_code_block(info: &str, value: &str) -> String {
     let delimiter = "`".repeat(longest_run(value, '`').max(2) + 1);
     let mut block = format!("{delimiter}{info}\n{value}");
     if !value.ends_with('\n') {
@@ -1490,7 +1519,7 @@ fn render_findings(md: &mut String, data: &ReportData, labels: &Labels) {
         return;
     }
 
-    render_finding_list(md, &data.crashes, 1, labels);
+    render_finding_list(md, data, &data.crashes, 1, labels);
 }
 
 /// Findings earlier runs confirmed and the reported run did not re-observe,
@@ -1521,7 +1550,13 @@ fn render_earlier_findings(
         }
     }
     let _ = writeln!(md);
-    render_finding_list(md, &data.earlier_findings, data.crashes.len() + 1, labels);
+    render_finding_list(
+        md,
+        data,
+        &data.earlier_findings,
+        data.crashes.len() + 1,
+        labels,
+    );
 }
 
 /// Crashing inputs the reported run retained beyond its triaged findings: a
@@ -1538,7 +1573,13 @@ pub(crate) fn untriaged_crashing_inputs(data: &ReportData, harness_defects: usiz
 }
 
 /// A findings table and each finding's detail, numbered from `first`.
-fn render_finding_list(md: &mut String, crashes: &[Crash], first: usize, labels: &Labels) {
+fn render_finding_list(
+    md: &mut String,
+    data: &ReportData,
+    crashes: &[Crash],
+    first: usize,
+    labels: &Labels,
+) {
     let _ = writeln!(
         md,
         "| {} | {} | {} | {} | {} |",
@@ -1562,7 +1603,7 @@ fn render_finding_list(md: &mut String, crashes: &[Crash], first: usize, labels:
     }
     let _ = writeln!(md);
     for (i, c) in crashes.iter().enumerate() {
-        render_crash_detail(md, first + i, c, labels);
+        render_crash_detail(md, data, first + i, c, labels);
     }
 }
 
@@ -1618,21 +1659,44 @@ fn render_reproduction(md: &mut String, crash: &Crash, labels: &Labels) {
         return;
     };
     let assessment = crate::container::crash_confirmation::assess_reproduction(crash, evidence);
+    // A replay that could not start is not a replay that did not crash.
+    let failed = |observations: &[hf_core::crash::CrashReplayObservation]| {
+        observations
+            .iter()
+            .filter(|observation| observation.error.is_some())
+            .count()
+    };
+    let (original_failed, candidate_failed) =
+        (failed(&evidence.original), failed(&evidence.candidate));
+    if original_failed + candidate_failed > 0 && !evidence.any_replay_ran() {
+        let _ = writeln!(
+            md,
+            "- {} `{}`: {}",
+            labels.reproduction_observed, crash.id, labels.reproduction_not_tested
+        );
+        return;
+    }
+    let could_not_run = match original_failed + candidate_failed {
+        0 => String::new(),
+        n => labels
+            .reproduction_some_failed
+            .replace("{n}", &n.to_string()),
+    };
     // The bullet carries the crash id so two crashes that assess identically
     // still render distinct bullets; without it, `ensure_required_evidence`
     // would treat the second crash's bullet as already present and skip its
     // re-injection. Formatting into a String cannot fail; no I/O happens.
     let _ = writeln!(
         md,
-        "- {} `{}`: {} {}/{}; {} {}/{}; {}: {}",
+        "- {} `{}`: {} {}/{}; {} {}/{}; {}: {}{could_not_run}",
         labels.reproduction_observed,
         crash.id,
         labels.reproduction_original,
         assessment.original_matches,
-        evidence.original.len(),
+        evidence.original.len() - original_failed,
         labels.reproduction_candidate,
         assessment.candidate_matches,
-        evidence.candidate.len(),
+        evidence.candidate.len() - candidate_failed,
         labels.reproduction_confirmation,
         if assessment.confirmed {
             labels.bool_yes
@@ -1642,7 +1706,132 @@ fn render_reproduction(md: &mut String, crash: &Crash, labels: &Labels) {
     );
 }
 
-fn render_crash_detail(md: &mut String, n: usize, c: &Crash, labels: &Labels) {
+/// The checkable evidence of one finding: what the sanitizer measured, the
+/// source lines involved, the input bytes, and how to replay it.
+fn finding_evidence_block(data: &ReportData, crash: &Crash, labels: &Labels) -> String {
+    let mut block = crate::finding_evidence::render_evidence(
+        crash,
+        data.inputs.get(&crash.id),
+        labels.language,
+    );
+    if let Some(verdict) = data.verdicts.get(&crash.id) {
+        render_verdict(&mut block, verdict, labels.language);
+    }
+    if let Some(command) = replay_command(data, crash) {
+        let _ = writeln!(block, "{}\n", labels.replay_bundle);
+        let _ = writeln!(block, "{}", fenced_code_block("sh", &command));
+    }
+    block.trim_end().to_owned()
+}
+
+/// The model's verdict on a finding, marked as the opinion it is.
+fn render_verdict(
+    md: &mut String,
+    verdict: &crate::verification::CrashVerdict,
+    language: ReportLanguage,
+) {
+    use crate::verification::Confidence;
+
+    let reasons = verdict
+        .reasons
+        .iter()
+        .map(|reason| escape_markdown_text(reason.trim().trim_end_matches(['.', '。'])))
+        .filter(|reason| !reason.is_empty())
+        .collect::<Vec<_>>();
+    let precondition = verdict
+        .broken_precondition
+        .as_deref()
+        .map(escape_markdown_text);
+    match language {
+        ReportLanguage::En => {
+            let judged = if verdict.likely_target_bug {
+                "a genuine defect of the target"
+            } else {
+                "an artifact of the harness or its setup"
+            };
+            let confidence = match verdict.confidence {
+                Confidence::High => "high",
+                Confidence::Medium => "medium",
+                Confidence::Low => "low",
+            };
+            let _ = write!(
+                md,
+                "**Model review (advisory).** Judged {judged}, with {confidence} confidence."
+            );
+            if let Some(precondition) = precondition {
+                let _ = write!(
+                    md,
+                    " Precondition the harness breaks: {}.",
+                    precondition.trim_end_matches('.')
+                );
+            }
+            if !reasons.is_empty() {
+                let _ = write!(md, " {}.", reasons.join(". "));
+            }
+        }
+        ReportLanguage::Zh => {
+            let judged = if verdict.likely_target_bug {
+                "目标中的真实缺陷"
+            } else {
+                "由测试驱动或其设置造成的假象"
+            };
+            let confidence = match verdict.confidence {
+                Confidence::High => "高",
+                Confidence::Medium => "中",
+                Confidence::Low => "低",
+            };
+            let _ = write!(
+                md,
+                "**模型评审（仅供参考）。** 判断为{judged}，置信度{confidence}。"
+            );
+            if let Some(precondition) = precondition {
+                let _ = write!(
+                    md,
+                    "测试驱动违反的前置条件：{}。",
+                    precondition.trim_end_matches(['.', '。'])
+                );
+            }
+            if !reasons.is_empty() {
+                let _ = write!(md, "{}。", reasons.join("。"));
+            }
+        }
+    }
+    md.push_str("\n\n");
+}
+
+/// The command that exports this finding's reproduction bundle. `None` for a
+/// finding of an earlier run, whose bundle the command does not select, and
+/// for a kernel run, which has none.
+fn replay_command(data: &ReportData, crash: &Crash) -> Option<String> {
+    let run = data.run.as_ref().filter(|run| run.id == crash.run_id)?;
+    if run.engine == hf_core::engine::EngineKind::Syzkaller {
+        return None;
+    }
+    let candidate = data.candidate.as_ref()?;
+    Some(format!(
+        "oxfuzz repro {} --target {} --engine {} --lang {} --crash {}",
+        shell_word(&data.project),
+        shell_word(&data.target),
+        run.engine.as_str(),
+        candidate.language.as_str(),
+        crash.id
+    ))
+}
+
+/// `value` as one POSIX shell word, quoted only when it needs to be.
+pub(crate) fn shell_word(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-:=+,@%".contains(c));
+    if plain {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn render_crash_detail(md: &mut String, data: &ReportData, n: usize, c: &Crash, labels: &Labels) {
     let title = c
         .bug_report
         .as_ref()
@@ -1731,6 +1920,12 @@ fn render_crash_detail(md: &mut String, n: usize, c: &Crash, labels: &Labels) {
                 labels.bullet_cluster, labels.bullet_colon
             );
         }
+    }
+    let evidence = finding_evidence_block(data, c, labels);
+    if !evidence.is_empty() {
+        let _ = writeln!(md, "\n{evidence}");
+    }
+    if let Some(casr) = &c.casr {
         if !casr.stack.is_empty() {
             let _ = writeln!(md);
             let _ = writeln!(md, "{}", labels.stack_trace);
@@ -1842,11 +2037,16 @@ pub fn report_user_prompt(facts: &str, data: &ReportData, language: ReportLangua
          2. Methodology - engine, sanitizer, duration, corpus, coverage approach.\n\
          3. Coverage Analysis - interpret the coverage figures and what they imply \
          about untested code; include the coverage graphs.\n\
-         4. Findings - for EACH crash: a clear title, impact, likely root cause, \
+         4. Findings - for EACH crash: a clear title, impact, root cause, \
          exploitability rationale (from the CASR severity), and concrete \
          remediation guidance. Keep each finding's Weakness (CWE), Severity, \
          Impact, Remediation, and Verification from the data sheet; expand on \
-         them but never contradict or drop them. Keep findings from earlier runs \
+         them but never contradict or drop them. Derive the root cause from that \
+         finding's own evidence: the measured sizes, the marked source lines, and \
+         the input bytes. Trace how those bytes reach the faulting line and name the \
+         one cause they show. If the evidence does not establish a cause, say what is \
+         missing instead of listing possible ones. Copy each finding's evidence \
+         blocks (source excerpts and hexdumps) verbatim. Keep findings from earlier runs \
          in their own subsection and say they were not re-observed. Include \
          the severity graphs.\n\
          5. Risk Assessment - prioritize the findings and state residual risk.\n\
@@ -1906,6 +2106,24 @@ pub fn ensure_required_evidence(ai_markdown: &str, data: &ReportData, labels: &L
         if visual.contains("```mermaid") || visual.contains('█') {
             out.push_str("\n\n");
             out.push_str(&visual);
+        }
+    }
+    let dropped: Vec<(usize, String)> = data
+        .crashes
+        .iter()
+        .enumerate()
+        .map(|(index, crash)| (index + 1, finding_evidence_block(data, crash, labels)))
+        .filter(|(_, block)| !block.is_empty() && !out.contains(block.as_str()))
+        .collect();
+    if !dropped.is_empty() {
+        // Writing to a String is infallible.
+        let _ = write!(
+            out,
+            "\n\n## {}\n\n{}\n",
+            labels.finding_evidence_section, labels.finding_evidence_note
+        );
+        for (number, block) in dropped {
+            let _ = write!(out, "\n### {} {number}\n\n{block}\n", labels.finding_prefix);
         }
     }
     let mut casr_verdicts = String::new();
@@ -2009,6 +2227,8 @@ mod ensure_required_evidence_tests {
             summary: "heap-buffer-overflow".to_owned(),
             minimized: true,
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: with_reproduction.then(|| CrashReproduction {
                 version: 2,
                 run_id: uuid::Uuid::new_v4(),
@@ -2041,6 +2261,8 @@ mod ensure_required_evidence_tests {
             run: None,
             crashes,
             earlier_findings: vec![],
+            inputs: std::collections::HashMap::new(),
+            verdicts: std::collections::HashMap::new(),
             coverage: None,
             covered_functions: 0,
             corpus: super::CorpusStats::default(),

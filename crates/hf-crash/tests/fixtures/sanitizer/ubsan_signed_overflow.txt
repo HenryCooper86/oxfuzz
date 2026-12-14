@@ -1,0 +1,8 @@
+t.c:17:53: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'
+    #0 0xaaaad00eed30 in add /work/t.c:17:53
+    #1 0xaaaad00ef158 in main /work/t.c:27:20
+    #2 0xffffa4f784c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #3 0xffffa4f78594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #4 0xaaaad00c4fac in _start (/work/tu+0x4fac) (BuildId: 7fb612e1892208da8b8ae859eff006f44fb90e22)
+
+SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior t.c:17:53 

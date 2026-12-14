@@ -339,6 +339,8 @@ async fn service_assembles_a_manifest_from_durable_run_and_approval_evidence() {
     std::fs::write(&crash_input, b"crash").unwrap();
     let mut crash = Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::from_u128(12),
         run_id: run.id,
@@ -397,6 +399,8 @@ async fn service_assembles_a_manifest_from_durable_run_and_approval_evidence() {
 
     let harness_crash = Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::from_u128(13),
         run_id: run.id,
@@ -585,6 +589,8 @@ async fn manifest_resolves_crash_files_under_the_qualified_workspace() {
     std::fs::create_dir_all(&run_output).unwrap();
     let crash = hf_core::crash::Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: Uuid::from_u128(33),
         run_id: run.id,

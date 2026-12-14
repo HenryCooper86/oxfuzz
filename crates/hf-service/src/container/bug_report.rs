@@ -12,11 +12,10 @@ use std::sync::Arc;
 
 use hf_core::crash::{BugReport, Crash};
 use hf_core::provider::{ChatRequest, LlmProvider as _, ProviderPool};
-use hf_core::target::TargetCandidate;
 use hf_core::types::Message;
 use hf_storage::Store;
 
-use super::target_source::{read_crash_site, read_target_definition};
+use super::target_source::read_crash_site;
 use super::{LlmProviderBridge, ServiceContainer};
 
 /// Everything one draft is built from besides the crash record.
@@ -31,22 +30,20 @@ pub(super) struct BugReportInputs<'a> {
     pub(super) log: &'a str,
     /// The run's retained harness source.
     pub(super) harness_source: Option<&'a str>,
-    /// The persisted discovery target the crash belongs to.
-    pub(super) candidate: Option<&'a TargetCandidate>,
+    /// The definition and callers of the target the crash belongs to.
+    pub(super) target_evidence: Option<&'a str>,
 }
 
 /// Render the drafting prompt from the crash and its inputs.
 pub(super) fn bug_report_prompt(crash: &Crash, inputs: &BugReportInputs<'_>) -> String {
-    let target_definition = inputs.candidate.and_then(|candidate| {
-        read_target_definition(inputs.root, candidate).map(|definition| {
-            hf_prompt::render_target_source_section(
-                &definition.relative_file,
-                candidate.location.line,
-                &definition.excerpt,
-            )
-        })
-    });
-    let crash_site = hf_crash::fault_location(inputs.log, crash.casr.as_ref())
+    let fault = super::crash_verify::fault_evidence(crash);
+    // The measured evidence already shows the source the run compiled, so the
+    // crash site is read from the project only when that evidence has none.
+    let crash_site = crash
+        .source_excerpts
+        .is_empty()
+        .then(|| hf_crash::fault_location(inputs.log, crash.casr.as_ref()))
+        .flatten()
         .and_then(|(file, line)| read_crash_site(inputs.root, &file, line))
         .map(|site| {
             hf_prompt::render_crash_site_section(
@@ -66,7 +63,8 @@ pub(super) fn bug_report_prompt(crash: &Crash, inputs: &BugReportInputs<'_>) -> 
         &hf_prompt::BugReportEvidence {
             log: inputs.log,
             harness_source: inputs.harness_source,
-            target_definition: target_definition.as_deref(),
+            fault: fault.as_deref(),
+            target_definition: inputs.target_evidence,
             crash_site: crash_site.as_deref(),
             related_context: (!related.is_empty()).then_some(related.as_str()),
         },

@@ -123,6 +123,7 @@ impl ServiceContainer {
         let remediation_by_crash: HashMap<Uuid, RemediationOperationRecord> = HashMap::new();
 
         let bug_key_by_crash = bug_keys_by_target(&crashes);
+        let mut verdicts = self.crash_verdicts(&crashes).await;
         let reviews = crash_review_items(crashes.clone(), &targets, &remediation_by_crash);
         let crash_by_id = crashes
             .into_iter()
@@ -168,6 +169,8 @@ impl ServiceContainer {
                     .get(&crash_id)
                     .cloned()
                     .unwrap_or_else(|| crash_id.to_string()),
+                fault_statement: crate::finding_review::FaultStatement::of(&crash_for_state),
+                verdict: verdicts.remove(&crash_id),
             };
             if matches_filter(&item, &filter) {
                 items.push(item);

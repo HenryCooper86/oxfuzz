@@ -2487,7 +2487,7 @@ fn extract_calls(func: tree_sitter::Node, src: &str) -> Vec<String> {
 /// Iterative on purpose: tree-sitter's error recovery can nest one node per
 /// entry of a large table (c-ares `ares_platform.c` parses 43,000 levels
 /// deep), and a recursive walk overflows the stack and aborts the process.
-fn walk_nodes(node: tree_sitter::Node, f: &mut dyn FnMut(tree_sitter::Node)) {
+pub(crate) fn walk_nodes(node: tree_sitter::Node, f: &mut dyn FnMut(tree_sitter::Node)) {
     let mut cursor = node.walk();
     loop {
         f(cursor.node());
@@ -2579,7 +2579,7 @@ fn is_public_member(node: tree_sitter::Node<'_>, src: &str) -> bool {
 /// and a plain search would land on a parameter name instead. `None` when the
 /// chain ends somewhere unexpected; the caller then falls back to
 /// [`find_identifier`].
-fn function_name_node(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+pub(crate) fn function_name_node(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
     match node.kind() {
         "identifier" | "field_identifier" | "destructor_name" | "operator_name" => Some(node),
         "qualified_identifier" | "template_function" => node
@@ -2598,7 +2598,9 @@ fn find_identifier<'a>(node: &tree_sitter::Node<'a>) -> Option<tree_sitter::Node
 }
 
 /// The first parameter list under a function declarator.
-fn find_parameter_list(declarator: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+pub(crate) fn find_parameter_list(
+    declarator: tree_sitter::Node<'_>,
+) -> Option<tree_sitter::Node<'_>> {
     // A function declarator may wrap another declarator; preorder finds the
     // outermost list first.
     first_descendant_of_kind(declarator, "parameter_list")

@@ -351,6 +351,8 @@ pub async fn patch_to_proof_fixture(
     store
         .upsert_crash(&Crash {
             control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
             reproduction: None,
             id: finding_id,
             run_id: run.id,
@@ -604,6 +606,8 @@ pub async fn change_aware_fixture() -> Result<ChangeAwareTestFixture, Box<dyn Er
 
     let crash = |run_id: uuid::Uuid, signature: &str| Crash {
         control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
         reproduction: None,
         id: uuid::Uuid::new_v4(),
         run_id,

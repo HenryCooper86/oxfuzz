@@ -1,0 +1,18 @@
+==2360==ERROR: AddressSanitizer: SEGV on unknown address 0x503100000136 (pc 0xaaaaaac47d74 bp 0xffffffffed20 sp 0xffffffffec90 T0)
+==2360==The signal is caused by a READ memory access.
+    #0 0xaaaaaac47d74 in exif_get_sshort /work/libexif/exif-utils.c:94:26
+    #1 0xaaaaaac47b0c in exif_get_short /work/libexif/exif-utils.c:104:10
+    #2 0xaaaaaac1decc in exif_data_load_data /work/libexif/exif-data.c:819:6
+    #3 0xaaaaaac1cb70 in exif_data_new_from_data /work/libexif/exif-data.c:151:2
+    #4 0xaaaaaac0efa0 in LLVMFuzzerTestOneInput /work/harness.c:11:26
+    #5 0xaaaaaab1a24c in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/work/runs/0822815b-b669-4c4d-b61c-59455a2aeb90/input/harness+0x7a24c) (BuildId: 0d0d9c8b1675991beb223c3ebfdd0250c754f27f)
+    #6 0xaaaaaab04654 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) (/work/runs/0822815b-b669-4c4d-b61c-59455a2aeb90/input/harness+0x64654) (BuildId: 0d0d9c8b1675991beb223c3ebfdd0250c754f27f)
+    #7 0xaaaaaab09c74 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/work/runs/0822815b-b669-4c4d-b61c-59455a2aeb90/input/harness+0x69c74) (BuildId: 0d0d9c8b1675991beb223c3ebfdd0250c754f27f)
+    #8 0xaaaaaab32bd4 in main (/work/runs/0822815b-b669-4c4d-b61c-59455a2aeb90/input/harness+0x92bd4) (BuildId: 0d0d9c8b1675991beb223c3ebfdd0250c754f27f)
+    #9 0xfffff7a784c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #10 0xfffff7a78594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #11 0xaaaaaab000ac in _start (/work/runs/0822815b-b669-4c4d-b61c-59455a2aeb90/input/harness+0x600ac) (BuildId: 0d0d9c8b1675991beb223c3ebfdd0250c754f27f)
+
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /work/libexif/exif-utils.c:94:26 in exif_get_sshort
+==2360==ABORTING

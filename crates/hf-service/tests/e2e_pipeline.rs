@@ -499,8 +499,14 @@ async fn discover_harness_run_triage_end_to_end() {
         prompt.contains("int parse_value(const uint8_t *data, size_t len)"),
         "{prompt}"
     );
-    assert!(prompt.contains("Crash site (parser.c"), "{prompt}");
-    assert!(prompt.contains("    7 >|     if (len >= 4"), "{prompt}");
+    assert!(
+        prompt.contains("The faulting line, `parser.c:7` in `parse_value`"),
+        "{prompt}"
+    );
+    assert!(prompt.contains(">     7 |     if (len >= 4"), "{prompt}");
+    // The measured evidence replaces the project's crash site section, so the
+    // same lines are not shown twice.
+    assert!(!prompt.contains("Crash site ("), "{prompt}");
     assert!(prompt.contains("Fuzz harness"), "{prompt}");
     assert!(!prompt.contains("Target source"), "{prompt}");
     assert!(!prompt.contains(&crash.stack_signature), "{prompt}");
