@@ -193,7 +193,9 @@ test("the page lists what is new and says the desktop packages carry it", async 
         /<section[^>]*id="whats-new"[\s\S]*?<\/section>/,
       );
       assert.ok(section, edition);
-      assert.equal((section[0].match(/<h3>/g) ?? []).length, 6, edition);
+      assert.equal((section[0].match(/<h3>/g) ?? []).length, 8, edition);
+      // Two of them are newer than the packages the page offers.
+      assert.equal((section[0].match(/0\.9\.15[^<]*<\/h3>/g) ?? []).length, 2, edition);
       for (const command of [
         "oxfuzz binary",
         "./scripts/pull-sandbox.sh",
@@ -211,6 +213,7 @@ test("the page lists what is new and says the desktop packages carry it", async 
     }
     const english = await readFile(join(root, "dist/index.html"), "utf8");
     assert.match(english, /in the desktop packages below from v\d+\.\d+\.\d+/);
+    assert.match(english, /not in a download yet/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

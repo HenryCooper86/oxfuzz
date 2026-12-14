@@ -127,6 +127,12 @@ export const locales = {
     new_4_title: "Harness repair proposals",
     new_4_text:
       "From a finding that points at the harness, the model drafts a fix. It compiles beside your harness and changes nothing until you adopt, test and promote it.",
+    new_7_title: "Findings that show their evidence (after 0.9.15)",
+    new_7_text:
+      "A finding states what the sanitizer measured: the access, the memory block involved, and where that block was allocated and freed, beside your source lines and the input bytes. <code>oxfuzz repro</code> adds an advisory a maintainer can follow without oxfuzz. Below, the known c-ares overflow CVE-2016-5180.",
+    new_8_title: "Harness drafts that know your callers (after 0.9.15)",
+    new_8_text:
+      "For C and C++, the model now sees how your project calls the target, its parameter types, and the functions that create and release them. Repairs and refinements get the same evidence. The AI verdict on a crash reads it too, and names the precondition a harness breaks.",
     new_5_title: "Four more languages",
     new_5_text:
       "Go with native fuzzing, Python with Atheris, Java with Jazzer and JavaScript with Jazzer.js. Each is discovered, built and run in the same sandbox.",
@@ -186,7 +192,7 @@ export const locales = {
     vid_binary_meta:
       "macOS arm64 host, linux/arm64 sandbox image 0.2.4, oxfuzz built from main after 0.9.14 (commit 4159567a), DeepSeek model. Recorded 2026-12-08.",
     new_status:
-      'These features are in the desktop packages below from v0.9.12. The <code>oxfuzz</code> command-line tool is not in those packages; <a href="https://github.com/HenryCooper86/oxfuzz/blob/main/docs/guides/INSTALL.md" rel="noopener">install it from source</a> at the v0.9.15 tag. The <a href="https://github.com/HenryCooper86/oxfuzz/blob/main/CHANGELOG.md" rel="noopener">changelog</a> lists every change.',
+      'The two items marked “after 0.9.15” are on the main branch and not in a download yet; build main from source to use them. The others are in the desktop packages below from v0.9.12. The <code>oxfuzz</code> command-line tool is not in those packages; <a href="https://github.com/HenryCooper86/oxfuzz/blob/main/docs/guides/INSTALL.md" rel="noopener">install it from source</a> at the v0.9.15 tag. The <a href="https://github.com/HenryCooper86/oxfuzz/blob/main/CHANGELOG.md" rel="noopener">changelog</a> lists every change.',
 
     control_title: "The fuzzer runs untrusted code. You stay in charge of it.",
     control_1_title: "Sandboxed",
@@ -377,6 +383,12 @@ export const locales = {
     new_4_title: "测试桩修复提案",
     new_4_text:
       "对于指向测试桩的发现项，模型会起草修复。它在你的测试桩旁编译，在你采用、测试并晋升之前不会改变任何内容。",
+    new_7_title: "附带证据的发现（0.9.15 之后）",
+    new_7_text:
+      "每个发现都会说明 sanitizer 测得的事实：这次访问、涉及的内存块，以及该内存块在哪里分配和释放，并附上你的源码行和输入字节。<code>oxfuzz repro</code> 还会生成一份公告，维护者无需 oxfuzz 也能照着复现。下面是已知的 c-ares 溢出 CVE-2016-5180。",
+    new_8_title: "了解调用方的测试桩草稿（0.9.15 之后）",
+    new_8_text:
+      "对于 C 和 C++，模型现在能看到项目如何调用目标、目标的参数类型，以及创建和释放这些类型的函数。修复和改进测试桩时也会得到同样的证据。AI 对崩溃的判断同样依据这些证据，并指出测试桩违反的前置条件。",
     new_5_title: "新增四种语言",
     new_5_text:
       "Go（原生模糊测试）、Python（Atheris）、Java（Jazzer）和 JavaScript（Jazzer.js）。它们都在同一个沙箱里完成目标发现、构建和运行。",
@@ -436,7 +448,7 @@ export const locales = {
     vid_binary_meta:
       "macOS arm64 主机，linux/arm64 沙箱镜像 0.2.4，0.9.14 之后基于 main 构建的 oxfuzz（提交 4159567a），DeepSeek 模型。录制于 2026-12-08。",
     new_status:
-      '从 v0.9.12 起，下方的桌面安装包已包含这些功能。<code>oxfuzz</code> 命令行工具不在安装包内，请在 v0.9.15 标签处<a href="https://github.com/HenryCooper86/oxfuzz/blob/main/docs/guides/INSTALL.md" rel="noopener">从源码安装</a>。全部改动见<a href="https://github.com/HenryCooper86/oxfuzz/blob/main/CHANGELOG.md" rel="noopener">更新日志</a>。',
+      '标有“0.9.15 之后”的两项已在 main 分支，尚未包含在下载包中，需从 main 的源码构建。其余功能从 v0.9.12 起已包含在下方的桌面安装包中。<code>oxfuzz</code> 命令行工具不在安装包内，请在 v0.9.15 标签处<a href="https://github.com/HenryCooper86/oxfuzz/blob/main/docs/guides/INSTALL.md" rel="noopener">从源码安装</a>。全部改动见<a href="https://github.com/HenryCooper86/oxfuzz/blob/main/CHANGELOG.md" rel="noopener">更新日志</a>。',
 
     control_title: "模糊测试运行的是不可信代码，控制权始终在你手里。",
     control_1_title: "沙箱隔离",

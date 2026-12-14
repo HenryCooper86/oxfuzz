@@ -433,6 +433,21 @@
 
         <div class="guarantees more" data-reveal="stagger">
           <div>
+            <h3>{{new_7_title}}</h3>
+            <p>{{new_7_text}}</p>
+            <pre class="example"><code>heap-buffer-overflow: a write of 11 bytes in
+ares_create_query at ares_create_query.c:201.
+The first invalid address is directly after the
+end of a heap block of 155 bytes, allocated at
+ares_create_query.c:133.</code></pre>
+          </div>
+          <div>
+            <h3>{{new_8_title}}</h3>
+            <p>{{new_8_text}}</p>
+            <pre class="example"><code>oxfuzz harness . --target parse \
+  --engine libfuzzer</code></pre>
+          </div>
+          <div>
             <h3>{{new_1_title}}</h3>
             <p>{{new_1_text}}</p>
             <pre class="example"><code>oxfuzz kernel . --kernel-image bzImage \
