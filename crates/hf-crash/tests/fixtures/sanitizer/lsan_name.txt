@@ -1,0 +1,22 @@
+/work/harness: Running 1 inputs 1 time(s) each.
+Running: /work/out/crash-name
+
+=================================================================
+==230==ERROR: LeakSanitizer: detected memory leaks
+
+Direct leak of 24 byte(s) in 1 object(s) allocated from:
+    #0 0xaaaabc9ea768 in calloc (/work/harness+0x10a768) (BuildId: 0c7bd1d04cfaab8c94dce6250db326719823dedb)
+    #1 0xaaaabca27e34 in mem_alloc_func /work/mem.c:3:24
+    #2 0xaaaabca27ddc in mem_alloc /work/mem.c:7:24
+    #3 0xaaaabca28058 in name_new /work/parse.c:6:12
+    #4 0xaaaabca27f58 in parse /work/parse.c:15:22
+    #5 0xaaaabca2811c in LLVMFuzzerTestOneInput /work/harness.c:5:5
+    #6 0xaaaabc9330cc in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/work/harness+0x530cc) (BuildId: 0c7bd1d04cfaab8c94dce6250db326719823dedb)
+    #7 0xaaaabc91d4d4 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) (/work/harness+0x3d4d4) (BuildId: 0c7bd1d04cfaab8c94dce6250db326719823dedb)
+    #8 0xaaaabc922af4 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/work/harness+0x42af4) (BuildId: 0c7bd1d04cfaab8c94dce6250db326719823dedb)
+    #9 0xaaaabc94ba54 in main (/work/harness+0x6ba54) (BuildId: 0c7bd1d04cfaab8c94dce6250db326719823dedb)
+    #10 0xffffb34184c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #11 0xffffb3418594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #12 0xaaaabc918f2c in _start (/work/harness+0x38f2c) (BuildId: 0c7bd1d04cfaab8c94dce6250db326719823dedb)
+
+SUMMARY: AddressSanitizer: 24 byte(s) leaked in 1 allocation(s).

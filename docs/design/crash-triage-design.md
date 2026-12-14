@@ -65,6 +65,11 @@ pub struct Crash {
    every Rust panic, so its signature is made of the innermost frames outside the
    runtime (the toolchain, Rust's standard library and the fuzzer's driver). A
    saved finding is matched by its crash file when its signature changed.
+   A leak is signed by the same kind of frames of the first leak in the report, at
+   most four, from a replay log and from a CASR report alike. CASR's crash line and
+   its clusters are not used for leaks: a project that allocates through its own
+   wrapper has that wrapper's line in every leak. Callers behind more than three
+   wrappers are not told apart.
 4. **Minimize** -- call `engine.minimize` (afl-tmin / libFuzzer `-minimize_crash`).
 5. **Draft report** -- LLM produces a bug report: title, summary, repro steps,
    stack, severity guess, root cause, and suggested fix. The prompt

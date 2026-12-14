@@ -314,7 +314,7 @@ fn section_after<'a>(log: &'a str, markers: &[&str]) -> Option<&'a str> {
 
 /// The stack of one leaked allocation: the first direct leak, since indirect
 /// ones are only reachable through it, or else the first leak reported.
-fn leak_record(log: &str) -> Option<&str> {
+pub(crate) fn leak_record(log: &str) -> Option<&str> {
     let start = log
         .find("Direct leak of ")
         .or_else(|| log.find("Indirect leak of "))?;

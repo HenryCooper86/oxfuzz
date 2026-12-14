@@ -1172,8 +1172,6 @@ mod tests {
         };
         let assessment = finding(&own, &own.replace("==9==", "==77=="));
         assert!(assessment.confirmed, "{}", assessment.reason);
-        // The allocator's frames are the innermost three, and the same.
-        assert_eq!(hf_crash::classify(&own).1, hf_crash::classify(&other).1);
         assert_eq!(finding(&own, &other).original_matches, 0);
         assert!(!finding(WILD_WRITE_LOG, WILD_WRITE_LOG).confirmed);
     }
@@ -1224,15 +1222,19 @@ mod tests {
     /// A confirmation saved by an earlier release names the signature that
     /// release computed, and stands until the run is triaged again.
     #[test]
-    fn a_saved_abort_stays_confirmed_under_its_earlier_signature() {
-        let log = asan_abort("/work/parse.c:15:22");
-        let mut crash = casr_finding(Some(&log), &log);
-        crash.casr = None;
-        (crash.kind, _, crash.summary) = hf_crash::classify(&log);
-        crash.stack_signature = hf_crash::earlier_signature(&log).unwrap_or_default();
-        assert!(assessed(&crash).confirmed, "{}", assessed(&crash).reason);
-        crash.stack_signature = "another finding".to_owned();
-        assert!(!assessed(&crash).confirmed);
+    fn a_saved_abort_or_leak_stays_confirmed_under_its_earlier_signature() {
+        for log in [
+            asan_abort("/work/parse.c:15:22"),
+            leak("tag_new /work/tag.c:20:7"),
+        ] {
+            let mut crash = casr_finding(Some(&log), &log);
+            crash.casr = None;
+            (crash.kind, _, crash.summary) = hf_crash::classify(&log);
+            crash.stack_signature = hf_crash::earlier_signature(&log).unwrap_or_default();
+            assert!(assessed(&crash).confirmed, "{}", assessed(&crash).reason);
+            crash.stack_signature = "another finding".to_owned();
+            assert!(!assessed(&crash).confirmed);
+        }
     }
 
     /// libexif's wild read minimized to an input with a different bug: the

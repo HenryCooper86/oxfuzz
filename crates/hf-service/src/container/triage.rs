@@ -154,6 +154,11 @@ impl ServiceContainer {
                 .await
                 .map_err(|error| ClassifiedError::Storage(error.to_string()))?
             {
+                let mut retained = retained;
+                if let Some(signature) = retained.casr.as_ref().and_then(casr_leak_signature) {
+                    // An earlier release named every leak after the allocator.
+                    retained.stack_signature = signature;
+                }
                 let retained = Arc::new(retained);
                 retained_by_input
                     .entry(retained.input_path.clone())
@@ -217,7 +222,8 @@ impl ServiceContainer {
             } else {
                 None
             };
-            if let Some(retained) = &same_input {
+            let retained = by_signature.or(same_input);
+            if let Some(retained) = &retained {
                 // Keep a CASR classification over a later plain-replay one:
                 // the fallback's signature is a digest of raw sanitizer text.
                 // Not one where CASR observed no crash: that row was never a
@@ -242,7 +248,7 @@ impl ServiceContainer {
                     crash.origin = retained.origin;
                 }
             }
-            if let Some(retained) = by_signature.or(same_input) {
+            if let Some(retained) = retained {
                 crash.id = retained.id;
                 // A held finding stays held, and its review stays recorded,
                 // until a later control replay of the same crash replaces it.
@@ -2320,7 +2326,9 @@ fn casr_report_is_unobserved(casr: &hf_core::crash::CasrReport) -> bool {
 /// not set one run's report of a bug apart from another's.
 fn casr_identity(casr: &hf_core::crash::CasrReport) -> (String, String) {
     let line = hf_crash::run_independent_signature(&casr.crashline);
-    let signature = if line.is_empty() {
+    let signature = if let Some(leak) = casr_leak_signature(casr) {
+        leak
+    } else if line.is_empty() {
         casr.stack.first().cloned().unwrap_or_default()
     } else {
         line.to_owned()
@@ -2331,6 +2339,15 @@ fn casr_identity(casr: &hf_core::crash::CasrReport) -> (String, String) {
         format!("{} at {line}", casr.severity_short)
     };
     (signature, summary)
+}
+
+/// The signature of a leak CASR reported. Its crash line is where memory is
+/// allocated, which can be the one allocator of a whole project.
+fn casr_leak_signature(casr: &hf_core::crash::CasrReport) -> Option<String> {
+    if hf_crash::kind_from_short(&casr.severity_short) != hf_core::crash::CrashKind::Leak {
+        return None;
+    }
+    hf_crash::leak_signature(&casr.stack.join("\n"))
 }
 
 /// The run's retained rows a full triage pass should retire: built from a

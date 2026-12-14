@@ -208,7 +208,8 @@ fn frames_matching(pattern: &Regex, log: &str) -> Vec<StackFrame> {
             let source = captures.get(3).map(|file| file.as_str());
             StackFrame {
                 index: captures[1].parse().unwrap_or(0),
-                function: function.to_owned(),
+                // `malloc (/work/harness+0x1)` is malloc, whatever holds it.
+                function: crate::classify::strip_module_suffix(function),
                 file: source
                     .or_else(|| system_module(function))
                     .map(str::to_owned),

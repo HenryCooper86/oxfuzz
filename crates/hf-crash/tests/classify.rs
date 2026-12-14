@@ -387,3 +387,80 @@ fn a_rust_panic_is_located_in_the_project() {
         hf_core::crash::CrashOrigin::Target
     );
 }
+
+const LEAKED_NAME: &str = include_str!("fixtures/sanitizer/lsan_name.txt");
+const LEAKED_TAG: &str = include_str!("fixtures/sanitizer/lsan_tag.txt");
+const LEAKED_BOTH: &str = include_str!("fixtures/sanitizer/lsan_both.txt");
+
+/// A project that allocates through its own wrappers has the same innermost
+/// frames in every leak. Every leak of libexif is at `exif-mem.c:15`.
+#[test]
+fn separate_leaks_behind_one_allocator_have_separate_signatures() {
+    let signature = |log: &str| classify(log).1;
+    assert_ne!(signature(LEAKED_NAME), signature(LEAKED_TAG));
+    // An input that leaks both is the leak its report starts with, which is the
+    // one CASR keeps it for.
+    assert_eq!(signature(LEAKED_BOTH), signature(LEAKED_TAG));
+    let replayed = LEAKED_TAG
+        .replace("0xaaaa", "0xbbbb")
+        .replace("/work/harness+", "/work/runs/7/input/harness+")
+        .replace("33 byte(s)", "65 byte(s)");
+    assert_eq!(signature(LEAKED_TAG), signature(&replayed));
+    // The stack a CASR report carries is signed as the log it was read from.
+    let stack: Vec<String> = LEAKED_TAG
+        .lines()
+        .filter(|line| line.trim_start().starts_with('#'))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        hf_crash::leak_signature(&stack.join("\n")),
+        Some(signature(LEAKED_TAG))
+    );
+}
+
+#[test]
+fn a_leak_of_a_cpp_object_is_signed_by_the_code_that_made_it() {
+    let leak = |caller: &str| {
+        let log = format!(
+            "==1==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 8 byte(s) in 1 object(s) allocated from:\n    #0 0xa1 in operator new(unsigned long) (/work/harness+0x1)\n    #1 0xa2 in allocate /usr/lib/llvm-19/include/c++/v1/allocator.h:1:1\n    #2 0xa3 in {caller}\n    #3 0xa4 in LLVMFuzzerTestOneInput /work/harness.cc:5:5\n"
+        );
+        classify(&log).1
+    };
+    assert_ne!(leak("a /work/a.cc:1:1"), leak("b /work/a.cc:2:1"));
+    // Only the engine's own frames: nothing better than the raw stack to sign.
+    let engine = "==1==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 8 byte(s) in 1 object(s) allocated from:\n    #0 0xa1 in malloc (/work/harness+0x1)\n    #1 0xa2 in fuzzer::Fuzzer::Loop() (/work/harness+0x2)\n";
+    assert!(!classify(engine).1.is_empty());
+    assert_eq!(hf_crash::leak_signature(engine), None);
+}
+
+/// The value release 0.9.15 gives this log.
+#[test]
+fn the_earlier_signature_of_a_leak_is_still_known() {
+    assert_eq!(
+        hf_crash::earlier_signature(LEAKED_TAG).as_deref(),
+        Some("1354fa28641322c941fbc39c40da59aea18f693d898ecbfa59990fa6f6740868")
+    );
+    assert_eq!(
+        hf_crash::earlier_signature(LEAKED_TAG),
+        hf_crash::earlier_signature(LEAKED_NAME)
+    );
+}
+
+/// The sanitizer's `malloc` is linked into the harness, so its frame names the
+/// harness binary. It is still not the project's code.
+#[test]
+fn a_leak_only_the_harness_makes_is_not_blamed_on_the_project() {
+    let harness_only = LEAKED_TAG
+        .lines()
+        .filter(|line| !line.contains("/work/mem.c") && !line.contains("/work/parse.c"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        hf_crash::crash_origin(&harness_only),
+        hf_core::crash::CrashOrigin::Harness
+    );
+    assert_eq!(
+        hf_crash::crash_origin(LEAKED_TAG),
+        hf_core::crash::CrashOrigin::Target
+    );
+}

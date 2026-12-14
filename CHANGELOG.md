@@ -53,6 +53,11 @@ retain only the current release; older entries remain here as the record.
   of an abort changes, so issue trackers, DefectDojo and SARIF consumers see it as a
   new result, and comparing two runs needs both triaged by this release.
 - A Rust panic is located at the project's own line, not in Rust's standard library.
+- Separate leaks in a project that allocates through its own wrapper are separate
+  findings, with and without CASR. They were merged into one. The signature of a leak
+  changes as that of an abort does.
+- A leak that only the harness makes is attributed to the harness. The sanitizer's
+  `malloc` was taken for the project's code.
 
 ## 0.9.15 - 2026-12-09
 

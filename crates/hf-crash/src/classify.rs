@@ -74,15 +74,28 @@ pub fn classify(log: &str) -> (CrashKind, String, String) {
         );
     }
     let kind = detect_kind(log);
-    let frames = abort_frames(log, SIGNATURE_FRAMES)
-        .unwrap_or_else(|| extract_frames(log, SIGNATURE_FRAMES));
-    let sig = sign_frames(kind, &frames);
+    let sig = own_signature(log, kind)
+        .unwrap_or_else(|| sign_frames(kind, &extract_frames(log, SIGNATURE_FRAMES)));
     let summary = extract_summary(log, kind);
     (kind, sig, summary)
 }
 
 /// How many frames a signature is made of.
 const SIGNATURE_FRAMES: usize = 3;
+
+/// The same for a leak, whose innermost frames can be the project's wrappers
+/// around its allocator. As many as [`crate::project_stack`] gives, by which a
+/// replay confirms a leak.
+const LEAK_FRAMES: usize = 4;
+
+/// The signature of a failure whose innermost frames say nothing about it, made
+/// of its frames outside the runtime. `None` for any other failure.
+fn own_signature(log: &str, kind: CrashKind) -> Option<String> {
+    if kind == CrashKind::Leak {
+        return leak_signature(log);
+    }
+    abort_frames(log, SIGNATURE_FRAMES).map(|frames| sign_frames(kind, &frames))
+}
 
 /// The digest of `frames` for a crash of `kind`; empty without frames.
 fn sign_frames(kind: CrashKind, frames: &[String]) -> String {
@@ -112,7 +125,7 @@ const RAISED_IN_RUNTIME: [&str; 2] = [
     "Sanitizer: ABRT on unknown address",
 ];
 
-/// The innermost `n` frames outside the runtime, down to the harness, of an abort.
+/// The innermost `n` own frames of an abort.
 ///
 /// The runtime's frames are the same for every abort, and for every Rust panic, so
 /// a signature made of them merges separate bugs into one finding. `None` for any
@@ -122,8 +135,14 @@ fn abort_frames(log: &str, n: usize) -> Option<Vec<String>> {
         .iter()
         .filter_map(|mark| log.find(mark))
         .min()?;
+    own_frames(&log[start..], n)
+}
+
+/// The innermost `n` frames outside the runtime, down to the harness, of the
+/// first stack in `text`.
+fn own_frames(text: &str, n: usize) -> Option<Vec<String>> {
     let mut frames = Vec::new();
-    let stack = log[start..]
+    let stack = text
         .lines()
         .map(str::trim)
         .skip_while(|line| !is_sanitizer_frame_line(line))
@@ -156,19 +175,27 @@ fn unsymbolized_module(line: &str) -> Option<String> {
     (!crate::frames::is_runtime_path(path)).then(|| format!("({name})"))
 }
 
-/// The signature an earlier release gave the abort `log` reports, which findings
-/// saved by it still carry. `None` when the signature has not changed.
+/// The signature of the leak `text` describes: a sanitizer's log, or the stack
+/// CASR took from one, which is that of the first leak in it.
+///
+/// `None` when every frame is the runtime's.
+#[must_use]
+pub fn leak_signature(text: &str) -> Option<String> {
+    let stack = crate::fault_facts::leak_record(text).unwrap_or(text);
+    own_frames(stack, LEAK_FRAMES).map(|frames| sign_frames(CrashKind::Leak, &frames))
+}
+
+/// The signature an earlier release gave the abort or leak `log` reports, which
+/// findings saved by it still carry. `None` when the signature has not changed.
 ///
 /// Release 0.9.15 took an abort only libFuzzer reported for an `AddressSanitizer`
 /// error, and signed it as one. It never confirmed those, so that value is not
 /// reproduced here.
 #[must_use]
 pub fn earlier_signature(log: &str) -> Option<String> {
-    abort_frames(log, SIGNATURE_FRAMES)?;
-    Some(sign_frames(
-        detect_kind(log),
-        &extract_frames(log, SIGNATURE_FRAMES),
-    ))
+    let kind = detect_kind(log);
+    own_signature(log, kind)?;
+    Some(sign_frames(kind, &extract_frames(log, SIGNATURE_FRAMES)))
 }
 
 /// Whether a replay's output reports a fault, judged without the input's own
@@ -711,7 +738,7 @@ fn strip_leading_frame_address(frame: &str) -> String {
 /// ...)`): both change when the harness is rebuilt, and neither identifies the
 /// bug. A frame that is nothing but such a group (an unsymbolized `ASan` frame)
 /// is returned unchanged, so its signature stays what it was.
-fn strip_module_suffix(frame: &str) -> String {
+pub(crate) fn strip_module_suffix(frame: &str) -> String {
     if frame.starts_with('(') {
         return frame.to_owned();
     }

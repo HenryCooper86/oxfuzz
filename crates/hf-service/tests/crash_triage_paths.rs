@@ -442,6 +442,162 @@ impl RuntimeAdapter for CasrChangesRepresentativeRuntime {
     }
 }
 
+/// The stack of a leak in `caller`, below the project's own allocator. Shape and
+/// addresses are what casr-libfuzzer reported for two leaks of one program.
+fn leak_stack(caller: &str) -> Vec<String> {
+    let (address, line) = match caller {
+        "name_new" => ("0xaaaaaabe8058", 6),
+        _ => ("0xaaaaaabe80a4", 10),
+    };
+    vec![
+        "    #0 0xaaaaaabaa768 in calloc (/work/harness+0x10a768) (BuildId: 0c7bd1d0)".to_owned(),
+        "    #1 0xaaaaaabe7e34 in mem_alloc_func /work/mem.c:3:24".to_owned(),
+        "    #2 0xaaaaaabe7ddc in mem_alloc /work/mem.c:7:24".to_owned(),
+        format!("    #3 {address} in {caller} /work/parse.c:{line}:12"),
+        "    #4 0xaaaaaabe811c in LLVMFuzzerTestOneInput /work/harness.c:5:5".to_owned(),
+    ]
+}
+
+fn leak_log(caller: &str) -> String {
+    format!(
+        "==9==ERROR: LeakSanitizer: detected memory leaks\n\nDirect leak of 24 byte(s) in 1 object(s) allocated from:\n{}\n\nSUMMARY: AddressSanitizer: 24 byte(s) leaked in 1 allocation(s).\n",
+        leak_stack(caller).join("\n")
+    )
+}
+
+/// Two leaks behind one allocator wrapper: `crash-a` leaks a name, every other
+/// input a tag. CASR gives both the wrapper's line, and puts them in one cluster.
+struct LeakRuntime {
+    casr_available: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl RuntimeAdapter for LeakRuntime {
+    async fn resolve_image_reference(
+        &self,
+        _image: &str,
+    ) -> Result<Option<hf_core::runtime::ImmutableImageReference>, ClassifiedError> {
+        Ok(Some(hf_test_utils::immutable_test_image()?))
+    }
+
+    async fn run_command(
+        &self,
+        cmd: &[String],
+        cwd: &Path,
+        limits: &ResourceLimits,
+    ) -> Result<CommandResult, ClassifiedError> {
+        self.run_command_opts(cmd, cwd, limits, &SandboxOptions::default())
+            .await
+    }
+
+    async fn write_file(&self, _path: &Path, _content: &str) -> Result<(), ClassifiedError> {
+        Ok(())
+    }
+
+    async fn read_file(&self, _path: &Path) -> Result<String, ClassifiedError> {
+        Ok(String::new())
+    }
+
+    async fn run_command_opts(
+        &self,
+        cmd: &[String],
+        cwd: &Path,
+        _limits: &ResourceLimits,
+        opts: &SandboxOptions,
+    ) -> Result<CommandResult, ClassifiedError> {
+        let caller = |input: &str| {
+            if input.ends_with("crash-a") {
+                "name_new"
+            } else {
+                "tag_new"
+            }
+        };
+        if is_casr(cmd) {
+            if !self.casr_available.load(Ordering::SeqCst) {
+                return Err(ClassifiedError::Sandbox("no CASR in test".to_owned()));
+            }
+            let cluster = casr_out_mount(opts).host_path.join("cl1");
+            std::fs::create_dir_all(&cluster).unwrap();
+            for input in ["crash-a", "crash-b"] {
+                let report = serde_json::json!({
+                    "CrashSeverity": {"Type": "NOT_EXPLOITABLE", "ShortDescription": "memory-leaks"},
+                    "CrashLine": "/work/mem.c:3:24",
+                    "Stacktrace": leak_stack(caller(input)),
+                    "AsanReport": leak_log(caller(input)).lines().collect::<Vec<_>>(),
+                });
+                std::fs::write(cluster.join(format!("{input}.casrep")), report.to_string())
+                    .unwrap();
+            }
+            return Ok(completed(0, "", "", cwd));
+        }
+        if is_minimize(cmd) {
+            return Ok(timed_out(cwd));
+        }
+        if cmd.len() == 2 {
+            return Ok(completed(77, "", &leak_log(caller(&cmd[1])), cwd));
+        }
+        Ok(completed(0, "", "", cwd))
+    }
+}
+
+/// An earlier release kept one finding for both leaks, named after the allocator.
+/// It stays the finding of the leak its report shows, with everything attached to
+/// it, even when that leak is now represented by another input; and a later pass
+/// without CASR keeps what CASR said.
+#[tokio::test]
+async fn retriage_separates_merged_leaks_and_keeps_the_saved_finding() {
+    let inputs = ["crash-a", "crash-b", "crash-c"].map(str::to_owned);
+    let fixture = triage_fixture("merged-leaks", &inputs).await;
+    let runtime = Arc::new(LeakRuntime {
+        casr_available: std::sync::atomic::AtomicBool::new(true),
+    });
+    let container =
+        ServiceContainer::new(runtime.clone(), None).with_store(Arc::clone(&fixture.store));
+    let triage = || {
+        container.triage_run(
+            &fixture.project,
+            &fixture.symbol,
+            fixture.run_id,
+            hf_service::AiPolicy::Off,
+        )
+    };
+    let found = triage().await.unwrap();
+    assert_eq!(found.len(), 2, "{found:#?}");
+    assert_ne!(found[0].stack_signature, found[1].stack_signature);
+
+    for crash in &found {
+        let id = crash.id.to_string();
+        fixture.store.delete_crash(&id).await.unwrap();
+    }
+    let tag = found
+        .iter()
+        .find(|crash| crash.input_path.ends_with("crash-b"))
+        .unwrap();
+    let mut saved = tag.clone();
+    saved.id = Uuid::new_v4();
+    saved.input_path = tag.input_path.with_file_name("crash-c");
+    "/work/mem.c:3:24".clone_into(&mut saved.stack_signature);
+    saved.bug_report = Some(serde_json::from_str(BUG_REPORT_JSON).unwrap());
+    fixture.store.upsert_crash(&saved).await.unwrap();
+
+    for casr_available in [true, false] {
+        runtime
+            .casr_available
+            .store(casr_available, Ordering::SeqCst);
+        triage().await.unwrap();
+        let listed = fixture
+            .store
+            .list_crashes_by_run(fixture.run_id)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 2, "CASR {casr_available}: {listed:#?}");
+        let kept = listed.iter().find(|crash| crash.id == saved.id).unwrap();
+        assert!(kept.bug_report.is_some());
+        assert_eq!(kept.stack_signature, tag.stack_signature);
+        assert!(listed.iter().all(|crash| crash.casr.is_some()));
+    }
+}
+
 #[tokio::test]
 async fn retriage_keeps_one_finding_when_its_representative_input_changes() {
     // A finding was identified by its signature and its input file. A second

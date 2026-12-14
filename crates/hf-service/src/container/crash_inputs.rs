@@ -421,7 +421,14 @@ pub(super) fn bucket_by_cluster(crashes: Vec<hf_core::crash::Crash>) -> Vec<hf_c
     let mut seen_identities = std::collections::HashSet::new();
     let mut kept = Vec::with_capacity(crashes.len());
     for crash in crashes {
-        let first_of_its_kind = if let Some(cluster) = crash.casr.as_ref().and_then(|c| c.cluster) {
+        // CASR clusters by how alike two stacks are, and separate leaks share the
+        // project's allocator.
+        let cluster = crash
+            .casr
+            .as_ref()
+            .and_then(|casr| casr.cluster)
+            .filter(|_| crash.kind != hf_core::crash::CrashKind::Leak);
+        let first_of_its_kind = if let Some(cluster) = cluster {
             seen_clusters.insert(cluster)
         } else {
             // The signature, or another identity of the same bug (the same

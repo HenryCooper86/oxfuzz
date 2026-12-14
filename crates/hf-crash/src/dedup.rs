@@ -10,9 +10,10 @@
 //!   `/work/utf8.c:31:27` and another `harness+0x111dfc` for the same faulting
 //!   instruction. Replays run without ASLR, so the absolute addresses of the
 //!   top frames still match; together with the sanitizer's class they identify
-//!   the bug.
+//!   the bug. The top frames of a leak are the allocator's, so a leak is compared
+//!   by its whole stack.
 
-use hf_core::crash::Crash;
+use hf_core::crash::{Crash, CrashKind};
 
 /// Deduplicate crashes, keeping one representative per bug.
 ///
@@ -106,16 +107,22 @@ pub fn identity_keys(crash: &Crash) -> Vec<String> {
         ));
     }
     if let Some(casr) = &crash.casr {
+        let compared = if crash.kind == CrashKind::Leak {
+            casr.stack.len()
+        } else {
+            2
+        };
         let addresses: Vec<&str> = casr
             .stack
             .iter()
             .filter_map(|frame| frame_address(frame))
-            .take(2)
+            .take(compared)
             .collect();
-        if addresses.len() == 2 {
+        if addresses.len() >= 2 {
             keys.push(format!(
-                "pc:{}/{}|{}",
-                addresses[0], addresses[1], casr.severity_short
+                "pc:{}|{}",
+                addresses.join("/"),
+                casr.severity_short
             ));
         }
     }
