@@ -3,7 +3,9 @@
 use std::io::Read;
 use std::path::Path;
 
-use hf_core::crash::{Crash, CrashKind, CrashOrigin, CrashReplayObservation, CrashReproduction};
+use hf_core::crash::{
+    Crash, CrashKind, CrashOrigin, CrashReplayObservation, CrashReproduction, FaultAccess,
+};
 use hf_core::error::ClassifiedError;
 use hf_core::runtime::{CommandTermination, ResourceLimits, SandboxOptions};
 use sha2::{Digest, Sha256};
@@ -136,17 +138,42 @@ fn failure_identity(observation: &CrashReplayObservation) -> Option<FailureIdent
     log_identity(&observation.log)
 }
 
+/// The failure a finding's replays are compared with.
+struct Reference {
+    identity: FailureIdentity,
+    /// The direction CASR classified an access violation by. The sanitizer
+    /// calls a wild read and a wild write alike `SEGV`, so a replay has to
+    /// repeat the direction as well.
+    access: Option<FaultAccess>,
+}
+
+impl Reference {
+    fn matches(&self, observation: &CrashReplayObservation) -> bool {
+        failure_identity(observation).as_ref() == Some(&self.identity)
+            && (self.access.is_none() || logged_access(&observation.log) == self.access)
+    }
+}
+
+/// Whether the fault `log` reports was a read or a write.
+fn logged_access(log: &str) -> Option<FaultAccess> {
+    hf_crash::fault_facts(log)?.access
+}
+
 /// Whether `log` is the sanitizer output behind a CASR classification: CASR
 /// names the class as `heap-buffer-overflow(read)` and the faulting source
-/// position as its crash line, and both must be what the log reports.
+/// position as its crash line, and both must be what the log reports. An access
+/// violation is `SourceAv` or `DestAv` to CASR and `SEGV` to the sanitizer, which
+/// gives the direction on a line of its own.
 fn describes_casr_classification(
     casr: &hf_core::crash::CasrReport,
     identity: &FailureIdentity,
     log: &str,
 ) -> bool {
-    !casr.crashline.is_empty()
-        && log.contains(&casr.crashline)
-        && casr.severity_short.split('(').next() == Some(identity.class.as_str())
+    let same_class = match hf_crash::access_violation(&casr.severity_short) {
+        Some(access) => identity.class == "segv" && logged_access(log) == Some(access),
+        None => casr.severity_short.split('(').next() == Some(identity.class.as_str()),
+    };
+    same_class && !casr.crashline.is_empty() && log.contains(&casr.crashline)
 }
 
 /// Whether the layer a log blames is the one a finding is stored under. A fault
@@ -163,7 +190,7 @@ fn origin_agrees(stored: CrashOrigin, logged: CrashOrigin) -> bool {
 /// classification. A CASR finding is classified by CASR's own description
 /// rather than by a signature of the log, so it is compared on that
 /// description.
-fn reference_identity(crash: &Crash, evidence: &CrashReproduction) -> Option<FailureIdentity> {
+fn reference_identity(crash: &Crash, evidence: &CrashReproduction) -> Option<Reference> {
     let log = evidence.reference_log.as_deref()?;
     let identity = log_identity(log)?;
     let classified_alike = match &crash.casr {
@@ -173,13 +200,18 @@ fn reference_identity(crash: &Crash, evidence: &CrashReproduction) -> Option<Fai
                 && semantic_class(crash.kind, &crash.summary).as_ref() == Some(&identity.class)
         }
     };
-    if !classified_alike
-        || identity.kind != crash.kind
-        || !origin_agrees(crash.origin, identity.origin)
-    {
+    let access = crash
+        .casr
+        .as_ref()
+        .and_then(|casr| hf_crash::access_violation(&casr.severity_short));
+    // The stored kind of an access violation only restates CASR's class, which
+    // was compared above: `Segv`, or `Other` in a row an earlier release wrote,
+    // where the kind of the log is the sanitizer that caught the signal.
+    let same_kind = access.is_some() || identity.kind == crash.kind;
+    if !classified_alike || !same_kind || !origin_agrees(crash.origin, identity.origin) {
         return None;
     }
-    Some(identity)
+    Some(Reference { identity, access })
 }
 
 fn valid_digest(value: &str) -> bool {
@@ -274,11 +306,7 @@ pub(crate) fn tally_replays(
         faulted: ran()
             .filter(|seen| hf_crash::looks_like_crash(&seen.log))
             .count(),
-        same: reference.map(|reference| {
-            ran()
-                .filter(|seen| failure_identity(seen).as_ref() == Some(&reference))
-                .count()
-        }),
+        same: reference.map(|reference| ran().filter(|seen| reference.matches(seen)).count()),
     }
 }
 
@@ -318,7 +346,9 @@ pub(crate) fn assess_reproduction(
 ) -> ReproductionAssessment {
     let reference = reference_identity(crash, evidence);
     let matches = |observation: &CrashReplayObservation| {
-        reference.is_some() && failure_identity(observation) == reference
+        reference
+            .as_ref()
+            .is_some_and(|reference| reference.matches(observation))
     };
     let original_matches = evidence
         .original
@@ -835,8 +865,9 @@ impl ServiceContainer {
         }
         let reference = reference_identity(crash, &evidence);
         for observation in evidence.original.iter_mut().chain(&mut evidence.candidate) {
-            observation.matches_reference =
-                reference.is_some() && failure_identity(observation) == reference;
+            observation.matches_reference = reference
+                .as_ref()
+                .is_some_and(|reference| reference.matches(observation));
         }
         // Seed the operation flag from the saved observations before the
         // authoritative assessment: assess_reproduction reads
@@ -1003,6 +1034,87 @@ mod tests {
         // Replays that fail differently from the report's own log.
         let moved = CASR_LOG.replace("decode_utf8", "another_function");
         assert!(!assessed(&casr_finding(Some(CASR_LOG), &moved)).confirmed);
+    }
+
+    /// `CASR`'s captured report of a wild write in honggfuzz's `badcode1.c`.
+    const WILD_WRITE_LOG: &str = "==398==ERROR: AddressSanitizer: SEGV on unknown address 0xaae69b668311dd60 (pc 0xaaaaaabb261c bp 0xfffffffff780 sp 0xfffffffff6c0 T0)\n==398==The signal is caused by a WRITE memory access.\n    #0 0xaaaaaabb261c in output /work/targets/badcode1.c:22:1\n    #1 0xaaaaaabb2250 in LLVMFuzzerTestOneInput /work/harness.c:44:3";
+
+    /// A finding CASR names `short`, whose replays all print `replay_log`.
+    fn address_fault(short: &str, reference_log: &str, replay_log: &str) -> Crash {
+        let mut crash = casr_finding(Some(reference_log), replay_log);
+        "/work/targets/badcode1.c:22:1".clone_into(&mut crash.stack_signature);
+        crash.kind = hf_crash::kind_from_short(short);
+        crash.summary = format!("{short} at /work/targets/badcode1.c:22:1");
+        let casr = crash.casr.as_mut().unwrap();
+        short.clone_into(&mut casr.severity_short);
+        "/work/targets/badcode1.c:22:1".clone_into(&mut casr.crashline);
+        crash
+    }
+
+    /// CASR says `DestAv` where the sanitizer says `SEGV`, caused by a `WRITE`.
+    #[test]
+    fn an_address_fault_is_confirmed_by_the_signal_and_direction_of_its_log() {
+        // A replay announces the signal first and faults at other addresses.
+        let replay = |log: &str| {
+            format!("AddressSanitizer:DEADLYSIGNAL\n{log}").replace("0xaae69b668311dd60", "0x7f")
+        };
+        let read = WILD_WRITE_LOG.replace("a WRITE", "a READ");
+        for (short, log) in [
+            ("DestAv", WILD_WRITE_LOG),
+            ("DestAvNearNull", WILD_WRITE_LOG),
+            ("SourceAv", &read),
+            ("SourceAvNearNull", &read),
+        ] {
+            let mut crash = address_fault(short, log, &replay(log));
+            let assessment = assessed(&crash);
+            assert!(assessment.confirmed, "{short}: {}", assessment.reason);
+            assert_eq!(measured_reproduction(&crash), Some(true), "{short}");
+            // Rows written before CASR's names were known are stored as `Other`.
+            crash.kind = CrashKind::Other;
+            assert!(assessed(&crash).confirmed, "{short}");
+        }
+    }
+
+    #[test]
+    fn an_address_fault_is_not_confirmed_by_another_fault() {
+        let read = WILD_WRITE_LOG.replace("a WRITE", "a READ");
+        let unknown = WILD_WRITE_LOG.replace("a WRITE", "an UNKNOWN");
+        let overflow = WILD_WRITE_LOG.replace("SEGV", "heap-buffer-overflow");
+        let elsewhere = WILD_WRITE_LOG.replace("badcode1.c:22:1", "badcode1.c:9:3");
+        // The report's own log contradicts what CASR called it.
+        for log in [&read, &unknown, &overflow, &elsewhere] {
+            assert!(
+                !assessed(&address_fault("DestAv", log, log)).confirmed,
+                "{log}"
+            );
+        }
+        // The replays fault in the same frames, but not the same way.
+        for log in [&read, &unknown, &overflow] {
+            let crash = address_fault("DestAv", WILD_WRITE_LOG, log);
+            let assessment = assessed(&crash);
+            assert!(!assessment.confirmed, "{log}");
+            assert_eq!(assessment.original_matches, 0, "{log}");
+            assert_eq!(measured_reproduction(&crash), Some(false), "{log}");
+        }
+        // A violation that names no direction has none to compare.
+        let other = address_fault("CallAv", WILD_WRITE_LOG, WILD_WRITE_LOG);
+        assert!(!assessed(&other).confirmed);
+    }
+
+    /// libexif's wild read minimized to an input with a different bug: the
+    /// finding reproduces, and the minimized input still does not stand for it.
+    #[test]
+    fn a_minimized_input_with_another_bug_does_not_confirm_an_address_fault() {
+        let mut crash = address_fault("DestAv", WILD_WRITE_LOG, WILD_WRITE_LOG);
+        for replay in &mut crash.reproduction.as_mut().unwrap().candidate {
+            CASR_LOG.clone_into(&mut replay.log);
+            replay.matches_reference = false;
+        }
+        let assessment = assessed(&crash);
+        assert_eq!(assessment.original_matches, 2);
+        assert_eq!(assessment.candidate_matches, 0);
+        assert!(!assessment.confirmed);
+        assert_eq!(measured_reproduction(&crash), Some(true));
     }
 
     #[test]

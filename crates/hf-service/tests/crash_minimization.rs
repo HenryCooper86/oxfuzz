@@ -32,6 +32,17 @@ enum MinimizeOutcome {
     DifferentUbsanClass,
     /// The image the run was pinned to no longer exists.
     ImageMissing,
+    /// CASR classifies a wild read, and every replay repeats it.
+    WildRead,
+    /// The minimized input writes through the same wild pointer instead.
+    WildReadBecomesWrite,
+}
+
+/// The sanitizer output of a wild access, whose address differs every time.
+fn wild_access(address: usize, direction: &str) -> String {
+    format!(
+        "==1==ERROR: AddressSanitizer: SEGV on unknown address 0x5031{address:08x} (pc 0x4f2a80 T0)\n==1==The signal is caused by a {direction} memory access.\n    #0 0x4f2a80 in parse_input /work/parse.c:1:2"
+    )
 }
 
 struct MinimizeRuntime {
@@ -77,6 +88,35 @@ impl RuntimeAdapter for MinimizeRuntime {
         options: &SandboxOptions,
     ) -> Result<CommandResult, hf_core::error::ClassifiedError> {
         self.commands.lock().unwrap().push(cmd.to_vec());
+        let wild = matches!(
+            self.outcome,
+            MinimizeOutcome::WildRead | MinimizeOutcome::WildReadBecomesWrite
+        );
+        if wild && cmd.first().is_some_and(|part| part.starts_with("casr-")) {
+            let output = options
+                .extra_mounts
+                .iter()
+                .find(|mount| !mount.read_only)
+                .expect("CASR triage exposes a writable output mount");
+            let report = serde_json::json!({
+                "CrashSeverity": {"Type": "NOT_EXPLOITABLE", "ShortDescription": "SourceAv"},
+                "CrashLine": "/work/parse.c:1:2",
+                "Stacktrace": ["#0 0x4f2a80 in parse_input /work/parse.c:1:2"],
+                "AsanReport": wild_access(0, "READ").lines().collect::<Vec<_>>(),
+            });
+            std::fs::write(
+                output.host_path.join("crash-original.casrep"),
+                report.to_string(),
+            )
+            .unwrap();
+            return Ok(CommandResult {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                workspace: cwd.to_path_buf(),
+                termination: CommandTermination::Completed,
+            });
+        }
         if cmd.first().is_some_and(|part| part.starts_with("casr-")) {
             return Err(hf_core::error::ClassifiedError::Sandbox(
                 "CASR unavailable in test".to_owned(),
@@ -142,7 +182,12 @@ impl RuntimeAdapter for MinimizeRuntime {
         Ok(CommandResult {
             exit_code: i32::from(!clean),
             stdout: String::new(),
-            stderr: if matches!(self.outcome, MinimizeOutcome::LeakPids) {
+            stderr: if wild {
+                let writes = minimized_replay
+                    && matches!(self.outcome, MinimizeOutcome::WildReadBecomesWrite);
+                let access = wild_access(count, if writes { "WRITE" } else { "READ" });
+                format!("AddressSanitizer:DEADLYSIGNAL\n{access}")
+            } else if matches!(self.outcome, MinimizeOutcome::LeakPids) {
                 format!("=={count}==ERROR: LeakSanitizer: detected memory leaks\n    #0 0x4f2a80 in parse_input /work/parse.c:1:2")
             } else if matches!(
                 self.outcome,
@@ -381,6 +426,47 @@ async fn triage_persists_verified_run_owned_minimized_artifact() {
     );
     assert_eq!(options[0].extra_mounts.len(), 1);
     assert!(!options[0].extra_mounts[0].read_only);
+}
+
+/// CASR calls a wild read `SourceAv` and the sanitizer calls it `SEGV`, so such a
+/// finding was stored as `Other` and no replay of it ever counted.
+#[tokio::test]
+async fn a_wild_read_casr_classified_is_confirmed_by_its_replays() {
+    for (outcome, confirmed) in [
+        (MinimizeOutcome::WildRead, true),
+        (MinimizeOutcome::WildReadBecomesWrite, false),
+    ] {
+        let fixture = fixture("minimize-wild-read").await;
+        let service = ServiceContainer::new(Arc::new(MinimizeRuntime::new(outcome)), None)
+            .with_store(Arc::clone(&fixture.store));
+        service
+            .triage_run(
+                &fixture.project,
+                &fixture.target.symbol,
+                fixture.run.id,
+                hf_service::AiPolicy::Off,
+            )
+            .await
+            .unwrap();
+
+        let persisted = fixture
+            .store
+            .list_crashes_by_run(fixture.run.id)
+            .await
+            .unwrap();
+        assert_eq!(persisted.len(), 1);
+        let crash = &persisted[0];
+        assert_eq!(crash.casr.as_ref().unwrap().severity_short, "SourceAv");
+        assert_eq!(crash.kind, hf_core::crash::CrashKind::Segv);
+        let evidence = crash.reproduction.as_ref().unwrap();
+        assert!(evidence.original.iter().all(|seen| seen.matches_reference));
+        assert_eq!(evidence.confirmed, confirmed);
+        assert_eq!(crash.minimized, confirmed);
+        assert!(evidence
+            .candidate
+            .iter()
+            .all(|seen| seen.matches_reference == confirmed));
+    }
 }
 
 #[tokio::test]

@@ -230,7 +230,10 @@ finding's fix-verification determination.
   the finding being minimized. The report retains that bounded reference log,
   run/finding identities, version, and requested repetition count. For a CASR
   finding the reference log is the sanitizer output retained in its own CASR
-  report, and it must name the report's crash line and failure class. CASR
+  report, and it must name the report's crash line and failure class. CASR names
+  an access violation by its operand (`SourceAv` for a read, `DestAv` for a
+  write, with `NearNull` in the zero page) where the sanitizer says `SEGV`; such
+  a log must report a `SEGV` in the same direction, and so must every replay. CASR
   findings without a comparable original sanitizer log remain explicitly
   unconfirmed.
   Failure categories exclude variable process IDs, addresses, and operand values;

@@ -16,8 +16,8 @@ pub mod remediation;
 pub mod report;
 
 pub use casr::{
-    casr_command, casrep_sanitizer_log, cluster_from_path, kind_from_short, parse_casrep,
-    severity_from_str,
+    access_violation, casr_command, casrep_sanitizer_log, cluster_from_path, kind_from_short,
+    parse_casrep, severity_from_str,
 };
 pub use classify::{classify, looks_like_crash, replay_reports_fault, OOM_KILL_MARKER};
 pub use dedup::{bug_keys, dedup, identity_keys, run_independent_signature};

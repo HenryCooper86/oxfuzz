@@ -190,9 +190,9 @@ fn the_input_command_recreates_every_byte() {
     assert_eq!(std::fs::read(dir.path().join("f")).unwrap(), bytes);
 }
 
-/// CASR names a wild read `SourceAv`, which no sanitizer log says, so those
-/// findings have nothing to compare a replay with. "0 of 3 replays showed the
-/// same fault" would tell a maintainer the crash is not real.
+/// A finding without a retained sanitizer log has nothing to compare a replay
+/// with. "0 of 3 replays showed the same fault" would tell a maintainer the
+/// crash is not real.
 #[test]
 fn replays_without_a_comparable_log_are_reported_as_faults() {
     use crate::container::crash_confirmation::measured_reproduction;

@@ -5,7 +5,7 @@
 //! normalized stack trace. We extract the fields oxfuzz surfaces into
 //! [`CasrReport`]; the report contains many more fields we ignore.
 
-use hf_core::crash::{CasrReport, CrashKind, CrashSeverity};
+use hf_core::crash::{CasrReport, CrashKind, CrashSeverity, FaultAccess};
 use hf_core::engine::EngineKind;
 
 /// Build the CASR triage command to run inside the sandbox over a crash dir.
@@ -77,9 +77,27 @@ pub fn cluster_from_path(path: &std::path::Path) -> Option<u32> {
     })
 }
 
+/// The direction of an access violation CASR names by its faulting operand:
+/// `SourceAv` read and `DestAv` wrote, either with `NearNull` appended in the
+/// zero page. `None` for every other class.
+///
+/// The sanitizer calls the same fault `SEGV` and gives the direction on the
+/// line after it, so neither name contains the other.
+#[must_use]
+pub fn access_violation(short: &str) -> Option<FaultAccess> {
+    match short.strip_suffix("NearNull").unwrap_or(short) {
+        "SourceAv" => Some(FaultAccess::Read),
+        "DestAv" => Some(FaultAccess::Write),
+        _ => None,
+    }
+}
+
 /// Infer oxfuzz's [`CrashKind`] from a CASR short description.
 #[must_use]
 pub fn kind_from_short(short: &str) -> CrashKind {
+    if access_violation(short).is_some() {
+        return CrashKind::Segv;
+    }
     let s = short.to_ascii_lowercase();
     // CASR's "Undefined" names the absence of a class, not undefined
     // behavior; matched exactly, ahead of the `undefined` substring below.
@@ -441,6 +459,9 @@ mod tests {
         assert_eq!(kind_from_short("SEGV on unknown address"), CrashKind::Segv);
         assert_eq!(kind_from_short("abort"), CrashKind::Abort);
         assert_eq!(kind_from_short("something else"), CrashKind::Other);
+        for short in ["SourceAv", "SourceAvNearNull", "DestAv", "DestAvNearNull"] {
+            assert_eq!(kind_from_short(short), CrashKind::Segv, "{short}");
+        }
         // Ahead of the `sanitizer` catch-all, which would read this as `ASan`.
         assert_eq!(
             kind_from_short("LeakSanitizer: detected memory leaks"),
@@ -454,6 +475,23 @@ mod tests {
             kind_from_short("ThreadSanitizer: data race"),
             CrashKind::Tsan
         );
+    }
+
+    #[test]
+    fn an_access_violation_names_its_direction() {
+        for (short, access) in [
+            ("SourceAv", Some(FaultAccess::Read)),
+            ("SourceAvNearNull", Some(FaultAccess::Read)),
+            ("DestAv", Some(FaultAccess::Write)),
+            ("DestAvNearNull", Some(FaultAccess::Write)),
+            // Other violations of CASR's do not say read or write.
+            ("AccessViolation", None),
+            ("CallAv", None),
+            ("heap-buffer-overflow(read)", None),
+            ("", None),
+        ] {
+            assert_eq!(access_violation(short), access, "{short}");
+        }
     }
 
     #[test]

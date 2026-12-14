@@ -38,6 +38,9 @@ retain only the current release; older entries remain here as the record.
   confirmed reproduction and its minimized input with zero of three replays.
 - A crash input that replays without a fault is titled as such. It was titled
   with the program's own output.
+- A finding CASR names `SourceAv` or `DestAv` can be confirmed by its replays and is
+  stored as a segmentation fault. The sanitizer calls the same fault `SEGV`, so no
+  replay could match it. Triage a saved run again to test its findings.
 
 ## 0.9.15 - 2026-12-09
 
