@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use hf_core::error::ClassifiedError;
 use hf_core::harness::BuildCommand;
 use hf_core::target::{TargetCandidate, TargetKind};
+use hf_engine::jazzerjs::PackageName;
 
 use crate::lint::{LintFinding, LintSeverity};
 
@@ -31,13 +32,15 @@ pub const HARNESS_FILE: &str = "harness.mjs";
 /// `// oxfuzz:js-target <file> <export> <types>`, where `<file>` is the
 /// module's path below the project root and `<types>` is the comma-separated
 /// list of what each required parameter takes (`buffer`, `string`, `number`,
-/// `boolean`).
+/// `boolean`). Two optional fields follow, in this order: `expects:<names>`
+/// (the errors the module rejects an input with) and `instruments:<names>`
+/// (the packages instrumented besides the project's own code).
 pub const TARGET_DIRECTIVE: &str = "// oxfuzz:js-target ";
 
 /// The directory beside a run's harness that holds the run's retained
 /// project sources. When it exists the harness loads the module from it, so
 /// a run and its historical replay use the sources captured at run start.
-pub const RETAINED_SOURCES_DIR: &str = "source-context";
+pub const RETAINED_SOURCES_DIR: &str = hf_engine::jazzerjs::RETAINED_SOURCES_DIR;
 
 /// The file whose presence at the project root makes the project a Node.js
 /// project, and which says whether it has dependencies to carry.
@@ -46,7 +49,17 @@ pub const MANIFEST_FILE: &str = "package.json";
 /// Where a project carries the packages its modules load. Nothing is
 /// installed or downloaded: the directory is staged as it is when the
 /// manifest declares dependencies.
-pub const DEPENDENCIES_DIR: &str = "node_modules";
+pub const DEPENDENCIES_DIR: &str = hf_engine::jazzerjs::DEPENDENCIES_DIR;
+
+/// The manifest fields that name the packages a project's modules load when
+/// they run. Development-only packages are not among them: a test runner and
+/// a bundler are not what the fuzzed function calls.
+pub const RUNTIME_DEPENDENCY_FIELDS: [&str; 3] =
+    ["dependencies", "optionalDependencies", "peerDependencies"];
+
+/// The most packages one harness instruments besides the project's own code.
+/// A manifest that names more keeps the first ones in name order.
+pub const MAX_INSTRUMENTED_PACKAGES: usize = 64;
 
 /// The file extensions of a module the harness can load.
 pub const MODULE_EXTENSIONS: [&str; 3] = ["js", "mjs", "cjs"];
@@ -203,6 +216,10 @@ pub struct JsTarget {
     /// ([`module_errors`]); the harness lets those pass and reports any other
     /// throw or rejection. Empty: every error is a finding.
     pub expected_errors: Vec<String>,
+    /// The packages Jazzer.js instruments besides the project's own code
+    /// ([`instrumented_packages`]), in name order. Empty: Jazzer.js keeps its
+    /// default, which leaves every package uninstrumented.
+    pub instrumented_packages: Vec<PackageName>,
 }
 
 /// One `@param` line of a `JSDoc` block.
@@ -506,6 +523,7 @@ pub fn target_of(
             export: symbol.to_owned(),
             inputs: vec![JsInputKind::Harness],
             expected_errors: Vec::new(),
+            instrumented_packages: Vec::new(),
         });
     }
     let signature = candidate.signature.as_deref().ok_or_else(|| {
@@ -519,7 +537,35 @@ pub fn target_of(
         export: symbol.to_owned(),
         inputs: input_kinds(signature, &documented, symbol)?,
         expected_errors: module_errors(target_source),
+        instrumented_packages: Vec::new(),
     })
+}
+
+/// The packages a harness of the project with this manifest instruments: the
+/// ones its [`RUNTIME_DEPENDENCY_FIELDS`] name, which are the packages its own
+/// code loads directly. A function that hands its input to such a package
+/// (a parser the project wraps) is otherwise fuzzed without coverage of the
+/// code that reads the input. Packages those packages load are left out.
+///
+/// The result is a pure function of the manifest text: sorted by name, each
+/// name once, at most [`MAX_INSTRUMENTED_PACKAGES`]. A key that is not a
+/// plain package name ([`PackageName`]) is left out, and a manifest that does
+/// not parse names none.
+#[must_use]
+pub fn instrumented_packages(manifest: &str) -> Vec<PackageName> {
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(manifest) else {
+        return Vec::new();
+    };
+    let mut packages: Vec<PackageName> = RUNTIME_DEPENDENCY_FIELDS
+        .iter()
+        .filter_map(|field| fields.get(*field)?.as_object())
+        .flat_map(serde_json::Map::keys)
+        .filter_map(|name| PackageName::parse(name))
+        .collect();
+    packages.sort();
+    packages.dedup();
+    packages.truncate(MAX_INSTRUMENTED_PACKAGES);
+    packages
 }
 
 /// Most error classes one harness lets pass.
@@ -664,7 +710,17 @@ pub fn render(target: &JsTarget) -> String {
     let expects = if target.expected_errors.is_empty() {
         String::new()
     } else {
-        format!(" expects:{}", target.expected_errors.join(","))
+        format!(" {EXPECTS_FIELD}{}", target.expected_errors.join(","))
+    };
+    let instruments = if target.instrumented_packages.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<&str> = target
+            .instrumented_packages
+            .iter()
+            .map(PackageName::as_str)
+            .collect();
+        format!(" {INSTRUMENTS_FIELD}{}", names.join(","))
     };
     let rejection = if target.expected_errors.is_empty() {
         String::new()
@@ -687,7 +743,7 @@ pub fn render(target: &JsTarget) -> String {
     };
     format!(
         "{launcher}\
-         {directive}{file} {export} {inputs}{expects}\n\
+         {directive}{file} {export} {inputs}{expects}{instruments}\n\
          import fs from 'node:fs';\n\
          {provider_import}\
          import path from 'node:path';\n\
@@ -708,7 +764,7 @@ pub fn render(target: &JsTarget) -> String {
          export function fuzz(data) {{\n\
          {callback}\
          }}\n",
-        launcher = hf_engine::jazzerjs::launcher_lines(),
+        launcher = hf_engine::jazzerjs::launcher_lines(&target.instrumented_packages),
         directive = TARGET_DIRECTIVE,
         file = target.file,
         inputs = kinds.join(","),
@@ -791,7 +847,8 @@ fn guarded_call(call: &str, target: &JsTarget) -> String {
     )
 }
 
-/// The harness for a discovered candidate.
+/// The harness for a discovered candidate, with Jazzer.js's default filters:
+/// the project's own code is instrumented and no package is.
 ///
 /// # Errors
 /// See [`target_of`].
@@ -801,6 +858,28 @@ pub fn template(
 ) -> Result<String, ClassifiedError> {
     Ok(render(&target_of(candidate, target_source)?))
 }
+
+/// The harness for a discovered candidate of the project whose manifest text
+/// is `manifest`: [`template`], also instrumenting the packages the manifest
+/// names ([`instrumented_packages`]).
+///
+/// # Errors
+/// See [`target_of`].
+pub fn template_with_manifest(
+    candidate: &TargetCandidate,
+    target_source: &str,
+    manifest: &str,
+) -> Result<String, ClassifiedError> {
+    let mut target = target_of(candidate, target_source)?;
+    target.instrumented_packages = instrumented_packages(manifest);
+    Ok(render(&target))
+}
+
+/// The directive field that lists a module's expected errors.
+const EXPECTS_FIELD: &str = "expects:";
+
+/// The directive field that lists the packages to instrument.
+const INSTRUMENTS_FIELD: &str = "instruments:";
 
 /// The target a harness source records in its directive line.
 ///
@@ -818,22 +897,46 @@ pub fn recorded_target(source: &str) -> Result<JsTarget, ClassifiedError> {
         .lines()
         .find_map(|line| line.strip_prefix(TARGET_DIRECTIVE))
         .ok_or_else(malformed)?;
-    let fields: Vec<&str> = line.split(' ').collect();
-    let (file, export, inputs, expects) = match fields.as_slice() {
-        [file, export, inputs] => (file, export, inputs, None),
-        [file, export, inputs, expects] => (file, export, inputs, Some(*expects)),
-        _ => return Err(malformed()),
+    let mut fields = line.split(' ');
+    let (Some(file), Some(export), Some(inputs)) = (fields.next(), fields.next(), fields.next())
+    else {
+        return Err(malformed());
     };
+    // The optional fields have one order and one spelling, so a directive
+    // names one harness text.
+    let mut optional = fields.peekable();
+    let expects = optional.next_if(|field| field.starts_with(EXPECTS_FIELD));
+    let instruments = optional.next_if(|field| field.starts_with(INSTRUMENTS_FIELD));
+    if optional.next().is_some() {
+        return Err(malformed());
+    }
     let expected_errors: Vec<String> = match expects {
         None => Vec::new(),
         Some(field) => {
             let names: Vec<String> = field
-                .strip_prefix("expects:")
+                .strip_prefix(EXPECTS_FIELD)
                 .ok_or_else(malformed)?
                 .split(',')
                 .map(str::to_owned)
                 .collect();
             if names.len() > MAX_EXPECTED_ERRORS || !names.iter().all(|name| is_identifier(name)) {
+                return Err(malformed());
+            }
+            names
+        }
+    };
+    let instrumented_packages: Vec<PackageName> = match instruments {
+        None => Vec::new(),
+        Some(field) => {
+            let names = field
+                .strip_prefix(INSTRUMENTS_FIELD)
+                .ok_or_else(malformed)?
+                .split(',')
+                .map(PackageName::parse)
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(malformed)?;
+            let ascending = names.windows(2).all(|pair| pair[0] < pair[1]);
+            if names.len() > MAX_INSTRUMENTED_PACKAGES || !ascending {
                 return Err(malformed());
             }
             names
@@ -854,10 +957,11 @@ pub fn recorded_target(source: &str) -> Result<JsTarget, ClassifiedError> {
         return Err(malformed());
     }
     Ok(JsTarget {
-        file: (*file).to_owned(),
-        export: (*export).to_owned(),
+        file: file.to_owned(),
+        export: export.to_owned(),
         inputs,
         expected_errors,
+        instrumented_packages,
     })
 }
 
@@ -943,6 +1047,7 @@ pub fn build_command(source: &str, output_name: &str) -> Result<BuildCommand, Cl
 mod tests {
     use super::*;
     use hf_core::target::{InputSurface, Sanitizer, SourceLocation, TargetKind, TargetLanguage};
+    use hf_engine::jazzerjs::PackageName;
 
     const FRAMES: &str = "'use strict';\n\
                           \n\
@@ -1198,6 +1303,144 @@ mod tests {
         }
     }
 
+    fn names(packages: &[PackageName]) -> Vec<&str> {
+        packages.iter().map(PackageName::as_str).collect()
+    }
+
+    #[test]
+    fn the_packages_to_instrument_are_the_runtime_dependencies_of_the_manifest() {
+        let manifest = r#"{
+            "name": "path-traversal-example",
+            "dependencies": { "jszip": "3.7.1", "@scope/pkg": "1", "bad name": "1", "$(id)": "1" },
+            "optionalDependencies": { "fsevents": "2" },
+            "peerDependencies": { "jszip": "3" },
+            "devDependencies": { "@jazzer.js/core": "file:../../../packages/core" }
+        }"#;
+        // Sorted, once each, and only the names that are plain.
+        assert_eq!(
+            names(&instrumented_packages(manifest)),
+            ["@scope/pkg", "fsevents", "jszip"]
+        );
+        for none in [
+            "",
+            "not json",
+            "[]",
+            "{}",
+            r#"{ "dependencies": [] }"#,
+            r#"{ "dependencies": "jszip" }"#,
+            r#"{ "devDependencies": { "jest": "29" } }"#,
+        ] {
+            assert!(instrumented_packages(none).is_empty(), "{none}");
+        }
+        let many: Vec<String> = (0..MAX_INSTRUMENTED_PACKAGES + 9)
+            .map(|index| format!("\"pkg{index:03}\": \"1\""))
+            .collect();
+        let kept = instrumented_packages(&format!(
+            "{{ \"dependencies\": {{ {} }} }}",
+            many.join(", ")
+        ));
+        assert_eq!(kept.len(), MAX_INSTRUMENTED_PACKAGES);
+        assert_eq!(kept[0].as_str(), "pkg000");
+    }
+
+    #[test]
+    fn a_project_with_dependencies_records_them_and_its_launcher_instruments_them() {
+        let parse = candidate(
+            "frames.js",
+            "parse",
+            10,
+            "function parse(data, depth, strict)",
+        );
+        let manifest = r#"{ "dependencies": { "jszip": "3.7.1", "@scope/pkg": "1" } }"#;
+        let source = template_with_manifest(&parse, FRAMES, manifest).unwrap();
+        let mut lines = source.lines();
+        assert_eq!(lines.next(), Some("#!/bin/sh"));
+        let launcher = lines.next().unwrap();
+        assert!(
+            launcher.contains(
+                " -i \"$r/node_modules/@scope/pkg/\" -i \"$r/node_modules/jszip/\" \"$@\""
+            ),
+            "{launcher}"
+        );
+        assert_eq!(
+            lines.next(),
+            Some("// oxfuzz:js-target frames.js parse buffer,number instruments:@scope/pkg,jszip")
+        );
+        let recorded = recorded_target(&source).unwrap();
+        assert_eq!(
+            names(&recorded.instrumented_packages),
+            ["@scope/pkg", "jszip"]
+        );
+        assert_eq!(render(&recorded), source);
+        assert!(
+            lint(&source, "parse").is_empty(),
+            "{:?}",
+            lint(&source, "parse")
+        );
+        // A manifest without dependencies gives the harness of `template`.
+        assert_eq!(
+            template_with_manifest(&parse, FRAMES, "{}").unwrap(),
+            template(&parse, FRAMES).unwrap()
+        );
+
+        // The directive and the launcher are held together: one cannot name
+        // a package the other does not.
+        let other_package = source.replace("instruments:@scope/pkg,jszip", "instruments:jszip");
+        let findings = lint(&other_package, "parse");
+        assert_eq!(findings[0].rule, "js-fixed-template");
+        assert_eq!(findings[0].line, 2);
+        let other_include = source.replace("node_modules/jszip/", "node_modules/pako/");
+        assert_eq!(lint(&other_include, "parse")[0].rule, "js-fixed-template");
+        // A name that is not a plain package name, a list out of order, a
+        // repeated name, an empty list and a field after it are malformed.
+        for forged in [
+            "instruments:jszip,$(id)",
+            "instruments:../etc",
+            "instruments:jszip,@scope/pkg",
+            "instruments:jszip,jszip",
+            "instruments:",
+            "instruments:jszip extra",
+            "instruments:jszip expects:ParseError",
+        ] {
+            let forged = source.replace("instruments:@scope/pkg,jszip", forged);
+            assert_eq!(
+                lint(&forged, "parse")[0].rule,
+                "js-target-directive",
+                "{forged}"
+            );
+        }
+
+        // Expected errors come first, then the packages.
+        let loader = "var YAMLException = require('./exception');\n\
+                      function load(input, options) {\n  throw new YAMLException('bad');\n}\n\
+                      module.exports.load = load;\n";
+        let both = template_with_manifest(
+            &candidate("lib/loader.js", "load", 2, "function load(input, options)"),
+            loader,
+            manifest,
+        )
+        .unwrap();
+        assert!(
+            both.contains(
+                " lib/loader.js load string expects:YAMLException instruments:@scope/pkg,jszip\n"
+            ),
+            "{both}"
+        );
+        assert!(lint(&both, "load").is_empty(), "{:?}", lint(&both, "load"));
+
+        // A fuzz target the project ships is instrumented the same way.
+        let mut shipped = candidate("fuzz.js", "fuzz", 1, "function fuzz(data)");
+        shipped.kind = TargetKind::ShippedHarness;
+        let shipped = template_with_manifest(&shipped, "", manifest).unwrap();
+        assert!(
+            shipped.contains(
+                "// oxfuzz:js-target fuzz.js fuzz harness instruments:@scope/pkg,jszip\n"
+            ),
+            "{shipped}"
+        );
+        assert!(lint(&shipped, "fuzz").is_empty());
+    }
+
     #[test]
     fn the_template_loads_the_module_and_returns_what_the_function_returns() {
         let text = "/** @param {string} text */\nexport async function decode(text) {}\n";
@@ -1238,8 +1481,11 @@ mod tests {
                 export: "decode".to_owned(),
                 inputs: vec![JsInputKind::Text],
                 expected_errors: Vec::new(),
+                instrumented_packages: Vec::new(),
             }
         );
+        // No manifest in hand, no package named: Jazzer.js keeps its filters.
+        assert!(!source.lines().nth(1).unwrap().contains(" -i "));
 
         let raw = template(
             &candidate(

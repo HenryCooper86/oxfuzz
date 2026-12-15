@@ -135,10 +135,20 @@ async fn a_javascript_draft_is_the_fixed_module_for_the_jazzer_js_engine_only() 
         .unwrap();
     let mut lines = draft.source.lines();
     assert_eq!(lines.next(), Some("#!/bin/sh"));
-    assert!(lines.next().unwrap().contains("exec jazzer-js "));
+    // The function reads its table from a package the manifest names, so
+    // the launcher instruments that package as well as the project's code
+    // (walk 2026-12-15: 2,503,827 executions, 3 edges, no finding, because
+    // the parsing lived in an uninstrumented package).
+    let launcher = lines.next().unwrap();
+    assert!(launcher.contains("exec jazzer-js "), "{launcher}");
+    assert!(
+        launcher.contains(" -i \"$r/node_modules/tablekit/\" "),
+        "{launcher}"
+    );
+    assert!(!launcher.contains(" -e "), "{launcher}");
     assert_eq!(
         lines.next(),
-        Some("// oxfuzz:js-target lib/frames.js parse buffer")
+        Some("// oxfuzz:js-target lib/frames.js parse buffer instruments:tablekit")
     );
     assert_eq!(draft.build_cmd.compiler, "sh");
     assert_eq!(
@@ -164,7 +174,7 @@ async fn a_javascript_draft_is_the_fixed_module_for_the_jazzer_js_engine_only() 
         super::heuristic_draft(&decode, EngineKind::JazzerJs, Sanitizer::Address, false).unwrap();
     assert!(typed
         .source
-        .contains("// oxfuzz:js-target lib/codec.mjs decode number,string\n"));
+        .contains("// oxfuzz:js-target lib/codec.mjs decode number,string instruments:tablekit\n"));
 
     for engine in [EngineKind::LibFuzzer, EngineKind::AflPlusPlus] {
         let wrong_engine =
@@ -208,7 +218,7 @@ async fn a_javascript_draft_is_the_fixed_module_for_the_jazzer_js_engine_only() 
     assert!(
         drafted
             .source
-            .contains("// oxfuzz:js-target lib/plain.js scan string\n"),
+            .contains("// oxfuzz:js-target lib/plain.js scan string instruments:tablekit\n"),
         "{}",
         drafted.source
     );
@@ -661,6 +671,122 @@ async fn live_jazzer_js_finds_replays_and_classifies_a_planted_exception() {
         }
         hf_harness::CompileResult::Ok(_) => panic!("a syntax error must fail the build"),
     }
+}
+
+/// A defect behind five byte comparisons inside a package the manifest names:
+/// the project's own function only hands the input over. Coverage of the
+/// package is what lets the fuzzer pass the comparisons one at a time; with
+/// the package uninstrumented the input is a 2^40 guess (walk 2026-12-15:
+/// 2,503,827 executions and 3 edges on Jazzer.js's own jszip example).
+#[tokio::test]
+#[ignore = "requires a local Docker daemon and the pinned sandbox image"]
+async fn live_jazzer_js_instruments_a_package_the_manifest_names() {
+    assert!(hf_runtime::docker_daemon_ready());
+    let project = tempfile::tempdir().unwrap();
+    write(
+        project.path(),
+        "package.json",
+        "{ \"name\": \"gate\", \"version\": \"1.0.0\", \"dependencies\": { \"gatekit\": \"1.0.0\" } }\n",
+    );
+    write(
+        project.path(),
+        "lib/wrap.js",
+        "'use strict';\n\
+         const { check } = require('gatekit');\n\
+         \n\
+         /**\n\
+         \x20* @param {Buffer} data\n\
+         \x20* @returns {number}\n\
+         \x20*/\n\
+         function open(data) {\n\
+         \x20 return check(data);\n\
+         }\n\
+         \n\
+         module.exports = { open };\n",
+    );
+    write(
+        project.path(),
+        "node_modules/gatekit/package.json",
+        "{ \"name\": \"gatekit\", \"version\": \"1.0.0\", \"main\": \"index.js\" }\n",
+    );
+    write(
+        project.path(),
+        "node_modules/gatekit/index.js",
+        "'use strict';\n\
+         function check(data) {\n\
+         \x20 if (data.length > 5 && data[0] === 0x4f) {\n\
+         \x20   if (data[1] === 0x58) {\n\
+         \x20     if (data[2] === 0x46) {\n\
+         \x20       if (data[3] === 0x5a) {\n\
+         \x20         if (data[4] === 0x21) {\n\
+         \x20           throw new RangeError('gate of ' + data.length);\n\
+         \x20         }\n\
+         \x20       }\n\
+         \x20     }\n\
+         \x20   }\n\
+         \x20 }\n\
+         \x20 return data.length;\n\
+         }\n\
+         module.exports = { check };\n",
+    );
+    let candidate = discovered(project.path(), "open").await;
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let runtime =
+        hf_runtime::docker::DockerRuntime::new(hf_runtime::RuntimeConfig::default(), root.path());
+
+    let hf_harness::CompileResult::Ok(checked) =
+        check(&runtime, project.path(), "open", &workspace).await
+    else {
+        panic!("the syntax-only build failed");
+    };
+    assert!(
+        checked.source.contains(" -i \"$r/node_modules/gatekit/\" "),
+        "{}",
+        checked.source
+    );
+    let source = checked.source.clone();
+    let smoked = smoke(&runtime, *checked, &workspace).await.unwrap();
+    let summary = smoked.smoke_run.clone().unwrap();
+    println!("smoke: {summary:?}");
+    assert!(
+        summary.crashes > 0,
+        "the defect inside the package was found"
+    );
+
+    // A campaign starts the artifact beside the run's retained sources: the
+    // package is instrumented below that directory as well.
+    let artifacts = super::staging::stage_run_artifacts(
+        &workspace,
+        Uuid::new_v4(),
+        &source,
+        &workspace.join("fuzz_open"),
+        None,
+    )
+    .unwrap();
+    let (staged_exit, staged_log) = replay(
+        &runtime,
+        &workspace,
+        &artifacts.binary_container,
+        "-max_total_time=15",
+    )
+    .await;
+    assert_eq!(staged_exit, 77, "{staged_log}");
+    assert!(
+        staged_log.contains("source-context/node_modules/gatekit/index.js"),
+        "{staged_log}"
+    );
+    let ingested = hf_crash::ingest_for_engine(
+        &workspace.join("out"),
+        EngineKind::JazzerJs,
+        Uuid::new_v4(),
+        candidate.id,
+    )
+    .unwrap();
+    assert_eq!(ingested.crashes.len(), 1, "{:?}", ingested.crashes);
+    let bytes = std::fs::read(&ingested.crashes[0].input_path).unwrap();
+    assert!(bytes.starts_with(b"OXFZ!"), "{bytes:?}");
 }
 
 /// An asynchronous function of an ES module with two documented parameters:

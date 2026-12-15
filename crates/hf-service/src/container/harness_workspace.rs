@@ -1097,31 +1097,43 @@ fn stage_java_sources(project: &Path, workspace: &Path, staged: &mut Staged) {
     );
 }
 
-/// Cap on the manifest read to decide whether a Node.js project carries
-/// packages. A manifest past it is treated as declaring none.
+/// Cap on the text read from a Node.js manifest. A manifest past it is
+/// treated as declaring no packages.
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
-/// Whether a Node.js manifest declares packages the project's modules load
-/// when they run. Development-only packages are not among them: a test
-/// runner and a bundler are not what the fuzzed function calls.
-fn manifest_declares_packages(manifest: &Path) -> bool {
+/// The text of a Node.js manifest, read up to [`MAX_MANIFEST_BYTES`].
+///
+/// # Errors
+/// Returns the I/O error of the read, or `InvalidData` when the manifest is
+/// larger than the cap or is not UTF-8.
+pub(super) fn read_manifest_text(manifest: &Path) -> std::io::Result<String> {
     use std::io::Read as _;
-    let Ok(file) = std::fs::File::open(manifest) else {
-        return false;
-    };
     let mut bytes = Vec::new();
-    if file
+    std::fs::File::open(manifest)?
         .take(MAX_MANIFEST_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-        || u64::try_from(bytes.len()).map_or(true, |length| length > MAX_MANIFEST_BYTES)
-    {
-        return false;
+        .read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).map_or(true, |length| length > MAX_MANIFEST_BYTES) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("larger than {MAX_MANIFEST_BYTES} bytes"),
+        ));
     }
-    let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice(&bytes) else {
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+/// Whether a Node.js manifest declares packages the project's modules load
+/// when they run ([`hf_harness::js_jazzer::RUNTIME_DEPENDENCY_FIELDS`]).
+fn manifest_declares_packages(manifest: &Path) -> bool {
+    // An unreadable manifest declares nothing: the package tree is then not
+    // staged, and a module that needs it fails to load with that reason.
+    let Ok(text) = read_manifest_text(manifest) else {
         return false;
     };
-    ["dependencies", "optionalDependencies", "peerDependencies"]
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(&text) else {
+        return false;
+    };
+    hf_harness::js_jazzer::RUNTIME_DEPENDENCY_FIELDS
         .iter()
         .any(|key| {
             fields

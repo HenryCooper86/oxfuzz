@@ -147,9 +147,14 @@ async fn review_facts(
 ) -> Result<hf_prompt::HarnessReviewFacts, ClassifiedError> {
     let mut facts = hf_prompt::HarnessReviewFacts::default();
     if harness.language == TargetLanguage::JavaScript {
-        let launcher = hf_engine::jazzerjs::launcher_lines();
-        if harness.source.starts_with(&launcher) {
-            facts.launcher_lines = u32::try_from(launcher.lines().count()).ok();
+        // The launcher names the packages the directive records, so it is
+        // rebuilt from the source's own directive. A source without one has
+        // no launcher to tell the reviewer about; lint refuses it.
+        if let Ok(recorded) = hf_harness::js_jazzer::recorded_target(&harness.source) {
+            let launcher = hf_engine::jazzerjs::launcher_lines(&recorded.instrumented_packages);
+            if harness.source.starts_with(&launcher) {
+                facts.launcher_lines = u32::try_from(launcher.lines().count()).ok();
+            }
         }
     }
     let Some(project) = project else {

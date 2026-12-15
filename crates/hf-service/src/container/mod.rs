@@ -3312,14 +3312,20 @@ fn javascript_template_draft(
             candidate.relative_file()
         ))
     })?;
+    let manifest_text =
+        harness_workspace::read_manifest_text(&candidate.project_root.join(manifest));
     if shipped_harness::is_shipped(candidate) {
-        let text =
-            std::fs::read_to_string(candidate.project_root.join(manifest)).map_err(|error| {
-                ClassifiedError::Validation(format!("could not read {manifest}: {error}"))
-            })?;
-        hf_harness::js_jazzer::require_plain_start(&text)?;
+        let text = manifest_text.as_ref().map_err(|error| {
+            ClassifiedError::Validation(format!("could not read {manifest}: {error}"))
+        })?;
+        hf_harness::js_jazzer::require_plain_start(text)?;
     }
-    let source = hf_harness::js_jazzer::template(candidate, &target_source)?;
+    // A manifest that cannot be read names no package to instrument, as
+    // staging takes it to declare none; the harness then keeps Jazzer.js's
+    // default of instrumenting the project's own code only.
+    let manifest_text = manifest_text.unwrap_or_default();
+    let source =
+        hf_harness::js_jazzer::template_with_manifest(candidate, &target_source, &manifest_text)?;
     let build_cmd = hf_harness::build_command_for_source(
         engine,
         candidate.language,

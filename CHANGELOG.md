@@ -10,6 +10,14 @@ retain only the current release; older entries remain here as the record.
 
 ## Unreleased
 
+### Changed
+
+- A JavaScript harness instruments the packages the project's `package.json`
+  names as dependencies, not only the project's own code. A function that hands
+  its input to a package was fuzzed without coverage of the code that reads it.
+  The harness text names the packages, so an approved harness changes only when
+  a fresh draft is made and approved.
+
 ### Fixed
 
 - A finding from Atheris, Jazzer or Jazzer.js has a location, a stack and an

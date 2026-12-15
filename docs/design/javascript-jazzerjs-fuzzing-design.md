@@ -107,6 +107,53 @@ libFuzzer's `-timeout=<seconds>` as Jazzer.js's `--timeout <milliseconds>`
 `OXFUZZ_HARNESS_DIR`. The copy leaves out the two launcher lines because
 Jazzer.js's ES module instrumentation does not accept an interpreter line.
 
+### What is instrumented
+
+Jazzer.js instruments a file when its path contains one of its includes and
+none of its excludes (`-i`/`--includes`, default `["*"]`; `-e`/`--excludes`,
+default `["node_modules"]`; both are plain substrings of the file path, and
+giving an include without an exclude clears the exclude). Left at those
+defaults, a function that hands its input to a package is fuzzed without
+coverage of the code that reads the input: Jazzer.js's own
+`examples/bug-detectors/path-traversal` ran 2,503,827 executions with 3 edges
+and no finding, because the parsing is in `jszip`.
+
+The harness therefore instruments the project's own code and the packages
+its manifest names in `dependencies`, `optionalDependencies` and
+`peerDependencies`: the packages the project's code loads directly. Packages
+those packages load are left out, and so are development-only ones.
+
+- **Recorded.** The names are a pure function of the manifest text (sorted,
+  each once, at most 64) and are written into the directive as a trailing
+  `instruments:<a>,<b>` field after the optional `expects:` field. The
+  launcher line is rendered from the directive, so lint holds the two
+  together and the approved text, with its hash, states exactly which
+  packages are instrumented. A project without such packages gets the
+  launcher line unchanged, with no filter.
+- **Validated.** A name is `name` or `@scope/name`, each part starting with
+  an ASCII letter or digit and holding only letters, digits, `.`, `_` and `-`
+  (`hf_engine::jazzerjs::PackageName`). It is the only project-derived text
+  in the launcher line, where it stands between double quotes. A manifest key
+  outside that set is not instrumented.
+- **Launcher.** No pair of substrings says "everything outside
+  `node_modules`, and these packages", so the launcher names each part with
+  `-i`: the harness copy, every entry directly below the source root other
+  than `node_modules` (a directory with a trailing `/`), and
+  `<root>/node_modules/<name>/` for each package. The source root is the
+  run's `source-context` when it exists and the artifact's directory
+  otherwise, as a physical path, because Node.js reports the real path of a
+  module. No `-e` is given.
+
+Rejected: `-i '*'` with no exclude (instruments every transitive package and
+whatever Jazzer.js itself loads later from its own tree); the bare `-i jszip`
+of the upstream script (a substring that also matches `jszip-utils` and any
+project path holding the word); listing the project's own files at draft
+time (the launcher would change with every file added).
+
+An approved harness keeps the launcher it was approved with. A project
+approved before this rule is instrumented as before until a fresh draft is
+made and approved.
+
 The module is an ES module because it has to `import()` the selected module:
 
 - Jazzer.js instruments an ES module only when it is imported. A CommonJS
@@ -183,6 +230,16 @@ module that cannot load or does not parse failing as such) and
 `live_jazzer_js_fuzzes_an_async_es_module_function_with_typed_parameters`
 (an `async` ES module function of a `number` and a `string`, whose rejected
 promise is found and classified).
+
+Package instrumentation, same Jazzer.js and Node.js in
+`oxfuzz/fuzz-sandbox:0.2.4` (linux/arm64), 2026-12-15: the include and exclude
+options and their defaults were read from `jazzer-js --help` and from
+`core/dist/options.js` and `instrumentor/dist/instrument.js` in the image;
+`live_jazzer_js_instruments_a_package_the_manifest_names` finds a defect
+behind five byte comparisons inside a package the manifest names. On
+Jazzer.js's path-traversal example a 20 second smoke kept 226 inputs from an
+empty corpus, and found the path traversal when the example's own
+`corpus/test.zip` was the seed.
 
 ## Not implemented
 
