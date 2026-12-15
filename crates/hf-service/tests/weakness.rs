@@ -168,3 +168,102 @@ fn an_abort_asan_only_handled_is_a_reachable_assertion() {
     assert_eq!(cwe_for(&finding).id, "CWE-787");
     assert!(security_severity(&finding) >= 6.0);
 }
+
+/// Jazzer's `ExamplePathTraversalFuzzer` and Jazzer.js's `path-traversal`
+/// example were both reported as "CWE-248 Uncaught Exception", Medium 5.0.
+#[test]
+fn a_bug_detector_finding_is_filed_under_its_own_weakness() {
+    const JAZZER: &str = "com.code_intelligence.jazzer.api.FuzzerSecurityIssue";
+    let cases = [
+        (
+            format!("{JAZZER}High: Path traversal discovered: '/app/upload/..' --> '/app'"),
+            "CWE-22",
+            8.0,
+        ),
+        (
+            format!("{JAZZER}Critical: File path traversal: /tmp/../etc/passwd"),
+            "CWE-22",
+            9.5,
+        ),
+        (
+            format!("{JAZZER}Critical: OS Command Injection"),
+            "CWE-78",
+            9.5,
+        ),
+        (format!("{JAZZER}High: SQL Injection"), "CWE-89", 8.0),
+        (
+            format!("{JAZZER}High: Remote Code Execution"),
+            "CWE-94",
+            8.0,
+        ),
+        (
+            format!("{JAZZER}High: Deserialization of arbitrary classes"),
+            "CWE-502",
+            8.0,
+        ),
+        (
+            format!("{JAZZER}Medium: Server Side Request Forgery (SSRF)"),
+            "CWE-918",
+            5.5,
+        ),
+        (
+            format!("{JAZZER}Low: Regular Expression Injection"),
+            "CWE-74",
+            3.0,
+        ),
+        (format!("{JAZZER}High: LDAP Injection"), "CWE-74", 8.0),
+        (
+            "Path Traversal in normalize(): called with '/work/../../jaz_zer'".to_owned(),
+            "CWE-22",
+            8.0,
+        ),
+        (
+            "Command Injection in execSync(): called with 'jaz_zer'".to_owned(),
+            "CWE-78",
+            8.0,
+        ),
+        (
+            "Prototype Pollution: Prototype of Object changed".to_owned(),
+            "CWE-1321",
+            8.0,
+        ),
+    ];
+    for (summary, cwe, score) in cases {
+        let finding = without_casr(CrashKind::Panic, &summary);
+        assert_eq!(cwe_for(&finding).id, cwe, "{summary}");
+        assert!(
+            (security_severity(&finding) - score).abs() < f64::EPSILON,
+            "{summary}: {}",
+            security_severity(&finding)
+        );
+    }
+
+    // A project's own detector: the level is Jazzer's, the weakness unnamed.
+    let custom = without_casr(
+        CrashKind::Panic,
+        &format!("{JAZZER}High: token written to the log"),
+    );
+    assert_eq!(classify(&custom), WeaknessClass::ReportedSecurityIssue);
+    assert!(security_severity(&custom) >= 7.0);
+}
+
+#[test]
+fn an_exception_that_mentions_a_detector_word_stays_an_uncaught_exception() {
+    for summary in [
+        "ValueError: path traversal attempt rejected",
+        "java.lang.IllegalStateException: SQL Injection guard tripped",
+        "Error: Path Traversal in the archive",
+        "RuntimeError: Number was seventeen!",
+    ] {
+        let finding = without_casr(CrashKind::Panic, summary);
+        assert_eq!(
+            classify(&finding),
+            WeaknessClass::UncaughtException,
+            "{summary}"
+        );
+        assert!((security_severity(&finding) - 5.0).abs() < f64::EPSILON);
+    }
+    // The words alone do not make a native crash a detector finding.
+    let native = without_casr(CrashKind::Segv, "Path Traversal in normalize()");
+    assert_eq!(classify(&native), WeaknessClass::NullDereference);
+}

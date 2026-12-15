@@ -164,6 +164,9 @@ pub fn security_severity(crash: &Crash) -> f64 {
             CrashSeverity::Undefined => {}
         }
     }
+    if let Some(score) = crate::weakness::detector_severity(crash) {
+        return score;
+    }
     // A signal `ASan` only handled: the abort scores as any other abort.
     if crash.kind == CrashKind::Asan
         && crate::weakness::classify(crash) == crate::weakness::WeaknessClass::ReachableAssertion

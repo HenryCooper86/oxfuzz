@@ -58,6 +58,26 @@ pub enum WeaknessClass {
     ExcessiveIteration,
     /// A managed-runtime panic or uncaught exception (CWE-248).
     UncaughtException,
+    /// A file path built from input that leaves its intended directory (CWE-22).
+    PathTraversal,
+    /// Input that reaches an operating-system command (CWE-78).
+    CommandInjection,
+    /// Input that changes the structure of a SQL query (CWE-89).
+    SqlInjection,
+    /// Input that is evaluated or loaded as code (CWE-94).
+    CodeInjection,
+    /// Deserialization of input into arbitrary objects (CWE-502).
+    UnsafeDeserialization,
+    /// A request sent to a destination taken from input (CWE-918).
+    ServerSideRequestForgery,
+    /// Input that changes a query or pattern of another interpreter: LDAP,
+    /// `XPath`, a regular expression, a JNDI name (CWE-74).
+    Injection,
+    /// Input that modifies an object prototype (CWE-1321).
+    PrototypePollution,
+    /// A finding of a bug detector whose weakness is not one of the above;
+    /// its description is in the summary.
+    ReportedSecurityIssue,
     /// A kernel bug report from syzkaller; its class is in the summary.
     KernelBug,
     /// No classification evidence.
@@ -66,7 +86,7 @@ pub enum WeaknessClass {
 
 impl WeaknessClass {
     /// Every class, for exhaustive checks over the guidance table.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 33] = [
         Self::OutOfBoundsRead,
         Self::OutOfBoundsWrite,
         Self::StackBufferOverflow,
@@ -89,6 +109,15 @@ impl WeaknessClass {
         Self::ReachableAssertion,
         Self::ExcessiveIteration,
         Self::UncaughtException,
+        Self::PathTraversal,
+        Self::CommandInjection,
+        Self::SqlInjection,
+        Self::CodeInjection,
+        Self::UnsafeDeserialization,
+        Self::ServerSideRequestForgery,
+        Self::Injection,
+        Self::PrototypePollution,
+        Self::ReportedSecurityIssue,
         Self::KernelBug,
         Self::Uncategorized,
     ];
@@ -129,6 +158,35 @@ impl WeaknessClass {
             Self::ReachableAssertion => ("CWE-617", "Reachable Assertion"),
             Self::ExcessiveIteration => ("CWE-834", "Excessive Iteration"),
             Self::UncaughtException => ("CWE-248", "Uncaught Exception"),
+            Self::PathTraversal => (
+                "CWE-22",
+                "Improper Limitation of a Pathname to a Restricted Directory ('Path Traversal')",
+            ),
+            Self::CommandInjection => (
+                "CWE-78",
+                "Improper Neutralization of Special Elements used in an OS Command ('OS Command Injection')",
+            ),
+            Self::SqlInjection => (
+                "CWE-89",
+                "Improper Neutralization of Special Elements used in an SQL Command ('SQL Injection')",
+            ),
+            Self::CodeInjection => (
+                "CWE-94",
+                "Improper Control of Generation of Code ('Code Injection')",
+            ),
+            Self::UnsafeDeserialization => ("CWE-502", "Deserialization of Untrusted Data"),
+            Self::ServerSideRequestForgery => ("CWE-918", "Server-Side Request Forgery (SSRF)"),
+            Self::Injection => (
+                "CWE-74",
+                "Improper Neutralization of Special Elements in Output Used by a Downstream Component ('Injection')",
+            ),
+            Self::PrototypePollution => (
+                "CWE-1321",
+                "Improperly Controlled Modification of Object Prototype Attributes ('Prototype Pollution')",
+            ),
+            Self::ReportedSecurityIssue => {
+                ("CWE-noinfo", "Security Issue Reported by a Bug Detector")
+            }
             Self::KernelBug => ("CWE-noinfo", "Kernel Bug"),
             Self::Uncategorized => ("CWE-noinfo", "Uncategorized Crash"),
         }
@@ -156,7 +214,8 @@ impl WeaknessClass {
 
 /// Classify a crash, preferring CASR's short description (as CASR prints it:
 /// `heap-buffer-overflow(read)`, `SourceAvNearNull`, `stack-overflow`), then
-/// the signal a sanitizer handled, and falling back to the crash kind.
+/// the signal a sanitizer handled or the finding a bug detector reported,
+/// and falling back to the crash kind.
 #[must_use]
 pub fn classify(crash: &Crash) -> WeaknessClass {
     let short = crash
@@ -166,6 +225,7 @@ pub fn classify(crash: &Crash) -> WeaknessClass {
         .unwrap_or_default();
     from_short_description(&short)
         .or_else(|| from_handled_signal(crash))
+        .or_else(|| detector_finding(crash).map(|finding| finding.class))
         .unwrap_or(match crash.kind {
             // An unspecified sanitizer memory error is assumed to be a write, the
             // more serious direction, until CASR says otherwise.
@@ -202,6 +262,117 @@ fn from_handled_signal(crash: &Crash) -> Option<WeaknessClass> {
         }),
         _ => None,
     }
+}
+
+/// The severity Jazzer attaches to a bug-detector finding through the name
+/// of the exception class it throws (`FuzzerSecurityIssueHigh`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetectorLevel {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+/// What a Jazzer or Jazzer.js bug detector reported.
+struct DetectorFinding {
+    class: WeaknessClass,
+    /// `None` for Jazzer.js, whose detectors do not rate their findings.
+    level: Option<DetectorLevel>,
+}
+
+/// The exception classes Jazzer's detectors throw share this name, followed
+/// by the level: `com.code_intelligence.jazzer.api.FuzzerSecurityIssueHigh`.
+const JAZZER_ISSUE_CLASS: &str = "FuzzerSecurityIssue";
+
+/// How a Jazzer.js detector finding begins. An exception a program throws
+/// itself begins with the name of its class (`Error: ...`) instead.
+const JAZZER_JS_DETECTOR_TITLES: [&str; 5] = [
+    "path traversal",
+    "command injection",
+    "prototype pollution",
+    "remote code execution",
+    "server side request forgery",
+];
+
+/// A bug-detector finding among the managed-runtime faults. Both engines
+/// report one the way they report an uncaught exception, so the crash kind
+/// alone files a path traversal as CWE-248.
+fn detector_finding(crash: &Crash) -> Option<DetectorFinding> {
+    if crash.kind != CrashKind::Panic {
+        return None;
+    }
+    if let Some((_, rated)) = crash.summary.split_once(JAZZER_ISSUE_CLASS) {
+        let (level, description) = rated.split_once(':').unwrap_or((rated, ""));
+        let level = match level.trim() {
+            "Low" => Some(DetectorLevel::Low),
+            "Medium" => Some(DetectorLevel::Medium),
+            "High" => Some(DetectorLevel::High),
+            "Critical" => Some(DetectorLevel::Critical),
+            _ => None,
+        };
+        return Some(DetectorFinding {
+            class: detector_class(&description.to_ascii_lowercase())
+                .unwrap_or(WeaknessClass::ReportedSecurityIssue),
+            level,
+        });
+    }
+    let lower = crash.summary.to_ascii_lowercase();
+    if !JAZZER_JS_DETECTOR_TITLES
+        .iter()
+        .any(|title| lower.starts_with(title))
+    {
+        return None;
+    }
+    Some(DetectorFinding {
+        class: detector_class(&lower)?,
+        level: None,
+    })
+}
+
+/// The weakness a detector's own description names.
+fn detector_class(description: &str) -> Option<WeaknessClass> {
+    use WeaknessClass as W;
+    let has = |needle: &str| description.contains(needle);
+    let class = if has("path traversal") {
+        W::PathTraversal
+    } else if has("command injection") {
+        W::CommandInjection
+    } else if has("sql injection") {
+        W::SqlInjection
+    } else if has("deserialization") {
+        W::UnsafeDeserialization
+    } else if has("request forgery") || has("ssrf") {
+        W::ServerSideRequestForgery
+    } else if has("prototype pollution") {
+        W::PrototypePollution
+    } else if has("remote code execution")
+        || has("expression language injection")
+        || has("script engine injection")
+        || has("load arbitrary library")
+    {
+        W::CodeInjection
+    } else if has("injection") || has("jndi") {
+        W::Injection
+    } else {
+        return None;
+    };
+    Some(class)
+}
+
+/// The security-severity score of a bug-detector finding: Jazzer's own
+/// level, or a high score where the detector does not rate it, because every
+/// detector class is input steering what the program reads, runs or sends.
+/// `None` for any other crash.
+#[must_use]
+pub fn detector_severity(crash: &Crash) -> Option<f64> {
+    let finding = detector_finding(crash)?;
+    Some(match finding.level {
+        Some(DetectorLevel::Critical) => 9.5,
+        Some(DetectorLevel::High) | None => 8.0,
+        Some(DetectorLevel::Medium) => 5.5,
+        Some(DetectorLevel::Low) => 3.0,
+    })
 }
 
 fn from_short_description(short: &str) -> Option<WeaknessClass> {
@@ -449,6 +620,72 @@ const fn english(class: WeaknessClass) -> Guidance {
                 "Validate input before operations that panic on invalid values.",
             ],
         ),
+        W::PathTraversal => (
+            "A file path built from input leaves the directory it was meant to stay in. An attacker can read, overwrite or create files elsewhere on the system.",
+            &[
+                "Resolve the final path (canonical or normalized form) and check that it is still inside the intended base directory before opening it.",
+                "Reject names that contain parent-directory segments or are absolute, including names taken from archive entries.",
+                "Prefer an identifier that is looked up in a fixed table over a file name taken from input.",
+            ],
+        ),
+        W::CommandInjection => (
+            "Input reaches an operating-system command. An attacker can run commands of their choice with the privileges of the process.",
+            &[
+                "Call the program directly with an argument list instead of passing a command line through a shell.",
+                "Take the program name from a fixed list; never from input.",
+                "Validate each argument that comes from input against the form the program expects.",
+            ],
+        ),
+        W::SqlInjection => (
+            "Input changes the structure of a SQL query. An attacker can read or modify data the query was never meant to touch.",
+            &[
+                "Use parameterized queries or prepared statements; never concatenate input into the query text.",
+                "Where an identifier (table, column, sort order) depends on input, choose it from a fixed list.",
+            ],
+        ),
+        W::CodeInjection => (
+            "Input is evaluated, loaded or instantiated as code. An attacker can run code of their choice inside the process.",
+            &[
+                "Do not pass input to an evaluator, script engine, expression language, class loader or reflective call.",
+                "Where behavior must depend on input, map the input to one of a fixed set of functions or classes.",
+                "Run any interpreter that must see input with the least privileges and no access to the host objects.",
+            ],
+        ),
+        W::UnsafeDeserialization => (
+            "Input is deserialized into arbitrary objects. Classes on the class path can be chained into code execution while the object graph is built.",
+            &[
+                "Do not deserialize untrusted data with a native object serializer; use a data-only format with an explicit schema.",
+                "Where the serializer must stay, allow only a fixed list of classes through a deserialization filter.",
+            ],
+        ),
+        W::ServerSideRequestForgery => (
+            "The program sends a request to a destination taken from input. An attacker can reach internal services and metadata endpoints through it.",
+            &[
+                "Check the destination against a list of allowed hosts after resolving it, and again after every redirect.",
+                "Refuse private, loopback and link-local addresses and schemes other than the ones the feature needs.",
+            ],
+        ),
+        W::Injection => (
+            "Input changes the query, pattern or name another interpreter evaluates (LDAP, XPath, a regular expression, a directory lookup). An attacker can change what it matches or returns, or make it run without bound.",
+            &[
+                "Escape input for the interpreter it reaches with that interpreter's own escaping routine, or pass it as a bound parameter.",
+                "Where the whole expression would come from input, choose it from a fixed list instead.",
+            ],
+        ),
+        W::PrototypePollution => (
+            "Input modifies an object prototype, so every object in the process inherits the attacker's property. This leads to denial of service, bypassed checks or code execution.",
+            &[
+                "Reject the keys __proto__, constructor and prototype when copying or merging input into objects.",
+                "Use objects without a prototype (Object.create(null)) or a Map for data keyed by input.",
+            ],
+        ),
+        W::ReportedSecurityIssue => (
+            "A bug detector reported a security issue; the summary carries its description and the detector's own rating.",
+            &[
+                "Read the detector's description in the summary and locate the reported operation in the stack.",
+                "Fix the operation so that input cannot steer it, and keep the reproducer as a regression test.",
+            ],
+        ),
         W::KernelBug => (
             "A kernel bug reachable from system calls. Depending on its class it ranges from a denial of service to privilege escalation.",
             &[
@@ -630,6 +867,72 @@ const fn chinese(class: WeaknessClass) -> Guidance {
             &[
                 "处理 panic 报告的错误（索引、unwrap、类型断言），并将其返回给调用方。",
                 "在会因非法值而 panic 的操作之前校验输入。",
+            ],
+        ),
+        W::PathTraversal => (
+            "由输入构造的文件路径离开了预期目录。攻击者可以读取、覆盖或创建系统中其他位置的文件。",
+            &[
+                "在打开文件之前解析最终路径（规范化形式），并确认它仍位于预期的基础目录之内。",
+                "拒绝包含上级目录片段或为绝对路径的名称，包括取自压缩包条目的名称。",
+                "优先使用在固定表中查找的标识符，而不是来自输入的文件名。",
+            ],
+        ),
+        W::CommandInjection => (
+            "输入进入了操作系统命令。攻击者可以用进程的权限执行任意命令。",
+            &[
+                "直接以参数列表调用程序，不要通过 shell 传递命令行。",
+                "程序名取自固定列表，绝不取自输入。",
+                "对来自输入的每个参数，按程序期望的格式进行校验。",
+            ],
+        ),
+        W::SqlInjection => (
+            "输入改变了 SQL 查询的结构。攻击者可以读取或修改该查询本不应触及的数据。",
+            &[
+                "使用参数化查询或预编译语句；绝不把输入拼接进查询文本。",
+                "当标识符（表、列、排序方式）取决于输入时，从固定列表中选择。",
+            ],
+        ),
+        W::CodeInjection => (
+            "输入被当作代码求值、加载或实例化。攻击者可以在进程内执行任意代码。",
+            &[
+                "不要把输入传给求值器、脚本引擎、表达式语言、类加载器或反射调用。",
+                "当行为必须取决于输入时，把输入映射到一组固定的函数或类之一。",
+                "必须处理输入的解释器应以最小权限运行，且不能访问宿主对象。",
+            ],
+        ),
+        W::UnsafeDeserialization => (
+            "输入被反序列化为任意对象。在构造对象图的过程中，类路径上的类可以被串联成代码执行。",
+            &[
+                "不要用原生对象序列化器反序列化不可信数据；改用带显式模式的纯数据格式。",
+                "必须保留该序列化器时，通过反序列化过滤器只允许固定列表中的类。",
+            ],
+        ),
+        W::ServerSideRequestForgery => (
+            "程序向取自输入的目标发送请求。攻击者可以借此访问内部服务和元数据端点。",
+            &[
+                "解析目标之后按允许的主机列表进行检查，并在每次重定向后重新检查。",
+                "拒绝私有、回环和链路本地地址，以及该功能不需要的协议。",
+            ],
+        ),
+        W::Injection => (
+            "输入改变了另一个解释器求值的查询、模式或名称（LDAP、XPath、正则表达式、目录查找）。攻击者可以改变其匹配或返回的内容，或使其无限运行。",
+            &[
+                "用目标解释器自身的转义函数对输入进行转义，或将其作为绑定参数传入。",
+                "当整个表达式都将来自输入时，改为从固定列表中选择。",
+            ],
+        ),
+        W::PrototypePollution => (
+            "输入修改了对象原型，进程中的每个对象都会继承攻击者设置的属性，可导致拒绝服务、检查被绕过或代码执行。",
+            &[
+                "在把输入复制或合并到对象时，拒绝 __proto__、constructor 和 prototype 这些键。",
+                "对以输入为键的数据，使用没有原型的对象（Object.create(null)）或 Map。",
+            ],
+        ),
+        W::ReportedSecurityIssue => (
+            "缺陷检测器报告了一个安全问题；摘要中包含其描述以及检测器自身给出的等级。",
+            &[
+                "阅读摘要中检测器的描述，并在调用栈中定位被报告的操作。",
+                "修复该操作，使输入无法操纵它，并把复现输入保留为回归测试。",
             ],
         ),
         W::KernelBug => (
