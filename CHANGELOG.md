@@ -17,6 +17,10 @@ retain only the current release; older entries remain here as the record.
   its input to a package was fuzzed without coverage of the code that reads it.
   The harness text names the packages, so an approved harness changes only when
   a fresh draft is made and approved.
+- **Fuzz this project** and `oxfuzz fuzz` copy the seed corpus a project ships
+  (`corpus`, `seeds`, `seed_corpus`, or the directory a Node.js `fuzz` script
+  names) into the target's corpus instead of starting empty: at most 1,000
+  files of 1 MiB each, no symlinks followed.
 
 ### Fixed
 

@@ -3,6 +3,7 @@
 //! | Area | API |
 //! | --- | --- |
 //! | Retained inputs | [`seed`], [`list`], [`prune`] |
+//! | Outside inputs | [`import`], [`import_seeds`] |
 //! | Engine discoveries | [`grow`], [`absorb`], [`minimize`] |
 //! | Run isolation | [`snapshot`], [`merge_snapshot`] |
 
@@ -810,6 +811,184 @@ pub fn import_with_limits(
         skipped,
         added: prepared.len(),
         added_bytes,
+    })
+}
+
+/// Caps on the seeds copied from one directory a project ships.
+///
+/// Unlike [`CorpusLimits`], which reject an operation that exceeds them, these
+/// bound a best-effort copy: what is past a cap is left out and counted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SeedCaps {
+    /// Most files copied from the directory.
+    pub max_files: usize,
+    /// Largest file copied; a larger one is skipped.
+    pub max_file_bytes: u64,
+    /// Most bytes copied from the directory in all.
+    pub max_total_bytes: u64,
+}
+
+/// The caps for a seed directory a project ships: 1,000 files, 1 MiB each,
+/// 64 MiB in all. A seed is a starting point, and an engine spends time on
+/// every one before it mutates anything.
+pub const PROJECT_SEED_CAPS: SeedCaps = SeedCaps {
+    max_files: 1_000,
+    max_file_bytes: 1024 * 1024,
+    max_total_bytes: 64 * 1024 * 1024,
+};
+
+/// Exact accounting for one [`import_seeds`] pass.
+#[derive(Debug)]
+pub struct SeedImportOutcome {
+    /// Corpus inventory after the accepted writes.
+    pub corpus: Corpus,
+    /// Source directory entries looked at.
+    pub inspected: usize,
+    /// New inputs committed to the retained corpus.
+    pub added: usize,
+    /// Bytes in the newly committed inputs.
+    pub added_bytes: u64,
+    /// Files whose content the corpus already held or the source repeats.
+    pub duplicates: usize,
+    /// Entries that are not a non-empty regular file: directories, symlinks,
+    /// empty files, and files that vanished.
+    pub skipped: usize,
+    /// Files larger than [`SeedCaps::max_file_bytes`].
+    pub oversized: usize,
+    /// Files past [`SeedCaps::max_files`] or [`SeedCaps::max_total_bytes`],
+    /// or past what the retained corpus has room for.
+    pub left_out: usize,
+}
+
+/// Copy the seeds a project ships in the flat directory `source` into a
+/// corpus root, as far as `caps` and the retained corpus's own limits allow.
+///
+/// The directory is untrusted project content, so the copy is defensive
+/// rather than strict: a symlink is never followed, a directory is not
+/// entered, a file past a cap is left out and counted instead of failing the
+/// pass, and each copy is named `project_<digest>` after its content, never
+/// after the project's file name. Files are taken in name order, so one
+/// directory always yields the same seeds. Content the corpus already holds
+/// is not copied again, which makes a repeated pass add nothing. Copies are
+/// tagged [`CorpusSource::Seed`].
+///
+/// # Errors
+/// Returns `ClassifiedError` when `source` is not a regular directory or
+/// holds more entries than a corpus listing may inspect, when `caps` exceed
+/// the corpus defaults, or when the retained corpus cannot be read or written.
+pub fn import_seeds(
+    corpus_root: &Path,
+    source: &Path,
+    caps: SeedCaps,
+) -> Result<SeedImportOutcome, ClassifiedError> {
+    let limits = DEFAULT_CORPUS_LIMITS;
+    let read_limits = CorpusLimits {
+        max_input_bytes: caps.max_file_bytes,
+        ..limits
+    };
+    validate_limits(read_limits)?;
+    if !is_regular_directory(source) {
+        return Err(ClassifiedError::Validation(format!(
+            "seed directory is not a regular directory: {}",
+            source.display()
+        )));
+    }
+    let existing = list_with_limits(corpus_root, limits)?;
+    let occupied_entries = if corpus_root.exists() {
+        let mut inspected = 0_usize;
+        sorted_directory_entries(corpus_root, &mut inspected, limits)?
+    } else {
+        Vec::new()
+    };
+    let retained_bytes = corpus_size(&existing.entries, limits)?;
+    // The retained corpus has its own limits; a seed that would pass them is
+    // left out like one past the caps.
+    let file_budget = caps
+        .max_files
+        .min(limits.max_entries.saturating_sub(occupied_entries.len()));
+    let byte_budget = caps
+        .max_total_bytes
+        .min(limits.max_total_bytes.saturating_sub(retained_bytes));
+    let mut seen: HashSet<String> = existing.entries.iter().map(|e| e.sha256.clone()).collect();
+    let mut entries = existing.entries;
+    let mut reserved_names: HashSet<OsString> =
+        occupied_entries.iter().map(DirEntry::file_name).collect();
+    let mut inspected = 0_usize;
+    let (mut duplicates, mut skipped) = (0_usize, 0_usize);
+    let (mut oversized, mut left_out) = (0_usize, 0_usize);
+    let mut prepared: Vec<PreparedInput> = Vec::new();
+    let mut added_bytes = 0_u64;
+    for entry in sorted_directory_entries(source, &mut inspected, limits)? {
+        let path = entry.path();
+        // `symlink_metadata` describes the entry itself, so a symlink is
+        // neither a file nor followed. An entry that cannot be inspected or
+        // vanished is skipped: one such member must not cost the others.
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            skipped = skipped.saturating_add(1);
+            continue;
+        };
+        if !metadata.file_type().is_file() || metadata.len() == 0 {
+            skipped = skipped.saturating_add(1);
+            continue;
+        }
+        if metadata.len() > caps.max_file_bytes {
+            oversized = oversized.saturating_add(1);
+            continue;
+        }
+        if prepared.len() >= file_budget {
+            left_out = left_out.saturating_add(1);
+            continue;
+        }
+        let Some(data) = read_regular_file_bounded(&path, read_limits)? else {
+            skipped = skipped.saturating_add(1);
+            continue;
+        };
+        if data.is_empty() {
+            skipped = skipped.saturating_add(1);
+            continue;
+        }
+        let hash = sha256_hex(&data);
+        if seen.contains(&hash) {
+            duplicates = duplicates.saturating_add(1);
+            continue;
+        }
+        let size = data_len_u64(&data)?;
+        if added_bytes.saturating_add(size) > byte_budget {
+            left_out = left_out.saturating_add(1);
+            continue;
+        }
+        seen.insert(hash.clone());
+        added_bytes = added_bytes.saturating_add(size);
+        let preferred = OsString::from(format!("project_{}", &hash[..16.min(hash.len())]));
+        prepared.push(PreparedInput {
+            name: unique_destination_name(corpus_root, &preferred, &hash, &mut reserved_names)?,
+            data,
+            sha256: hash,
+        });
+    }
+
+    if !prepared.is_empty() {
+        ensure_regular_directory(corpus_root)?;
+    }
+    for input in &prepared {
+        let dest = corpus_root.join(&input.name);
+        atomic_write(&dest, &input.data)?;
+        entries.push(make_entry(&dest, &input.data, CorpusSource::Seed));
+    }
+    Ok(SeedImportOutcome {
+        corpus: Corpus {
+            id: Uuid::new_v4(),
+            target_id: Uuid::nil(),
+            root: corpus_root.to_path_buf(),
+            entries,
+        },
+        inspected,
+        added: prepared.len(),
+        added_bytes,
+        duplicates,
+        skipped,
+        oversized,
+        left_out,
     })
 }
 

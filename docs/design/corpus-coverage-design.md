@@ -77,6 +77,32 @@ pub struct CorpusEntry {
   measured while the target workspace operation is held. Validation failures
   leave the destination unchanged. A later destination I/O failure may follow
   an earlier atomic file commit; import is not a whole-directory transaction.
+- **Project seeds** -- copy the seed corpus a project ships for a target into
+  the target's corpus (`hf_corpus::import_seeds`,
+  `ServiceContainer::import_project_seeds`). The one-click preparation does
+  this once the harness is reused or has passed a crash-free smoke test, so a
+  campaign does not start empty beside a directory of example inputs
+  (Jazzer.js's path-traversal example found nothing in 2.5 million executions
+  from an empty corpus and fell in 4,706 once its own `corpus/test.zip` was
+  imported by hand).
+  The directories, most specific first: for a Node.js target the ones the
+  `fuzz` script of `package.json` hands to Jazzer.js after the fuzz target,
+  when that script fuzzes the target's module; then `corpus`, `seeds` and
+  `seed_corpus` at the project root and beside the target's file, where a
+  subdirectory named after the function wins over the directory itself. At
+  most eight are read. Go's `testdata/fuzz` is not read: its files are in Go's
+  own encoding.
+  The directory is untrusted project content, so unlike Import the copy is
+  capped and tolerant rather than strict: every path component must be a real
+  directory inside the project (no symlink, no `..`, no absolute path); a
+  symlink is never followed and a directory is not entered; a file over 1 MiB
+  is skipped; at most 1,000 files and 64 MiB are copied for one target, in
+  name order; what is left out is counted and reported in one log line. Copies
+  are named `project_<digest>` after their content, written through the same
+  fresh-inode atomic writes, and tagged `Seed`. Content already held is not
+  copied again, so repeating the preparation adds nothing. A directory that
+  cannot be read is named in the result and the others are still used; a
+  failure of the target's own corpus fails the stage.
 - **Snapshot** -- copy the retained flat corpus into an empty run-owned corpus
   before sandbox execution.
 - **Merge snapshot** -- hash-deduplicate new run-owned inputs back into the

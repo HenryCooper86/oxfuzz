@@ -1070,6 +1070,12 @@ many crashes the smoke test retained (`FuzzPrepared::smoke_crashes`).
 `fuzz_onboard` composes `fuzz_prepare`, approval, and the campaign, so the
 CLI and GUI share one implementation of the preparation stages.
 
+The preparation ends by copying the seed corpus the project ships for the
+target into the target's corpus (`corpus-coverage-design.md`, Project seeds)
+and reports what it copied as one log line. It does so after the smoke test,
+so the smoke test still judges the harness on its own, and not when the smoke
+test found a crash, where the pipeline stops for a decision.
+
 A smoke test that finds a crash is a result of preparation, not a failure of
 it: on a target with a shallow memory error the smoke test is where the bug
 first shows. `fuzz_prepare` therefore returns the crash count, and the GUI

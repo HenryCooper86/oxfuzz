@@ -646,9 +646,49 @@ impl ServiceContainer {
     }
 
     /// The preparation stages shared by [`Self::fuzz_onboard`] and
-    /// [`Self::fuzz_prepare`]: discover and pick a target, then reuse its
-    /// approved harness or build and smoke-test one. Never approves anything.
+    /// [`Self::fuzz_prepare`]: discover and pick a target, reuse its approved
+    /// harness or build and smoke-test one, then copy the seed corpus the
+    /// project ships for the target into the target's corpus. Never approves
+    /// anything.
+    ///
+    /// The seeds are copied after the smoke test, so the smoke test still
+    /// judges the harness on its own, and not at all when the smoke test
+    /// found a crash: the pipeline stops there for a decision.
     async fn prepare_stages(
+        &self,
+        inputs: StageInputs<'_>,
+        on_stage: &(dyn Fn(FuzzStage) + Send + Sync),
+        on_progress: &(dyn Fn(FuzzProgress) + Send + Sync),
+    ) -> Result<PreparedStages, ClassifiedError> {
+        let project = inputs.project;
+        let prepared = self
+            .prepare_harness_stages(inputs, on_stage, on_progress)
+            .await?;
+        let crash_free = match &prepared.harness {
+            StagedHarness::Reused(_) => true,
+            StagedHarness::Qualified { smoke, .. } => smoke.summary.crashes == 0,
+        };
+        if crash_free {
+            let seeds = self
+                .import_project_seeds(project, &prepared.target)
+                .await
+                .map_err(|error| {
+                    stage_failure(
+                        "seeds",
+                        &error,
+                        "the seed corpus the project ships could not be copied into the \
+                         target's corpus; `oxfuzz corpus --op list` shows the corpus state",
+                    )
+                })?;
+            if let Some(line) = seeds.summary() {
+                on_progress(FuzzProgress::LogLine(line));
+            }
+        }
+        Ok(prepared)
+    }
+
+    /// The discover, harness and smoke stages of [`Self::prepare_stages`].
+    async fn prepare_harness_stages(
         &self,
         inputs: StageInputs<'_>,
         on_stage: &(dyn Fn(FuzzStage) + Send + Sync),

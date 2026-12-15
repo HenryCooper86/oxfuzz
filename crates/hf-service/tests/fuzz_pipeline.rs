@@ -1602,6 +1602,88 @@ async fn fuzz_prepare_stops_before_approval_and_never_asks_for_it() {
     assert!(refused.is_err(), "preparation must not approve the harness");
 }
 
+/// Walk 2026-12-15 (JS2): Jazzer.js's path-traversal example ships
+/// `corpus/test.zip`, the one-click flow started its campaign from an empty
+/// corpus, and the defect fell only after the seed was imported by hand. The
+/// preparation copies the seeds a project ships into the target's corpus.
+#[tokio::test]
+async fn fuzz_prepare_copies_the_seed_corpus_the_project_ships() {
+    let dir = tempfile::tempdir().unwrap();
+    let _workspace_root = common::install_managed_workspace("oxfuzz_fuzz_prepare_seeds_it");
+    let project = c_project(&dir);
+    std::fs::create_dir(project.join("corpus")).unwrap();
+    std::fs::write(
+        project.join("corpus").join("sample.bin"),
+        b"MZ-shipped-seed",
+    )
+    .unwrap();
+    std::fs::write(project.join("corpus").join("empty"), b"").unwrap();
+    let outside = dir.path().join("outside-secret");
+    std::fs::write(&outside, b"not project content").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, project.join("corpus").join("link")).unwrap();
+    let store = Arc::new(
+        hf_storage::Store::connect(dir.path().join("fuzz.db"))
+            .await
+            .unwrap(),
+    );
+    let container = pipeline_container(&store).with_guardrails(hf_guardrails::Guardrails::new(
+        hf_guardrails::GuardrailPolicy::default(),
+        Arc::new(SmokeOnlyConsent::default()),
+    ));
+    let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = {
+        let lines = Arc::clone(&lines);
+        move |progress: hf_service::FuzzProgress| {
+            if let hf_service::FuzzProgress::LogLine(line) = progress {
+                lines
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(line);
+            }
+        }
+    };
+
+    let prepared = container
+        .fuzz_prepare(prepare_request(&project), &noop_stage(), &sink)
+        .await
+        .expect("preparation completes with a smoke-tested harness");
+
+    let corpus = hf_service::workspace_dir(&project, &prepared.target).join("corpus");
+    let shipped = |corpus: &std::path::Path| -> Vec<Vec<u8>> {
+        std::fs::read_dir(corpus)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("project_"))
+            .map(|entry| std::fs::read(entry.path()).unwrap())
+            .collect()
+    };
+    assert_eq!(
+        shipped(&corpus),
+        [b"MZ-shipped-seed".to_vec()],
+        "the seed is copied; the empty file and the symlink are not"
+    );
+    let reported = lines
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(
+        reported
+            .iter()
+            .any(|line| line.contains("1 seed") && line.contains("'corpus'")),
+        "{reported:?}"
+    );
+    // The project's own directory is only read.
+    assert!(project.join("corpus").join("sample.bin").is_file());
+
+    // Preparing again copies nothing twice.
+    container
+        .fuzz_prepare(prepare_request(&project), &noop_stage(), &noop_progress())
+        .await
+        .expect("a second preparation");
+    assert_eq!(shipped(&corpus).len(), 1);
+}
+
 /// A reloaded Workflow page sends no engine. The target's approved harness
 /// then decides it: a project approved for AFL++ got a new libFuzzer draft
 /// (the default engine) instead of the offer to start its approved harness.

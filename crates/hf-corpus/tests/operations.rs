@@ -2,9 +2,9 @@
 
 use hf_core::corpus::CorpusSource;
 use hf_corpus::{
-    absorb, grow, import_with_limits, list, list_with_limits, merge_snapshot,
+    absorb, grow, import_seeds, import_with_limits, list, list_with_limits, merge_snapshot,
     merge_snapshot_with_limits, minimize, prune, seed, seed_with_limits, snapshot,
-    snapshot_with_limits, CorpusLimits, DEFAULT_CORPUS_LIMITS,
+    snapshot_with_limits, CorpusLimits, SeedCaps, DEFAULT_CORPUS_LIMITS, PROJECT_SEED_CAPS,
 };
 use std::fs::{self, File};
 use tempfile::TempDir;
@@ -1458,4 +1458,144 @@ fn a_symlinked_engine_cache_entry_is_never_followed() {
     let grown = hf_corpus::grow_decoded(&corpus, &cache, &unframed).unwrap();
     assert!(grown.entries.is_empty());
     assert_eq!(std::fs::read_dir(&corpus).unwrap().count(), 0);
+}
+
+#[test]
+fn project_seeds_are_copied_by_content_and_tagged_as_seeds() {
+    let dir = TempDir::new().unwrap();
+    let corpus_root = dir.path().join("workspace").join("corpus");
+    fs::create_dir_all(&corpus_root).unwrap();
+    fs::write(corpus_root.join("earned"), b"already-here").unwrap();
+    let shipped = dir.path().join("project").join("corpus");
+    fs::create_dir_all(&shipped).unwrap();
+    fs::write(shipped.join("test.zip"), b"PK\x03\x04 seed").unwrap();
+    fs::write(shipped.join("same-as-earned"), b"already-here").unwrap();
+    fs::write(shipped.join("twin.zip"), b"PK\x03\x04 seed").unwrap();
+    fs::write(shipped.join("empty"), b"").unwrap();
+    fs::create_dir(shipped.join("nested")).unwrap();
+    fs::write(shipped.join("nested").join("inner"), b"not flat").unwrap();
+
+    let outcome = import_seeds(&corpus_root, &shipped, PROJECT_SEED_CAPS).unwrap();
+
+    assert_eq!(outcome.inspected, 5);
+    assert_eq!(outcome.added, 1);
+    assert_eq!(outcome.added_bytes, 9);
+    assert_eq!(outcome.duplicates, 2);
+    assert_eq!(outcome.skipped, 2, "the empty file and the directory");
+    assert_eq!((outcome.oversized, outcome.left_out), (0, 0));
+    // The copy is named by its content, never by the project's file name.
+    let added: Vec<_> = outcome
+        .corpus
+        .entries
+        .iter()
+        .filter(|entry| entry.source == CorpusSource::Seed)
+        .collect();
+    assert_eq!(added.len(), 1);
+    let name = added[0].path.file_name().unwrap().to_string_lossy();
+    assert!(name.starts_with("project_") && name.len() == 24, "{name}");
+    assert_eq!(added[0].path.parent().unwrap(), corpus_root);
+    assert_eq!(fs::read(&added[0].path).unwrap(), b"PK\x03\x04 seed");
+    assert_eq!(outcome.corpus.entries.len(), 2, "the earned input stays");
+    // The project's directory is read, never written.
+    assert_eq!(fs::read_dir(&shipped).unwrap().count(), 5);
+
+    // A second pass finds every content already held.
+    let again = import_seeds(&corpus_root, &shipped, PROJECT_SEED_CAPS).unwrap();
+    assert_eq!((again.added, again.duplicates), (0, 3));
+    assert_eq!(fs::read_dir(&corpus_root).unwrap().count(), 2);
+}
+
+#[test]
+fn project_seeds_past_a_cap_are_left_out_not_fatal() {
+    let dir = TempDir::new().unwrap();
+    let corpus_root = dir.path().join("corpus");
+    let shipped = dir.path().join("shipped");
+    fs::create_dir_all(&shipped).unwrap();
+    fs::write(shipped.join("a"), b"aaaa").unwrap();
+    fs::write(shipped.join("b-large"), b"0123456789").unwrap();
+    fs::write(shipped.join("c"), b"cccc").unwrap();
+    fs::write(shipped.join("d"), b"dddd").unwrap();
+    fs::write(shipped.join("e"), b"eeee").unwrap();
+
+    // The per-file cap skips one file; the count cap stops after two.
+    let by_count = import_seeds(
+        &corpus_root,
+        &shipped,
+        SeedCaps {
+            max_files: 2,
+            max_file_bytes: 8,
+            max_total_bytes: 1024,
+        },
+    )
+    .unwrap();
+    assert_eq!(by_count.added, 2);
+    assert_eq!(by_count.oversized, 1);
+    assert_eq!(by_count.left_out, 2);
+    assert_eq!(by_count.added_bytes, 8);
+    let mut kept: Vec<Vec<u8>> = fs::read_dir(&corpus_root)
+        .unwrap()
+        .map(|entry| fs::read(entry.unwrap().path()).unwrap())
+        .collect();
+    kept.sort();
+    assert_eq!(kept, [b"aaaa".to_vec(), b"cccc".to_vec()], "name order");
+
+    // The total cap leaves out what does not fit.
+    let other_root = dir.path().join("other");
+    let by_total = import_seeds(
+        &other_root,
+        &shipped,
+        SeedCaps {
+            max_files: 100,
+            max_file_bytes: 8,
+            max_total_bytes: 9,
+        },
+    )
+    .unwrap();
+    assert_eq!((by_total.added, by_total.added_bytes), (2, 8));
+    assert_eq!((by_total.oversized, by_total.left_out), (1, 2));
+
+    // A cap above the corpus defaults is a programming error, not a bigger
+    // budget.
+    let raised = import_seeds(
+        &other_root,
+        &shipped,
+        SeedCaps {
+            max_file_bytes: DEFAULT_CORPUS_LIMITS.max_input_bytes + 1,
+            ..PROJECT_SEED_CAPS
+        },
+    )
+    .unwrap_err();
+    assert!(raised.to_string().contains("may be lowered"), "{raised}");
+}
+
+#[cfg(unix)]
+#[test]
+fn project_seeds_never_follow_a_symlink() {
+    let dir = TempDir::new().unwrap();
+    let corpus_root = dir.path().join("corpus");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret"), b"host secret").unwrap();
+    let shipped = dir.path().join("shipped");
+    fs::create_dir_all(&shipped).unwrap();
+    fs::write(shipped.join("real"), b"real seed").unwrap();
+    std::os::unix::fs::symlink(outside.join("secret"), shipped.join("link-to-file")).unwrap();
+    std::os::unix::fs::symlink(&outside, shipped.join("link-to-dir")).unwrap();
+
+    let outcome = import_seeds(&corpus_root, &shipped, PROJECT_SEED_CAPS).unwrap();
+    assert_eq!((outcome.added, outcome.skipped), (1, 2));
+    let contents: Vec<Vec<u8>> = fs::read_dir(&corpus_root)
+        .unwrap()
+        .map(|entry| fs::read(entry.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(contents, [b"real seed".to_vec()]);
+
+    // A source that is itself a symlink is refused.
+    let linked = dir.path().join("linked-corpus");
+    std::os::unix::fs::symlink(&outside, &linked).unwrap();
+    let refused = import_seeds(&corpus_root, &linked, PROJECT_SEED_CAPS).unwrap_err();
+    assert!(
+        refused.to_string().contains("not a regular directory"),
+        "{refused}"
+    );
 }

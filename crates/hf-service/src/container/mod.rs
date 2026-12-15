@@ -108,6 +108,8 @@ mod msan_cpp_tests;
 mod output_budget;
 mod policy;
 pub(crate) mod project_identity;
+mod project_seeds;
+pub use project_seeds::ProjectSeedImport;
 #[cfg(all(test, feature = "python-atheris"))]
 mod python_atheris_tests;
 mod run;

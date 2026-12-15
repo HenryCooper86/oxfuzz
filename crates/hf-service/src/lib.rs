@@ -214,12 +214,13 @@ pub use container::{
     CorpusChange, CorpusImportOutcome, CorpusInventory, CoverageSample, EffectiveAutoRevert,
     FuzzOutcome, FuzzPrepareRequest, FuzzPrepared, FuzzRequest, FuzzRunOptions, FuzzStage,
     FuzzStageView, HarnessBuildObserver, HarnessStep, MemorySnapshot, MinimizeOutcome,
-    OperationCancelOutcome, PreparedHarnessSource, ProviderSnapshot, QualifiedSmoke,
-    RegressionResult, ReplayInputs, ReplayReview, RunCancelOutcome, RunControlStatus,
-    RunDetailView, RunFunctionCoverage, RunHistoryItem, RunLifecycleStatus, RunOwnerView,
-    RunSummary, RunTelemetryView, SchedulableTarget, SeedEntry, SeedRegenerationOutcome,
-    SeedSurvivalReport, ServiceContainer, SmokeCrashStop, SystemSnapshot, SyzkallerRunOpts,
-    SyzkallerSummary, FUZZ_PIPELINE_REPAIRS, LLM_SEED_COUNT, MAX_PREPARED_HARNESS_SOURCE_BYTES,
+    OperationCancelOutcome, PreparedHarnessSource, ProjectSeedImport, ProviderSnapshot,
+    QualifiedSmoke, RegressionResult, ReplayInputs, ReplayReview, RunCancelOutcome,
+    RunControlStatus, RunDetailView, RunFunctionCoverage, RunHistoryItem, RunLifecycleStatus,
+    RunOwnerView, RunSummary, RunTelemetryView, SchedulableTarget, SeedEntry,
+    SeedRegenerationOutcome, SeedSurvivalReport, ServiceContainer, SmokeCrashStop, SystemSnapshot,
+    SyzkallerRunOpts, SyzkallerSummary, FUZZ_PIPELINE_REPAIRS, LLM_SEED_COUNT,
+    MAX_PREPARED_HARNESS_SOURCE_BYTES,
 };
 pub use container::{AiPolicy, CoverageLineReport, ScanPhase, ScanProgress};
 #[cfg(feature = "crash-bisection")]
