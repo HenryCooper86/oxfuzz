@@ -10,6 +10,12 @@ retain only the current release; older entries remain here as the record.
 
 ## Unreleased
 
+### Added
+
+- A Go project's own fuzz tests (`func FuzzXxx(f *testing.F)`) are listed as
+  targets and run as written, with their seeds and checks, when the fuzz
+  callback takes one `[]byte` or `string`.
+
 ### Changed
 
 - A JavaScript harness instruments the packages the project's `package.json`
@@ -32,6 +38,8 @@ retain only the current release; older entries remain here as the record.
   is named by the matching source file the run retained. Findings already
   stored get the location at their next scan or triage; signatures do not
   change.
+- A Go function in package `main` is no longer refused; the layout of the
+  go.dev fuzzing tutorial can be fuzzed.
 
 ## 0.9.16 - 2026-12-15
 

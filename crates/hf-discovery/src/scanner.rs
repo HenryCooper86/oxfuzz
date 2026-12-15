@@ -461,13 +461,58 @@ fn scan_go(root: &Path) -> Result<ScanResult, ClassifiedError> {
     )
 }
 
-/// Go test files hold tests, not fuzzable library surface, and `vendor/`
-/// holds third-party dependencies rather than the project's own targets.
+/// `vendor/` holds third-party dependencies rather than the project's own
+/// targets. A test file is scanned, for the fuzz tests it defines
+/// ([`extract_go_fuzz_tests`]).
 fn skip_go_file(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == "vendor")
+}
+
+/// Whether `path` is a Go test file.
+fn is_go_test_file(path: &Path) -> bool {
     path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.ends_with("_test.go"))
-        || path.components().any(|c| c.as_os_str() == "vendor")
+        .and_then(|name| name.to_str())
+        .is_some_and(hf_core::go_fuzz_test::is_test_file)
+}
+
+/// Offer each fuzz test of a Go test file as a harness the project ships.
+/// The file's other functions are tests and their helpers, not library
+/// surface, and stay out of the inventory.
+fn extract_go_fuzz_tests(src: &str, path: &Path, out: &mut Vec<TargetCandidate>) {
+    for test in hf_core::go_fuzz_test::fuzz_tests(src) {
+        // One `[]byte` or `string` argument is the fuzz input as it is.
+        let one_byte_input = test.arguments.as_deref().is_some_and(
+            |arguments| matches!(arguments, [kind] if kind == "[]byte" || kind == "string"),
+        );
+        let mut candidate = TargetCandidate {
+            id: Uuid::new_v4(),
+            project_root: PathBuf::new(),
+            language: TargetLanguage::Go,
+            symbol: test.name,
+            kind: TargetKind::Function,
+            location: SourceLocation {
+                file: path.to_path_buf(),
+                line: u32::try_from(test.line).unwrap_or(u32::MAX),
+                col: 1,
+                end_line: None,
+                end_col: None,
+            },
+            signature: Some(test.signature),
+            input_surface: if one_byte_input {
+                InputSurface::Bytes
+            } else {
+                InputSurface::Structured
+            },
+            complexity: 1,
+            fit_score: 0.0,
+            sanitizers: vec![Sanitizer::Address],
+            rationale: String::new(),
+            reachable_functions: Vec::new(),
+            accumulated_complexity: 0,
+        };
+        mark_shipped_harness(&mut candidate);
+        out.push(candidate);
+    }
 }
 
 /// Discover Python fuzz targets with a dependency-free lexical scan, in the
@@ -1251,11 +1296,16 @@ fn extract_rust_functions(src: &str, path: &Path, out: &mut Vec<TargetCandidate>
 }
 
 /// Extract exported, parameter-bearing function and method definitions from
-/// Go source. Methods are named `Receiver.Method` so same-named methods of
+/// Go source, or the fuzz tests of a test file. Methods are named
+/// `Receiver.Method` so same-named methods of
 /// different types do not collide in the name-keyed inventory. Conservative
 /// like the Rust scanner: a missed multi-line signature is a lost candidate,
 /// never a wrong one.
 fn extract_go_functions(src: &str, path: &Path, out: &mut Vec<TargetCandidate>) {
+    if is_go_test_file(path) {
+        extract_go_fuzz_tests(src, path, out);
+        return;
+    }
     let mut byte_off = 0usize;
     // Same `split_inclusive` offset discipline as the Rust scanner: CRLF
     // sources must not drift the offsets (see `extract_rust_functions`).
@@ -1286,8 +1336,8 @@ fn extract_go_functions(src: &str, path: &Path, out: &mut Vec<TargetCandidate>) 
         let name = read_ident(rest);
         // Only exported (capitalized) API is reachable from a harness; this
         // also excludes the `main`/`init` entry points. Test helpers follow
-        // the same exported shape, so they are filtered by name (their
-        // `_test.go` files are skipped by the walker too).
+        // the same exported shape, so they are filtered by name (a
+        // `_test.go` file offers only its fuzz tests).
         if name.is_empty()
             || !name.chars().next().is_some_and(char::is_uppercase)
             || name.starts_with("Test")

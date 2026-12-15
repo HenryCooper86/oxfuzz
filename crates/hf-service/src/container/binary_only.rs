@@ -299,6 +299,7 @@ pub fn fuzz_command(
         resume: false,
         cmplog: false,
         stdin_input: false,
+        fuzz_test: None,
     };
     let mut command = hf_engine::afl::build_run_args(
         &config,
@@ -1080,6 +1081,7 @@ fn emulated_env(
         resume: false,
         cmplog: false,
         stdin_input: false,
+        fuzz_test: None,
     };
     let mut env = hf_engine::runner::run_env(EngineKind::AflPlusPlus, &config)?;
     // qemu-user passes these into the emulated process only, so the

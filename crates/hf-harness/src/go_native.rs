@@ -15,15 +15,23 @@
 //! with that Go type directly; any other accepted parameter list is filled
 //! from one `[]byte` fuzz input by a small decoder written into the harness,
 //! so the corpus format is the same for every Go target.
+//!
+//! A fuzz test the project ships (`func FuzzXxx(f *testing.F)` in one of its
+//! own `_test.go` files) is run as written. Its harness source is a marker
+//! file that defines nothing and records the test by name ([`ShippedTest`]);
+//! the build compiles the package's own test files and the run selects the
+//! test by that name.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use hf_core::error::ClassifiedError;
+use hf_core::go_fuzz_test::{fuzz_tests, is_fuzz_test_name, is_test_file};
 use hf_core::harness::BuildCommand;
-use hf_core::target::TargetCandidate;
+use hf_core::target::{TargetCandidate, TargetKind};
 use hf_crash::go_corpus::GoInputKind;
+use sha2::Digest as _;
 
 use crate::lint::{LintFinding, LintSeverity};
 
@@ -36,6 +44,12 @@ pub const HARNESS_FILE: &str = "oxfuzz_fuzz_test.go";
 /// part of the reviewed source, so the directory a build runs in is decided
 /// by text the reviewer saw.
 pub const PACKAGE_DIR_DIRECTIVE: &str = "// oxfuzz:package-dir ";
+
+/// The source line of a marker harness: the project's own fuzz test the build
+/// compiles and the run selects, as `<test> <file> <bytes|string>
+/// sha256:<digest of the file>`. Like the package directory it is part of the
+/// reviewed source, and the digest ties that review to the test's exact text.
+pub const SHIPPED_TEST_DIRECTIVE: &str = "// oxfuzz:go-fuzz-test ";
 
 /// Where the sandbox mounts the workspace.
 const CONTAINER_WORKSPACE: &str = "/work";
@@ -334,8 +348,213 @@ pub fn recorded_package_dir(source: &str) -> Result<String, ClassifiedError> {
     )))
 }
 
-/// The one fuzz test a Go harness defines, as the symbol it fuzzes (the name
-/// without its `Fuzz` prefix).
+/// A fuzz test the project ships, as a marker harness records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShippedTest {
+    /// The package directory relative to the module root, `.` for the root.
+    pub directory: String,
+    /// The package clause of the test file, which the marker repeats.
+    pub package: String,
+    /// The test's name, `Fuzz` included.
+    pub test: String,
+    /// The name of the test file inside `directory`.
+    pub file: String,
+    /// The Go type of the test's one fuzz argument.
+    pub input: GoInputKind,
+    /// The SHA-256 of the test file, in lowercase hexadecimal.
+    pub sha256: String,
+}
+
+impl ShippedTest {
+    /// What the marker records for fuzz test `test` of `file` (relative to
+    /// the module root), whose text is `test_source`.
+    ///
+    /// # Errors
+    /// Returns [`ClassifiedError::Harness`] when the file does not define the
+    /// test, the test is not one function literal over one `[]byte` or
+    /// `string`, or the file's name, directory or package clause cannot be
+    /// recorded.
+    pub fn of_file(
+        relative_file: &Path,
+        test: &str,
+        test_source: &str,
+    ) -> Result<Self, ClassifiedError> {
+        let shown = relative_file.display();
+        let file = relative_file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| is_plain_path_segment(name) && is_test_file(name))
+            .ok_or_else(|| invalid(format!("{shown} is not a plainly named Go test file")))?;
+        if file == HARNESS_FILE {
+            return Err(invalid(format!(
+                "{shown} has the name oxfuzz writes its own Go harness under; rename the \
+                 project's test file to fuzz it"
+            )));
+        }
+        let directory = package_dir_of(relative_file).ok_or_else(|| {
+            invalid(format!(
+                "the directory of {shown} is not a plain relative path"
+            ))
+        })?;
+        let found = fuzz_tests(test_source)
+            .into_iter()
+            .find(|found| found.name == test)
+            .ok_or_else(|| invalid(format!("{shown} does not define func {test}(f *testing.F)")))?;
+        let arguments = found.arguments.ok_or_else(|| {
+            invalid(format!(
+                "{test} does not pass a function literal to f.Fuzz, so the type of its fuzz \
+                 argument cannot be read from {shown}"
+            ))
+        })?;
+        let input = match arguments.as_slice() {
+            [kind] if kind == "[]byte" => GoInputKind::Bytes,
+            [kind] if kind == "string" => GoInputKind::String,
+            _ => {
+                return Err(invalid(format!(
+                    "{test} takes the fuzz arguments ({}); a project's fuzz test is run when it \
+                     takes one []byte or string argument, which is what the corpus is encoded as",
+                    arguments.join(", ")
+                )))
+            }
+        };
+        let package = package_name(test_source)
+            .ok_or_else(|| invalid(format!("could not read the package clause of {shown}")))?;
+        Ok(Self {
+            directory,
+            package: package.to_owned(),
+            test: test.to_owned(),
+            file: file.to_owned(),
+            input,
+            sha256: format!("{:x}", sha2::Sha256::digest(test_source.as_bytes())),
+        })
+    }
+
+    /// Whether `test_source` is the text this record was made from: the
+    /// record of that text is this one, digest, package and input type
+    /// included. A test file edited since the draft, or a record edited by
+    /// hand, does not match.
+    #[must_use]
+    pub fn describes(&self, test_source: &str) -> bool {
+        // Swallowed: a text that yields no record at all (the test was
+        // renamed, or its argument changed) is not the one recorded.
+        Self::of_file(&self.relative_file(), &self.test, test_source)
+            .is_ok_and(|current| current == *self)
+    }
+
+    /// The test file relative to the module root.
+    #[must_use]
+    pub fn relative_file(&self) -> PathBuf {
+        if self.directory == "." {
+            PathBuf::from(&self.file)
+        } else {
+            Path::new(&self.directory).join(&self.file)
+        }
+    }
+
+    /// The marker harness source. The text is a pure function of the record,
+    /// which is what lets [`lint`] hold a source to it exactly.
+    #[must_use]
+    pub fn render(&self) -> String {
+        let Self {
+            directory,
+            package,
+            test,
+            file,
+            input,
+            sha256,
+        } = self;
+        let input = match input {
+            GoInputKind::Bytes => INPUT_BYTES,
+            GoInputKind::String => INPUT_STRING,
+        };
+        format!(
+            "{PACKAGE_DIR_DIRECTIVE}{directory}\n\
+             {SHIPPED_TEST_DIRECTIVE}{test} {file} {input} {DIGEST_PREFIX}{sha256}\n\
+             // This file defines nothing. The build compiles the project's own fuzz test\n\
+             // {test} in {file} and the run selects it by name.\n\
+             package {package}\n"
+        )
+    }
+}
+
+/// How a marker names the type of the fuzz argument.
+const INPUT_BYTES: &str = "bytes";
+const INPUT_STRING: &str = "string";
+
+/// What precedes the test file's digest in a marker.
+const DIGEST_PREFIX: &str = "sha256:";
+
+/// The project fuzz test harness `source` records, `None` for a generated
+/// harness (one without the [`SHIPPED_TEST_DIRECTIVE`] line).
+///
+/// # Errors
+/// Returns [`ClassifiedError::Harness`] when the line is malformed, or the
+/// source records no plain package directory or package clause.
+pub fn shipped_test(source: &str) -> Result<Option<ShippedTest>, ClassifiedError> {
+    let Some(line) = source
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(SHIPPED_TEST_DIRECTIVE))
+    else {
+        return Ok(None);
+    };
+    let malformed = || {
+        invalid(format!(
+            "the Go harness has no well-formed '{}<FuzzXxx> <file>_test.go <bytes|string> \
+             sha256:<digest>' line",
+            SHIPPED_TEST_DIRECTIVE.trim_end()
+        ))
+    };
+    let fields: Vec<&str> = line.split(' ').collect();
+    let [test, file, input, digest] = fields.as_slice() else {
+        return Err(malformed());
+    };
+    let input = match *input {
+        INPUT_BYTES => GoInputKind::Bytes,
+        INPUT_STRING => GoInputKind::String,
+        _ => return Err(malformed()),
+    };
+    let sha256 = digest
+        .strip_prefix(DIGEST_PREFIX)
+        .filter(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+        .ok_or_else(malformed)?;
+    if !is_fuzz_test_name(test)
+        || !is_plain_path_segment(file)
+        || !is_test_file(file)
+        || *file == HARNESS_FILE
+    {
+        return Err(malformed());
+    }
+    let package = package_name(source)
+        .ok_or_else(|| invalid("the Go harness has no package clause".to_owned()))?;
+    Ok(Some(ShippedTest {
+        directory: recorded_package_dir(source)?,
+        package: package.to_owned(),
+        test: (*test).to_owned(),
+        file: (*file).to_owned(),
+        input,
+        sha256: sha256.to_owned(),
+    }))
+}
+
+/// The name of the fuzz test a Go harness runs: the project's own test a
+/// marker records, or the one test a generated harness defines.
+///
+/// # Errors
+/// See [`shipped_test`] and [`fuzzed_symbol`].
+pub fn fuzz_test(source: &str) -> Result<String, ClassifiedError> {
+    match shipped_test(source)? {
+        Some(shipped) => Ok(shipped.test),
+        None => Ok(fuzz_test_name(&fuzzed_symbol(source)?)),
+    }
+}
+
+/// The one fuzz test a generated Go harness defines, as the symbol it fuzzes
+/// (the name without its `Fuzz` prefix).
 ///
 /// # Errors
 /// Returns [`ClassifiedError::Harness`] when the source defines no fuzz test,
@@ -362,15 +581,25 @@ pub fn fuzzed_symbol(source: &str) -> Result<String, ClassifiedError> {
     Ok(symbol.to_owned())
 }
 
-/// The harness template for one target: registers small deterministic seeds
-/// and passes every fuzz input to the selected function.
+/// The harness template for one target. For a function it is a fuzz test
+/// that passes every fuzz input to the function; `target_source` is the text
+/// of the function's file. For a fuzz test the project ships it is the marker
+/// that has the build compile that test ([`ShippedTest`]); `target_source` is
+/// the text of the test file.
+///
+/// A function in `package main` is in the supported class: the harness is a
+/// test file of that package, which `go test` compiles like any other.
 ///
 /// # Errors
-/// Returns [`ClassifiedError::Harness`] when the target is not a package-level
-/// exported function taking one `[]byte` or `string`, or its file's package
-/// clause or directory cannot be determined.
+/// Returns [`ClassifiedError::Harness`] when the target is not in the
+/// supported class of functions, or its file's package clause or directory
+/// cannot be determined; for a shipped fuzz test, see [`ShippedTest::of_file`].
 pub fn template(target: &TargetCandidate, target_source: &str) -> Result<String, ClassifiedError> {
     let symbol = target.symbol.as_str();
+    if target.kind == TargetKind::ShippedHarness {
+        let file = target.relative_file();
+        return Ok(ShippedTest::of_file(Path::new(&file), symbol, target_source)?.render());
+    }
     if !is_exported_symbol(symbol) {
         return Err(invalid(format!(
             "'{symbol}' is not an exported Go function; the Go harness is a test file in the \
@@ -398,12 +627,6 @@ pub fn template(target: &TargetCandidate, target_source: &str) -> Result<String,
             target.relative_file()
         ))
     })?;
-    if package == "main" {
-        return Err(invalid(format!(
-            "'{symbol}' is in package main; move the function into an importable package to \
-             fuzz it"
-        )));
-    }
     let directory = package_dir_of(Path::new(&target.relative_file())).ok_or_else(|| {
         invalid(format!(
             "the directory of {} is not a plain relative path",
@@ -489,10 +712,16 @@ fn typed_template(
 }
 
 /// The Go type of the fuzz callback's input in harness `source`: the second
-/// parameter of the function passed to `f.Fuzz`. `None` when the callback is
-/// not the one-argument `[]byte` or `string` shape the harness path supports.
+/// parameter of the function passed to `f.Fuzz`, or the type a marker records
+/// for the project's own test. `None` when the callback is not the
+/// one-argument `[]byte` or `string` shape the harness path supports.
 #[must_use]
 pub fn harness_input_kind(source: &str) -> Option<GoInputKind> {
+    // Swallowed: a malformed marker has no input type to report; `lint` and
+    // `build_command` name what is wrong with it.
+    if let Some(shipped) = shipped_test(source).ok()? {
+        return Some(shipped.input);
+    }
     let (_, callback) = source.split_once("f.Fuzz(func(")?;
     let (parameters, _) = callback.split_once(')')?;
     let mut parameters = parameters.split(',').map(str::trim);
@@ -513,11 +742,12 @@ pub fn harness_input_kind(source: &str) -> Option<GoInputKind> {
 /// workspace root and runs nothing.
 ///
 /// # Errors
-/// Returns [`ClassifiedError::Harness`] when `source` does not define exactly
-/// one accepted fuzz test or does not record a plain package directory, or
-/// `output_name` is not a plain file name.
+/// Returns [`ClassifiedError::Harness`] when `source` neither defines exactly
+/// one accepted fuzz test nor records one of the project's, or does not
+/// record a plain package directory, or `output_name` is not a plain file
+/// name.
 pub fn build_command(source: &str, output_name: &str) -> Result<BuildCommand, ClassifiedError> {
-    let symbol = fuzzed_symbol(source)?;
+    let test = fuzz_test(source)?;
     let directory = recorded_package_dir(source)?;
     if !is_plain_path_segment(output_name) {
         return Err(invalid(format!(
@@ -530,7 +760,7 @@ pub fn build_command(source: &str, output_name: &str) -> Result<BuildCommand, Cl
         args: vec![
             "test".to_owned(),
             "-c".to_owned(),
-            format!("-fuzz=^{}$", fuzz_test_name(&symbol)),
+            format!("-fuzz=^{test}$"),
             "-o".to_owned(),
             format!("{CONTAINER_WORKSPACE}/{output}"),
             format!("./{directory}"),
@@ -628,11 +858,75 @@ pub fn lint_source(source: &str) -> Vec<LintFinding> {
     }
 }
 
+/// Hold a marker harness to the text its own record renders, and to the
+/// selected test. `symbol` is the selected test's name; empty skips that
+/// check. Whether the record matches the project's file is the service's
+/// check, made when it stages that file.
+fn lint_marker(source: &str, shipped: &ShippedTest, symbol: &str) -> Vec<LintFinding> {
+    let finding = |line: usize, rule: &str, message: String| LintFinding {
+        severity: LintSeverity::Error,
+        rule: rule.to_owned(),
+        message,
+        line: u32::try_from(line).unwrap_or(u32::MAX),
+    };
+    let mut findings = Vec::new();
+    if !symbol.is_empty() && shipped.test != symbol {
+        findings.push(finding(
+            2,
+            "go-fuzz-test-name",
+            format!(
+                "the harness runs the project's fuzz test {}, but the selected target is \
+                 {symbol}",
+                shipped.test
+            ),
+        ));
+    }
+    let expected = shipped.render();
+    let mut expected_lines = expected.lines();
+    let mut actual_lines = source.lines();
+    let mut number = 0_usize;
+    loop {
+        number += 1;
+        match (expected_lines.next(), actual_lines.next()) {
+            (None, None) => break,
+            (Some(expected), Some(actual)) if expected == actual.trim_end() => {}
+            (None, Some(actual)) if actual.trim().is_empty() => {}
+            _ => {
+                findings.push(finding(
+                    number,
+                    "go-fixed-template",
+                    format!(
+                        "line {number} differs from the marker that runs the project's fuzz \
+                         test {}; the marker must be the generated text unchanged, and it \
+                         defines nothing",
+                        shipped.test
+                    ),
+                ));
+                break;
+            }
+        }
+    }
+    findings
+}
+
 /// The checks on Go harness source: the structure the build relies on,
 /// forbidden imports and calls, package-level side effects, and that the fuzz
-/// callback calls the selected function.
+/// callback calls the selected function. A marker for a fuzz test the project
+/// ships is instead held to its generated text ([`ShippedTest::render`]).
 #[must_use]
 pub fn lint(source: &str, symbol: &str) -> Vec<LintFinding> {
+    match shipped_test(source) {
+        Ok(Some(shipped)) => return lint_marker(source, &shipped, symbol),
+        Err(reason) => {
+            return vec![LintFinding {
+                severity: LintSeverity::Error,
+                rule: "go-fuzz-test-directive".to_owned(),
+                message: reason.to_string(),
+                line: 1,
+            }]
+        }
+        Ok(None) => {}
+    }
     let mut findings = Vec::new();
     let mut error = |line: usize, rule: &str, message: String| {
         findings.push(LintFinding {
@@ -1062,12 +1356,211 @@ mod tests {
         }
         let private = candidate("p.go", "parse", "func parse(data []byte)");
         assert!(refused(&private, "package p\n").contains("not an exported Go function"));
-        let main = candidate("main.go", "Parse", "func Parse(data []byte)");
-        assert!(refused(&main, "package main\n").contains("package main"));
         let odd = candidate("my dir/p.go", "Parse", "func Parse(data []byte)");
         assert!(refused(&odd, "package p\n").contains("not a plain relative path"));
         let none = candidate("p.go", "Parse", "func Parse(data []byte)");
         assert!(refused(&none, "// no clause\n").contains("package clause"));
+    }
+
+    /// The fuzz test of the go.dev fuzzing tutorial, in `package main`.
+    const TUTORIAL_TEST: &str = "package main\n\
+        \n\
+        import (\n\
+        \t\"testing\"\n\
+        \t\"unicode/utf8\"\n\
+        )\n\
+        \n\
+        func FuzzReverse(f *testing.F) {\n\
+        \tf.Add(\"Hello, world\")\n\
+        \tf.Fuzz(func(t *testing.T, orig string) {\n\
+        \t\trev := Reverse(orig)\n\
+        \t\tif utf8.ValidString(orig) && !utf8.ValidString(rev) {\n\
+        \t\t\tt.Errorf(\"Reverse produced invalid UTF-8 string %q\", rev)\n\
+        \t\t}\n\
+        \t})\n\
+        }\n";
+
+    fn shipped(file: &str, symbol: &str) -> TargetCandidate {
+        let mut candidate = candidate(file, symbol, &format!("func {symbol}(f *testing.F)"));
+        candidate.kind = TargetKind::ShippedHarness;
+        candidate
+    }
+
+    #[test]
+    fn a_function_in_package_main_is_fuzzed_from_a_test_file_of_that_package() {
+        // The go.dev tutorial keeps `Reverse` in package main; `go test`
+        // compiles a `_test.go` of package main like any other.
+        let target = candidate("main.go", "Reverse", "func Reverse(s string) string");
+        let source = template(&target, "package main\n\nfunc main() {}\n").unwrap();
+        assert!(source.starts_with("// oxfuzz:package-dir .\npackage main\n"));
+        assert!(source.contains("f.Fuzz(func(t *testing.T, data string) {\n\t\tReverse(data)"));
+        assert!(lint(&source, "Reverse").is_empty());
+        assert_eq!(
+            build_command(&source, "fuzz_Reverse").unwrap().args[2],
+            "-fuzz=^FuzzReverse$"
+        );
+    }
+
+    #[test]
+    fn a_shipped_fuzz_test_is_run_as_written_from_a_marker_that_defines_nothing() {
+        let target = shipped("reverse_test.go", "FuzzReverse");
+        let source = template(&target, TUTORIAL_TEST).unwrap();
+        let digest = format!("{:x}", sha2::Sha256::digest(TUTORIAL_TEST.as_bytes()));
+        assert_eq!(
+            source,
+            format!(
+                "// oxfuzz:package-dir .\n\
+                 // oxfuzz:go-fuzz-test FuzzReverse reverse_test.go string sha256:{digest}\n\
+                 // This file defines nothing. The build compiles the project's own fuzz test\n\
+                 // FuzzReverse in reverse_test.go and the run selects it by name.\n\
+                 package main\n"
+            )
+        );
+        // No generated call: the project's checks are what the run executes.
+        assert!(!source.contains("func "));
+        assert!(
+            lint(&source, "FuzzReverse").is_empty(),
+            "{:?}",
+            lint(&source, "FuzzReverse")
+        );
+        assert!(lint_source(&source).is_empty());
+        assert_eq!(fuzz_test(&source).unwrap(), "FuzzReverse");
+        assert_eq!(harness_input_kind(&source), Some(GoInputKind::String));
+        assert_eq!(harness_path(&source).unwrap(), PathBuf::from(HARNESS_FILE));
+
+        let build = build_command(&source, "fuzz_FuzzReverse").unwrap();
+        assert_eq!(
+            build.args,
+            [
+                "test",
+                "-c",
+                "-fuzz=^FuzzReverse$",
+                "-o",
+                "/work/fuzz_FuzzReverse",
+                "./."
+            ]
+        );
+
+        let recorded = shipped_test(&source).unwrap().unwrap();
+        assert_eq!(recorded.test, "FuzzReverse");
+        assert_eq!(recorded.relative_file(), PathBuf::from("reverse_test.go"));
+        assert_eq!(recorded.input, GoInputKind::String);
+        assert_eq!(recorded.sha256, digest);
+        assert_eq!(recorded.render(), source);
+        assert!(recorded.describes(TUTORIAL_TEST));
+        assert!(!recorded.describes(&TUTORIAL_TEST.replace("orig string", "orig []byte")));
+        assert!(!recorded.describes(&format!("{TUTORIAL_TEST}\n")));
+        // A generated harness records no project test.
+        let generated = template(
+            &candidate("p.go", "Parse", "func Parse(data []byte)"),
+            "package p\n",
+        )
+        .unwrap();
+        assert_eq!(shipped_test(&generated).unwrap(), None);
+        assert_eq!(fuzz_test(&generated).unwrap(), "FuzzParse");
+    }
+
+    #[test]
+    fn a_shipped_fuzz_test_keeps_its_own_package_and_directory() {
+        // An external test package, in a subdirectory, taking bytes.
+        let text = "package wire_test\n\nfunc FuzzDecode(f *testing.F) {\n\tf.Fuzz(func(t *testing.T, data []byte) {\n\t\twire.Decode(data)\n\t})\n}\n";
+        let source = template(&shipped("pkg/wire/decode_test.go", "FuzzDecode"), text).unwrap();
+        assert!(source.starts_with(
+            "// oxfuzz:package-dir pkg/wire\n// oxfuzz:go-fuzz-test FuzzDecode decode_test.go bytes sha256:"
+        ));
+        assert!(source.ends_with("package wire_test\n"));
+        assert_eq!(harness_input_kind(&source), Some(GoInputKind::Bytes));
+        assert_eq!(
+            shipped_test(&source).unwrap().unwrap().relative_file(),
+            Path::new("pkg/wire").join("decode_test.go")
+        );
+        assert_eq!(
+            harness_path(&source).unwrap(),
+            Path::new("pkg/wire").join(HARNESS_FILE)
+        );
+        assert_eq!(
+            build_command(&source, "fuzz_FuzzDecode").unwrap().args[5],
+            "./pkg/wire"
+        );
+    }
+
+    #[test]
+    fn the_marker_changes_with_the_test_file_and_is_held_to_its_template() {
+        let target = shipped("reverse_test.go", "FuzzReverse");
+        let source = template(&target, TUTORIAL_TEST).unwrap();
+        // The approval covers the test's text: any edit of it is another marker.
+        let edited_test = TUTORIAL_TEST.replace("utf8.ValidString(orig) &&", "");
+        assert_ne!(template(&target, &edited_test).unwrap(), source);
+
+        let rules = |source: &str, symbol: &str| -> Vec<String> {
+            lint(source, symbol)
+                .into_iter()
+                .map(|finding| finding.rule)
+                .collect()
+        };
+        // The marker is for the selected test only.
+        assert_eq!(rules(&source, "FuzzOther"), ["go-fuzz-test-name"]);
+        assert_eq!(rules(&source, "Reverse"), ["go-fuzz-test-name"]);
+        // Nothing may be added to it: an `init` would run in the test binary.
+        assert_eq!(
+            rules(
+                &format!("{source}\nfunc init() {{ panic(1) }}\n"),
+                "FuzzReverse"
+            ),
+            ["go-fixed-template"]
+        );
+        assert_eq!(
+            rules(
+                &source.replace("package main", "package other"),
+                "FuzzReverse"
+            ),
+            Vec::<String>::new(),
+            "the package clause is a recorded field, checked against the project's file by the \
+             service"
+        );
+        for forged in [
+            source.replace(" string sha256:", " int sha256:"),
+            source.replace("reverse_test.go", "../reverse_test.go"),
+            source.replace("reverse_test.go", "reverse.go"),
+            source.replace("reverse_test.go", HARNESS_FILE),
+            source.replace("FuzzReverse reverse", "FuzzReverse$ reverse"),
+            source.replace("FuzzReverse reverse", "Reverse reverse"),
+            source.replace("sha256:", "sha256:zz"),
+            source.replace(" string sha256:", " string extra sha256:"),
+        ] {
+            assert_eq!(
+                rules(&forged, "FuzzReverse"),
+                ["go-fuzz-test-directive"],
+                "{forged}"
+            );
+            assert!(build_command(&forged, "fuzz_X").is_err(), "{forged}");
+        }
+    }
+
+    #[test]
+    fn shipped_fuzz_tests_outside_the_supported_class_are_refused_with_the_reason() {
+        let refused = |file: &str, symbol: &str, text: &str| {
+            template(&shipped(file, symbol), text)
+                .unwrap_err()
+                .to_string()
+        };
+        let pair = "package p\nfunc FuzzPair(f *testing.F) {\n\tf.Fuzz(func(t *testing.T, a string, n int) {})\n}\n";
+        let message = refused("p_test.go", "FuzzPair", pair);
+        assert!(
+            message.contains("FuzzPair") && message.contains("(string, int)"),
+            "{message}"
+        );
+        assert!(message.contains("one []byte or string"), "{message}");
+        let named = "package p\nfunc FuzzNamed(f *testing.F) {\n\tf.Fuzz(check)\n}\n";
+        assert!(refused("p_test.go", "FuzzNamed", named).contains("function literal"));
+        assert!(refused("p_test.go", "FuzzGone", pair).contains("does not define"));
+        let one = "package p\nfunc FuzzOne(f *testing.F) {\n\tf.Fuzz(func(t *testing.T, b []byte) {})\n}\n";
+        assert!(refused("my dir/p_test.go", "FuzzOne", one).contains("not a plain relative path"));
+        assert!(refused(HARNESS_FILE, "FuzzOne", one).contains("the name oxfuzz writes"));
+        assert!(
+            refused("p_test.go", "FuzzOne", &one.replace("package p\n", ""))
+                .contains("package clause")
+        );
     }
 
     #[test]

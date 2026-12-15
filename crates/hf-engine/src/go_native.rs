@@ -8,14 +8,30 @@
 use hf_core::engine::FuzzRunConfig;
 use hf_core::error::ClassifiedError;
 
-/// The pattern that selects the fuzz test. A Go harness binary holds exactly
-/// one fuzz test: the harness source is checked to define one, and the
-/// module's own `_test.go` files are not staged into the build. The service
-/// stages every engine's binary under one fixed name, so the test's own name
-/// is not available here; Go refuses `-test.fuzz` when the pattern matches
-/// more than one fuzz test, so a binary that broke the contract fails loudly
-/// instead of fuzzing the wrong function.
+/// The pattern that selects the fuzz test of a run that records no test name
+/// (`FuzzRunConfig.fuzz_test` is `None`: a run stored before the name was
+/// recorded). Such a binary holds exactly one fuzz test, the one its
+/// generated harness defines. Go refuses `-test.fuzz` when the pattern
+/// matches more than one fuzz test, so a binary that holds several fails
+/// loudly instead of fuzzing the wrong function.
 pub const FUZZ_TEST_PATTERN: &str = "^Fuzz";
+
+/// The pattern that selects the fuzz test of `cfg`: the recorded test by its
+/// exact name, or [`FUZZ_TEST_PATTERN`] without one.
+///
+/// # Errors
+/// Returns [`ClassifiedError::Validation`] when the recorded name is not a
+/// plain fuzz test name: it is interpolated into a regular expression.
+fn fuzz_test_pattern(cfg: &FuzzRunConfig) -> Result<String, ClassifiedError> {
+    match cfg.fuzz_test.as_deref() {
+        None => Ok(FUZZ_TEST_PATTERN.to_owned()),
+        Some(name) if hf_core::go_fuzz_test::is_fuzz_test_name(name) => Ok(format!("^{name}$")),
+        Some(name) => Err(ClassifiedError::Validation(format!(
+            "'{name}' is not a Go fuzz test name (Fuzz followed by letters, digits, or \
+             underscores), so the go-native engine cannot select it"
+        ))),
+    }
+}
 
 /// The line `go test` prints when it has saved a failing input, followed by
 /// the path relative to the working directory.
@@ -36,8 +52,10 @@ pub const SHARED_MEMORY_BYTES: u64 = 128 * 1024 * 1024;
 ///
 /// `binary` is the compiled `go test -c` binary. The fixed flags:
 ///
-/// - `-test.run` and `-test.fuzz` select the binary's one fuzz test
-///   ([`FUZZ_TEST_PATTERN`]).
+/// - `-test.run` and `-test.fuzz` select one fuzz test: `cfg.fuzz_test` by
+///   its exact name, which a binary built with the project's own test files
+///   needs because it can hold several, or the binary's one fuzz test
+///   ([`FUZZ_TEST_PATTERN`]) for a run that records no name.
 /// - `-test.fuzzcachedir=<out>/go-fuzz-cache` ([`FUZZ_CACHE_DIR`]): Go
 ///   refuses `-test.fuzz` without it. Go reads and keeps its corpus under
 ///   `<cache>/<FuzzXxx>/` in its own text encoding and ignores raw input
@@ -68,7 +86,8 @@ pub const SHARED_MEMORY_BYTES: u64 = 128 * 1024 * 1024;
 /// # Errors
 /// Returns [`ClassifiedError::Validation`] when `cfg.extra_args` sets one of
 /// the flags this adapter owns: a second `-test.fuzz` or cache directory
-/// would silently change what is fuzzed or where its inputs go.
+/// would silently change what is fuzzed or where its inputs go. Also when
+/// `cfg.fuzz_test` is not a plain fuzz test name.
 pub fn build_run_args(
     cfg: &FuzzRunConfig,
     binary: &str,
@@ -95,10 +114,11 @@ pub fn build_run_args(
         }
     }
     let duration = cfg.duration.map_or(0, |d| d.as_secs());
+    let pattern = fuzz_test_pattern(cfg)?;
     let mut args = vec![
         binary.to_owned(),
-        format!("-test.run={FUZZ_TEST_PATTERN}"),
-        format!("-test.fuzz={FUZZ_TEST_PATTERN}"),
+        format!("-test.run={pattern}"),
+        format!("-test.fuzz={pattern}"),
         format!("-test.fuzzcachedir={out}/{FUZZ_CACHE_DIR}"),
         "-test.fuzzminimizetime=0".to_owned(),
         format!("-test.parallel={}", cfg.max_cpus.max(1)),

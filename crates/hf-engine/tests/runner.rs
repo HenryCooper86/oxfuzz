@@ -58,6 +58,7 @@ fn run_config(engine: EngineKind, duration_secs: u64) -> FuzzRunConfig {
         resume: false,
         cmplog: false,
         stdin_input: false,
+        fuzz_test: None,
     }
 }
 

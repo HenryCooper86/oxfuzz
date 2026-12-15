@@ -321,6 +321,7 @@ async fn service_assembles_a_manifest_from_durable_run_and_approval_evidence() {
             resume: false,
             cmplog: false,
             stdin_input: false,
+            fuzz_test: None,
         }),
         now,
     );
@@ -568,6 +569,7 @@ async fn manifest_resolves_crash_files_under_the_qualified_workspace() {
             resume: false,
             cmplog: false,
             stdin_input: false,
+            fuzz_test: None,
         }),
         now,
     );

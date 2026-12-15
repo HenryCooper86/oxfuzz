@@ -24,6 +24,7 @@ fn cfg(engine: EngineKind, duration_secs: u64) -> FuzzRunConfig {
         resume: false,
         cmplog: false,
         stdin_input: false,
+        fuzz_test: None,
     }
 }
 
@@ -897,6 +898,31 @@ fn go_native_drives_the_compiled_test_binary_with_fixed_flags() {
         ],
         "{args:?}"
     );
+}
+
+/// A binary built with a project's own test files can hold several fuzz
+/// tests; Go refuses `-test.fuzz` when the pattern matches more than one, and
+/// `-test.run=^Fuzz` would run the seeds of every one of them.
+#[test]
+fn go_native_selects_the_recorded_fuzz_test_by_its_exact_name() {
+    let mut c = cfg(EngineKind::GoNative, 60);
+    c.fuzz_test = Some("FuzzReverse".to_owned());
+    let args = hf_engine::go_native::build_run_args(&c, "/work/h", "/work/c", "/work/o").unwrap();
+    assert_eq!(
+        &args[1..3],
+        ["-test.run=^FuzzReverse$", "-test.fuzz=^FuzzReverse$"],
+        "{args:?}"
+    );
+    // The name becomes a pattern: anything but a plain test name is refused.
+    for forged in ["FuzzA|FuzzB", "Reverse", "Fuzz", "FuzzA$ -test.v", "Fuzzy"] {
+        c.fuzz_test = Some(forged.to_owned());
+        let error = hf_engine::go_native::build_run_args(&c, "/work/h", "/work/c", "/work/o")
+            .expect_err("a name that is not a fuzz test name must be refused");
+        assert!(
+            error.to_string().contains("not a Go fuzz test name"),
+            "{error}"
+        );
+    }
 }
 
 #[test]

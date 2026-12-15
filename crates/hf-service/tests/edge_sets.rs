@@ -179,6 +179,7 @@ async fn seed_run(
             resume: false,
             cmplog: false,
             stdin_input: false,
+            fuzz_test: None,
         }),
         Utc::now(),
     );

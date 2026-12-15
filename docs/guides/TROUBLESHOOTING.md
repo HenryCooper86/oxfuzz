@@ -527,14 +527,23 @@ refused before work starts. The harness path covers a package-level exported
 function whose parameters are each `[]byte`, `string`, `bool`, an integer
 type, a float type, or an `any` (`interface{}`) decode destination, which
 gets a fresh `*map[string]interface{}`; at least one parameter must be read
-from the input. Methods, generic functions, functions in package `main`, and
-parameters of any other type (structs, named interfaces, slices of anything
-but bytes) are refused with the reason.
+from the input. Methods, generic functions, and parameters of any other type
+(structs, named interfaces, slices of anything but bytes) are refused with the
+reason. A function in package `main` is fuzzed like any other.
+
+A fuzz test the project ships (`func FuzzXxx(f *testing.F)` in a `_test.go`
+file) is listed in Discover as the project's own fuzz harness and is run as
+written when its `f.Fuzz` callback takes one `[]byte` or `string`. "The
+project's fuzz test ... changed since this harness was drafted" means the test
+file was edited after the draft: draft the harness again, because the review
+and the approval name the earlier text.
 
 The build runs offline (`GOPROXY=off`): a module that imports packages outside
 the standard library must carry a `vendor/` tree, otherwise `go test -c` fails
-naming the missing module. Project `_test.go` files are not staged, so the
-harness binary holds only the generated fuzz test.
+naming the missing module. Project `_test.go` files are not staged for a
+generated harness, so its binary holds only the generated fuzz test; for one
+of the project's own fuzz tests the test files of its package are staged, and
+a test-only dependency must be in `vendor/` too.
 
 A smoke failure reading `the Go test binary exited 1 without saving a failing
 input` is a failed run, not a finding; the quoted output names the cause.

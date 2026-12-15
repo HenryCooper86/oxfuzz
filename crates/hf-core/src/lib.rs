@@ -36,6 +36,7 @@ pub mod embedding;
 pub mod engine;
 pub mod error;
 pub mod exec;
+pub mod go_fuzz_test;
 pub mod grep_limits;
 pub mod harness;
 pub mod mutator;

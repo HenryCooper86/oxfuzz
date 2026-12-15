@@ -844,6 +844,7 @@ async fn triage_fixture() -> (
         resume: false,
         cmplog: false,
         stdin_input: false,
+        fuzz_test: None,
     });
     run.status = hf_storage::RunStatus::Done;
     run.ended_at = Some(Utc::now());

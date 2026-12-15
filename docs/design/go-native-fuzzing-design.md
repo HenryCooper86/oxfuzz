@@ -19,9 +19,13 @@ and artifact parsing, and `hf-runtime` for every process.
 Evidence is from Go 1.26.5 in `oxfuzz/fuzz-sandbox:0.2.2` (linux/arm64),
 network disabled.
 
-- **Harness.** A Go harness is always the fixed template
+- **Harness.** A fuzz test the project ships is run as written from a marker
+  that defines nothing; see
+  [Harness Generation Design](harness-generation-design.md) section 2.1. For a
+  function, a Go harness is always the fixed template
   (`hf_harness::go_native::template`): one `FuzzXxx` that passes the input to
-  the selected function. A function of one `[]byte` or `string` receives the
+  the selected function. The function may be in `package main`: the harness is
+  a test file of that package, which `go test` compiles like any other. A function of one `[]byte` or `string` receives the
   input as it is. An `any` (`interface{}`) parameter is a decode destination
   (`Decode(data string, v any)`, the shape of `json.Unmarshal`): it reads no
   input and receives a fresh `*map[string]interface{}`. Any other parameter
@@ -37,11 +41,15 @@ network disabled.
   so a target that fails on the empty input would leave nothing to triage.
   With an empty corpus Go starts from the zero value and saves every failing
   input.
-- **Build.** The staged module (no project `_test.go` files) is compiled with
+- **Build.** The staged module (no project `_test.go` files, except the
+  package's own for a marker build) is compiled with
   `go test -c -fuzz=^FuzzXxx$` under `GOPROXY=off`, `GOSUMDB=off`,
   `GOTOOLCHAIN=local`; build cache and module path live under `/tmp` in the
   container, never in the workspace. No sanitizer selection applies.
-- **Run.** `-test.fuzzcachedir` is `<run output>/go-fuzz-cache`, the working
+- **Run.** `-test.run` and `-test.fuzz` select the harness's fuzz test by its
+  exact name (`FuzzRunConfig.fuzz_test`); a run stored before the name was
+  recorded keeps `^Fuzz`, which is unique in its binary.
+  `-test.fuzzcachedir` is `<run output>/go-fuzz-cache`, the working
   directory is the run output directory, minimization time is 0, and the
   per-file write limit is 128 MiB: the fuzz coordinator backs each worker's
   shared memory with a 100 MiB temporary file and fails before the first
@@ -61,7 +69,8 @@ network disabled.
 ## Goal and admission
 
 Qualify one exported Go function through a generated `FuzzXxx(*testing.F)`
-test, then run Go's native coverage-guided fuzzer. The Go engine is a separate
+test, or one of the project's own fuzz tests as written, then run Go's native
+coverage-guided fuzzer. The Go engine is a separate
 capability, not an alias for C/C++ libFuzzer. Add a disabled-by-default
 `go-native-fuzzing` feature in the owning crates and an explicit Go engine kind
 only when the implementation and its tests are ready. `hf-service` resolves

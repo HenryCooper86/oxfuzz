@@ -1255,7 +1255,7 @@ fn draftable(candidate: &TargetCandidate, engine: EngineKind, has_model: bool) -
 /// for C and C++ (the C template writes any signature), never for Rust (it
 /// has no template; a model writes the cargo-fuzz target), and for the
 /// fixed-template languages when their template accepts it.
-fn template_buildable(candidate: &TargetCandidate, engine: EngineKind) -> bool {
+pub(super) fn template_buildable(candidate: &TargetCandidate, engine: EngineKind) -> bool {
     match candidate.language {
         TargetLanguage::C | TargetLanguage::Cpp => true,
         TargetLanguage::Rust => false,

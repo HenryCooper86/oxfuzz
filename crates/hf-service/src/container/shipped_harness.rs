@@ -29,7 +29,7 @@ pub(super) fn is_native(candidate: &TargetCandidate) -> bool {
 /// # Errors
 /// Returns [`ClassifiedError::Validation`] when the file leaves the project,
 /// is larger than a supplied harness may be, or is not UTF-8.
-fn read_source(candidate: &TargetCandidate) -> Result<String, ClassifiedError> {
+pub(super) fn read_source(candidate: &TargetCandidate) -> Result<String, ClassifiedError> {
     let refuse = |reason: String| {
         ClassifiedError::Validation(format!(
             "the project's own harness {} {reason}",

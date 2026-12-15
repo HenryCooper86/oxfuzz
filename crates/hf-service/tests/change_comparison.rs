@@ -139,6 +139,7 @@ async fn fixture() -> Fixture {
         resume: false,
         cmplog: false,
         stdin_input: false,
+        fuzz_test: None,
     };
     let image = format!("docker-image-id-sha256:{}", "f".repeat(64));
 

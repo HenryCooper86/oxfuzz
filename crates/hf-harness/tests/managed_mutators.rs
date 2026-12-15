@@ -227,6 +227,7 @@ fn smoke_config(harness: &hf_core::harness::Harness) -> hf_core::engine::FuzzRun
         resume: false,
         cmplog: false,
         stdin_input: false,
+        fuzz_test: None,
     }
 }
 

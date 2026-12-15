@@ -192,6 +192,7 @@ fn run(project_dir: &Path, harness_id: Uuid, offset_minutes: i64) -> RunRecord {
             resume: false,
             cmplog: false,
             stdin_input: false,
+            fuzz_test: None,
         }),
         Utc::now() + Duration::minutes(offset_minutes),
     );

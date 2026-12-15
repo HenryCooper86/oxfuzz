@@ -271,9 +271,12 @@ fn collect_build_inputs(
         let extension = path.extension().and_then(|value| value.to_str());
         let is_source = matches!(extension, Some("c" | "h" | "cc" | "cpp" | "cxx" | "hpp"))
             && !name.starts_with("harness.");
-        // A staged Go module: its sources and module files. The generated
-        // fuzz test is retained as the harness source, not as project input.
-        let is_go_input = matches!(extension, Some("go")) && !name.ends_with("_test.go")
+        // A staged Go module: its sources and module files, and the
+        // package's own test files when the harness is a marker that
+        // compiles them. The harness file oxfuzz writes is retained as the
+        // harness source, not as project input.
+        let is_go_input = matches!(extension, Some("go"))
+            && name != hf_harness::go_native::HARNESS_FILE
             || matches!(name.as_ref(), "go.mod" | "go.sum");
         // A staged Python module. The generated script is the harness
         // source, not project input.
@@ -1461,6 +1464,42 @@ mod staging_tests {
         verify_run_artifacts,
     };
     use crate::container::workspace::workspace_relative_record;
+
+    /// A marker harness compiles the package's own test files, so a run's
+    /// source digest covers them; the harness file oxfuzz writes is retained
+    /// as the harness source instead.
+    #[test]
+    fn build_inputs_cover_a_go_packages_staged_test_files() {
+        let workspace = tempfile::tempdir().unwrap();
+        for file in [
+            "go.mod",
+            "main.go",
+            "reverse_test.go",
+            "wire/helper_test.go",
+            "oxfuzz_fuzz_test.go",
+            "wire/oxfuzz_fuzz_test.go",
+        ] {
+            let path = workspace.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "package main\n").unwrap();
+        }
+        let mut paths = Vec::new();
+        super::collect_build_inputs(workspace.path(), workspace.path(), &mut paths).unwrap();
+        let mut found: Vec<String> = paths
+            .iter()
+            .map(|path| hf_core::runtime::posix_relative(path))
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "go.mod",
+                "main.go",
+                "reverse_test.go",
+                "wire/helper_test.go"
+            ]
+        );
+    }
 
     /// The harness links a project directory named like one of the
     /// workspace's own (`lib/fuzz`, `lib/out`) when it is not at the root, so

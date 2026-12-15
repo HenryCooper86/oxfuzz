@@ -495,6 +495,21 @@ the harness's standalone branch, which replays each file argument once. The
 corpus operations, edge-set capture, and crash replay therefore need no
 flavor-specific handling.
 
+### 3.9 Go Fuzz Test Selection
+
+A Go test binary can hold several fuzz tests: a harness that runs one of the
+project's own fuzz tests is built with the test files of its package
+([Harness Generation Design](../design/harness-generation-design.md) section
+2.1). Go refuses `-test.fuzz` when the pattern matches more than one, and
+`-test.run=^Fuzz` would run the seeds of every one of them. The service
+resolves the test's name from the harness source and records it as
+`FuzzRunConfig.fuzz_test`; the go-native adapter emits
+`-test.run=^<name>$ -test.fuzz=^<name>$` and refuses a name that is not `Fuzz`
+followed by letters, digits, or underscores, because it becomes a pattern. A
+run recorded before the name existed has `None` and keeps `^Fuzz`, which is
+unique in a binary built from a generated harness. No other adapter reads the
+field.
+
 ## 4. Progress Streaming
 
 For userspace runs, `EngineRunner` forwards `FuzzProgress` events as a run

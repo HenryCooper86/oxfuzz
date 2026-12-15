@@ -640,6 +640,7 @@ mod tests {
             resume: false,
             cmplog: false,
             stdin_input: false,
+            fuzz_test: None,
         }
     }
 

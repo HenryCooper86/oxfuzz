@@ -1,6 +1,6 @@
 //! Integration tests for the C/C++ target scanner.
 
-use hf_core::target::{TargetKind, TargetLanguage};
+use hf_core::target::{InputSurface, TargetKind, TargetLanguage};
 use std::path::PathBuf;
 
 fn fixture_root() -> PathBuf {
@@ -470,6 +470,82 @@ async fn discover_go_finds_exported_functions_and_methods() {
         .find(|c| c.symbol == "ParsePacket")
         .expect("ParsePacket should be discovered");
     assert_eq!(parse.kind, TargetKind::Parser);
+}
+
+/// The layout of the go.dev fuzzing tutorial: `main.go` and `reverse_test.go`,
+/// both `package main`. The project's own fuzz test was never offered, so the
+/// one bug the tutorial plants, which only that test's checks see, could not
+/// be found.
+#[tokio::test]
+async fn discover_go_offers_a_projects_own_fuzz_tests() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |relative: &str, text: &str| {
+        let path = dir.path().join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "main.go",
+        "package main\n\nfunc main() {}\n\nfunc Reverse(s string) string {\n\treturn s\n}\n",
+    );
+    let fuzz_test = "package main\n\
+         \n\
+         import \"testing\"\n\
+         \n\
+         func TestReverse(t *testing.T) {}\n\
+         \n\
+         func FuzzReverse(f *testing.F) {\n\
+         \tf.Add(\"Hello, world\")\n\
+         \tf.Fuzz(func(t *testing.T, orig string) {\n\
+         \t\tcheckReverse(t, orig)\n\
+         \t})\n\
+         }\n\
+         \n\
+         func FuzzPair(f *testing.F) {\n\
+         \tf.Fuzz(func(t *testing.T, a string, n int) {})\n\
+         }\n\
+         \n\
+         func CheckReverse(t *testing.T, orig string) {}\n";
+    write("reverse_test.go", fuzz_test);
+    // A dependency's fuzz tests are not the project's.
+    write("vendor/dep/dep_test.go", fuzz_test);
+
+    let inv = hf_discovery::discover(dir.path(), TargetLanguage::Go)
+        .await
+        .expect("go discovery should succeed");
+    let found: Vec<(&str, TargetKind, String)> = inv
+        .candidates
+        .iter()
+        .map(|c| (c.symbol.as_str(), c.kind, c.relative_file()))
+        .collect();
+    assert_eq!(
+        found.len(),
+        3,
+        "the function and the two fuzz tests, nothing else of the test file: {found:?}"
+    );
+    let candidate = |symbol: &str| {
+        inv.candidates
+            .iter()
+            .find(|c| c.symbol == symbol)
+            .unwrap_or_else(|| panic!("{symbol} should be discovered; got {found:?}"))
+    };
+    assert_eq!(candidate("Reverse").kind, TargetKind::Function);
+    let shipped = candidate("FuzzReverse");
+    assert_eq!(shipped.kind, TargetKind::ShippedHarness);
+    assert_eq!(shipped.relative_file(), "reverse_test.go");
+    assert_eq!(shipped.location.line, 7);
+    assert_eq!(
+        shipped.signature.as_deref(),
+        Some("func FuzzReverse(f *testing.F)")
+    );
+    assert_eq!(shipped.input_surface, InputSurface::Bytes);
+    assert_eq!(shipped.rationale, "the project's own fuzz harness");
+    // Two fuzz arguments are not one byte input.
+    assert_eq!(candidate("FuzzPair").kind, TargetKind::ShippedHarness);
+    assert_eq!(
+        candidate("FuzzPair").input_surface,
+        InputSurface::Structured
+    );
 }
 
 #[tokio::test]

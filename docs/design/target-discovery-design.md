@@ -198,9 +198,11 @@ as the C scanner, and no call edges are extracted, so candidates flow into
 ranking without reachability annotation. Language-specific rules:
 
 - **Go** -- only exported (capitalized) package-level functions and methods;
-  `main`/`init` (unexported) and `Test*`/`Benchmark*` are skipped, as are
-  `_test.go` files and `vendor/` (third-party code is not the project's fuzz
-  surface). Methods are named `Receiver.Method` so same-named methods of
+  `main`/`init` (unexported) and `Test*`/`Benchmark*` are skipped, as is
+  `vendor/` (third-party code is not the project's fuzz surface). A `_test.go`
+  file offers its fuzz tests (`func FuzzXxx(f *testing.F)`) as
+  `ShippedHarness` candidates and nothing else
+  (`hf_core::go_fuzz_test`). Methods are named `Receiver.Method` so same-named methods of
   different types do not collide in the name-keyed inventory.
 - **Python** -- top-level `def`s and direct class methods, including `async`
   and decorated definitions; `self`/`cls` are excluded from the parameter

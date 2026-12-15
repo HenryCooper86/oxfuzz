@@ -155,6 +155,7 @@ async fn fixture(name: &str) -> Fixture {
             resume: false,
             cmplog: false,
             stdin_input: false,
+            fuzz_test: None,
         }),
         chrono::Utc::now(),
     );

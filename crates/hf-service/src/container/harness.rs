@@ -26,7 +26,8 @@ use super::guards::{ensure_run_journal_durable, PersistedRunGuard};
 use super::harness_workspace::read_current_harness_id;
 use super::harness_workspace::{
     copy_project_sources, generate_target_seeds, harness_binary_name, harness_entry_excerpt,
-    read_current_harness_source, write_current_harness_id, write_current_harness_source,
+    read_current_harness_source, stage_go_fuzz_test_package, write_current_harness_id,
+    write_current_harness_source,
 };
 use super::output_budget::{run_artifacts_within_budget, MAX_RUN_OUTPUT_FILE_BYTES};
 use super::project_identity::{
@@ -140,7 +141,7 @@ fn enforce_positive_harness_review(
 ///
 /// # Errors
 /// Returns `ClassifiedError` when the project cannot be scanned.
-async fn review_facts(
+pub(super) async fn review_facts(
     harness: &Harness,
     target: &str,
     project: Option<&Path>,
@@ -160,7 +161,17 @@ async fn review_facts(
     let Some(project) = project else {
         return Ok(facts);
     };
-    if harness.language == TargetLanguage::Rust || harness.language == TargetLanguage::Go {
+    if harness.language == TargetLanguage::Rust {
+        return Ok(facts);
+    }
+    // A generated Go harness starts no project file; only a marker for one
+    // of the project's own fuzz tests needs the inventory.
+    if harness.language == TargetLanguage::Go
+        && !matches!(
+            hf_harness::go_native::shipped_test(&harness.source),
+            Ok(Some(_))
+        )
+    {
         return Ok(facts);
     }
     let inventory = hf_discovery::discover(project, harness.language).await?;
@@ -173,6 +184,21 @@ async fn review_facts(
     let template = harness_source_lint(&harness.source, harness.language, target);
     if !hf_harness::has_blocking_finding(&template) {
         facts.runs = super::shipped_harness::started_file(candidate);
+    }
+    if harness.language == TargetLanguage::Go {
+        // A Go marker records the digest of the test file it was drafted
+        // from. A file that has changed since is not what the marker starts
+        // (its build is refused), so nothing is stated about it.
+        // Swallowed: the marker was parsed above; a source that fails here
+        // records no test for the file to match.
+        let recorded = hf_harness::go_native::shipped_test(&harness.source)
+            .ok()
+            .flatten();
+        facts.runs = facts.runs.filter(|runs| {
+            recorded
+                .as_ref()
+                .is_some_and(|recorded| recorded.describes(&runs.source))
+        });
     }
     if let Some(runs) = &facts.runs {
         let shown = harness.source.len().saturating_add(runs.source.len());
@@ -595,7 +621,7 @@ fn model_free(candidate: &TargetCandidate, policy: AiPolicy) -> Result<bool, Cla
 /// that function, so a source for another function cannot be built under
 /// this target's name. A Python, Java or JavaScript harness is held to the
 /// generated template of the selected function.
-fn harness_source_lint(
+pub(super) fn harness_source_lint(
     source: &str,
     language: TargetLanguage,
     target: &str,
@@ -1344,6 +1370,7 @@ impl ServiceContainer {
                 &source,
             )?;
             build_cmd.output = PathBuf::from(harness_binary_name(target));
+            stage_go_fuzz_test_package(&candidate.project_root, workspace, &source)?;
             let captured = self
                 .capture_harness_build_inputs(&candidate.project_root, lang, true)
                 .await?;
@@ -1794,6 +1821,7 @@ impl ServiceContainer {
             &source,
         )?;
         let target_id = self.resolve_target_id(project, target, lang).await?;
+        stage_go_fuzz_test_package(project, &workspace, &source)?;
         let captured = self
             .capture_harness_build_inputs(project, lang, true)
             .await?;
@@ -2575,7 +2603,7 @@ impl ServiceContainer {
 
         // Allocate the run identity before execution so its immutable inputs and
         // every finding are owned by one durable evidence directory.
-        let mut smoke_config = smoke_qualification_config(&harness, resolved, workspace.as_path());
+        let mut smoke_config = smoke_qualification_config(&harness, resolved, workspace.as_path())?;
         let mut smoke_record = RunRecord::new(
             project.to_string_lossy().to_string(),
             engine,
@@ -4020,12 +4048,16 @@ async fn shipped_smoke_timeout(
 /// each engine's built-in default (`input_timeout: None`) rather than the
 /// campaign's `fuzzing.default_timeout_ms`, because a 1s campaign budget could
 /// false-fail a slow sanitized harness during qualification.
+///
+/// # Errors
+/// Returns [`ClassifiedError::Harness`] when a Go harness source names no
+/// fuzz test for the run to select.
 fn smoke_qualification_config(
     harness: &Harness,
     resolved: crate::config::ResolvedFuzzingRun,
     workspace: &Path,
-) -> FuzzRunConfig {
-    FuzzRunConfig {
+) -> Result<FuzzRunConfig, ClassifiedError> {
+    Ok(FuzzRunConfig {
         harness_id: harness.id,
         engine: resolved.engine,
         duration: Some(std::time::Duration::from_secs(resolved.duration_secs)),
@@ -4046,7 +4078,8 @@ fn smoke_qualification_config(
         // Qualification feeds the harness the way the campaign will.
         stdin_input: super::triage::CrashReplay::of_source(Some(&harness.source))
             .stdin_input(resolved.engine),
-    }
+        fuzz_test: super::go_corpus::fuzz_test_of(resolved.engine, &harness.source)?,
+    })
 }
 
 #[cfg(test)]
@@ -4093,7 +4126,8 @@ mod smoke_config_tests {
             seed: None,
         };
         let config =
-            smoke_qualification_config(&harness(), resolved, std::path::Path::new("/work"));
+            smoke_qualification_config(&harness(), resolved, std::path::Path::new("/work"))
+                .unwrap();
         // The allocation is pinned: a raised ceiling must not put the
         // qualification probe into multi-instance mode.
         assert_eq!(config.max_cpus, 1);
@@ -4101,6 +4135,43 @@ mod smoke_config_tests {
         assert_eq!(config.max_mem_mb, 2048);
         assert_eq!(config.duration, Some(std::time::Duration::from_secs(60)));
         assert_eq!(config.engine, EngineKind::AflPlusPlus);
+        assert_eq!(config.fuzz_test, None, "only a Go run names a fuzz test");
+    }
+
+    #[test]
+    fn smoke_of_a_go_harness_selects_its_fuzz_test_by_name() {
+        let resolved = ResolvedFuzzingRun {
+            engine: EngineKind::GoNative,
+            duration_secs: 60,
+            max_mem_mb: 2048,
+            max_cpus: 2,
+            timeout_ms: 1000,
+            resume: false,
+            cmplog: false,
+            sanitizer: None,
+            seed: None,
+        };
+        let marker = Harness {
+            engine: EngineKind::GoNative,
+            language: TargetLanguage::Go,
+            source: format!(
+                "// oxfuzz:package-dir .\n// oxfuzz:go-fuzz-test FuzzReverse reverse_test.go \
+                 string sha256:{}\npackage main\n",
+                "0".repeat(64)
+            ),
+            ..harness()
+        };
+        let config =
+            smoke_qualification_config(&marker, resolved, std::path::Path::new("/work")).unwrap();
+        assert_eq!(config.fuzz_test.as_deref(), Some("FuzzReverse"));
+        // A Go source that names no fuzz test has nothing to select.
+        let broken = Harness {
+            source: "package main\n".to_owned(),
+            ..marker
+        };
+        assert!(
+            smoke_qualification_config(&broken, resolved, std::path::Path::new("/work")).is_err()
+        );
     }
 }
 

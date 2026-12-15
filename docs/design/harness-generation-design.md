@@ -64,6 +64,57 @@ inventory because the unit is never linked next to a harness.
   harness would have to invent. `LLVMFuzzerTestOneInput` repeats across files, so the pipeline
   selects an ambiguous symbol by `file::symbol`.
 
+A managed language's shipped entry point is offered the same way: an Atheris
+script's callback, a Jazzer `fuzzerTestOneInput`, a Jazzer.js `fuzz` export,
+and a Go fuzz test (`func FuzzXxx(f *testing.F)` in one of the project's
+`_test.go` files; the file's other functions are tests and helpers and are not
+offered, and `vendor/` is not scanned).
+
+A Go fuzz test is run as the project wrote it, with its own seeds and checks;
+no call is generated. Its harness source is a marker file that defines nothing
+(`hf_harness::go_native::ShippedTest`):
+
+```go
+// oxfuzz:package-dir .
+// oxfuzz:go-fuzz-test FuzzReverse reverse_test.go string sha256:<digest>
+// This file defines nothing. The build compiles the project's own fuzz test
+// FuzzReverse in reverse_test.go and the run selects it by name.
+package main
+```
+
+- **Build**: `go test -c -fuzz=^FuzzReverse$ ./<dir>` compiles the package's
+  own test files, which the service stages for a marker build only
+  (`stage_go_fuzz_test_package`); a generated harness is still built without
+  them. All `_test.go` files of the package directory are staged, because the
+  test may use helpers its neighbours define, and they count as build inputs
+  of the run's source digest.
+- **Approval**: the marker records the SHA-256 of the test file, so the source
+  digest that a review and an approval name changes whenever the test does.
+  Before every build the marker is rendered again from the project's file and
+  must come out identical; a changed test is refused with "draft the harness
+  again". Lint holds the source to the rendered marker, so nothing can be
+  added to it.
+- **Run**: a package can define several fuzz tests and Go refuses a pattern
+  that matches more than one, so the run selects the test by its exact name
+  (`FuzzRunConfig.fuzz_test`, resolved from the harness source for every Go
+  run and recorded).
+- **Supported class**: a function literal passed to `f.Fuzz` with one `[]byte`
+  or `string` argument, the one form the corpus bridge encodes. Other fuzz
+  tests are listed and refused at draft with the reason, and the one-click
+  pipeline passes over them.
+- **Not covered**: the package's `testdata/` is not staged and the run's
+  working directory is the run output, so a seed corpus under
+  `testdata/fuzz/` and files a test reads from `testdata/` are not there. A
+  failing `f.Add` seed is reported by Go without a saved input and so is a
+  failed run, not a finding.
+
+Rejected alternatives for Go: copying the test file into the harness source
+(helpers in neighbouring test files would be missing, and the copy is no
+longer the project's file); staging test files for every Go build (a
+`TestMain`, a test `init` or a second fuzz test would enter the binary of a
+generated harness); a generated wrapper test that calls the project's
+(`^Fuzz` would still match both).
+
 Rejected alternative: refusing the project and telling the person to build the
 harness elsewhere (the earlier behavior). Every engine's own examples have this
 form, so the first thing a new user tried failed.

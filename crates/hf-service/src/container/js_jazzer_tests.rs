@@ -402,6 +402,7 @@ fn run_config(harness: &Harness, seconds: u64) -> FuzzRunConfig {
         resume: false,
         cmplog: false,
         stdin_input: false,
+        fuzz_test: None,
     }
 }
 

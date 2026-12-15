@@ -80,6 +80,7 @@ async fn build_and_smoke(
         resume: false,
         cmplog: false,
         stdin_input: false,
+        fuzz_test: None,
     };
     hf_harness::generator::smoke_fuzz_in_paths_with_config_and_sandbox_image(
         built,

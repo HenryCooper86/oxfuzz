@@ -160,6 +160,7 @@ async fn fixture_with_source(
             resume: false,
             cmplog: false,
             stdin_input: false,
+            fuzz_test: None,
         }),
         chrono::Utc::now(),
     );

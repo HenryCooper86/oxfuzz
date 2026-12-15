@@ -2676,6 +2676,7 @@ mod known_findings_continuation_tests {
             resume: false,
             cmplog: false,
             stdin_input: false,
+            fuzz_test: None,
         }
     }
 
@@ -3208,9 +3209,11 @@ fn heuristic_draft(
     })
 }
 
-/// The Go harness draft: the signature-driven fuzz test for the supported
-/// target class, generated without a model call. The package clause is read
-/// from the target's own file inside the project.
+/// The Go harness draft, generated without a model call: the
+/// signature-driven fuzz test for a function of the supported target class,
+/// whose package clause is read from the function's own file inside the
+/// project, or the marker that runs a fuzz test the project ships, which
+/// records the digest of that test file's exact text.
 fn go_template_draft(
     candidate: &TargetCandidate,
     engine: EngineKind,
@@ -3220,12 +3223,16 @@ fn go_template_draft(
     if persistent {
         hf_harness::persistent::require_persistent_support(engine, candidate.language)?;
     }
-    let target_source = target_source::target_file_text(candidate).ok_or_else(|| {
-        ClassifiedError::Validation(format!(
-            "could not read {} inside the project to draft a Go harness",
-            candidate.relative_file()
-        ))
-    })?;
+    let target_source = if shipped_harness::is_shipped(candidate) {
+        shipped_harness::read_source(candidate)?
+    } else {
+        target_source::target_file_text(candidate).ok_or_else(|| {
+            ClassifiedError::Validation(format!(
+                "could not read {} inside the project to draft a Go harness",
+                candidate.relative_file()
+            ))
+        })?
+    };
     let source = hf_harness::go_native::template(candidate, &target_source)?;
     let build_cmd = hf_harness::build_command_for_source(
         engine,
@@ -4344,6 +4351,7 @@ mod auto_revert_tests {
             resume: false,
             cmplog: false,
             stdin_input: false,
+            fuzz_test: None,
         }
     }
 

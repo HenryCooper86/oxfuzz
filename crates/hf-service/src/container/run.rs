@@ -1294,6 +1294,7 @@ impl ServiceContainer {
             cmplog: resolved.cmplog,
             stdin_input: super::triage::CrashReplay::of_source(Some(&qualified.source))
                 .stdin_input(engine),
+            fuzz_test: super::go_corpus::fuzz_test_of(engine, &qualified.source)?,
         };
         let store = self.store.as_ref().ok_or_else(|| {
             ClassifiedError::Validation("fuzz runs require the persistent service store".to_owned())

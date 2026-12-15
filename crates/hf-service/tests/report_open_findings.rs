@@ -125,6 +125,7 @@ fn run(fixture: &Fixture, status: RunStatus, offset_minutes: i64) -> RunRecord {
             resume: false,
             cmplog: false,
             stdin_input: false,
+            fuzz_test: None,
         }),
         Utc::now() + Duration::minutes(offset_minutes),
     );

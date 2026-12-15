@@ -318,6 +318,17 @@ pub struct FuzzRunConfig {
     /// existed keep verifying.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stdin_input: bool,
+    /// The Go fuzz test the run selects, by its exact name (`FuzzXxx`). A Go
+    /// test binary built with the project's own test files can hold several
+    /// fuzz tests, and Go refuses to fuzz a pattern that matches more than
+    /// one. Resolved by `hf-service` from the harness source before a smoke
+    /// run or a campaign launches and recorded, so a replay selects the same
+    /// test; only the Go native adapter consumes it. `None` for every other
+    /// engine and on rows persisted before the name was recorded, whose
+    /// binary holds one fuzz test. `None` is omitted from the wire so run
+    /// manifests sealed before this field existed keep verifying.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuzz_test: Option<String>,
 }
 
 /// A point-in-time statistics snapshot from a running (or just-finished)
@@ -782,6 +793,7 @@ mod tests {
             resume: false,
             cmplog: false,
             stdin_input: false,
+            fuzz_test: None,
         };
         // `false` stays off the wire: run manifests persisted before the field
         // existed carry no `resume` key and must keep verifying against it.
@@ -821,6 +833,7 @@ mod tests {
             resume: false,
             cmplog: false,
             stdin_input: false,
+            fuzz_test: None,
         };
         // `false` stays off the wire: run manifests persisted before the field
         // existed carry no `cmplog` key and must keep verifying against it.
@@ -860,6 +873,7 @@ mod tests {
             resume: false,
             cmplog: false,
             stdin_input: false,
+            fuzz_test: None,
         };
         let encoded = serde_json::to_value(&config).unwrap();
         assert_eq!(

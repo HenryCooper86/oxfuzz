@@ -38,6 +38,7 @@ fn run_config(harness: &Harness, seconds: u64, resume: bool) -> FuzzRunConfig {
         resume,
         cmplog: false,
         stdin_input: false,
+        fuzz_test: None,
     }
 }
 

@@ -198,6 +198,7 @@ fn stored_run(
             resume: false,
             cmplog: false,
             stdin_input: false,
+            fuzz_test: None,
         }),
         started_at,
     );

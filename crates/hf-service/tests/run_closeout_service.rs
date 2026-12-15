@@ -103,6 +103,7 @@ async fn seeded_run_at(container: &ServiceContainer, project: PathBuf) -> Uuid {
             resume: false,
             cmplog: false,
             stdin_input: false,
+            fuzz_test: None,
         }),
         Utc::now(),
     );

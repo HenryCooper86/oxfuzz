@@ -101,6 +101,7 @@ pub async fn insert_finished_harness_run(
             resume: false,
             cmplog: false,
             stdin_input: false,
+            fuzz_test: None,
         }),
         chrono::Utc::now().trunc_subsecs(0),
     );
@@ -579,6 +580,7 @@ pub async fn change_aware_fixture() -> Result<ChangeAwareTestFixture, Box<dyn Er
         resume: false,
         cmplog: false,
         stdin_input: false,
+        fuzz_test: None,
     };
     let image = format!("docker-image-id-sha256:{}", "f".repeat(64));
     let make_run = |source: &str, edges: u64| {
@@ -744,6 +746,7 @@ pub async fn run_closeout_fixture() -> Result<RunCloseoutTestFixture, Box<dyn Er
             resume: false,
             cmplog: false,
             stdin_input: false,
+            fuzz_test: None,
         }),
         chrono::Utc::now(),
     );

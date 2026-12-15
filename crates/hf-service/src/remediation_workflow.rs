@@ -1561,6 +1561,8 @@ fn follow_up_plan(
         resume: false,
         cmplog: false,
         stdin_input,
+        // The follow-up engines are the native ones; none selects a Go test.
+        fuzz_test: None,
     };
     match spec.engine {
         EngineKind::LibFuzzer => Ok(Some(FollowUpPlan {

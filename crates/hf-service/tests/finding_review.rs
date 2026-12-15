@@ -118,6 +118,7 @@ fn run(project: &str, harness_id: Uuid, engine: EngineKind, offset_minutes: i64)
             resume: false,
             cmplog: false,
             stdin_input: false,
+            fuzz_test: None,
         }),
         Utc::now() + Duration::minutes(offset_minutes),
     );

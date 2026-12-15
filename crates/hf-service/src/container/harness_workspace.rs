@@ -807,32 +807,8 @@ const MAX_STAGED_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
 /// manifest. A pass that did not see the whole project removes nothing and
 /// keeps the earlier entries.
 fn prune_stale_staged(workspace: &Path, staged: &Staged) {
-    use std::io::Read as _;
-
-    let current: std::collections::BTreeSet<String> = staged
-        .files
-        .iter()
-        .map(|file| hf_core::runtime::posix_relative(file))
-        .collect();
-    let manifest = workspace.join(STAGED_MANIFEST);
-    let previous: Vec<String> = if is_regular_file(&manifest) {
-        let mut text = String::new();
-        // An unreadable or oversized manifest means no stale entries are known;
-        // the pass then only rewrites it.
-        let read = std::fs::File::open(&manifest).and_then(|file| {
-            file.take(MAX_STAGED_MANIFEST_BYTES)
-                .read_to_string(&mut text)
-        });
-        if read.is_ok() {
-            text.lines().map(str::to_owned).collect()
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
-    let mut keep = current;
-    for entry in previous {
+    let mut keep = manifest_entries(staged);
+    for entry in read_staged_manifest(workspace) {
         if keep.contains(&entry) {
             continue;
         }
@@ -840,7 +816,44 @@ fn prune_stale_staged(workspace: &Path, staged: &Staged) {
             keep.insert(entry);
         }
     }
-    let text: String = keep.iter().flat_map(|line| [line.as_str(), "\n"]).collect();
+    write_staged_manifest(workspace, &keep);
+}
+
+/// The manifest lines of the files `staged` copied.
+fn manifest_entries(staged: &Staged) -> std::collections::BTreeSet<String> {
+    staged
+        .files
+        .iter()
+        .map(|file| hf_core::runtime::posix_relative(file))
+        .collect()
+}
+
+/// The entries of the workspace's staged-file manifest. An absent, unreadable
+/// or oversized manifest means no entries are known.
+fn read_staged_manifest(workspace: &Path) -> Vec<String> {
+    use std::io::Read as _;
+
+    let manifest = workspace.join(STAGED_MANIFEST);
+    if !is_regular_file(&manifest) {
+        return Vec::new();
+    }
+    let mut text = String::new();
+    let read = std::fs::File::open(&manifest).and_then(|file| {
+        file.take(MAX_STAGED_MANIFEST_BYTES)
+            .read_to_string(&mut text)
+    });
+    if read.is_ok() {
+        text.lines().map(str::to_owned).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+fn write_staged_manifest(workspace: &Path, entries: &std::collections::BTreeSet<String>) {
+    let text: String = entries
+        .iter()
+        .flat_map(|line| [line.as_str(), "\n"])
+        .collect();
     if let Err(error) = replace_workspace_file(
         workspace,
         Path::new(STAGED_MANIFEST),
@@ -1009,9 +1022,11 @@ fn stage_file(root: &Path, path: &Path, workspace: &Path, staged: &mut Staged) {
 
 /// Whether `path` is part of a Go module's build: the module files, Go and
 /// Go assembly sources, and the vendor manifest. A module's own `_test.go`
-/// files are left out: `go test -c` would compile them into the harness
-/// binary, where a `TestMain` or a test `init` would run project code outside
-/// the fuzz callback and a second fuzz test would make the run ambiguous.
+/// files are left out: `go test -c` would compile them into a generated
+/// harness's binary, where a `TestMain` or a test `init` would run project
+/// code outside the fuzz callback. Only a harness that runs one of the
+/// project's own fuzz tests gets that package's test files
+/// ([`stage_go_fuzz_test_package`]).
 fn is_go_module_input(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
@@ -1035,6 +1050,111 @@ fn stage_go_module(project: &Path, workspace: &Path, staged: &mut Staged) {
         return;
     }
     stage_tree(project, project, workspace, &is_go_module_input, staged);
+}
+
+/// Stage the test files of the package whose own fuzz test `harness_source`
+/// runs, and refuse a source that no longer describes that test. A no-op for
+/// every harness but a Go marker (`hf_harness::go_native::ShippedTest`).
+///
+/// `go test -c` compiles every `_test.go` file of the package directory, so
+/// all of them are staged: the fuzz test may use helpers its neighbours
+/// define. They are listed in the staged-file manifest, so the next
+/// [`copy_project_sources`] pass removes them again and a later build of a
+/// generated harness in this workspace does not compile them.
+///
+/// The marker records the SHA-256 of the test file it was drafted from, which
+/// is what a review and an approval of the marker cover. The marker is
+/// rendered again from the project's current file and must come out the same.
+///
+/// # Errors
+/// Returns [`ClassifiedError::Validation`] when the package directory or the
+/// test file is not a plain part of the project, the test file changed since
+/// the marker was drafted, or a test file could not be copied.
+pub(super) fn stage_go_fuzz_test_package(
+    project: &Path,
+    workspace: &Path,
+    harness_source: &str,
+) -> Result<(), ClassifiedError> {
+    use std::io::Read as _;
+
+    let Some(recorded) = hf_harness::go_native::shipped_test(harness_source)? else {
+        return Ok(());
+    };
+    let relative = recorded.relative_file();
+    let refuse = |reason: String| {
+        ClassifiedError::Validation(format!(
+            "the project's fuzz test {} {reason}",
+            relative.display()
+        ))
+    };
+    let root = std::fs::canonicalize(project)
+        .map_err(|error| refuse(format!("cannot be read: {error}")))?;
+    let directory = if recorded.directory == "." {
+        root.clone()
+    } else {
+        root.join(&recorded.directory)
+    };
+    // A link on the way to the package would stage files from somewhere else
+    // under the recorded path.
+    let resolved = std::fs::canonicalize(&directory)
+        .map_err(|error| refuse(format!("cannot be read: {error}")))?;
+    if resolved != directory {
+        return Err(refuse(
+            "is in a directory reached through a link".to_owned(),
+        ));
+    }
+    let test_file = directory.join(&recorded.file);
+    if !is_regular_file(&test_file) {
+        return Err(refuse("is not a regular file of the project".to_owned()));
+    }
+    let limit = super::MAX_PREPARED_HARNESS_SOURCE_BYTES;
+    let mut bytes = Vec::new();
+    std::fs::File::open(&test_file)
+        .and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|error| refuse(format!("cannot be read: {error}")))?;
+    let changed = || {
+        refuse(
+            "changed since this harness was drafted, and the review and approval of the harness \
+             cover the earlier text; draft the harness again"
+                .to_owned(),
+        )
+    };
+    // A file that is no longer text is not the text the marker records.
+    let text = String::from_utf8(bytes).map_err(|_| changed())?;
+    if !recorded.describes(&text) {
+        return Err(changed());
+    }
+
+    let entries = std::fs::read_dir(&directory)
+        .map_err(|error| refuse(format!("is in a directory that cannot be read: {error}")))?;
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    let mut staged = Staged::default();
+    for entry in entries {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !hf_core::go_fuzz_test::is_test_file(name) || name == hf_harness::go_native::HARNESS_FILE
+        {
+            continue;
+        }
+        let path = entry.path();
+        // A linked test file is refused like any other staged link.
+        if is_regular_file(&path) {
+            stage_file(&root, &path, workspace, &mut staged);
+        }
+    }
+    if staged.incomplete {
+        return Err(refuse(
+            "could not be staged with the other test files of its package".to_owned(),
+        ));
+    }
+    let mut listed: std::collections::BTreeSet<String> =
+        read_staged_manifest(workspace).into_iter().collect();
+    listed.extend(manifest_entries(&staged));
+    write_staged_manifest(workspace, &listed);
+    Ok(())
 }
 
 /// Stage a project's Python modules at their project-relative paths, which is
