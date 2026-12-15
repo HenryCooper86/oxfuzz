@@ -224,6 +224,12 @@ pub(crate) fn parse_location(crashline: &str) -> Option<(String, Option<u32>)> {
     Some((file.to_owned(), (line > 0).then_some(line)))
 }
 
+/// The innermost project frame of the stack kept with a finding, in the form
+/// [`parse_location`] gives: where a finding without a CASR crash line lies.
+pub(crate) fn stack_location(crash: &Crash) -> Option<(String, Option<u32>)> {
+    crate::finding_evidence::frame_location(crash).map(|(file, line)| (file, Some(line)))
+}
+
 /// Map an absolute host path to a SARIF `artifactLocation.uri`.
 ///
 /// GitHub code scanning anchors alerts using repo-relative URIs, and an absolute
@@ -356,12 +362,14 @@ pub fn crashes_to_sarif(
             },
         });
 
-        // Physical location from the CASR crash line when present; otherwise the
-        // crash input file, so the result always anchors somewhere.
+        // Physical location from the CASR crash line when present, else from
+        // the finding's own stack; otherwise the crash input file, so the
+        // result always anchors somewhere.
         let location = crash
             .casr
             .as_ref()
-            .and_then(|c| parse_location(&c.crashline));
+            .and_then(|c| parse_location(&c.crashline))
+            .or_else(|| stack_location(crash));
         let phys = if let Some((uri, line)) = location {
             let mut physical = json!({
                 "artifactLocation": { "uri": sarif_uri(&uri, Some(project_root)) },

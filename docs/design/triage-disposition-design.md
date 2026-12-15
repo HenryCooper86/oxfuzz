@@ -63,6 +63,9 @@ the default queue; an operator can include it explicitly.
   harness call sequence before this is treated as a target finding.
 - **`SymbolizationPending`** -- fault origin is `Unknown`. The crash has no
   symbolized frames, so it cannot be attributed to target, harness, or runtime.
+  A Python, JVM or Node.js trace that names a project or harness frame is
+  attributed from those frames (`crash-triage-design.md`, Classify) and is not
+  queued here.
   This ranks below every attributed target fault and above the two attributed
   non-findings, because a cheap rebuild can promote it and cannot promote them.
 - **`RuntimeArtifact`** -- fault origin is `Runtime`. The fault is inside the
@@ -174,7 +177,7 @@ because a second identifier for the same meaning would be a second home for it
 | `ReachabilityUnproven` | `demonstrate_reachability` | Establish a path from an external input to the fault. |
 | `MinimizationPending` | `minimize_input` | Reduce the input before further analysis. |
 | `InputIndependentFault` | `review_harness_usage` | Check the harness call sequence against the API's preconditions. |
-| `SymbolizationPending` | `rebuild_with_symbols` | Rebuild the target with symbols and re-triage. For a managed-runtime exception or panic the sentence says to read its stack trace instead: it already names its frames, and oxfuzz does not attribute them to a layer. |
+| `SymbolizationPending` | `rebuild_with_symbols` | Rebuild the target with symbols and re-triage. For a managed-runtime exception or panic the sentence says to read its stack trace instead: it already names its frames, and oxfuzz found no project or harness frame among them to attribute it by (a Go trace is not read for frames yet). |
 | `RuntimeArtifact` | `review_engine_configuration` | Inspect engine and sanitizer settings. |
 | `HarnessDefect` | `repair_harness` | Fix the generated harness and re-run. |
 

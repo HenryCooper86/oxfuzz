@@ -10,6 +10,17 @@ retain only the current release; older entries remain here as the record.
 
 ## Unreleased
 
+### Fixed
+
+- A finding from Atheris, Jazzer or Jazzer.js has a location, a stack and an
+  origin, read from the Python traceback, Java stack trace or Node.js stack
+  trace the engine printed. Such a finding was queued as "Symbolization
+  pending" with origin unknown, and the report table, SARIF and DefectDojo
+  showed no place for it. The path is the one below the project; a Java frame
+  is named by the matching source file the run retained. Findings already
+  stored get the location at their next scan or triage; signatures do not
+  change.
+
 ## 0.9.16 - 2026-12-15
 
 ### Added

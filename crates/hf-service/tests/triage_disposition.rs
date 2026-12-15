@@ -346,3 +346,38 @@ fn a_managed_exception_is_not_sent_to_a_symbol_rebuild() {
     assert!(detail(&managed).contains("stack trace"));
     assert!(!detail(&managed).contains("Rebuild the target"));
 }
+
+/// The Atheris, Jazzer and Jazzer.js findings of the 2026-12-15 walk were
+/// queued as "Symbolization pending": their traces name project frames, and
+/// those attribute the fault as a sanitizer's frames do.
+#[test]
+fn a_managed_trace_with_project_frames_is_attributed_to_the_target() {
+    let logs = [
+        include_str!("../../hf-crash/tests/fixtures/managed/atheris_fuzzing_example.txt"),
+        include_str!("../../hf-crash/tests/fixtures/managed/jazzer_path_traversal.txt"),
+        include!("../../hf-crash/tests/fixtures/managed/jazzerjs_path_traversal.rs"),
+    ];
+    for log in logs {
+        let finding = Crash {
+            kind: CrashKind::Panic,
+            ..crash(hf_crash::crash_origin(log), false)
+        };
+        let view = triage_disposition(&finding, &finding_proof_card(&finding));
+        assert_eq!(view.disposition, Disposition::MinimizationPending);
+        assert_eq!(view.claim_ceiling, ClaimCeiling::TargetFaultObserved);
+    }
+    // A trace without a project or harness frame still attributes nothing,
+    // and the next step says so without promising a rebuild will help.
+    let unattributed = Crash {
+        kind: CrashKind::Panic,
+        ..crash(CrashOrigin::Unknown, false)
+    };
+    let view = triage_disposition(&unattributed, &finding_proof_card(&unattributed));
+    assert_eq!(view.disposition, Disposition::SymbolizationPending);
+    assert!(
+        view.action_detail
+            .contains("found no project or harness frame"),
+        "{}",
+        view.action_detail
+    );
+}

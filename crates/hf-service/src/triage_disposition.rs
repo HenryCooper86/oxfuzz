@@ -271,11 +271,12 @@ fn action_detail(disposition: Disposition, kind: CrashKind) -> &'static str {
              input triggers."
         }
         // A managed runtime prints its own named frames; there are no symbols
-        // to add.
+        // to add. A Python, JVM or Node.js trace with a project or harness
+        // frame is attributed and never reaches this arm.
         Disposition::SymbolizationPending if kind == CrashKind::Panic => {
             "Read the stack trace to decide whether the project raised this exception or \
-             panic by mistake; oxfuzz does not attribute a managed-runtime trace to a layer, \
-             and a rebuild does not change that."
+             panic by mistake; oxfuzz found no project or harness frame in the trace to \
+             attribute it by, and a rebuild does not change that."
         }
         Disposition::SymbolizationPending => {
             "Rebuild the target with symbols and re-triage; the fault cannot be attributed \

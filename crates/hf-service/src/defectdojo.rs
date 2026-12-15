@@ -18,7 +18,7 @@ use hf_core::crash::{Crash, CrashOrigin};
 use hf_core::error::ClassifiedError;
 use serde::{Deserialize, Serialize};
 
-use crate::sarif::{cwe_for, parse_location, security_severity};
+use crate::sarif::{cwe_for, parse_location, security_severity, stack_location};
 
 /// `DefectDojo` connection + defaults, loaded from `config/defectdojo.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,7 +317,8 @@ pub fn finding_for(crash: &Crash) -> serde_json::Value {
     let location = crash
         .casr
         .as_ref()
-        .and_then(|c| parse_location(&c.crashline));
+        .and_then(|c| parse_location(&c.crashline))
+        .or_else(|| stack_location(crash));
 
     let mut f = json!({
         "title": finding_title(crash),
@@ -340,7 +341,8 @@ pub fn finding_for(crash: &Crash) -> serde_json::Value {
     }
     if let Some((file, line)) = location {
         // The same project-relative or redacted path SARIF publishes: a CASR
-        // crash line names the file as the sandbox saw it.
+        // crash line names the file as the sandbox saw it, a stack frame
+        // below the project.
         f["file_path"] = json!(crate::sarif::sarif_uri(&file, None));
         if let Some(line) = line {
             f["line"] = json!(line);
@@ -741,6 +743,19 @@ mod tests {
         let unknown_line = located("src/parse.c:0:0");
         assert_eq!(unknown_line["file_path"], "src/parse.c");
         assert!(unknown_line.get("line").is_none());
+    }
+
+    /// A finding of a managed-language engine has no CASR crash line; the
+    /// trace its runtime printed names the file and the line.
+    #[test]
+    fn a_finding_without_a_casr_crash_line_is_filed_at_its_project_frame() {
+        let log = include_str!("../../hf-crash/tests/fixtures/managed/atheris_fuzzing_example.txt");
+        let mut crash = base_crash();
+        crash.casr = None;
+        crash.fault = hf_crash::fault_facts(log);
+        let finding = finding_for(&crash);
+        assert_eq!(finding["file_path"], "example_library.py");
+        assert_eq!(finding["line"], 19);
     }
 
     #[test]

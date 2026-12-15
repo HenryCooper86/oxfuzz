@@ -1,0 +1,25 @@
+
+ === Uncaught Python exception: ===
+RuntimeError: Number was seventeen!
+Traceback (most recent call last):
+  File "/work/runs/3636d29c-41fc-4010-af0b-c6279039ec1d/input/source-context/fuzzing_example.py", line 45, in TestOneInput
+    example_library.CodeBeingFuzzed(number)
+  File "/work/runs/3636d29c-41fc-4010-af0b-c6279039ec1d/input/source-context/example_library.py", line 19, in CodeBeingFuzzed
+    raise RuntimeError('Number was seventeen!')
+RuntimeError: Number was seventeen!
+
+
+INFO: Instrumenting struct
+INFO: Instrumenting _struct
+WARNING: It looks like this module is imported by a custom loader. Atheris has experimental support for this. However, it may be incompatible with certain libraries. If you experience unusual errors or poor coverage collection, try atheris.instrument_all() instead, add enable_loader_override=False to instrument_imports(), or file an issue on GitHub.
+INFO: Instrumenting example_library
+INFO: Using built-in libfuzzer
+WARNING: Failed to find function "__sanitizer_acquire_crash_state".
+WARNING: Failed to find function "__sanitizer_print_stack_trace".
+WARNING: Failed to find function "__sanitizer_set_death_callback".
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 4206299314
+/work/runs/3636d29c-41fc-4010-af0b-c6279039ec1d/input/source-context/fuzzing_example.py: Running 1 inputs 1 time(s) each.
+Running: /work/runs/3636d29c-41fc-4010-af0b-c6279039ec1d/out/crash-498bcbf6cbffcc8dd2623f388d81f44cfad1014d
+==1== ERROR: libFuzzer: fuzz target exited
+SUMMARY: libFuzzer: fuzz target exited

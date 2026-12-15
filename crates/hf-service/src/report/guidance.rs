@@ -92,13 +92,18 @@ pub(super) fn grouped_rate(rate: f64) -> String {
     grouped(rate.round().max(0.0) as u64)
 }
 
-/// The crash line CASR reported, or `-` when it reported none.
+/// The crash line CASR reported; without one, the innermost project frame of
+/// the finding's stack; `-` when neither is known.
 pub(super) fn location(crash: &Crash) -> String {
     crash
         .casr
         .as_ref()
         .map(|casr| casr.crashline.clone())
         .filter(|line| !line.is_empty())
+        .or_else(|| {
+            crate::finding_evidence::frame_location(crash)
+                .map(|(file, line)| format!("{file}:{line}"))
+        })
         .unwrap_or_else(|| "-".to_owned())
 }
 

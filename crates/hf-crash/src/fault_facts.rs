@@ -1,4 +1,5 @@
-//! What a sanitizer measured about a fault.
+//! What a sanitizer measured about a fault, and what a managed runtime printed
+//! about an uncaught exception.
 //!
 //! A sanitizer report states how many bytes were accessed, where the address
 //! lies relative to its object, and which code allocated and freed that
@@ -25,7 +26,7 @@ const MAX_NAME_CHARS: usize = 80;
 
 /// Characters kept of a source path. A longer one drops its frame: half a path
 /// names the wrong file.
-const MAX_PATH_CHARS: usize = 512;
+pub(crate) const MAX_PATH_CHARS: usize = 512;
 
 /// Characters kept of a one-line explanation.
 const MAX_DETAIL_CHARS: usize = 300;
@@ -51,11 +52,17 @@ fn bounded(text: &str, max_chars: usize) -> String {
 
 /// Parse the sanitizer's own measurements out of `log`.
 ///
-/// `None` when no sanitizer describes a fault in it: a plain signal, an
-/// exception of a managed language, or ordinary program output.
+/// A managed runtime measures no memory; of an uncaught exception or a bug
+/// detector's finding it prints the class and the stack, and those are the
+/// facts.
+///
+/// `None` when neither describes a fault in it: a plain signal, a trace that
+/// names no project or harness line, or ordinary program output.
 #[must_use]
 pub fn fault_facts(log: &str) -> Option<FaultFacts> {
-    let log = sanitizer_report(log)?;
+    let Some(log) = sanitizer_report(log) else {
+        return managed_facts(log);
+    };
     let (class, detail) = class_and_detail(log)?;
     let leak = class == "memory-leak";
     let allocation = if leak {
@@ -86,6 +93,41 @@ pub fn fault_facts(log: &str) -> Option<FaultFacts> {
         access,
         access_size,
         detail,
+    })
+}
+
+/// The class and the stack a managed runtime printed, when `log` holds no
+/// sanitizer frame: those decide the layer and the location, and the facts
+/// follow the same report.
+fn managed_facts(log: &str) -> Option<FaultFacts> {
+    if !parse_frames(log).is_empty() {
+        return None;
+    }
+    let trace = crate::managed::trace(log)?;
+    let access_frames: Vec<FaultFrame> = trace
+        .frames
+        .into_iter()
+        .filter_map(|frame| {
+            let (file, line) = frame.place?;
+            Some(FaultFrame {
+                function: bounded(&frame.function, MAX_NAME_CHARS),
+                file,
+                line,
+                harness: frame.harness,
+            })
+        })
+        .take(MAX_FRAMES)
+        .collect();
+    (!access_frames.is_empty()).then(|| FaultFacts {
+        class: bounded(&trace.class, MAX_NAME_CHARS),
+        access: None,
+        access_size: None,
+        region: None,
+        near_null: false,
+        detail: None,
+        access_frames,
+        allocation_frames: Vec::new(),
+        free_frames: Vec::new(),
     })
 }
 

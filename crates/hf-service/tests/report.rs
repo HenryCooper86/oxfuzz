@@ -1347,3 +1347,24 @@ fn a_model_verdict_is_shown_as_an_opinion() {
     assert!(zh.contains("模型评审（仅供参考）"), "{zh}");
     assert!(zh.contains("测试驱动违反的前置条件：text must end in NUL。"));
 }
+
+/// Atheris, Jazzer and Jazzer.js findings carry no CASR report. The trace the
+/// runtime printed names the line, and the 2026-12-15 walk showed `-` for it.
+#[test]
+fn a_finding_without_a_casr_crash_line_is_located_by_its_stack() {
+    let log = include_str!("../../hf-crash/tests/fixtures/managed/atheris_fuzzing_example.txt");
+    let mut data = populated();
+    let crash = &mut data.crashes[0];
+    (crash.kind, crash.stack_signature, crash.summary) = hf_crash::classify(log);
+    crash.casr = None;
+    crash.bug_report = None;
+    crash.origin = hf_crash::crash_origin(log);
+    crash.fault = hf_crash::fault_facts(log);
+    let md = render_markdown(&data, &Labels::english());
+    assert!(md.contains("| `example_library.py:19` |"), "{md}");
+    assert!(md.contains(") at `example_library.py:19`: "), "{md}");
+
+    data.crashes[0].fault = None;
+    let md = render_markdown(&data, &Labels::english());
+    assert!(md.contains("| `-` |"), "{md}");
+}

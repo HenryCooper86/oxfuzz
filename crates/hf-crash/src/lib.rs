@@ -10,6 +10,7 @@ pub mod frames;
 pub mod go_corpus;
 pub mod ingest;
 pub mod kernel;
+mod managed;
 pub mod minimize;
 #[cfg(feature = "remediation-handoff")]
 pub mod remediation;

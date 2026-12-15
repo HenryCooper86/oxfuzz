@@ -153,6 +153,20 @@ pub fn project_path(file: &str) -> &str {
     file.strip_prefix(SANDBOX_ROOT).unwrap_or(file)
 }
 
+/// Where in the project `crash` faulted, as a path below the project and a
+/// line: the innermost project frame of the stack kept with the finding.
+///
+/// This locates a finding CASR gave no crash line, which is every finding of
+/// a managed-language engine. `None` for a fault in the harness, for a leak
+/// (it has no faulting access), and for a finding whose stack named no
+/// project line.
+#[must_use]
+pub fn frame_location(crash: &Crash) -> Option<(String, u32)> {
+    let fault = fault_of(crash)?;
+    let frame = fault.access_frames.iter().find(|frame| !frame.harness)?;
+    Some((project_path(&frame.file).to_owned(), frame.line))
+}
+
 /// `file:line` of the innermost project frame that is not the harness.
 fn place(frame: &FaultFrame) -> String {
     format!("{}:{}", project_path(&frame.file), frame.line)

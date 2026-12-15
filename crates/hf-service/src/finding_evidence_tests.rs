@@ -135,3 +135,64 @@ fn an_excerpt_marks_the_named_line() {
         "      9 | int a;\n>    10 | int b;"
     );
 }
+
+/// The replay log of the Atheris finding of the 2026-12-15 walk.
+const ATHERIS: &str =
+    include_str!("../../hf-crash/tests/fixtures/managed/atheris_fuzzing_example.txt");
+
+fn finding(log: &str) -> hf_core::crash::Crash {
+    let (kind, stack_signature, summary) = hf_crash::classify(log);
+    hf_core::crash::Crash {
+        control_replay: None,
+        fault: hf_crash::fault_facts(log),
+        source_excerpts: Vec::new(),
+        reproduction: None,
+        id: uuid::Uuid::nil(),
+        run_id: uuid::Uuid::nil(),
+        target_id: uuid::Uuid::nil(),
+        input_path: std::path::PathBuf::from("/run/out/crash-1"),
+        stack_signature,
+        kind,
+        summary,
+        minimized: false,
+        bug_report: None,
+        casr: None,
+        origin: hf_crash::crash_origin(log),
+    }
+}
+
+#[test]
+fn an_uncaught_exception_is_stated_with_its_type_and_the_line_that_raised_it() {
+    assert_eq!(
+        statement(ATHERIS, ReportLanguage::En),
+        "`RuntimeError` in `CodeBeingFuzzed` at `example_library.py:19`."
+    );
+    assert_eq!(
+        statement(ATHERIS, ReportLanguage::Zh),
+        "`RuntimeError`，位于 `CodeBeingFuzzed`（`example_library.py:19`）。"
+    );
+}
+
+#[test]
+fn a_finding_is_located_by_the_innermost_project_frame_of_its_stack() {
+    use super::frame_location;
+
+    assert_eq!(
+        frame_location(&finding(ATHERIS)),
+        Some(("example_library.py".to_owned(), 19))
+    );
+    // A sanitizer names the file below the sandbox's project mount.
+    assert_eq!(
+        frame_location(&finding(report!("c_ares_heap_write"))),
+        Some(("ares_create_query.c".to_owned(), 201))
+    );
+    // A leak has no faulting access, and a harness fault no project line.
+    assert_eq!(frame_location(&finding(report!("libexif_leak"))), None);
+    let in_harness = "Traceback (most recent call last):\n\
+        \x20 File \"/work/runs/7d0c/input/harness\", line 17, in TestOneInput\n\
+        TypeError: a bytes-like object is required\n";
+    assert_eq!(frame_location(&finding(in_harness)), None);
+    let mut unread = finding(ATHERIS);
+    unread.fault = None;
+    assert_eq!(frame_location(&unread), None);
+}

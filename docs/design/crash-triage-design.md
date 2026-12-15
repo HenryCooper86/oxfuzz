@@ -45,13 +45,37 @@ pub struct Crash {
    always `harness.<ext>` and the engine entry points are fixed -- so it is a
    lookup, not a heuristic. A report with no symbolized frames is `Unknown`
    rather than guessed.
+   Atheris, Jazzer and Jazzer.js report through the trace their runtime prints,
+   and `hf_crash::managed` reads it when the log holds no sanitizer frame: the
+   last Python traceback, the frames of the exception Jazzer reports (not of
+   its cause), and the frames below a Jazzer.js report. A frame is the
+   project's when its file lies below the sandbox mount `/work/`; the run's
+   retained copy (`/work/runs/<id>/input/source-context/`) and the mount are
+   removed, so the path is the one below the project. The generated harness
+   (`harness.py` or the extensionless harness script, `OxfuzzFuzzTarget`,
+   `/tmp/oxfuzz-harness.mjs`) is the harness; the interpreter, the JDK, Node.js
+   internals, `atheris`, `com.code_intelligence.jazzer` and `@jazzer.js` are the
+   runtime. The innermost project frame is the finding's location, and the first
+   frame outside the runtime decides the origin, as for a sanitizer's frames. A
+   Java stack trace names a class and a file name, so the frame carries the
+   package path (`com/example/Codec.java`); triage replaces it with the one
+   retained source file that ends with it, and keeps it when none or several
+   do. The program writes an exception's message, so a line is a frame only in
+   the exact form the runtime prints, the frames are the last unbroken run of
+   the report, a traceback cut off before its exception line is not read, and
+   a trace longer than 4096 lines is not read. A missing frame costs a
+   location; a wrong one would misplace the finding. Go traces are not read
+   this way yet.
    A replay that ends without a fault marker, for an input whose engine left no
    report, titles the finding with that fact. The program's ordinary output is
    not a title: libtiff prints an IO error for every malformed file.
    From the same log, triage keeps what the sanitizer measured
    (`hf_crash::fault_facts`, `Crash.fault`): the access and its size, the memory
    object's kind, size, name and position relative to the address, and the
-   project frames of the access, the allocation and the free. It then copies a
+   project frames of the access, the allocation and the free. For a managed
+   trace the facts are the exception's type (or the bug detector's title) and
+   the project frames down to the harness, at most four; they are the finding's
+   stored stack. It then copies a
    few source lines around each of those sites from the sources the run retained
    (`runs/<id>/input/source-context`, kept as `Crash.source_excerpts`). The
    project and the target's shared workspace can both change before anyone reads
@@ -162,6 +186,13 @@ Rejected alternative: a separate `advisory` command. The bundle is what a
 maintainer is sent, and the advisory's commands need the bundle's files.
 
 ## 5. Reporting Origin
+
+A finding's location is CASR's crash line. A finding without one, which is
+every finding of a managed-language engine, is located by the innermost
+project frame of its stored stack (`finding_evidence::frame_location`), as a
+path below the project. The report's findings table and recommendations,
+SARIF and `DefectDojo` read it through that one function; SARIF falls back to
+the crash input only when neither is known.
 
 A `CrashOrigin::Harness` crash is a harness bug to fix, not a statement about
 the project under test, so it is excluded from the findings list, every severity
@@ -303,6 +334,14 @@ finding's fix-verification determination.
   through the same harness classifies as `Target`; a frameless log is `Unknown`.
 - Unit: a crash persisted before `origin` existed decodes as `Unknown` rather
   than failing, so no migration is needed.
+- Unit: the replay logs of the Atheris, Jazzer and Jazzer.js example findings
+  (2026-12-15 walk) each give a location, a stack and origin `Target`, and keep
+  the signature release 0.9.16 stored; a harness-only trace is `Harness`, a
+  runtime-only one `Unknown`; frame-like lines of a message, malformed frames
+  and an oversized trace locate nothing wrong.
+- Unit: a finding without a CASR crash line shows its project frame in the
+  report table, SARIF and `DefectDojo`; a Java frame is named by the single
+  retained source file that fits, and by its package path otherwise.
 - Integration: a harness-origin crash appears in the report's harness-defect
   section and in neither the findings list, the SARIF results, nor the
   `DefectDojo` findings.

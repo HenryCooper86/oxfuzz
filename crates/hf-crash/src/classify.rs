@@ -1,7 +1,5 @@
 //! Crash classification: parse sanitizer/engine logs into kind + signature.
 
-use std::path::Path;
-
 use hf_core::crash::CrashKind;
 use sha2::{Digest, Sha256};
 
@@ -382,13 +380,13 @@ fn reports_panic(lower: &str) -> bool {
 
 /// What Jazzer.js prints after its process mark when a fuzz callback ended
 /// with an exception: `==<pid>== Uncaught Exception: <name>: <text>`.
-const JAZZER_JS_EXCEPTION_MARK: &str = "Uncaught Exception: ";
+pub(crate) const JAZZER_JS_EXCEPTION_MARK: &str = "Uncaught Exception: ";
 
 /// The text of a Jazzer.js report line: `==<pid>== ` followed by an uncaught
 /// exception or by the title of a bug-detector finding. libFuzzer and the
 /// sanitizers use the same process mark for lines that begin with a label
 /// and a colon (`ERROR:`, `libFuzzer:`), which are theirs.
-fn jazzer_js_report(line: &str) -> Option<&str> {
+pub(crate) fn jazzer_js_report(line: &str) -> Option<&str> {
     let rest = line.strip_prefix("==")?;
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
     if digits == 0 {
@@ -404,7 +402,7 @@ fn jazzer_js_report(line: &str) -> Option<&str> {
 
 /// The line Jazzer prints before the exception (or its own bug-detector
 /// report) a fuzz callback ended with: `== Java Exception: <class>: <text>`.
-const JAVA_EXCEPTION_MARK: &str = "== Java Exception: ";
+pub(crate) const JAVA_EXCEPTION_MARK: &str = "== Java Exception: ";
 
 /// Whether a line is a panic as `go test` reports it from inside a test or
 /// fuzz function: prefixed with the `testing` source position that recovered
@@ -506,8 +504,8 @@ fn extract_go_frames(log: &str, n: usize) -> Vec<String> {
 /// The directory a run's retained project sources are imported from, and the
 /// sandbox mount of the harness workspace. A frame's file is reported below
 /// one of them depending on whether the run or a later replay raised it.
-const RETAINED_SOURCES_MARK: &str = "/source-context/";
-const WORKSPACE_MOUNT: &str = "/work/";
+pub(crate) const RETAINED_SOURCES_MARK: &str = "/source-context/";
+pub(crate) const WORKSPACE_MOUNT: &str = "/work/";
 
 /// A Python frame without where its file happened to be installed: the same
 /// module reads `pkg/frames.py` whether it was imported from a run's retained
@@ -626,18 +624,15 @@ fn extract_javascript_frames(log: &str, n: usize) -> Vec<String> {
     frames
 }
 
-/// Whether a traceback frame is the callback of a harness oxfuzz wrote. Such a
-/// script is installed as `harness.py`, or under the harness binary's
-/// extensionless name; a `TestOneInput` in any other module is a harness the
-/// project ships, and so the code under test.
+/// Whether a traceback frame is the callback of a harness oxfuzz wrote
+/// ([`crate::managed::is_generated_python_harness`]); a `TestOneInput` in any
+/// other module is a harness the project ships, and so the code under test.
 fn is_generated_python_callback(frame: &str) -> bool {
     let Some(location) = frame.strip_suffix(", in TestOneInput") else {
         return false;
     };
     let path = location.split('"').nth(1).unwrap_or(location);
-    let name = Path::new(path);
-    !path.contains(RETAINED_SOURCES_MARK)
-        && (name.extension().is_none() || name.file_name().is_some_and(|f| f == "harness.py"))
+    crate::managed::is_generated_python_harness(path)
 }
 
 /// Extract the deepest `n` Python traceback frames (`func (path:line)`). A

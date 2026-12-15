@@ -43,7 +43,8 @@ pub struct FaultStatement {
 }
 
 impl FaultStatement {
-    /// The statement for `crash`, when a sanitizer described its fault.
+    /// The statement for `crash`, when a sanitizer or a managed runtime
+    /// described its fault.
     #[must_use]
     pub fn of(crash: &Crash) -> Option<Self> {
         use crate::finding_evidence::{fault_of, fault_statement};
@@ -84,7 +85,8 @@ pub struct FindingReviewItem {
     /// the raw stack signature, which names each run's directory when a
     /// replay was not symbolized.
     pub bug_key: String,
-    /// What the sanitizer measured, in words. Absent when it described nothing.
+    /// What the sanitizer measured or the managed runtime printed, in words.
+    /// Absent when neither described the fault.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fault_statement: Option<FaultStatement>,
     /// The newest retained model verdict on this finding. Advisory.

@@ -283,3 +283,37 @@ fn a_run_of_only_harness_defects_exports_no_results() {
     let results = doc["runs"][0]["results"].as_array().expect("results array");
     assert!(results.is_empty(), "{doc}");
 }
+
+/// A finding of a managed-language engine has no CASR crash line. It anchors
+/// at the innermost project frame of the trace its runtime printed, not at
+/// the crash input.
+#[test]
+fn a_finding_without_a_casr_crash_line_anchors_at_its_project_frame() {
+    let logs = [
+        (
+            include_str!("../../hf-crash/tests/fixtures/managed/atheris_fuzzing_example.txt"),
+            "example_library.py",
+            19,
+        ),
+        (
+            include_str!("../../hf-crash/tests/fixtures/managed/jazzer_path_traversal.txt"),
+            "com/example/ExamplePathTraversalFuzzerHooks.java",
+            49,
+        ),
+        (
+            include!("../../hf-crash/tests/fixtures/managed/jazzerjs_path_traversal.rs"),
+            "fuzz.js",
+            35,
+        ),
+    ];
+    for (log, file, line) in logs {
+        let mut finding = crash(CrashKind::Panic, CrashSeverity::Undefined, "", "");
+        finding.casr = None;
+        finding.origin = hf_crash::crash_origin(log);
+        finding.fault = hf_crash::fault_facts(log);
+        let doc = crashes_to_sarif(&[finding], "1.0.0", std::path::Path::new("/proj"));
+        let place = &doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
+        assert_eq!(place["artifactLocation"]["uri"], file);
+        assert_eq!(place["region"]["startLine"], line);
+    }
+}

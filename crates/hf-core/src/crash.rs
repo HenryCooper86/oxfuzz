@@ -155,6 +155,8 @@ pub struct FaultRegion {
 pub struct FaultFrame {
     pub function: String,
     /// Source path as the sanitizer printed it (`/work/...` in the sandbox).
+    /// A frame of a Python, JVM or Node.js trace names the path below the
+    /// project instead.
     pub file: String,
     pub line: u32,
     /// The frame is the fuzz harness rather than the project.
@@ -166,9 +168,14 @@ pub struct FaultFrame {
 ///
 /// Every field is printed by the sanitizer itself. Nothing here is inferred,
 /// so a report can state it without qualification.
+///
+/// A managed runtime measures no memory. Of an uncaught exception or a bug
+/// detector's finding it prints the class and the stack, and those two are
+/// kept here: `class` and `access_frames`, every other field empty.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FaultFacts {
-    /// The sanitizer's own class name, such as `heap-buffer-overflow`.
+    /// The sanitizer's own class name, such as `heap-buffer-overflow`; for a
+    /// managed runtime the exception's type or the bug detector's title.
     pub class: String,
     #[serde(default)]
     pub access: Option<FaultAccess>,
@@ -184,7 +191,8 @@ pub struct FaultFacts {
     /// say what happened (`UBSan`, leaks, rejected allocation sizes).
     #[serde(default)]
     pub detail: Option<String>,
-    /// Innermost project frames of the faulting access.
+    /// Innermost project frames of the faulting access, or of the statement
+    /// that raised an exception.
     #[serde(default)]
     pub access_frames: Vec<FaultFrame>,
     /// Innermost project frames that allocated the object.
@@ -413,8 +421,9 @@ pub struct Crash {
     /// persisted before this field existed decode unchanged.
     #[serde(default)]
     pub origin: CrashOrigin,
-    /// What the sanitizer measured about the fault. Absent when no sanitizer
-    /// described it, and on crashes persisted before this field existed.
+    /// What the sanitizer measured about the fault, or the class and stack a
+    /// managed runtime printed. Absent when neither described it, and on
+    /// crashes persisted before this field existed.
     #[serde(default)]
     pub fault: Option<FaultFacts>,
     /// Source around the fault, its allocation and its free. Empty when the

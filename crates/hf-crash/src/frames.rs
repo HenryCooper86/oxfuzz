@@ -9,6 +9,11 @@
 //! always `harness.<ext>` (`hf_core::target::TargetLanguage::harness_filename`),
 //! and the engine entry points are fixed, so this is a lookup rather than a
 //! heuristic.
+//!
+//! The frames parsed here are a sanitizer's, a debugger's and honggfuzz's.
+//! Python, JVM and Node.js traces are read by the `managed` module, and
+//! [`crash_origin`] and [`fault_location`] use them when a log holds no frame
+//! of the first kind.
 
 use std::sync::OnceLock;
 
@@ -292,9 +297,11 @@ pub fn root_target_frame(frames: &[StackFrame]) -> Option<&StackFrame> {
 /// relative path).
 ///
 /// Prefers the root target frame of the sanitizer log, which names the
-/// innermost project function; falls back to CASR's crashline
-/// (`file:line[:col]`). `None` when neither names a project line, including a
-/// fault that only touches harness and runtime frames.
+/// innermost project function. A log without sanitizer frames is read for the
+/// trace of a managed runtime (the `managed` module), whose innermost project
+/// frame names a path below the project. Falls back to CASR's crashline
+/// (`file:line[:col]`). `None` when none of them names a project line,
+/// including a fault that only touches harness and runtime frames.
 #[must_use]
 pub fn fault_location(
     log: &str,
@@ -306,6 +313,11 @@ pub fn fault_location(
             if line > 0 {
                 return Some((file.clone(), line));
             }
+        }
+    }
+    if frames.is_empty() {
+        if let Some(place) = crate::managed::trace(log).and_then(|trace| trace.location()) {
+            return Some(place);
         }
     }
     let crashline = casr?.crashline.trim();
@@ -321,9 +333,17 @@ pub fn fault_location(
 /// faulting access, so a target bug reached through the harness still reports
 /// `#0` inside the target; only a fault whose innermost non-runtime frame is
 /// the harness is a harness defect.
+///
+/// A log without sanitizer frames is read for the trace of a managed runtime
+/// (the `managed` module): a Python traceback, or the stack trace below a Jazzer
+/// or Jazzer.js report.
 #[must_use]
 pub fn crash_origin(log: &str) -> CrashOrigin {
-    parse_frames(log)
+    let frames = parse_frames(log);
+    if frames.is_empty() {
+        return crate::managed::trace(log).map_or(CrashOrigin::Unknown, |trace| trace.origin());
+    }
+    frames
         .iter()
         .map(frame_origin)
         .find(|origin| *origin != FrameOrigin::Runtime)
