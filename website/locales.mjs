@@ -114,7 +114,7 @@ export const locales = {
 
     new_title: "New in 0.9.12: help for programs without source",
     new_intro:
-      "Released in November and December 2026. The first item is new in 0.9.12, and 0.9.13 fixed how small it minimizes crashing message sequences. 0.9.14 runs the fuzz harness a project already ships and no longer crashes when it reopens a project with deeply nested code. 0.9.15 gives the desktop window a floating layout and fixes symlinked workspace paths (such as <code>/tmp</code> on macOS), concurrent workspace initialization, honggfuzz crash replay and stack signatures, non-C corpus seeding defaults, and provider status labels in Settings. Kernel fuzzing with KVM and the sandbox you can pull arrived in 0.9.11, the two crash-review items in 0.9.10, and the four languages and <code>oxfuzz binary</code> itself in 0.9.8. The two recordings are real command-line sessions on small sample programs with a planted bug.",
+      "Released in November and December 2026. The first item is new in 0.9.12, and 0.9.13 fixed how small it minimizes crashing message sequences. 0.9.14 runs the fuzz harness a project already ships and no longer crashes when it reopens a project with deeply nested code. 0.9.15 gives the desktop window a floating layout and fixes symlinked workspace paths (such as <code>/tmp</code> on macOS), concurrent workspace initialization, honggfuzz crash replay and stack signatures, non-C corpus seeding defaults, and provider status labels in Settings. 0.9.16 adds the two newest items, findings that show their evidence and harness drafts that know your callers, and triage no longer merges separate aborts or leaks into one finding. Kernel fuzzing with KVM and the sandbox you can pull arrived in 0.9.11, the two crash-review items in 0.9.10, and the four languages and <code>oxfuzz binary</code> itself in 0.9.8. The two recordings are real command-line sessions on small sample programs with a planted bug.",
     new_1_title: "Kernel fuzzing with KVM",
     new_1_text:
       "On a Linux host with <code>/dev/kvm</code>, kernel campaigns use hardware acceleration, and that one device is all the sandbox gains. In our recorded run the test guest booted in 16 seconds instead of 126, and a 30-minute campaign ran 143,404 programs. Kernel crashes are now counted.",
@@ -127,10 +127,10 @@ export const locales = {
     new_4_title: "Harness repair proposals",
     new_4_text:
       "From a finding that points at the harness, the model drafts a fix. It compiles beside your harness and changes nothing until you adopt, test and promote it.",
-    new_7_title: "Findings that show their evidence (after 0.9.15)",
+    new_7_title: "Findings that show their evidence",
     new_7_text:
       "A finding states what the sanitizer measured: the access, the memory block involved, and where that block was allocated and freed, beside your source lines and the input bytes. <code>oxfuzz repro</code> adds an advisory a maintainer can follow without oxfuzz. Below, the known c-ares overflow CVE-2016-5180.",
-    new_8_title: "Harness drafts that know your callers (after 0.9.15)",
+    new_8_title: "Harness drafts that know your callers",
     new_8_text:
       "For C and C++, the model now sees how your project calls the target, its parameter types, and the functions that create and release them. Repairs and refinements get the same evidence. The AI verdict on a crash reads it too, and names the precondition a harness breaks.",
     new_5_title: "Four more languages",
@@ -192,7 +192,7 @@ export const locales = {
     vid_binary_meta:
       "macOS arm64 host, linux/arm64 sandbox image 0.2.4, oxfuzz built from main after 0.9.14 (commit 4159567a), DeepSeek model. Recorded 2026-12-08.",
     new_status:
-      'The two items marked “after 0.9.15” are on the main branch and not in a download yet; build main from source to use them. The others are in the desktop packages below from v0.9.12. The <code>oxfuzz</code> command-line tool is not in those packages; <a href="https://github.com/HenryCooper86/oxfuzz/blob/main/docs/guides/INSTALL.md" rel="noopener">install it from source</a> at the v0.9.15 tag. The <a href="https://github.com/HenryCooper86/oxfuzz/blob/main/CHANGELOG.md" rel="noopener">changelog</a> lists every change.',
+      'These features are in the desktop packages below from v0.9.12, and the two newest from v0.9.16. The <code>oxfuzz</code> command-line tool is not in those packages; <a href="https://github.com/HenryCooper86/oxfuzz/blob/main/docs/guides/INSTALL.md" rel="noopener">install it from source</a> at the v0.9.16 tag. The <a href="https://github.com/HenryCooper86/oxfuzz/blob/main/CHANGELOG.md" rel="noopener">changelog</a> lists every change.',
 
     control_title: "The fuzzer runs untrusted code. You stay in charge of it.",
     control_1_title: "Sandboxed",
@@ -370,7 +370,7 @@ export const locales = {
 
     new_title: "0.9.12 新功能：为没有源码的程序提供辅助",
     new_intro:
-      "2026 年 11 月至 12 月发布。第一项是 0.9.12 的新功能，0.9.13 修正了崩溃消息序列的最小化结果。0.9.14 可以直接运行项目自带的模糊测试 harness，重新打开代码嵌套很深的项目时也不再崩溃。0.9.15 为桌面窗口采用了浮动布局，并修复了符号链接工作区路径（如 macOS 上的 <code>/tmp</code>）、并发工作区初始化、honggfuzz 崩溃重放和调用栈签名、非 C 语料种子默认语言以及设置页中的服务商状态标签。KVM 加速的内核模糊测试和可直接拉取的沙箱在 0.9.11 加入，两项崩溃审查功能在 0.9.10 加入，四种语言和 <code>oxfuzz binary</code> 本身在 0.9.8 加入。下面两段录屏是真实的命令行运行过程，对象是带有预埋缺陷的小型示例程序。",
+      "2026 年 11 月至 12 月发布。第一项是 0.9.12 的新功能，0.9.13 修正了崩溃消息序列的最小化结果。0.9.14 可以直接运行项目自带的模糊测试 harness，重新打开代码嵌套很深的项目时也不再崩溃。0.9.15 为桌面窗口采用了浮动布局，并修复了符号链接工作区路径（如 macOS 上的 <code>/tmp</code>）、并发工作区初始化、honggfuzz 崩溃重放和调用栈签名、非 C 语料种子默认语言以及设置页中的服务商状态标签。0.9.16 加入了最新两项：附带证据的发现和了解调用方的测试桩草稿，分诊也不再把不同的 abort 或内存泄漏合并为同一个发现。KVM 加速的内核模糊测试和可直接拉取的沙箱在 0.9.11 加入，两项崩溃审查功能在 0.9.10 加入，四种语言和 <code>oxfuzz binary</code> 本身在 0.9.8 加入。下面两段录屏是真实的命令行运行过程，对象是带有预埋缺陷的小型示例程序。",
     new_1_title: "KVM 加速的内核模糊测试",
     new_1_text:
       "在带有 <code>/dev/kvm</code> 的 Linux 主机上，内核测试使用硬件加速，沙箱只额外获得这一个设备。在我们记录的运行中，测试虚拟机 16 秒完成启动（模拟环境下需要 126 秒），30 分钟执行了 143,404 个程序。内核崩溃现在也会被计数。",
@@ -383,10 +383,10 @@ export const locales = {
     new_4_title: "测试桩修复提案",
     new_4_text:
       "对于指向测试桩的发现项，模型会起草修复。它在你的测试桩旁编译，在你采用、测试并晋升之前不会改变任何内容。",
-    new_7_title: "附带证据的发现（0.9.15 之后）",
+    new_7_title: "附带证据的发现",
     new_7_text:
       "每个发现都会说明 sanitizer 测得的事实：这次访问、涉及的内存块，以及该内存块在哪里分配和释放，并附上你的源码行和输入字节。<code>oxfuzz repro</code> 还会生成一份公告，维护者无需 oxfuzz 也能照着复现。下面是已知的 c-ares 溢出 CVE-2016-5180。",
-    new_8_title: "了解调用方的测试桩草稿（0.9.15 之后）",
+    new_8_title: "了解调用方的测试桩草稿",
     new_8_text:
       "对于 C 和 C++，模型现在能看到项目如何调用目标、目标的参数类型，以及创建和释放这些类型的函数。修复和改进测试桩时也会得到同样的证据。AI 对崩溃的判断同样依据这些证据，并指出测试桩违反的前置条件。",
     new_5_title: "新增四种语言",
@@ -448,7 +448,7 @@ export const locales = {
     vid_binary_meta:
       "macOS arm64 主机，linux/arm64 沙箱镜像 0.2.4，0.9.14 之后基于 main 构建的 oxfuzz（提交 4159567a），DeepSeek 模型。录制于 2026-12-08。",
     new_status:
-      '标有“0.9.15 之后”的两项已在 main 分支，尚未包含在下载包中，需从 main 的源码构建。其余功能从 v0.9.12 起已包含在下方的桌面安装包中。<code>oxfuzz</code> 命令行工具不在安装包内，请在 v0.9.15 标签处<a href="https://github.com/HenryCooper86/oxfuzz/blob/main/docs/guides/INSTALL.md" rel="noopener">从源码安装</a>。全部改动见<a href="https://github.com/HenryCooper86/oxfuzz/blob/main/CHANGELOG.md" rel="noopener">更新日志</a>。',
+      '从 v0.9.12 起，下方的桌面安装包已包含这些功能，最新两项从 v0.9.16 起包含。<code>oxfuzz</code> 命令行工具不在安装包内，请在 v0.9.16 标签处<a href="https://github.com/HenryCooper86/oxfuzz/blob/main/docs/guides/INSTALL.md" rel="noopener">从源码安装</a>。全部改动见<a href="https://github.com/HenryCooper86/oxfuzz/blob/main/CHANGELOG.md" rel="noopener">更新日志</a>。',
 
     control_title: "模糊测试运行的是不可信代码，控制权始终在你手里。",
     control_1_title: "沙箱隔离",

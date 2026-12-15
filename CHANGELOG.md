@@ -10,6 +10,8 @@ retain only the current release; older entries remain here as the record.
 
 ## Unreleased
 
+## 0.9.16 - 2026-12-15
+
 ### Added
 
 - A finding states what the sanitizer measured: the access and its size, the

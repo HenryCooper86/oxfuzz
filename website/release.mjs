@@ -1,4 +1,4 @@
-export const version = "0.9.15";
+export const version = "0.9.16";
 export const packages = [
   {
     name: `oxfuzz_${version}_aarch64.dmg`,
