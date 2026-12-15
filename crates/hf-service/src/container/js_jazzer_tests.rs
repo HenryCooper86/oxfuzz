@@ -626,6 +626,7 @@ async fn live_jazzer_js_finds_replays_and_classifies_a_planted_exception() {
     );
 
     // A module that parses but cannot load is a failed smoke, not a finding.
+    // A package the project does not carry is named, with what to do about it.
     write(
         project.path(),
         "lib/frames.js",
@@ -645,10 +646,43 @@ async fn live_jazzer_js_finds_replays_and_classifies_a_planted_exception() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(error.contains("outside fuzzing"), "{error}");
-    assert!(error.contains("a-package-that-is-not-staged"), "{error}");
+    assert!(
+        error.contains("does not carry the package 'a-package-that-is-not-staged'"),
+        "{error}"
+    );
+    assert!(error.contains("node_modules"), "{error}");
     assert!(hf_crash::ingest_for_engine(
         &unloadable_workspace.join("out"),
+        EngineKind::JazzerJs,
+        Uuid::new_v4(),
+        candidate.id,
+    )
+    .unwrap()
+    .crashes
+    .is_empty());
+
+    // A module that fails while it loads for any other reason is reported
+    // with the engine's exit and output, and is not a finding either.
+    write(
+        project.path(),
+        "lib/frames.js",
+        &format!("{FRAMES_JS_FIXED}\nthrow new TypeError('the table is not ready');\n"),
+    );
+    let failing_workspace = root.path().join("failing");
+    std::fs::create_dir_all(&failing_workspace).unwrap();
+    let hf_harness::CompileResult::Ok(failing) =
+        check(&runtime, project.path(), "parse", &failing_workspace).await
+    else {
+        panic!("the module parses, so the build passes");
+    };
+    let error = smoke(&runtime, *failing, &failing_workspace)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("outside fuzzing"), "{error}");
+    assert!(error.contains("the table is not ready"), "{error}");
+    assert!(hf_crash::ingest_for_engine(
+        &failing_workspace.join("out"),
         EngineKind::JazzerJs,
         Uuid::new_v4(),
         candidate.id,
