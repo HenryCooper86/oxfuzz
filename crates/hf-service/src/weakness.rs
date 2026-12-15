@@ -7,7 +7,7 @@
 //! it does not depend on a model being configured, and a model-written bug
 //! report adds to it rather than replacing it.
 
-use hf_core::crash::{Crash, CrashKind};
+use hf_core::crash::{Crash, CrashKind, FaultAccess, FaultFacts};
 
 use crate::report::ReportLanguage;
 
@@ -155,8 +155,8 @@ impl WeaknessClass {
 }
 
 /// Classify a crash, preferring CASR's short description (as CASR prints it:
-/// `heap-buffer-overflow(read)`, `SourceAvNearNull`, `stack-overflow`) and
-/// falling back to the crash kind.
+/// `heap-buffer-overflow(read)`, `SourceAvNearNull`, `stack-overflow`), then
+/// the signal a sanitizer handled, and falling back to the crash kind.
 #[must_use]
 pub fn classify(crash: &Crash) -> WeaknessClass {
     let short = crash
@@ -164,21 +164,44 @@ pub fn classify(crash: &Crash) -> WeaknessClass {
         .as_ref()
         .map(|casr| casr.severity_short.to_ascii_lowercase())
         .unwrap_or_default();
-    from_short_description(&short).unwrap_or(match crash.kind {
-        // An unspecified sanitizer memory error is assumed to be a write, the
-        // more serious direction, until CASR says otherwise.
-        CrashKind::Asan => WeaknessClass::OutOfBoundsWrite,
-        CrashKind::Ubsan => WeaknessClass::UndefinedBehavior,
-        CrashKind::KernelBug => WeaknessClass::KernelBug,
-        CrashKind::Leak => WeaknessClass::MemoryLeak,
-        CrashKind::Msan => WeaknessClass::UninitializedMemory,
-        CrashKind::Tsan => WeaknessClass::RaceCondition,
-        CrashKind::Segv => WeaknessClass::NullDereference,
-        CrashKind::Abort => WeaknessClass::ReachableAssertion,
-        CrashKind::Timeout => WeaknessClass::ExcessiveIteration,
-        CrashKind::Panic => WeaknessClass::UncaughtException,
-        CrashKind::Other => WeaknessClass::Uncategorized,
-    })
+    from_short_description(&short)
+        .or_else(|| from_handled_signal(crash))
+        .unwrap_or(match crash.kind {
+            // An unspecified sanitizer memory error is assumed to be a write, the
+            // more serious direction, until CASR says otherwise.
+            CrashKind::Asan => WeaknessClass::OutOfBoundsWrite,
+            CrashKind::Ubsan => WeaknessClass::UndefinedBehavior,
+            CrashKind::KernelBug => WeaknessClass::KernelBug,
+            CrashKind::Leak => WeaknessClass::MemoryLeak,
+            CrashKind::Msan => WeaknessClass::UninitializedMemory,
+            CrashKind::Tsan => WeaknessClass::RaceCondition,
+            CrashKind::Segv => WeaknessClass::NullDereference,
+            CrashKind::Abort => WeaknessClass::ReachableAssertion,
+            CrashKind::Timeout => WeaknessClass::ExcessiveIteration,
+            CrashKind::Panic => WeaknessClass::UncaughtException,
+            CrashKind::Other => WeaknessClass::Uncategorized,
+        })
+}
+
+/// The weakness behind a signal `AddressSanitizer` handled and reported as
+/// `<SIGNAL> on unknown address`. The sanitizer measured no memory error in
+/// that case, so the kind's default (an out-of-bounds write) does not apply:
+/// an `abort()` is a reachable assertion, not memory corruption.
+fn from_handled_signal(crash: &Crash) -> Option<WeaknessClass> {
+    if crash.kind != CrashKind::Asan {
+        return None;
+    }
+    let fault: &FaultFacts = crash.fault.as_ref()?;
+    match fault.class.to_ascii_lowercase().as_str() {
+        "abrt" => Some(WeaknessClass::ReachableAssertion),
+        "fpe" => Some(WeaknessClass::DivideByZero),
+        "segv" | "bus" if fault.near_null => Some(WeaknessClass::NullDereference),
+        "segv" | "bus" => fault.access.map(|access| match access {
+            FaultAccess::Read => WeaknessClass::OutOfBoundsRead,
+            FaultAccess::Write => WeaknessClass::OutOfBoundsWrite,
+        }),
+        _ => None,
+    }
 }
 
 fn from_short_description(short: &str) -> Option<WeaknessClass> {

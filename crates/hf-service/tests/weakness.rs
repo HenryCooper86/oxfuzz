@@ -130,3 +130,41 @@ fn msan_and_tsan_findings_map_to_their_own_weaknesses() {
     assert!(security_severity(&msan) >= 4.0);
     assert!(security_severity(&tsan) >= 4.0);
 }
+
+fn without_casr(kind: CrashKind, summary: &str) -> Crash {
+    let mut finding = crash(kind, CrashSeverity::Undefined, "");
+    finding.casr = None;
+    summary.clone_into(&mut finding.summary);
+    finding
+}
+
+/// `AFLplusplus` `utils/persistent_mode`: a planted `abort()` in an `ASan` build.
+/// `ASan` handled the signal and measured no memory error, yet the report said
+/// "CWE-787 Out-of-bounds Write ... commonly exploitable for code execution".
+#[test]
+fn an_abort_asan_only_handled_is_a_reachable_assertion() {
+    let mut finding = without_casr(
+        CrashKind::Asan,
+        "AddressSanitizer: ABRT on unknown address 0x000000000001",
+    );
+    finding.fault = Some(serde_json::from_value(serde_json::json!({ "class": "ABRT" })).unwrap());
+    assert_eq!(classify(&finding), WeaknessClass::ReachableAssertion);
+    assert_eq!(cwe_for(&finding).id, "CWE-617");
+    assert!(security_severity(&finding) <= 4.0);
+
+    finding.fault = Some(serde_json::from_value(serde_json::json!({ "class": "FPE" })).unwrap());
+    assert_eq!(cwe_for(&finding).id, "CWE-369");
+    finding.fault = Some(
+        serde_json::from_value(serde_json::json!({ "class": "SEGV", "near_null": true })).unwrap(),
+    );
+    assert_eq!(cwe_for(&finding).id, "CWE-476");
+    finding.fault = Some(
+        serde_json::from_value(serde_json::json!({ "class": "SEGV", "access": "read" })).unwrap(),
+    );
+    assert_eq!(cwe_for(&finding).id, "CWE-125");
+
+    // An `ASan` error nothing describes further stays the serious default.
+    finding.fault = None;
+    assert_eq!(cwe_for(&finding).id, "CWE-787");
+    assert!(security_severity(&finding) >= 6.0);
+}

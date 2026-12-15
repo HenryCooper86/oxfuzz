@@ -164,6 +164,12 @@ pub fn security_severity(crash: &Crash) -> f64 {
             CrashSeverity::Undefined => {}
         }
     }
+    // A signal `ASan` only handled: the abort scores as any other abort.
+    if crash.kind == CrashKind::Asan
+        && crate::weakness::classify(crash) == crate::weakness::WeaknessClass::ReachableAssertion
+    {
+        return ABORT_SEVERITY;
+    }
     match crash.kind {
         // A kernel fault is reached from unprivileged syscalls, so it is at
         // least as serious as the userspace memory-safety classes.
@@ -175,13 +181,17 @@ pub fn security_severity(crash: &Crash) -> f64 {
         | CrashKind::Tsan
         | CrashKind::Other
         | CrashKind::Panic => 5.0,
-        CrashKind::Abort => 4.0,
+        CrashKind::Abort => ABORT_SEVERITY,
         // A leak costs availability, not integrity: it is not a memory-safety
         // violation an attacker can steer, so it scores below the classes that
         // are.
         CrashKind::Leak | CrashKind::Timeout => 3.0,
     }
 }
+
+/// The score of an abort or failed assertion reachable from input: it costs
+/// availability and often marks an unhandled invalid state.
+const ABORT_SEVERITY: f64 = 4.0;
 
 /// SARIF result level from the security-severity score.
 #[must_use]
