@@ -14,7 +14,23 @@ afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi
 it("closes the report preview on Escape", async () => {
   const onClose = vi.fn();
   await act(async () => root.render(<I18nProvider><ReportPreview markdown="# Report" onClose={onClose} onExport={() => {}} formats={["md"]} /></I18nProvider>));
-  expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+  expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
   await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
   expect(onClose).toHaveBeenCalledTimes(1);
+});
+
+// The views render inside the main panel, whose stacking order is below the
+// floating sidebar: a preview mounted there had its left edge painted over.
+it("mounts the report preview on the document body, outside the view that opened it", async () => {
+  await act(async () => root.render(<I18nProvider><ReportPreview markdown="# Report" onClose={() => {}} onExport={() => {}} formats={["md"]} /></I18nProvider>));
+  const dialog = document.body.querySelector('[role="dialog"]');
+  expect(dialog).not.toBeNull();
+  expect(host.contains(dialog)).toBe(false);
+  expect(dialog?.parentElement?.parentElement).toBe(document.body);
+});
+
+it("removes the report preview from the document body when it closes", async () => {
+  await act(async () => root.render(<I18nProvider><ReportPreview markdown="# Report" onClose={() => {}} onExport={() => {}} formats={["md"]} /></I18nProvider>));
+  await act(async () => root.render(<I18nProvider><span /></I18nProvider>));
+  expect(document.body.querySelector('[role="dialog"]')).toBeNull();
 });

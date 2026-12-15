@@ -157,7 +157,8 @@ function previewOverlay(root: HTMLElement): HTMLElement | null {
 
 async function untilOverlay(root: HTMLElement): Promise<HTMLElement> {
   await act(async () => { await vi.dynamicImportSettled(); });
-  const overlay = previewOverlay(root);
+  // The preview mounts on the document body, not inside the view.
+  const overlay = previewOverlay(root.ownerDocument.body);
   if (!overlay) throw new Error(`report preview never appeared: ${root.textContent}`);
   return overlay;
 }

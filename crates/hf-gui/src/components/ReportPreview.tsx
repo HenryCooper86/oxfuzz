@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { X, Download, Copy, Check, ChevronDown } from "lucide-react";
@@ -12,6 +13,10 @@ import { codeInfo } from "../lib/reportPreviewCode";
  * A modal that renders a Markdown report (GFM tables + Mermaid graphs) with
  * Download and Copy actions. The rendered Markdown mirrors what the user gets
  * in any external Markdown tool, so the preview is faithful.
+ *
+ * It is mounted on the document body: the views that open it render inside
+ * the main panel, which stacks below the floating sidebar, so a preview
+ * mounted there has its left edge painted over.
  */
 const FORMAT_LABELS: Record<string, string> = {
   md: "Markdown (.md)",
@@ -56,7 +61,7 @@ export function ReportPreview({
     }
   };
 
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-9999 flex items-center justify-center"
       style={{ background: "var(--overlay)", backdropFilter: "blur(3px)", WebkitBackdropFilter: "blur(3px)" }}
@@ -158,6 +163,7 @@ export function ReportPreview({
           </ReactMarkdown>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
