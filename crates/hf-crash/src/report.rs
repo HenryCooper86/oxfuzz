@@ -92,14 +92,38 @@ fn non_empty(s: &str) -> Option<String> {
 #[derive(Debug, Deserialize)]
 struct BugReportUpdate {
     title: String,
+    #[serde(deserialize_with = "text_or_lines")]
     summary: String,
+    #[serde(deserialize_with = "text_or_lines")]
     repro_steps: String,
+    #[serde(deserialize_with = "text_or_lines")]
     stack: String,
     severity_guess: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "text_or_lines")]
     root_cause: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "text_or_lines")]
     suggested_fix: String,
+}
+
+/// A text field as models write it: one string, or a JSON array with one
+/// string per step, frame or line. The prompt asks for a string, but a list
+/// is the natural JSON form of steps and of a stack, and rejecting it loses
+/// the whole answer.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TextOrLines {
+    Text(String),
+    Lines(Vec<String>),
+}
+
+fn text_or_lines<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match TextOrLines::deserialize(deserializer)? {
+        TextOrLines::Text(text) => text,
+        TextOrLines::Lines(lines) => lines.join("\n"),
+    })
 }
 
 #[cfg(test)]
@@ -195,6 +219,39 @@ mod tests {
             "{}",
             report.repro_steps
         );
+    }
+
+    /// The model answered every triage of the 2026-12-15 walk with the
+    /// reproduction steps and the stack as JSON arrays. The whole answer was
+    /// rejected and the fallback template stored in its place.
+    #[test]
+    fn steps_and_stack_given_as_arrays_are_joined_line_by_line() {
+        let json = r##"{"title":"Null write in Foo()","summary":"s",
+            "repro_steps":["Build the harness.","Run it on the 1-byte input."],
+            "stack":["#0 Foo harness.cc:13","#1 LLVMFuzzerTestOneInput harness.cc:20"],
+            "severity_guess":"medium","root_cause":["p is null","Foo writes through it"],
+            "suggested_fix":"check p"}"##;
+        let r = parse_report_json(json).expect("arrays of strings are text");
+        assert_eq!(r.title, "Null write in Foo()");
+        assert_eq!(
+            r.repro_steps,
+            "Build the harness.\nRun it on the 1-byte input."
+        );
+        assert_eq!(
+            r.stack,
+            "#0 Foo harness.cc:13\n#1 LLVMFuzzerTestOneInput harness.cc:20"
+        );
+        assert_eq!(r.root_cause, "p is null\nFoo writes through it");
+    }
+
+    #[test]
+    fn a_field_that_is_neither_text_nor_lines_still_fails_the_parse() {
+        let json = r#"{"title":"t","summary":"s","repro_steps":{"step":1},"stack":"st",
+            "severity_guess":"low"}"#;
+        assert!(parse_report_json(json).is_none());
+        let nested = r#"{"title":"t","summary":"s","repro_steps":[["a"]],"stack":"st",
+            "severity_guess":"low"}"#;
+        assert!(parse_report_json(nested).is_none());
     }
 
     #[test]
