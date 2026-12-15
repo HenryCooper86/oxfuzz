@@ -1,0 +1,42 @@
+{
+ "schema_version": 3,
+ "claim": "installed_clients",
+ "candidate_commit": "245ab70f5183969a012afaf19d42a3e1830a38cc",
+ "tag": "v0.9.16",
+ "local_build_commit": "245ab70f5183969a012afaf19d42a3e1830a38cc",
+ "production_delta": "The local build was made with scripts/build-app.sh in a separate worktree at the tag commit 245ab70f. The final release installer below was built by the release workflow from the tag and is what was walked.",
+ "platform": "macOS arm64",
+ "version_observed": "0.9.16",
+ "local_executable_sha256": "22b5efe7fb80e78ebc4471b7e92a0f8f48cbc8506dc6be18622563f5f248aedc",
+ "observed_on": "2026-12-15",
+ "observed": {
+  "local_build": "codesign --verify --deep --strict passed and the DMG passed hdiutil verify.",
+  "not_observed": [
+   "Any migration of earlier per-user data (the walk used a scratch database)",
+   "First-run setup wizard",
+   "A campaign, bisection or concolic enrichment completing from the desktop app",
+   "Draft issue and File issue for a binary finding",
+   "Go, Python, Java and JavaScript runs started from the desktop app",
+   "Physical-bench automotive operations",
+   "syzkaller campaigns from the desktop app",
+   "The Linux packages on a Linux host"
+  ]
+ },
+ "final_release_installer": {
+  "workflow_run": 49452724078,
+  "candidate_commit": "245ab70f5183969a012afaf19d42a3e1830a38cc",
+  "file": "oxfuzz_0.9.16_aarch64.dmg",
+  "sha256": "2b142343d50bbac8c86ebd338313fda032e2b1d99965fc95c6abeb6a74f71eb4",
+  "executable_sha256": "b91026230ca5fca3f2e8b3f1e9ebc538a1ec407ca7d31f0cf93870e32de5fb08",
+  "observed_on": "2026-12-15",
+  "checks": [
+   "Downloaded asset SHA-256 matches GitHub metadata, as do the other four installers and the two .app.tar.gz archives",
+   "DMG verification and read-only mount succeeded; the Intel DMG also passed verification",
+   "Copied app passes codesign --verify --deep --strict (ad-hoc signature); bundle version 0.9.16; arm64 executable",
+   "Started from the copy against empty scratch data with a termination request at the end: it stayed up, opened one 1200x800 window and applied all 56 migrations, then exited on the request",
+   "The Intel app, copied from its DMG (x86_64 executable, codesign passes), did the same under Rosetta on this host: one 1200x800 window, 56 migrations, exit on request",
+   "Not installed to /Applications"
+  ],
+  "window": "Walked on the maintainer's screen with the maintainer's agreement, from the unmodified copy, with HOME, HF_APP_DIR and HF_CONFIG_DIR pointing at a scratch folder and a copy of the desktop app's provider configuration (DeepSeek), deleted afterwards. The app shares its web storage with the installed app, so its recent projects listed the last walk's project, whose folder no longer resolved. It showed v0.9.16. A project folder holding the picinfo sample (an aarch64 file reader with a planted fault) was opened through the folder dialog. The Binary view read picinfo without running it (aarch64, dynamically linked, 69.2 KiB, 19 imports) and suggested the file-argument mode. Draft seeds returned 8 model-proposed seeds in the PIC1 format after about four minutes, which were used, and Refine with AI reduced the dictionary from 6 tokens to PIC1. With CompCov on, persistent mode on main (target+0xb18) and no target arguments (the input file goes last), pressing Start session ran a one-minute session: 354,227 executions at 5,903 per second, 100% stability, one distinct finding, an 8-byte input crashing with SEGV at target+0xcbc, confirmed by replay; nothing shorter reproduced it, so no minimized input was kept. The session left no container ownership record behind. The Triage view listed the binary session and its finding with four stack frames, and Explain with AI returned a note naming a likely null or low-address pointer read through x22 at ldrb w2, [x22, x0], tying it to input bytes 7 and 4, with the disassembly sent available beside it. Draft issue and File issue were not pressed. Typing the binary path, focus left the field partway and the rest was typed after clicking back into it. Two clicks at the drawn position of Draft seeds opened the libraries folder dialog, which was cancelled without choosing anything; after scrolling the page, the button was reached through its accessibility element. The 0.9.15 record described the target arguments as prefilled with -D -j @@; that text is the field's placeholder, so the 0.9.15 session also ran with no arguments."
+ }
+}
