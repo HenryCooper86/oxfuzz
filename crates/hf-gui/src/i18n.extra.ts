@@ -1922,6 +1922,7 @@ export const [enExtra, zhExtra] = dictionaries({
   "triage.exportFailed": ["Export failed: {error}","导出失败：{error}"],
   "triage.reproSaved": ["Reproduction bundle saved to {path}"],
   "triage.kernelExplanation": [". Kernel crashes are collected in the syzkaller workspace (reproducers + logs under the run's workdir), not the per-target triage path, so per-target scanning does not apply here.","。内核崩溃收集在 syzkaller 工作区中（复现样本和日志位于该运行的工作目录下），而非按目标的分类定级路径，因此这里不适用按目标扫描。"],
+  "triage.kernelNoReport": ["A composed report and a SARIF export are not available for a kernel campaign yet; the run's results are in its workspace.","内核测试活动暂不支持撰写报告和导出 SARIF；该运行的结果位于其工作区中。"],
   "triage.kernelReportedPrefix": ["Kernel (syzkaller) campaign reported","内核（syzkaller）测试活动报告了"],
   "triage.pushFailed": ["DefectDojo push failed: {error}","DefectDojo 推送失败：{error}"],
   "triage.pushToDefectDojo": ["Push to DefectDojo","推送到 DefectDojo"],

@@ -374,6 +374,9 @@ function ScopedTriageView({ embedded, initialRunId, onNavigate }: { embedded: bo
     ? activeFinding?.latest_scoped_actions_allowed === true
     : Boolean(lastTarget);
   const disabledReason = activeFinding?.latest_scoped_action_reason ?? undefined;
+  // A kernel campaign has no target, so the report and SARIF actions stay
+  // disabled; their tooltips say so instead of describing what they do.
+  const kernelReason = isKernelRun && !selection ? t("triage.kernelNoReport") : undefined;
   const actionsBusy = scanning || reporting || pushing || Object.values(verdicts).includes("loading");
   // A report being written exists only in this request until it is saved.
   useLeaveGuard(reporting);
@@ -509,10 +512,10 @@ function ScopedTriageView({ embedded, initialRunId, onNavigate }: { embedded: bo
       <div className="flex flex-wrap items-center justify-between gap-2">
         {embedded ? <span /> : <ViewHeader title={t("triage.title")} description={t("triage.description")} />}
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => void composeReport()} disabled={actionsBusy || !actionTarget || !latestActionsAllowed} loading={reporting} title={disabledReason ?? t("triage.composeReportTooltip")}>
+          <Button variant="outline" size="sm" onClick={() => void composeReport()} disabled={actionsBusy || !actionTarget || !latestActionsAllowed} loading={reporting} title={kernelReason ?? disabledReason ?? t("triage.composeReportTooltip")}>
             {!reporting && <FileText size={14} />}{t(reporting ? "triage.composing" : "triage.composeReport")}
           </Button>
-          <Button variant="outline" size="sm" onClick={() => void exportSarif()} disabled={actionsBusy || !actionTarget || !latestActionsAllowed} title={disabledReason ?? t("triage.exportSarifTooltip")}>
+          <Button variant="outline" size="sm" onClick={() => void exportSarif()} disabled={actionsBusy || !actionTarget || !latestActionsAllowed} title={kernelReason ?? disabledReason ?? t("triage.exportSarifTooltip")}>
             <Download size={14} />{t("triage.exportSarif")}
           </Button>
           {activeFinding && defectDojoConfigured && <Button variant="outline" size="sm" onClick={() => void pushToDefectDojo()} disabled={actionsBusy || !latestActionsAllowed} loading={pushing} title={disabledReason ?? t("triage.pushTooltip")}>
@@ -599,7 +602,7 @@ function ScopedTriageView({ embedded, initialRunId, onNavigate }: { embedded: bo
         </div>
       </div>}
       {reportMd !== null && <Suspense fallback={null}><ReportPreview markdown={reportMd} onClose={() => setReportMd(null)} onExport={(format) => void exportReport(format)} formats={formats} /></Suspense>}
-      {isKernelRun && summary && <div className="surface-card text-sm" style={{ padding: "var(--space-md)" }}>{t("triage.kernelReportedPrefix")} {summary.crashes}{t("triage.kernelExplanation")}</div>}
+      {isKernelRun && summary && <div className="surface-card text-sm" style={{ padding: "var(--space-md)" }}>{t("triage.kernelReportedPrefix")} {summary.crashes}{t("triage.kernelExplanation")} {t("triage.kernelNoReport")}</div>}
       {activeProject && !embedded && <BinaryTriageSection project={activeProject} />}
     </div>
   );
