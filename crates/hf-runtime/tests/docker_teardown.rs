@@ -52,6 +52,12 @@ case "$verb" in
             if [ -n "${cidfile:-}" ]; then printf '%064d' 1 > "$cidfile"; fi
             : > "$root/created"
         fi
+        if [ -f "$root/refused-create" ]; then
+            echo 'docker: Error response from daemon: No such image: sha256:0000000000000000000000000000000000000000000000000000000000000000' >&2
+            echo >&2
+            echo "Run 'docker run --help' for more information" >&2
+            exit 125
+        fi
         : > "$root/pending"
         if [ -f "$root/unknown-exit" ]; then
             echo 'fixture transport failed with creation unresolved' >&2
@@ -73,7 +79,7 @@ case "$verb" in
         fi
         exit 1;;
     ps)
-        if [ -f "$root/unresolved-create" ] || [ -f "$root/acknowledged-absent" ] || [ -f "$root/unknown-exit" ]; then exit 0; fi
+        if [ -f "$root/unresolved-create" ] || [ -f "$root/acknowledged-absent" ] || [ -f "$root/unknown-exit" ] || [ -f "$root/refused-create" ]; then exit 0; fi
         if [ -f "$root/container" ]; then
             cat "$root/name"
         elif [ -f "$root/pending" ] && [ ! -f "$root/created" ]; then
@@ -105,6 +111,7 @@ enum Case {
     Foreign,
     AcknowledgedAbsent,
     UnknownExit,
+    CreateRefused,
     Dropped,
 }
 
@@ -131,6 +138,7 @@ fn run_case(test_name: &str, case: Case) {
         Case::Foreign => Some("foreign-label"),
         Case::AcknowledgedAbsent => Some("acknowledged-absent"),
         Case::UnknownExit => Some("unknown-exit"),
+        Case::CreateRefused => Some("refused-create"),
         Case::Deadline | Case::Cancel | Case::Dropped => None,
     };
     if let Some(marker) = marker {
@@ -206,6 +214,25 @@ async fn assert_teardown(root: &Path, case: Case) {
         .await
         .expect("teardown must be bounded");
     assert!(started.elapsed() < Duration::from_secs(45));
+    if case == Case::CreateRefused {
+        // The daemon answered the create with an error, so none is in flight:
+        // the run reports Docker's own failure and leaves no ownership behind.
+        let result = result.expect("a refused create is the client's own failure");
+        assert_eq!(result.termination, CommandTermination::Completed);
+        assert_eq!(result.exit_code, 125);
+        assert!(result.stderr.contains("No such image"), "{}", result.stderr);
+        assert!(registry.pending_names().unwrap().is_empty());
+        assert!(!root.join("removal-attempted").exists());
+        std::fs::remove_file(root.join("refused-create")).unwrap();
+        std::fs::write(root.join("complete-next-run"), b"").unwrap();
+        let result = runtime
+            .run_command(&command, &workspace, &limits)
+            .await
+            .expect("a later run in the same folder is admitted");
+        assert_eq!(result.termination, CommandTermination::Completed);
+        assert!(registry.pending_names().unwrap().is_empty());
+        return;
+    }
     if matches!(case, Case::Unresolved | Case::UnknownExit) {
         let error = result.expect_err("unacknowledged creation must not report clean completion");
         assert!(matches!(&error, ClassifiedError::Sandbox(_)));
@@ -391,6 +418,14 @@ fn failed_client_without_creation_ack_retains_ownership_and_stderr() {
     run_case(
         "failed_client_without_creation_ack_retains_ownership_and_stderr",
         Case::UnknownExit,
+    );
+}
+
+#[test]
+fn a_create_docker_refused_leaves_no_ownership_and_admits_later_runs() {
+    run_case(
+        "a_create_docker_refused_leaves_no_ownership_and_admits_later_runs",
+        Case::CreateRefused,
     );
 }
 

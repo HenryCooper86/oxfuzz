@@ -315,3 +315,38 @@ async fn live_owned_container_helper() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires the pinned Docker image and disposable host workspace"]
+async fn live_run_of_a_deleted_image_leaves_no_ownership_behind() {
+    assert!(hf_runtime::docker_daemon_ready());
+    let root = tempfile::tempdir().unwrap();
+    let runtime = DockerRuntime::new(RuntimeConfig::default(), root.path());
+    let deleted = SandboxOptions {
+        image: Some(format!("sha256:{}", "0".repeat(64))),
+        ..SandboxOptions::default()
+    };
+    let command = ["true".to_owned()];
+
+    let refused = runtime
+        .run_command_opts(&command, root.path(), &limits(30), &deleted)
+        .await
+        .expect("Docker's refusal is the run's own failure");
+    assert_eq!(refused.termination, CommandTermination::Completed);
+    assert_eq!(refused.exit_code, 125, "{}", refused.stderr);
+    assert!(
+        refused.stderr.contains("No such image"),
+        "{}",
+        refused.stderr
+    );
+    let registry = OwnedContainerRegistry::new(root.path()).unwrap();
+    assert!(registry.pending_names().unwrap().is_empty());
+
+    let later = runtime
+        .run_command(&command, root.path(), &limits(30))
+        .await
+        .expect("a later run in the same folder is admitted");
+    assert_eq!(later.exit_code, 0, "{}", later.stderr);
+    assert!(run_containers(registry.workspace_digest()).is_empty());
+    cleanup_inventory(root.path());
+}

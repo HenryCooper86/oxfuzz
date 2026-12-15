@@ -81,6 +81,15 @@ struct Record {
     workspace_digest: String,
 }
 
+/// What the Docker client's own exit says about its create request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Creation {
+    /// Nothing: the request may still be in flight in the daemon.
+    Unknown,
+    /// The client exited by itself after the daemon refused the create.
+    Refused,
+}
+
 /// Docker operations required to verify a recorded container's identity.
 #[async_trait]
 pub trait ContainerControl: Send + Sync {
@@ -267,12 +276,33 @@ impl OwnedContainerRegistry {
         self.finish_active(&mut active, docker).await
     }
 
+    /// Clear an invocation whose Docker client exited by itself after the
+    /// daemon answered its create with an error, once the container is absent.
+    pub async fn finish_refused(
+        &self,
+        mut active: ActiveContainer,
+        docker: &impl ContainerControl,
+    ) -> Result<(), ClassifiedError> {
+        self.finish_completed(&mut active, docker, Creation::Refused)
+            .await
+    }
+
     pub(crate) async fn finish_active(
         &self,
         active: &mut ActiveContainer,
         docker: &impl ContainerControl,
     ) -> Result<(), ClassifiedError> {
-        self.observe_creation(active, docker).await?;
+        self.finish_completed(active, docker, Creation::Unknown)
+            .await
+    }
+
+    pub(crate) async fn finish_completed(
+        &self,
+        active: &mut ActiveContainer,
+        docker: &impl ContainerControl,
+        creation: Creation,
+    ) -> Result<(), ClassifiedError> {
+        self.observe_creation(active, docker, creation).await?;
         wait_until_absent(docker, &active.record.name, AUTO_REMOVAL_TIMEOUT).await?;
         self.clear(active)
     }
@@ -282,7 +312,10 @@ impl OwnedContainerRegistry {
         active: &mut ActiveContainer,
         docker: &impl ContainerControl,
     ) -> Result<(), ClassifiedError> {
-        if self.observe_creation(active, docker).await? {
+        if self
+            .observe_creation(active, docker, Creation::Unknown)
+            .await?
+        {
             tokio::time::timeout(REMOVAL_TIMEOUT, docker.remove(&active.record.name))
                 .await
                 .map_err(|_| {
@@ -305,6 +338,7 @@ impl OwnedContainerRegistry {
         &self,
         active: &mut ActiveContainer,
         docker: &impl ContainerControl,
+        creation: Creation,
     ) -> Result<bool, ClassifiedError> {
         let mut label = inspect_bounded(docker, &active.record.name).await?;
         if label
@@ -327,6 +361,11 @@ impl OwnedContainerRegistry {
             }
             Err(error) => return Err(error),
         };
+        if label.is_none() && !confirmed && !acknowledged && creation == Creation::Refused {
+            // The client's every request was answered and the create refused,
+            // so this absence cannot be overtaken by a late creation.
+            return Ok(false);
+        }
         if label.is_none() && !confirmed && !acknowledged {
             // Elapsed time does not prove an unacknowledged create is finished.
             tokio::time::sleep(ABSENT_RECHECK_DELAY).await;
@@ -341,8 +380,12 @@ impl OwnedContainerRegistry {
                 }
                 None => {
                     return Err(sandbox_error(format!(
-                        "container {} creation is unresolved; ownership retained",
-                        active.record.name
+                        "container {name} creation is unresolved; ownership retained in {path}, \
+                         which blocks sandbox work in this folder; once no `docker run` client \
+                         is left running and `docker ps -a` lists no container named {name}, \
+                         delete that file",
+                        name = active.record.name,
+                        path = active.path.display(),
                     )))
                 }
             }

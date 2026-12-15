@@ -336,6 +336,20 @@ The record and creation acknowledgment remain until verified cleanup. Killing or
 reaping the Docker client, including a natural nonzero exit, does not by itself
 prove that the daemon has finished a submitted create request.
 
+One natural exit does: Docker's client exiting by itself with status 125 when
+its final error, the last stderr line that starts with `docker: `, is
+`docker: Error response from daemon: No such image: ...` or
+`... pull access denied for ...`. The client sends its requests one at a time,
+and both answers say the image is absent and cannot be pulled, so no create of
+that client can still complete; a deleted image ends a run this way. The record
+is then cleared once the container is observed absent, without a `.created`
+checkpoint. A container that is present follows verified cleanup as before.
+Other answers with the same prefix are not trusted, because a socket proxy that
+gives up writes it too while the daemon may still finish the create. Those, a
+transport failure, any other status, and a stopped client leave an
+unacknowledged absence unresolved. A container that has started has
+acknowledged its creation, so output of the target cannot reach this decision.
+
 Once absence is verified, cleanup durably removes the identity record before
 deleting its acknowledgment files. A crash during metadata retirement can leave
 unused checkpoint files, but cannot erase acknowledgment while retaining an
@@ -364,7 +378,9 @@ An absent container clears a record only when creation was positively
 acknowledged. For unresolved creation, recovery waits ten seconds and checks
 again for a late-created container. If it remains absent without acknowledgment,
 recovery returns a sandbox error and retains the record; repeated absence is not
-evidence that an in-flight daemon request can no longer complete. A later
+evidence that an in-flight daemon request can no longer complete. The error names
+the record file: an operator who finds no `docker run` client left
+running and no container of that name in `docker ps -a` may delete it. A later
 matching-label observation permits verified removal. Docker inspection and
 removal have bounded deadlines; an unresponsive daemon or unresolved creation
 blocks new sandbox work from that root.

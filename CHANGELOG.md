@@ -58,6 +58,10 @@ retain only the current release; older entries remain here as the record.
   changes as that of an abort does.
 - A leak that only the harness makes is attributed to the harness. The sanitizer's
   `malloc` was taken for the project's code.
+- A sandbox run that Docker refuses, for example because its image was deleted,
+  no longer blocks every later sandbox run in that data folder. Its ownership
+  record was kept as unresolved. A record that is still unresolved names its file
+  and says when it is safe to delete it.
 
 ## 0.9.15 - 2026-12-09
 

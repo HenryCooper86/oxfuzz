@@ -11,7 +11,9 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use crate::config::RuntimeConfig;
-use crate::owned_containers::{ActiveContainer, ContainerControl, OwnedContainerRegistry};
+use crate::owned_containers::{
+    ActiveContainer, ContainerControl, Creation, OwnedContainerRegistry,
+};
 
 /// Maximum bytes retained independently for stdout and stderr.
 const MAX_CAPTURED_OUTPUT_BYTES: usize = 1024 * 1024;
@@ -139,6 +141,39 @@ fn valid_local_image_id(image: &str) -> bool {
     })
 }
 
+/// How a `docker run` client ended, for the ownership cleanup that follows.
+#[derive(Clone, Copy)]
+enum Teardown {
+    /// The runtime stopped the client; a create may still be in flight.
+    Forced,
+    /// The client exited by itself, saying this about its create request.
+    Exited(Creation),
+}
+
+/// Daemon answers that refuse `docker run` before any create can succeed: the
+/// image is absent and, for a named image, cannot be pulled either.
+const REFUSED_BEFORE_CREATE: [&str; 2] = ["No such image: ", "pull access denied for "];
+
+/// Docker's CLI exits 125 when `docker run` fails before the container starts
+/// and ends with its error as `docker: Error response from daemon: ...`. The
+/// client sends its requests one at a time, so after it exits by itself with
+/// one of [`REFUSED_BEFORE_CREATE`] as its final error, no create of its own
+/// can still complete. Other answers are not trusted: a socket proxy that gives
+/// up writes the same prefix while the daemon may still create the container.
+/// Any other ending says nothing and keeps the ownership record.
+fn daemon_refused_create(exit_code: i32, stderr: &str) -> bool {
+    exit_code == 125
+        && stderr
+            .lines()
+            .rfind(|line| line.starts_with("docker: "))
+            .and_then(|line| line.strip_prefix("docker: Error response from daemon: "))
+            .is_some_and(|answer| {
+                REFUSED_BEFORE_CREATE
+                    .iter()
+                    .any(|refusal| answer.starts_with(refusal))
+            })
+}
+
 /// Keep ownership locked through both explicit teardown and dropped-future
 /// cleanup. The fallback uses the same verified protocol, never name-only rm.
 struct ContainerCleanupGuard {
@@ -166,16 +201,19 @@ impl ContainerCleanupGuard {
         result
     }
 
-    async fn finish(&mut self, forced: bool) -> Result<(), ClassifiedError> {
+    async fn finish(&mut self, teardown: Teardown) -> Result<(), ClassifiedError> {
         let (registry, active) = self.owned.as_mut().expect("active ownership");
-        let result = if forced {
-            registry
-                .finish_stopped(active, &DockerContainerControl)
-                .await
-        } else {
-            registry
-                .finish_active(active, &DockerContainerControl)
-                .await
+        let result = match teardown {
+            Teardown::Forced => {
+                registry
+                    .finish_stopped(active, &DockerContainerControl)
+                    .await
+            }
+            Teardown::Exited(creation) => {
+                registry
+                    .finish_completed(active, &DockerContainerControl, creation)
+                    .await
+            }
         };
         // A completed explicit attempt must not be retried in Drop: in
         // particular, ownership refusal and genuine Docker errors stay final.
@@ -977,7 +1015,6 @@ impl DockerRuntime {
             }
         };
 
-        let forced = !matches!(&stop, Stop::Completed);
         let outcome = match stop {
             Stop::Completed => {
                 let status = tokio::time::timeout(CONTAINER_TEARDOWN_TIMEOUT, child.wait())
@@ -1021,8 +1058,18 @@ impl DockerRuntime {
         let mut forward = |line: &str| on_line(line);
         let stdout = stdout_buf.finish(&mut forward);
         let stderr = stderr_buf.finish(&mut forward);
+        let teardown = match &outcome {
+            Ok((exit_code, hf_core::runtime::CommandTermination::Completed)) => {
+                Teardown::Exited(if daemon_refused_create(*exit_code, &stderr) {
+                    Creation::Refused
+                } else {
+                    Creation::Unknown
+                })
+            }
+            _ => Teardown::Forced,
+        };
 
-        if let Err(error) = cleanup.finish(forced).await {
+        if let Err(error) = cleanup.finish(teardown).await {
             let prior = outcome.as_ref().err();
             return Err(ClassifiedError::Sandbox(match (prior, stderr.is_empty()) {
                 (Some(prior), false) => format!("{error}; {prior}; docker stderr: {stderr}"),
@@ -1415,5 +1462,53 @@ mod pinned_image_tests {
         ));
         assert!(!valid_pinned_image_reference("repo/name:latest"));
         assert!(!valid_pinned_image_reference("repo/name"));
+    }
+}
+
+#[cfg(test)]
+mod refused_create_tests {
+    use super::daemon_refused_create;
+
+    const NO_IMAGE: &str = "docker: Error response from daemon: No such image: sha256:1c29\n\n\
+                            Run 'docker run --help' for more information\n";
+
+    #[test]
+    fn the_daemon_refusing_the_run_is_a_refused_create() {
+        assert!(daemon_refused_create(125, NO_IMAGE));
+        assert!(daemon_refused_create(
+            125,
+            "Unable to find image 'oxfuzz/x:1' locally\n\
+             docker: Error response from daemon: pull access denied for oxfuzz/x\n"
+        ));
+    }
+
+    #[test]
+    fn other_endings_say_nothing_about_the_create() {
+        assert!(!daemon_refused_create(1, NO_IMAGE));
+        assert!(!daemon_refused_create(-1, NO_IMAGE));
+        assert!(!daemon_refused_create(
+            125,
+            "docker: failed to connect to the docker API at unix:///var/run/docker.sock\n"
+        ));
+        assert!(!daemon_refused_create(
+            125,
+            "output docker: Error response from daemon: not at a line start\n"
+        ));
+    }
+
+    #[test]
+    fn an_answer_that_may_not_come_from_the_daemon_keeps_ownership() {
+        // A socket proxy that gives up answers with its own body while the
+        // daemon can still finish the create.
+        assert!(!daemon_refused_create(
+            125,
+            "docker: Error response from daemon: <html><body><h1>504 Gateway Time-out</h1>\n"
+        ));
+        // Only the client's final error counts, not text relayed before it.
+        assert!(!daemon_refused_create(
+            125,
+            "docker: Error response from daemon: No such image: sha256:1c29\n\
+             docker: error during connect: EOF\n"
+        ));
     }
 }
