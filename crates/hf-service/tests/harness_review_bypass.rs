@@ -7,6 +7,8 @@
 //! `harness_review_bypass_config.rs` because `HF_CONFIG_DIR` is process-global.
 
 mod common;
+#[path = "common/process_config.rs"]
+mod process_config;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -97,21 +99,35 @@ impl RuntimeAdapter for QualifyingRuntime {
     }
 }
 
+/// `HF_CONFIG_DIR` is one value for the whole test process, and the tests here
+/// run in parallel, so the folder it names outlives every fixture's project.
+#[tokio::test]
+async fn the_config_folder_outlives_a_fixtures_project() {
+    let (project, _store, _container) = unreviewed_fixture().await;
+    drop(project);
+
+    let folder = PathBuf::from(
+        std::env::var_os("HF_CONFIG_DIR").expect("the fixture names a config folder"),
+    );
+    assert!(
+        folder.join("oxfuzz.toml").is_file(),
+        "the settings are gone with the project: {}",
+        folder.display()
+    );
+}
+
 /// A compiled harness with no LLM provider pool and the default (denying)
 /// deployment config.
 async fn unreviewed_fixture() -> (tempfile::TempDir, Arc<hf_storage::Store>, ServiceContainer) {
     common::install_managed_workspace("oxfuzz_review_bypass_it");
-    let project = tempfile::tempdir().unwrap();
-    let config = project.path().join("config");
-    std::env::set_var("HF_CONFIG_DIR", &config);
-    hf_service::config::write_config(
-        "oxfuzz",
+    process_config::install(
+        "oxfuzz_review_bypass_it",
         "[fuzzing]\ncollect_function_coverage = true\n\
          enabled_engines = [\"libfuzzer\", \"afl++\", \"honggfuzz\", \"syzkaller\"]\n\
          default_engine = \"libfuzzer\"\ndefault_duration_secs = 60\n\
          [fuzzing.sandbox]\nmax_mem_mb = 2048\nmax_cpus = 1\nmax_duration_secs = 600\n",
-    )
-    .unwrap();
+    );
+    let project = tempfile::tempdir().unwrap();
     std::fs::write(
         project.path().join("parse.c"),
         "#include <stddef.h>\nint parse_entry(const unsigned char *data, size_t size) { return size && data[0]; }\n",

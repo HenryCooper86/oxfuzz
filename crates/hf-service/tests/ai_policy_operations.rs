@@ -8,10 +8,12 @@
 //! and `Require` converts the specified silent outcomes into errors.
 
 mod common;
+#[path = "common/process_config.rs"]
+mod process_config;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use chrono::Utc;
 use hf_core::crash::{CasrReport, Crash, CrashKind, CrashSeverity};
@@ -237,37 +239,17 @@ impl RuntimeAdapter for SilentSmokeRuntime {
     }
 }
 
-/// Write the deployment config once for this test process and point
-/// `HF_CONFIG_DIR` at it. The variable is one value for every test in the
-/// process, so a folder inside one test's project would be deleted under the
-/// tests still running.
-fn install_process_config() {
-    static CONFIG: OnceLock<PathBuf> = OnceLock::new();
-    let folder = CONFIG.get_or_init(|| {
-        let folder = std::env::temp_dir().join(format!(
-            "oxfuzz_ai_policy_ops_config-{}-{}",
-            std::process::id(),
-            Uuid::new_v4()
-        ));
-        std::env::set_var("HF_CONFIG_DIR", &folder);
-        hf_service::config::write_config(
-            "oxfuzz",
-            "[fuzzing]\nenabled_engines = [\"libfuzzer\", \"afl++\", \"honggfuzz\", \"syzkaller\"]\n\
-             default_engine = \"libfuzzer\"\ndefault_duration_secs = 60\n\
-             [fuzzing.sandbox]\nmax_mem_mb = 2048\nmax_cpus = 1\nmax_duration_secs = 600\n",
-        )
-        .unwrap();
-        folder
-    });
-    std::env::set_var("HF_CONFIG_DIR", folder);
-}
-
 /// A compiled silent-smoke harness whose repair attempts can be counted.
 async fn smoke_repair_fixture(
     pool: Option<Arc<dyn hf_core::provider::ProviderPool>>,
 ) -> (tempfile::TempDir, ServiceContainer) {
     common::install_managed_workspace("oxfuzz_ai_policy_ops_it");
-    install_process_config();
+    process_config::install(
+        "oxfuzz_ai_policy_ops_it",
+        "[fuzzing]\nenabled_engines = [\"libfuzzer\", \"afl++\", \"honggfuzz\", \"syzkaller\"]\n\
+         default_engine = \"libfuzzer\"\ndefault_duration_secs = 60\n\
+         [fuzzing.sandbox]\nmax_mem_mb = 2048\nmax_cpus = 1\nmax_duration_secs = 600\n",
+    );
     let project = tempfile::tempdir().unwrap();
     std::fs::write(
         project.path().join("parse.c"),
