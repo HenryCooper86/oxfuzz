@@ -43,6 +43,9 @@ retain only the current release; older entries remain here as the record.
   service's text as written.
 - A failure the service classes as internal, such as a folder that cannot be
   created, is shown without the leading "Internal:".
+- A failure whose text has many lines, such as a compiler's output, is shown
+  as its first line, with all of it under **Full error text**. The lines ran
+  together into one paragraph.
 - The review evidence of a harness whose model review was skipped from the
   desktop app no longer names the command-line flag. The stored reason and the
   audit entry say the review was bypassed by the operator's opt-in for this

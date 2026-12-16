@@ -37,8 +37,19 @@ export interface InvokeFailure {
   detail: string | null;
 }
 
+/**
+ * The first line of a reason. A build tool's output runs over many lines, and
+ * a view shows a reason as one paragraph. Output that began on a new line
+ * leaves a first line ending in a colon, which takes the next line too.
+ */
+function firstLine(reason: string): string {
+  const lines = reason.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length < 2) return reason;
+  return lines[0].endsWith(":") ? `${lines[0]} ${lines[1]}` : lines[0];
+}
+
 export function invokeFailure(error: unknown): InvokeFailure {
-  const message = plainInvokeError(error);
+  const message = firstLine(plainInvokeError(error));
   const full = formatInvokeError(error);
   // The reason may differ from the full text by its capital letter alone.
   const same = full.toLowerCase() === message.toLowerCase();
