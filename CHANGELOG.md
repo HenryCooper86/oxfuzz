@@ -34,6 +34,9 @@ retain only the current release; older entries remain here as the record.
   words (configure a provider, or skip the model review) when the smoke test
   stops for the missing model review. The message named a command-line flag
   and a config key; `oxfuzz fuzz` and `oxfuzz harness` still print both, once.
+- The banner shown after **Set up later** no longer says that setup must be
+  finished before a campaign. Deferring setup blocks nothing; the banner says
+  what finishing it does.
 - A finding from Atheris, Jazzer or Jazzer.js has a location, a stack and an
   origin, read from the Python traceback, Java stack trace or Node.js stack
   trace the engine printed. Such a finding was queued as "Symbolization

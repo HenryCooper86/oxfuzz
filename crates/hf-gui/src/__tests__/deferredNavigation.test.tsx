@@ -86,6 +86,10 @@ it("remembers setup deferral and lets the user return without claiming completio
     expect(localStorage.getItem("hf_setup_completed")).not.toBe("true");
     expect(localStorage.getItem("hf_setup_deferred")).toBe("true");
     expect(host.textContent).toContain("Setup is unfinished");
+    // Deferring setup blocks nothing, so the banner must not say a campaign
+    // waits for it; it says what finishing setup does.
+    expect(host.textContent).not.toContain("before starting a campaign");
+    expect(host.textContent).toContain("connect AI and check your sandbox");
     await act(async () => root.render(null));
     await act(async () => root.render(<App />));
     expect(host.textContent).toContain("Setup is unfinished");

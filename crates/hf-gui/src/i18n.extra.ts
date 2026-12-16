@@ -98,7 +98,7 @@ export const [enExtra, zhExtra] = dictionaries({
   "setup.approvalHint": ["You review generated code and approve execution before your project runs. Each operation checks its own prerequisites again.","项目运行前，您需要审查生成的代码并批准执行。每项操作都会重新检查其前提条件。"],
   "setup.integrationsLater": ["Optional integrations and detailed configuration are available in Settings.","可选集成和详细配置位于设置中。"],
   "setup.openWorkflow": ["Open project workflow","打开项目工作流"],
-  "setup.deferred": ["Setup is unfinished. You can explore the app; complete setup before starting a campaign.","设置尚未完成。您可以浏览应用；开始任务前请完成设置。"],
+  "setup.deferred": ["Setup is unfinished. Finish it to connect AI and check your sandbox.","设置尚未完成。完成设置即可连接 AI 并检查沙箱。"],
   "setup.resume": ["Finish setup","完成设置"],
   "setup.emptyTitle": ["Start with a project","从项目开始"],
   "setup.emptyHint": ["Open the guided workflow to choose a folder and begin. Your runs and findings will appear here as you work.","打开引导式工作流，选择文件夹并开始。运行与发现将随工作进展显示在此处。"],
