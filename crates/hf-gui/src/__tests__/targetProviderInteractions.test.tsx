@@ -1270,6 +1270,26 @@ describe("HarnessView request ownership", () => {
     expect(view.container.textContent).not.toContain("harness error:");
   });
 
+  it("shows a rejected compile as its plain reason", async () => {
+    configureScopeTransport((command) => {
+      if (command === "harness_draft") return Promise.resolve(draftResult("candidate source"));
+      if (command === "harness_compile") return Promise.reject(new Error(
+        "sandbox error: the sandbox image is missing; remediation: run oxfuzz setup",
+      ));
+    });
+    const view = await mountHarnessScope();
+    await harnessButton(view, "common.generate");
+    await harnessButton(view, "harness.compile");
+
+    const details = [...view.container.querySelectorAll("details")].filter((item) => item.textContent?.includes("run oxfuzz setup"));
+    expect(details).toHaveLength(1);
+    expect(details[0].style.marginLeft).toBe("22px");
+    details[0].remove();
+    expect(view.container.textContent).toContain("The sandbox image is missing");
+    expect(view.container.textContent).not.toContain("remediation");
+    expect(view.container.textContent).not.toContain("sandbox error:");
+  });
+
   it.each(["target", "project"])("discards a delayed draft after changing %s and permits a fresh build", async (changed) => {
     const pending = deferred<ReturnType<typeof draftResult>>();
     let drafted = false;

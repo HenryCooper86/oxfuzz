@@ -16,7 +16,7 @@ export function formatInvokeError(error: unknown): string {
 }
 
 /** The classification words the service puts before a reason, and the stage it names. */
-const ERROR_LEAD = /^(?:(?:Error|validation error|harness error|sandbox error|engine error|provider error|storage error|internal error): |fuzz (?:discover|harness|smoke|promote|campaign) failed: )/;
+const ERROR_LEAD = /^(?:(?:Error|validation error|harness error|sandbox error|engine error|provider error|storage error|internal(?: error)?): |fuzz (?:discover|harness|smoke|promote|campaign) failed: )/;
 
 /**
  * The reason of a failure in plain words: without the stacked classification

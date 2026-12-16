@@ -38,6 +38,11 @@ retain only the current release; older entries remain here as the record.
   project** does, with the full text under **Full error text**. It showed the
   service's text as written, with its classification words and the
   command-line remediation.
+- A failed compile in the desktop app's Harness step is shown the same way.
+  It was the one step that still showed "Compile failed:" followed by the
+  service's text as written.
+- A failure the service classes as internal, such as a folder that cannot be
+  created, is shown without the leading "Internal:".
 - The review evidence of a harness whose model review was skipped from the
   desktop app no longer names the command-line flag. The stored reason and the
   audit entry say the review was bypassed by the operator's opt-in for this

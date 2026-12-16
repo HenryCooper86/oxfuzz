@@ -20,6 +20,13 @@ it("never returns an empty reason", () => {
   expect(plainInvokeError(new Error("validation error: "))).not.toBe("");
 });
 
+it("drops the lead word of an internal error and keeps the full text", () => {
+  expect(invokeFailure(new Error("internal: mkdir /work/fuzz/corpus: File exists (os error 17)"))).toEqual({
+    message: "Mkdir /work/fuzz/corpus: File exists (os error 17)",
+    detail: "internal: mkdir /work/fuzz/corpus: File exists (os error 17)",
+  });
+});
+
 it("shows the missing model review without the command-line opt-in", () => {
   expect(plainInvokeError(new Error(
     "validation error: fuzz smoke failed: provider error: harness execution requires an independent LLM review, "

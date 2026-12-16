@@ -394,27 +394,49 @@ pub async fn harness_compile(
             "message": "Docker daemon not running -- harness source ready but not compiled.",
         }));
     }
-    match state
-        .container
-        .harness_compile(
-            source,
-            &project,
-            engine_kind,
-            &target,
-            lang,
-            sanitizer,
-            build.cmplog,
-        )
-        .await
-    {
-        Ok(out) => Ok(serde_json::json!({
-            "status": format!("{:?}", out.status),
-            "message": "Harness compiled successfully in sandbox.",
-        })),
-        Err(e) => Ok(serde_json::json!({
-            "status": "Failed",
-            "message": format!("Compile failed: {}", e),
-        })),
+    compile_reply(
+        state
+            .container
+            .harness_compile(
+                source,
+                &project,
+                engine_kind,
+                &target,
+                lang,
+                sanitizer,
+                build.cmplog,
+            )
+            .await,
+    )
+}
+
+/// What `harness_compile` answers for the service's outcome. A failure is
+/// the service's own error text, as the smoke and approval commands return
+/// it: the view shows its plain reason and keeps the full text beside it.
+fn compile_reply(
+    outcome: Result<hf_service::CompileOutcome, hf_service::ClassifiedError>,
+) -> Result<serde_json::Value, String> {
+    let out = outcome.map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "status": format!("{:?}", out.status),
+        "message": "Harness compiled successfully in sandbox.",
+    }))
+}
+
+#[cfg(test)]
+mod compile_reply_tests {
+    #[test]
+    fn a_compile_failure_is_returned_as_the_service_error() {
+        let failure = hf_service::ClassifiedError::Sandbox(
+            "the sandbox image is missing; remediation: run oxfuzz setup".into(),
+        );
+        assert_eq!(
+            super::compile_reply(Err(failure)),
+            Err(
+                "sandbox error: the sandbox image is missing; remediation: run oxfuzz setup"
+                    .to_string()
+            )
+        );
     }
 }
 
