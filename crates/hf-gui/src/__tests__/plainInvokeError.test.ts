@@ -19,3 +19,14 @@ it("leaves a leading file name as it is spelled", () => {
 it("never returns an empty reason", () => {
   expect(plainInvokeError(new Error("validation error: "))).not.toBe("");
 });
+
+it("shows the missing model review without the command-line opt-in", () => {
+  expect(plainInvokeError(new Error(
+    "validation error: fuzz smoke failed: provider error: harness execution requires an independent LLM review, "
+    + "but no LLM provider is configured; configure a provider, or skip the model review; "
+    + "remediation: pass --no-llm-review, or set harness.allow_unreviewed_smoke = true, to skip it",
+  ))).toBe(
+    "Harness execution requires an independent LLM review, but no LLM provider is configured; "
+    + "configure a provider, or skip the model review",
+  );
+});

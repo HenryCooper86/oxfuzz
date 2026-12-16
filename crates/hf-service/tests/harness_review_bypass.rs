@@ -165,6 +165,21 @@ async fn bypass_is_denied_by_default_and_the_error_names_the_opt_in_surfaces() {
         message.contains("harness.allow_unreviewed_smoke"),
         "{message}"
     );
+    // The reason is worded for every surface; the command-line flag and the
+    // config key come after the remediation mark, which the desktop app drops.
+    let (reason, remediation) = message
+        .split_once("; remediation: ")
+        .expect("the opt-in surfaces are a remediation");
+    assert!(
+        !reason.contains("--") && !reason.contains("allow_unreviewed_smoke"),
+        "{reason}"
+    );
+    assert!(reason.contains("skip the model review"), "{reason}");
+    assert!(
+        remediation.contains("--no-llm-review")
+            && remediation.contains("harness.allow_unreviewed_smoke"),
+        "{remediation}"
+    );
 
     let harness_id = compiled_harness_id(&store).await;
     assert!(store.harness_ai_review(harness_id).await.unwrap().is_none());

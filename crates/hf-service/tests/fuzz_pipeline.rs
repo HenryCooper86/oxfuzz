@@ -876,6 +876,11 @@ async fn fuzz_smoke_without_a_provider_fails_closed_and_names_the_bypass() {
         message.contains("--no-llm-review"),
         "the opt-in surface is named: {message}"
     );
+    assert_eq!(
+        message.matches("; remediation: ").count(),
+        1,
+        "one remediation, the review's own: {message}"
+    );
     let stages = log.stages();
     assert!(
         !stages.iter().any(|stage| matches!(

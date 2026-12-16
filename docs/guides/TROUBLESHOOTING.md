@@ -265,9 +265,10 @@ source. Without a provider (or with `--ai off`, which detaches the provider),
 that review fails closed.
 
 Fix: configure a provider, or opt out explicitly with `--no-llm-review` on
-`harness` or `fuzz` (or `[harness] allow_unreviewed_smoke = true`). The bypass
-is recorded and promotion still needs your approval. See
-[SAFETY_MODEL.md](SAFETY_MODEL.md).
+`harness` or `fuzz` (or `[harness] allow_unreviewed_smoke = true`). In the
+desktop app, tick **Skip the model review** in the options of **Fuzz this
+project** or of the Harness step. The bypass is recorded and promotion still
+needs your approval. See [SAFETY_MODEL.md](SAFETY_MODEL.md).
 
 ## Approvals
 

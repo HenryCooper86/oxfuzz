@@ -397,12 +397,23 @@ fn no_targets_message(project: &Path) -> String {
     )
 }
 
+/// What separates the reason of a failure from what to try next. The reason is
+/// worded for every surface; the remediation may name command-line flags and
+/// config keys, and the desktop app shows only the reason.
+pub(super) const REMEDIATION_MARK: &str = "; remediation: ";
+
 /// Wrap a stage failure with the stage name and a remediation hint, so a
 /// failure at any point of the pipeline says both what stopped and what to try
 /// next. The underlying error's own text (and classification prefix) is kept.
+/// An error that already says what to try keeps its own remediation, which is
+/// the more specific one; the stage's hint is then left out.
 fn stage_failure(stage: &str, error: &ClassifiedError, remediation: &str) -> ClassifiedError {
+    let reason = error.to_string();
+    if reason.contains(REMEDIATION_MARK) {
+        return ClassifiedError::Validation(format!("fuzz {stage} failed: {reason}"));
+    }
     ClassifiedError::Validation(format!(
-        "fuzz {stage} failed: {error}; remediation: {remediation}"
+        "fuzz {stage} failed: {reason}{REMEDIATION_MARK}{remediation}"
     ))
 }
 
@@ -862,14 +873,7 @@ impl ServiceContainer {
                 .await
             }
         }
-        .map_err(|error| {
-            stage_failure(
-                "smoke",
-                &error,
-                "fix the harness and re-run; without a provider the review gate needs \
-                     the explicit --no-llm-review opt-in",
-            )
-        })?;
+        .map_err(|error| stage_failure("smoke", &error, "fix the harness and re-run"))?;
         let smoke_repairs = qualified.smoke_repairs;
         let smoke = qualified.smoke;
         // A crash-bearing smoke test is returned as it is: what it means is
@@ -1336,10 +1340,43 @@ fn java_imports_present(candidate: &TargetCandidate) -> bool {
 mod tests {
     use hf_core::engine::EngineKind;
 
-    use super::{FuzzStage, FuzzStageView, HarnessStep};
+    use super::{stage_failure, FuzzStage, FuzzStageView, HarnessStep};
+    use hf_core::error::ClassifiedError;
 
     fn view(stage: &FuzzStage) -> serde_json::Value {
         serde_json::to_value(FuzzStageView::from(stage)).unwrap()
+    }
+
+    #[test]
+    fn a_stage_failure_has_one_remediation_and_prefers_the_errors_own() {
+        let plain = stage_failure(
+            "smoke",
+            &ClassifiedError::Harness("the harness never ran".to_owned()),
+            "fix the harness and re-run",
+        )
+        .to_string();
+        assert!(
+            plain.ends_with(
+                "fuzz smoke failed: harness error: the harness never ran; remediation: fix the \
+                 harness and re-run"
+            ),
+            "{plain}"
+        );
+
+        let own = stage_failure(
+            "smoke",
+            &ClassifiedError::Provider(
+                "no provider is configured; remediation: pass --no-llm-review".to_owned(),
+            ),
+            "fix the harness and re-run",
+        )
+        .to_string();
+        assert_eq!(own.matches("; remediation: ").count(), 1, "{own}");
+        assert!(
+            own.ends_with("; remediation: pass --no-llm-review"),
+            "{own}"
+        );
+        assert!(own.contains("fuzz smoke failed: "), "{own}");
     }
 
     #[test]

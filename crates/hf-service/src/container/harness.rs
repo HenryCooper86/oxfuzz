@@ -21,6 +21,7 @@ use super::coverage_cache::{
     coverage_signature, export_cache, has_measurable_harness, parse_covered_functions,
 };
 use super::crash_inputs::is_regular_file;
+use super::fuzz::REMEDIATION_MARK;
 use super::guards::{ensure_run_journal_durable, PersistedRunGuard};
 #[cfg(test)]
 use super::harness_workspace::read_current_harness_id;
@@ -866,13 +867,15 @@ impl ServiceContainer {
                 )
                 .await;
         }
+        // The reason names what to do in words every surface has (the desktop
+        // app has a "Skip the model review" option); the flag and the config
+        // key are the remediation, which only a command line shows.
         let pool = self.provider_pool().ok_or_else(|| {
-            ClassifiedError::Provider(
+            ClassifiedError::Provider(format!(
                 "harness execution requires an independent LLM review, but no LLM provider is \
-                 configured; pass --no-llm-review or set harness.allow_unreviewed_smoke = true \
-                 to proceed without the review"
-                    .to_owned(),
-            )
+                 configured; configure a provider, or skip the model review{REMEDIATION_MARK}pass \
+                 --no-llm-review, or set harness.allow_unreviewed_smoke = true, to skip it"
+            ))
         })?;
         let facts = review_facts(harness, target, project).await?;
         let prompt =
