@@ -291,7 +291,8 @@ everything with an audit trail). Review past decisions with
 ### The harness does not compile
 
 Symptom: `compile failed (exit N): ...` or
-`harness for '<target>' failed to build after N repair attempt(s): ...`.
+`harness for '<target>' failed to build: ...`, which adds
+`after N repair attempts` when repairs were tried.
 
 Where to look:
 

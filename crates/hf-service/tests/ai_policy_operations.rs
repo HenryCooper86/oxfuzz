@@ -498,9 +498,14 @@ async fn generate_with_off_never_dispatches_for_draft_or_repair() {
         .await
         .expect_err("a compile that never succeeds must fail");
 
+    let message = error.to_string();
     assert!(
-        error.to_string().contains("0 repair attempt"),
-        "no repair was attempted under off: {error}"
+        message.contains("harness for 'parse_entry' failed to build: "),
+        "the failure is stated without a repair count: {message}"
+    );
+    assert!(
+        !message.contains("repair attempt"),
+        "no repair was attempted under off, so none is named: {message}"
     );
     assert!(
         pool.prompts().is_empty(),

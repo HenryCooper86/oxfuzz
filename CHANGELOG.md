@@ -46,6 +46,10 @@ retain only the current release; older entries remain here as the record.
 - A failure whose text has many lines, such as a compiler's output, is shown
   as its first line, with all of it under **Full error text**. The lines ran
   together into one paragraph.
+- A harness that does not build, when no repair was tried, is reported as
+  "failed to build" and no longer as "failed to build after 0 repair
+  attempt(s)". Repairs that were tried are counted as "after 1 repair attempt"
+  or "after N repair attempts".
 - The review evidence of a harness whose model review was skipped from the
   desktop app no longer names the command-line flag. The stored reason and the
   audit entry say the review was bypassed by the operator's opt-in for this

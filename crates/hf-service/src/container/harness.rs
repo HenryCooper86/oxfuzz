@@ -1521,8 +1521,10 @@ impl ServiceContainer {
                 candidate.relative_file()
             )));
         }
-        Err(ClassifiedError::Harness(format!(
-            "harness for '{target}' failed to build after {repairs_used} repair attempt(s): {diag}"
+        Err(ClassifiedError::Harness(build_failure_reason(
+            target,
+            repairs_used,
+            &diag,
         )))
     }
 
@@ -3996,6 +3998,43 @@ fn crash_free_promotion_refusal(target: &str, smoke_crashes: u32) -> String {
         )
     } else {
         base
+    }
+}
+
+/// Why a generated harness never built, with the repairs that were tried. A
+/// build that was not repaired, because none was asked for or none could be
+/// made, names no count.
+fn build_failure_reason(target: &str, repairs_used: usize, diagnostics: &str) -> String {
+    let after = match repairs_used {
+        0 => String::new(),
+        1 => " after 1 repair attempt".to_string(),
+        many => format!(" after {many} repair attempts"),
+    };
+    format!("harness for '{target}' failed to build{after}: {diagnostics}")
+}
+
+#[cfg(test)]
+mod build_failure_reason_tests {
+    use super::build_failure_reason;
+
+    #[test]
+    fn a_build_that_was_not_repaired_names_no_repair_count() {
+        assert_eq!(
+            build_failure_reason("parse", 0, "harness.c:2:5: error"),
+            "harness for 'parse' failed to build: harness.c:2:5: error"
+        );
+    }
+
+    #[test]
+    fn the_repairs_that_were_tried_are_counted_in_plain_words() {
+        assert_eq!(
+            build_failure_reason("parse", 1, "harness.c:2:5: error"),
+            "harness for 'parse' failed to build after 1 repair attempt: harness.c:2:5: error"
+        );
+        assert_eq!(
+            build_failure_reason("parse", 3, "harness.c:2:5: error"),
+            "harness for 'parse' failed to build after 3 repair attempts: harness.c:2:5: error"
+        );
     }
 }
 
