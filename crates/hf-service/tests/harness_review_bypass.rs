@@ -225,10 +225,12 @@ async fn the_flag_permits_smoke_without_a_provider_and_persists_a_marked_review(
     assert_eq!(evidence["reviewer"], "none");
     assert_eq!(evidence["bypass_source"], "cli_flag");
     assert_eq!(evidence["target"], "parse_entry");
+    // The opt-in may have come from the flag or from the desktop app's
+    // option, so the record names what it was, not one way of asking for it.
     assert!(
         evidence["rationale"]
             .as_str()
-            .is_some_and(|r| r.contains("--no-llm-review")),
+            .is_some_and(|r| r.contains("opt-in for this run") && !r.contains("--no-llm-review")),
         "{evidence}"
     );
 }
@@ -289,7 +291,8 @@ async fn the_bypass_writes_a_policy_audit_record() {
         audit
             .detail
             .as_deref()
-            .is_some_and(|detail| detail.contains("--no-llm-review")),
+            .is_some_and(|detail| detail.contains("opt-in for this run")
+                && !detail.contains("--no-llm-review")),
         "{audit:?}"
     );
 }
@@ -366,7 +369,14 @@ async fn the_bypassed_review_is_marked_on_the_approval_surface() {
         review
             .reasons
             .iter()
-            .any(|reason| reason.contains("--no-llm-review")),
+            .any(|reason| reason.contains("opt-in for this run")),
+        "{review:?}"
+    );
+    assert!(
+        review
+            .reasons
+            .iter()
+            .all(|reason| !reason.contains("--no-llm-review")),
         "{review:?}"
     );
 }

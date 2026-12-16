@@ -984,9 +984,9 @@ impl ServiceContainer {
             origin: "harness_review".to_owned(),
             project: project.map(|path| path.to_string_lossy().into_owned()),
             detail: Some(super::bounded_guardrail_detail(&format!(
-                "harness qualification without the independent LLM review via {}; \
+                "harness qualification without the independent LLM review, bypassed by {}; \
                  harness {harness_id}, source sha256 {}",
-                source.surface(),
+                source.opt_in(),
                 &source_sha256[..12]
             ))),
         })

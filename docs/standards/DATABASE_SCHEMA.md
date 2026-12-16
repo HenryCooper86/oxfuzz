@@ -386,6 +386,8 @@ When the operator explicitly bypasses the review (`--no-llm-review` or
 bypass evidence, bound to the same digests:
 `{"schema_version": 1, "verdict": "bypassed", "reviewer": "none",
 "target": ..., "bypass_source": "cli_flag" | "config", "rationale": ...}`.
+`cli_flag` is any opt-in for one run: the flag, or the desktop app's "Skip the
+model review" option. The name is kept so stored records still parse.
 A bypassed record satisfies the review-existence check for execution but
 remains distinguishable on every audit and approval surface; it never
 overrides a persisted negative model verdict and never promotes a harness.

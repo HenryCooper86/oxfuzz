@@ -38,6 +38,11 @@ retain only the current release; older entries remain here as the record.
   project** does, with the full text under **Full error text**. It showed the
   service's text as written, with its classification words and the
   command-line remediation.
+- The review evidence of a harness whose model review was skipped from the
+  desktop app no longer names the command-line flag. The stored reason and the
+  audit entry say the review was bypassed by the operator's opt-in for this
+  run, or name the setting; the app's marker reads "LLM review bypassed: for
+  this run". Records stored earlier keep their wording.
 - The banner shown after **Set up later** no longer says that setup must be
   finished before a campaign. Deferring setup blocks nothing; the banner says
   what finishing it does.

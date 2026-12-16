@@ -116,12 +116,35 @@ describe("HarnessApprovalEvidence", () => {
     );
 
     expect(html).toContain("harness-evidence-bypassed-review");
-    expect(html).toContain("--no-llm-review");
+    // A per-run opt-in may come from this app's own option, so the marker
+    // says what it was and does not name the command-line flag.
+    expect(html).toContain("LLM review bypassed: for this run");
+    expect(html).not.toContain("--no-llm-review");
     // The bypass marker replaces the boolean verdict badges: no model
     // affirmed either property, so neither may render as a verdict.
     expect(html).not.toContain("exercises target");
     expect(html).not.toContain("safe to execute");
     expect(html).not.toContain("harness-evidence-no-review");
+  });
+
+  it("names the setting when the configuration bypassed the review", () => {
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <HarnessApprovalEvidence
+          item={withItem({
+            ai_review: {
+              exercises_target: false,
+              safe_to_execute: false,
+              reasons: [],
+              reviewed_at: "2026-10-09T09:00:00Z",
+              bypass_source: "config",
+            },
+          })}
+        />
+      </I18nProvider>,
+    );
+
+    expect(html).toContain("LLM review bypassed: harness.allow_unreviewed_smoke");
   });
 
   it("marks blocking lint findings with the error styling hook", () => {

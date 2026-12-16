@@ -396,8 +396,9 @@ export interface HarnessAiReviewSummary {
   reasons: string[];
   /** RFC 3339; empty when unknown. */
   reviewed_at: string;
-  /** Opt-in surface when the operator bypassed the independent LLM review
-   * (`--no-llm-review` or the deployment config); null/absent when a model
+  /** What bypassed the independent LLM review: `cli_flag` is a per-run opt-in
+   * (the `--no-llm-review` flag or this app's "Skip the model review"),
+   * `config` the deployment setting; null/absent when a model
    * reviewed this exact revision. A bypassed record is not a review: the
    * approval surface must show it, never collapse it into "reviewed". */
   bypass_source?: "cli_flag" | "config" | null;

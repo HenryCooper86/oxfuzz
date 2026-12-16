@@ -64,8 +64,10 @@ export function HarnessApprovalEvidence({ item }: { item: HarnessReviewItem }) {
                 }}
               >
                 {localized(t, "harness.evidence.reviewBypassed", "LLM review bypassed")}:{" "}
+                {/* "cli_flag" is any per-run opt-in, this app's own option
+                    included, so it is not shown as the command-line flag. */}
                 {review.bypass_source === "cli_flag"
-                  ? "--no-llm-review"
+                  ? localized(t, "harness.evidence.bypassThisRun", "for this run")
                   : "harness.allow_unreviewed_smoke"}
               </span>
             ) : (

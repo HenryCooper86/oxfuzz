@@ -61,7 +61,9 @@ pub(crate) struct HarnessAiReviewEvidence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HarnessReviewBypassSource {
-    /// The `--no-llm-review` flag on one `oxfuzz harness` invocation.
+    /// The operator's opt-in for one run: the `--no-llm-review` flag, or the
+    /// desktop app's "Skip the model review" option. The stored name predates
+    /// the app's option and is kept so existing records still parse.
     CliFlag,
     /// The deployment-wide `harness.allow_unreviewed_smoke = true` setting.
     Config,
@@ -74,6 +76,18 @@ impl HarnessReviewBypassSource {
         match self {
             Self::CliFlag => "--no-llm-review",
             Self::Config => "harness.allow_unreviewed_smoke = true",
+        }
+    }
+
+    /// What skipped the review, in words that hold on every surface. A
+    /// per-run opt-in reaches the service the same way from the command line
+    /// and from the desktop app, so it is not named after either; a setting
+    /// has one name everywhere.
+    #[must_use]
+    pub fn opt_in(self) -> &'static str {
+        match self {
+            Self::CliFlag => "the operator's opt-in for this run",
+            Self::Config => "the setting harness.allow_unreviewed_smoke = true",
         }
     }
 }
@@ -123,7 +137,7 @@ pub(crate) struct HarnessBypassedReviewEvidence {
     pub reviewer: BypassedReviewer,
     pub target: String,
     pub bypass_source: HarnessReviewBypassSource,
-    /// Why the operator accepted the risk, naming the opt-in surface.
+    /// Why the review did not run, naming what skipped it.
     pub rationale: String,
 }
 
@@ -136,9 +150,9 @@ impl HarnessBypassedReviewEvidence {
             target: target.to_owned(),
             bypass_source: source,
             rationale: format!(
-                "the operator bypassed the independent LLM pre-execution review via {}; \
+                "the independent LLM pre-execution review was bypassed by {}; \
                  only the lexical lint gate and the human promotion gate checked this revision",
-                source.surface()
+                source.opt_in()
             ),
         }
     }
@@ -267,6 +281,29 @@ mod tests {
             assert_eq!(parsed.target, "parse_entry");
             validate_bypassed_review(&parsed, "parse_entry").expect("fresh marker is valid");
         }
+    }
+
+    #[test]
+    fn a_bypass_record_says_who_skipped_the_review_without_naming_a_flag() {
+        let run =
+            HarnessBypassedReviewEvidence::new("parse_entry", HarnessReviewBypassSource::CliFlag);
+        assert!(
+            run.rationale.contains("the operator's opt-in for this run"),
+            "{}",
+            run.rationale
+        );
+        assert!(!run.rationale.contains("--"), "{}", run.rationale);
+
+        let config =
+            HarnessBypassedReviewEvidence::new("parse_entry", HarnessReviewBypassSource::Config);
+        assert!(
+            config
+                .rationale
+                .contains("harness.allow_unreviewed_smoke = true"),
+            "{}",
+            config.rationale
+        );
+        assert!(!config.rationale.contains("--"), "{}", config.rationale);
     }
 
     #[test]

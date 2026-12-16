@@ -1175,6 +1175,7 @@ export const [enExtra, zhExtra] = dictionaries({
   "harness.evidence.safe": ["safe to execute","可安全执行"],
   "harness.evidence.noReview": ["no independent review persisted","未持久化独立评审"],
   "harness.evidence.reviewBypassed": ["LLM review bypassed","已绕过 LLM 评审"],
+  "harness.evidence.bypassThisRun": ["for this run","仅本次运行"],
   "harness.evidence.smokePassed": ["passed","通过"],
   "harness.evidence.smokeNotPassed": ["not passed","未通过"],
   "harness.evidence.smokeCrashed": ["found {n} crash(es)","发现 {n} 个崩溃"],
