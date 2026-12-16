@@ -11,7 +11,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use chrono::Utc;
 use hf_core::crash::{CasrReport, Crash, CrashKind, CrashSeverity};
@@ -237,21 +237,38 @@ impl RuntimeAdapter for SilentSmokeRuntime {
     }
 }
 
+/// Write the deployment config once for this test process and point
+/// `HF_CONFIG_DIR` at it. The variable is one value for every test in the
+/// process, so a folder inside one test's project would be deleted under the
+/// tests still running.
+fn install_process_config() {
+    static CONFIG: OnceLock<PathBuf> = OnceLock::new();
+    let folder = CONFIG.get_or_init(|| {
+        let folder = std::env::temp_dir().join(format!(
+            "oxfuzz_ai_policy_ops_config-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::env::set_var("HF_CONFIG_DIR", &folder);
+        hf_service::config::write_config(
+            "oxfuzz",
+            "[fuzzing]\nenabled_engines = [\"libfuzzer\", \"afl++\", \"honggfuzz\", \"syzkaller\"]\n\
+             default_engine = \"libfuzzer\"\ndefault_duration_secs = 60\n\
+             [fuzzing.sandbox]\nmax_mem_mb = 2048\nmax_cpus = 1\nmax_duration_secs = 600\n",
+        )
+        .unwrap();
+        folder
+    });
+    std::env::set_var("HF_CONFIG_DIR", folder);
+}
+
 /// A compiled silent-smoke harness whose repair attempts can be counted.
 async fn smoke_repair_fixture(
     pool: Option<Arc<dyn hf_core::provider::ProviderPool>>,
 ) -> (tempfile::TempDir, ServiceContainer) {
     common::install_managed_workspace("oxfuzz_ai_policy_ops_it");
+    install_process_config();
     let project = tempfile::tempdir().unwrap();
-    let config = project.path().join("config");
-    std::env::set_var("HF_CONFIG_DIR", &config);
-    hf_service::config::write_config(
-        "oxfuzz",
-        "[fuzzing]\nenabled_engines = [\"libfuzzer\", \"afl++\", \"honggfuzz\", \"syzkaller\"]\n\
-         default_engine = \"libfuzzer\"\ndefault_duration_secs = 60\n\
-         [fuzzing.sandbox]\nmax_mem_mb = 2048\nmax_cpus = 1\nmax_duration_secs = 600\n",
-    )
-    .unwrap();
     std::fs::write(
         project.path().join("parse.c"),
         "#include <stddef.h>\nint parse_entry(const unsigned char *data, size_t size) { return size && data[0]; }\n",
@@ -317,6 +334,26 @@ async fn smoke_repair_with_off_leaves_the_smoke_failure_standing() {
     assert!(
         pool.prompts_containing("A previous attempt").is_empty(),
         "off dispatches no repair prompt"
+    );
+}
+
+/// `HF_CONFIG_DIR` is one value for the whole test process, and the tests here
+/// run in parallel. The folder it names therefore outlives every fixture's
+/// project: a settings read that lands while a project is being deleted fails
+/// with "No such file or directory", and one that lands later silently gets
+/// the built-in defaults.
+#[tokio::test]
+async fn the_config_folder_outlives_a_fixtures_project() {
+    let (project, _container) = smoke_repair_fixture(None).await;
+    drop(project);
+
+    let folder = PathBuf::from(
+        std::env::var_os("HF_CONFIG_DIR").expect("the fixture names a config folder"),
+    );
+    assert!(
+        folder.join("oxfuzz.toml").is_file(),
+        "the settings are gone with the project: {}",
+        folder.display()
     );
 }
 
