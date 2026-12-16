@@ -1245,6 +1245,9 @@ describe("HarnessView request ownership", () => {
     expect(details).toHaveLength(1);
     expect(details[0].querySelector("summary")?.textContent).toBe("parity.lang.errorDetails");
     expect(details[0].textContent).toContain(full);
+    // The reason sits beside a 14px icon; the full text lines up under the
+    // reason, not under the icon.
+    expect(details[0].style.marginLeft).toBe("22px");
     details[0].remove();
     expect(view.container.textContent).not.toContain("--no-llm-review");
   });
@@ -1260,6 +1263,7 @@ describe("HarnessView request ownership", () => {
 
     const details = [...view.container.querySelectorAll("details")].filter((item) => item.textContent?.includes("pass --target"));
     expect(details).toHaveLength(1);
+    expect(details[0].style.marginLeft).toBe("22px");
     details[0].remove();
     expect(view.container.textContent).toContain("The target has no definition");
     expect(view.container.textContent).not.toContain("remediation");

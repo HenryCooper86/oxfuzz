@@ -651,7 +651,7 @@ export function HarnessView({
                 </span>
               </div>
             )}
-            {promotionResult && <ErrorDetails detail={failureDetail("promote", promotionResult.message)} />}
+            {promotionResult && <ErrorDetails besideIcon detail={failureDetail("promote", promotionResult.message)} />}
           </Step>
   );
   return (
@@ -960,7 +960,7 @@ export function HarnessView({
                 </span>
               </div>
             )}
-            {compileResult && <ErrorDetails detail={failureDetail("compile", compileResult.message)} />}
+            {compileResult && <ErrorDetails besideIcon detail={failureDetail("compile", compileResult.message)} />}
           </Step>
 
           {/* Step 3: Smoke qualification */}
@@ -994,7 +994,7 @@ export function HarnessView({
                       : t("harness.smokeCrashes", { n: smokeResult.crashes })}
                   </span>
                 </div>
-                <ErrorDetails detail={failureDetail("smoke", smokeResult.error)} />
+                <ErrorDetails besideIcon detail={failureDetail("smoke", smokeResult.error)} />
                 {/* A "suspect" verdict is the hollow pass: the smoke reported
                     passed=true yet a signal (near-zero execs) says the harness
                     never drove the target. Surface it so a hollow pass is not
@@ -1173,7 +1173,7 @@ function Step({
           <span className="font-mono" style={{ color: "var(--error)", wordBreak: "break-word" }}>{errorText}</span>
         </div>
       )}
-      {errorText && <ErrorDetails detail={errorDetail} />}
+      {errorText && <ErrorDetails besideIcon detail={errorDetail} />}
       {children}
     </div>
   );
