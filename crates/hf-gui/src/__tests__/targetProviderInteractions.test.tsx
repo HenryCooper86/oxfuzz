@@ -1225,6 +1225,47 @@ describe("HarnessView request ownership", () => {
     expect(view.container.textContent).not.toContain("docker daemon unavailable");
   });
 
+  it("keeps the full text of a rejected smoke invoke behind details, away from the reason", async () => {
+    const full = "provider error: harness execution requires an independent LLM review, but no LLM provider is configured; "
+      + "configure a provider, or skip the model review; remediation: pass --no-llm-review, or set harness.allow_unreviewed_smoke = true, to skip it";
+    configureScopeTransport((command) => {
+      if (command === "harness_active_review") return Promise.resolve({
+        harness_id: "retained-harness", target_id: "candidate-0", target_symbol: "parse_input", target_selector: "src/parser.c::parse_input",
+        project_root: PROJECT, engine: "LibFuzzer", language: "C", status: "SmokePassed", build_output: "fuzz",
+        smoke_passed: true, smoke_execs_per_sec: 100, needs_review: true, next_action: "promote", source_preview: "retained source",
+        ai_review: { exercises_target: true, safe_to_execute: true, reasons: [], reviewed_at: "now" },
+        source_sha256: "a".repeat(64), binary_sha256: "b".repeat(64), lint: [],
+      });
+      if (command === "harness_smoke") return Promise.reject(new Error(full));
+    });
+    const view = await mountHarnessScope();
+    await harnessButton(view, "harness.runSmokeTest");
+
+    const details = [...view.container.querySelectorAll("details")].filter((item) => item.textContent?.includes("--no-llm-review"));
+    expect(details).toHaveLength(1);
+    expect(details[0].querySelector("summary")?.textContent).toBe("parity.lang.errorDetails");
+    expect(details[0].textContent).toContain(full);
+    details[0].remove();
+    expect(view.container.textContent).not.toContain("--no-llm-review");
+  });
+
+  it("shows a rejected draft as its plain reason", async () => {
+    configureScopeTransport((command) => {
+      if (command === "harness_draft") return Promise.reject(new Error(
+        "validation error: harness error: the target has no definition; remediation: pass --target",
+      ));
+    });
+    const view = await mountHarnessScope();
+    await harnessButton(view, "common.generate");
+
+    const details = [...view.container.querySelectorAll("details")].filter((item) => item.textContent?.includes("pass --target"));
+    expect(details).toHaveLength(1);
+    details[0].remove();
+    expect(view.container.textContent).toContain("The target has no definition");
+    expect(view.container.textContent).not.toContain("remediation");
+    expect(view.container.textContent).not.toContain("harness error:");
+  });
+
   it.each(["target", "project"])("discards a delayed draft after changing %s and permits a fresh build", async (changed) => {
     const pending = deferred<ReturnType<typeof draftResult>>();
     let drafted = false;

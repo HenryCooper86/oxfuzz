@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { plainInvokeError } from "../lib/invokeError";
+import { invokeFailure, plainInvokeError } from "../lib/invokeError";
 
 it("drops the stacked prefixes and the command-line remediation", () => {
   expect(plainInvokeError(new Error(
@@ -29,4 +29,13 @@ it("shows the missing model review without the command-line opt-in", () => {
     "Harness execution requires an independent LLM review, but no LLM provider is configured; "
     + "configure a provider, or skip the model review",
   );
+});
+
+it("pairs the plain reason with the full text, which is null when nothing was dropped", () => {
+  expect(invokeFailure(new Error("harness error: the harness never ran; remediation: pass --no-llm-review"))).toEqual({
+    message: "The harness never ran",
+    detail: "harness error: the harness never ran; remediation: pass --no-llm-review",
+  });
+  // A capital letter is not something left out.
+  expect(invokeFailure("no provider configured")).toEqual({ message: "No provider configured", detail: null });
 });

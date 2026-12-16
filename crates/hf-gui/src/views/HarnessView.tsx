@@ -15,6 +15,8 @@ import { HarnessBehaviorEvidence, type HarnessBehaviorReport } from "../componen
 import { RetainedHarnessBehavior } from "../components/RetainedHarnessBehavior";
 import { ManagedMutatorPanel } from "../components/ManagedMutatorPanel";
 import { HarnessApprovalEvidence } from "../components/HarnessApprovalEvidence";
+import { ErrorDetails } from "../components/ErrorDetails";
+import { invokeFailure, type InvokeFailure } from "../lib/invokeError";
 import { HarnessTournamentPanel } from "../components/HarnessTournamentPanel";
 import { OracleStudioPanel } from "../components/OracleStudioPanel";
 import {
@@ -174,6 +176,21 @@ export function HarnessView({
   // shows *why* instead of just a red circle.
   const [harnessError, setHarnessError] = useState<string | null>(null);
   const [seedError, setSeedError] = useState<string | null>(null);
+  // A rejected action is shown as its plain reason; its full text, with the
+  // classification words and the command-line remediation, is kept per step
+  // and offered below the reason.
+  const [failures, setFailures] = useState<Partial<Record<FailureStep, InvokeFailure>>>({});
+  const recordFailure = (step: FailureStep, error: unknown): string => {
+    const failure = invokeFailure(error);
+    setFailures((current) => ({ ...current, [step]: failure }));
+    return failure.message;
+  };
+  // The full text belongs to the reason on screen: a result that came later,
+  // or from a completed action, has none.
+  const failureDetail = (step: FailureStep, shown: string | null | undefined): string | null => {
+    const failure = failures[step];
+    return failure && failure.message === shown ? failure.detail : null;
+  };
   const scopeKey = JSON.stringify([activeProject, project, selectedTarget, engine, lang, selectionBlocked]);
   const [requestScope, setRequestScope] = useState({ key: scopeKey, project, lang });
   const currentScope = useRef(requestScope);
@@ -296,7 +313,7 @@ export function HarnessView({
       })
       .catch((e) => {
         // Don't leave the view silently blank -- tell the user discovery failed.
-        if (!cancelled) setDiscoverError(String(e));
+        if (!cancelled) setDiscoverError(recordFailure("discover", e));
       });
     return () => { cancelled = true; };
   }, [project, lang, selectionBlocked, setSelectedTarget, discovery, saveDiscovery]);
@@ -402,7 +419,7 @@ export function HarnessView({
       return { draft: result, generation };
     } catch (e) {
       if (!isCurrentDraft(generation)) return null;
-      setHarnessError(e instanceof Error ? e.message : String(e));
+      setHarnessError(recordFailure("harness", e));
       setHarnessStatus("error");
       return null;
     }
@@ -440,7 +457,7 @@ export function HarnessView({
       return compiled;
     } catch (e) {
       if (!isCurrentDraft(generation)) return false;
-      setCompileResult({ status: "Failed", message: String(e) });
+      setCompileResult({ status: "Failed", message: recordFailure("compile", e) });
       setCompileStatus("error");
       return false;
     }
@@ -473,7 +490,7 @@ export function HarnessView({
       return result.passed;
     } catch (error) {
       if (!isCurrentDraft(generation)) return false;
-      const message = error instanceof Error ? error.message : String(error);
+      const message = recordFailure("smoke", error);
       // The smoke step owns its error; fabricating a compile failure here
       // blamed build problems on a compile step that never ran.
       setSmokeResult({ status: "Failed", duration_secs: 0, execs_per_sec: 0, crashes: 0, passed: false, error: message });
@@ -503,7 +520,7 @@ export function HarnessView({
       return promoted;
     } catch (error) {
       if (!isCurrentDraft(generation)) return false;
-      setPromotionResult({ status: "Failed", harness_id: "", message: String(error) });
+      setPromotionResult({ status: "Failed", harness_id: "", message: recordFailure("promote", error) });
       setPromotionStatus("error");
       setCompiled(false);
       return false;
@@ -531,7 +548,7 @@ export function HarnessView({
       return promoted;
     } catch (error) {
       if (!isCurrentDraft(generation)) return false;
-      setPromotionResult({ status: "Failed", harness_id: "", message: String(error) });
+      setPromotionResult({ status: "Failed", harness_id: "", message: recordFailure("promote", error) });
       setPromotionStatus("error");
       return false;
     }
@@ -551,7 +568,7 @@ export function HarnessView({
       markDone("seeds", project);
     } catch (e) {
       if (!isCurrentDraft(generation)) return;
-      setSeedError(e instanceof Error ? e.message : String(e));
+      setSeedError(recordFailure("seeds", e));
       setSeedStatus("error");
     }
   }
@@ -634,6 +651,7 @@ export function HarnessView({
                 </span>
               </div>
             )}
+            {promotionResult && <ErrorDetails detail={failureDetail("promote", promotionResult.message)} />}
           </Step>
   );
   return (
@@ -675,6 +693,7 @@ export function HarnessView({
           style={{ padding: "var(--space-sm) var(--space-md)", color: "var(--error)", borderColor: "var(--error)" }}
         >
           {t("harness.discoveryFailed", { error: discoverError })}
+          <ErrorDetails detail={failureDetail("discover", discoverError)} />
         </div>
       )}
 
@@ -849,6 +868,7 @@ export function HarnessView({
             prefix={stepPrefix}
             title={t("harness.stepGenerateTitle")}
             errorText={harnessError}
+            errorDetail={failureDetail("harness", harnessError)}
             icon={<FileCode size={16} />}
             status={harnessStatus}
             actionLabel={t("common.generate")}
@@ -940,6 +960,7 @@ export function HarnessView({
                 </span>
               </div>
             )}
+            {compileResult && <ErrorDetails detail={failureDetail("compile", compileResult.message)} />}
           </Step>
 
           {/* Step 3: Smoke qualification */}
@@ -973,6 +994,7 @@ export function HarnessView({
                       : t("harness.smokeCrashes", { n: smokeResult.crashes })}
                   </span>
                 </div>
+                <ErrorDetails detail={failureDetail("smoke", smokeResult.error)} />
                 {/* A "suspect" verdict is the hollow pass: the smoke reported
                     passed=true yet a signal (near-zero execs) says the harness
                     never drove the target. Surface it so a hollow pass is not
@@ -994,6 +1016,7 @@ export function HarnessView({
             prefix={stepPrefix}
             title={t("harness.stepSeedsTitle")}
             errorText={seedError}
+            errorDetail={failureDetail("seeds", seedError)}
             icon={<Database size={16} />}
             status={seedStatus}
             actionLabel={t("harness.generateSeeds")}
@@ -1094,11 +1117,14 @@ export function HarnessView({
   );
 }
 
+/** The actions of this view whose rejection is shown with its full text. */
+type FailureStep = "discover" | "harness" | "compile" | "smoke" | "promote" | "seeds";
+
 function Step({
-  number, prefix, title, icon, status, actionLabel, actionClick, disabled, errorText, primary, children,
+  number, prefix, title, icon, status, actionLabel, actionClick, disabled, errorText, errorDetail, primary, children,
 }: {
   number: number; prefix?: string; primary?: boolean; title: string; icon: React.ReactNode; status: StepStatus;
-  actionLabel: string; actionClick: () => void; disabled?: boolean; errorText?: string | null; children?: React.ReactNode;
+  actionLabel: string; actionClick: () => void; disabled?: boolean; errorText?: string | null; errorDetail?: string | null; children?: React.ReactNode;
 }) {
   const colors: Record<StepStatus, string> = {
     idle: "var(--text-muted)",
@@ -1147,6 +1173,7 @@ function Step({
           <span className="font-mono" style={{ color: "var(--error)", wordBreak: "break-word" }}>{errorText}</span>
         </div>
       )}
+      {errorText && <ErrorDetails detail={errorDetail} />}
       {children}
     </div>
   );

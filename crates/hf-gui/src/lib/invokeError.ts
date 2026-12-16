@@ -31,6 +31,20 @@ export function plainInvokeError(error: unknown): string {
   return /^[a-z]+[\s:,]/.test(reason) ? reason[0].toUpperCase() + reason.slice(1) : reason;
 }
 
+/** A failure as a view shows it: the plain reason, and the full text when the reason left something out. */
+export interface InvokeFailure {
+  message: string;
+  detail: string | null;
+}
+
+export function invokeFailure(error: unknown): InvokeFailure {
+  const message = plainInvokeError(error);
+  const full = formatInvokeError(error);
+  // The reason may differ from the full text by its capital letter alone.
+  const same = full.toLowerCase() === message.toLowerCase();
+  return { message, detail: same ? null : full };
+}
+
 export function formatRunHistoryError(error: unknown): string {
   return String(error);
 }

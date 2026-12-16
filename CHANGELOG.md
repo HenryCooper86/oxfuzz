@@ -34,6 +34,10 @@ retain only the current release; older entries remain here as the record.
   words (configure a provider, or skip the model review) when the smoke test
   stops for the missing model review. The message named a command-line flag
   and a config key; `oxfuzz fuzz` and `oxfuzz harness` still print both, once.
+- The Harness step shows a failed action as its plain reason, as **Fuzz this
+  project** does, with the full text under **Full error text**. It showed the
+  service's text as written, with its classification words and the
+  command-line remediation.
 - The banner shown after **Set up later** no longer says that setup must be
   finished before a campaign. Deferring setup blocks nothing; the banner says
   what finishing it does.

@@ -10,7 +10,8 @@ import { usePipeline } from "../providers/pipeline";
 import { useRunOutput } from "../providers/runOutput";
 import { useFuzzingSettings } from "../hooks/useFuzzingSettings";
 import { formatDuration } from "../lib/duration";
-import { formatInvokeError, plainInvokeError } from "../lib/invokeError";
+import { invokeFailure } from "../lib/invokeError";
+import { ErrorDetails } from "./ErrorDetails";
 import { canonicalHarnessEngine, engineDisplayName } from "../lib/harnessScope";
 import { engineForLanguage, userspaceEnginesFor } from "../lib/fuzzingSettings";
 import { Button } from "./ui";
@@ -99,7 +100,7 @@ type Phase =
   | { kind: "awaitingApproval"; scope: HarnessScope; smokeCrashes: number }
   | { kind: "ready"; scope: HarnessScope }
   | { kind: "started"; scope: HarnessScope }
-  | { kind: "error"; message: string; detail: string };
+  | { kind: "error"; message: string; detail: string | null };
 
 const LANGS: Record<string, string> = { c: "c", cpp: "cpp", "c++": "cpp", rust: "rust", go: "go", python: "python", java: "java", javascript: "javascript", js: "javascript" };
 
@@ -197,7 +198,7 @@ function OneClickSession({ onOpen, apiRef }: {
       markDone("run", scope.project);
       if (outcome.crashes === 0) markSkipped("triage", scope.project);
     } catch (error) {
-      setPhase({ kind: "error", message: plainInvokeError(error), detail: formatInvokeError(error) });
+      setPhase({ kind: "error", ...invokeFailure(error) });
     }
   }, [markDone, markSkipped, onOpen, runFuzzer, settings]);
 
@@ -311,7 +312,7 @@ function OneClickSession({ onOpen, apiRef }: {
       if (!mounted.current) return;
       setSteps(rows => closeRunning(rows, "failed", Date.now()));
       setLogOpen(true);
-      setPhase({ kind: "error", message: plainInvokeError(error), detail: formatInvokeError(error) });
+      setPhase({ kind: "error", ...invokeFailure(error) });
       if (smokeTested) {
         // A crash-bearing revision can still be approved with known findings;
         // put it in front of the person instead of an older local draft.
@@ -448,12 +449,7 @@ function OneClickSession({ onOpen, apiRef }: {
       {phase.kind === "error" && (
         <>
           <p role="alert" className="text-xs m-0" style={{ color: "var(--error)" }}>{t("oneClick.failed", { error: phase.message })}</p>
-          {phase.detail !== phase.message && (
-            <details className="text-xs">
-              <summary className="cursor-pointer text-text-secondary">{t("parity.lang.errorDetails")}</summary>
-              <p className="m-0 mt-1 font-mono whitespace-pre-wrap break-words">{phase.detail}</p>
-            </details>
-          )}
+          <ErrorDetails detail={phase.detail} />
         </>
       )}
     </section>
