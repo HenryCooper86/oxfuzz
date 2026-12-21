@@ -23,6 +23,13 @@ pub struct KnowledgeConfig {
 
     /// Minimum similarity threshold for retrieval results (0.0-1.0).
     /// Results below this score are discarded. Inspired by `MaxKB` default.
+    ///
+    /// The score the threshold applies to depends on the strategy. With
+    /// "keyword" it is the BM25 score divided by the best BM25 score of the
+    /// same query, so the threshold is a cut relative to the top hit (the top
+    /// hit always scores 1.0 and passes), not an absolute match quality.
+    /// "semantic" applies it to the cosine similarity mapped to 0..=1; "hybrid"
+    /// applies it to a blend of that and the same relative BM25 score.
     #[serde(default = "default_min_similarity_threshold")]
     pub min_similarity_threshold: f64,
 
