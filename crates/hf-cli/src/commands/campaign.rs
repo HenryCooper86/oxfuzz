@@ -751,16 +751,7 @@ pub(crate) async fn cmd_regress(project: PathBuf, target: &str) -> anyhow::Resul
         println!("No stored crashes to replay.");
         return Ok(());
     }
-    let still = results.iter().filter(|r| r.still_crashes).count();
-    let fixed = results
-        .iter()
-        .filter(|r| r.verified && !r.still_crashes)
-        .count();
-    let inconclusive = results.iter().filter(|r| !r.verified).count();
-    println!(
-        "Replayed {} crash(es): {still} still crashing, {fixed} no longer crashing, {inconclusive} inconclusive.",
-        results.len(),
-    );
+    println!("{}", regression_headline(&results));
     for r in &results {
         let tag = regression_tag(r.still_crashes, r.verified);
         let id = if r.crash_id.is_empty() {
@@ -771,6 +762,23 @@ pub(crate) async fn cmd_regress(project: PathBuf, target: &str) -> anyhow::Resul
         println!("  [{tag}] {id} {} -- {}", r.input, r.summary);
     }
     regression_verdict(&results)
+}
+
+/// The first line of a regression check: how many stored crashes it looked at
+/// and what it found. A crash whose input is gone is in the list and was not
+/// replayed, so the line counts crashes, not replays.
+fn regression_headline(results: &[hf_service::RegressionResult]) -> String {
+    let still = results.iter().filter(|r| r.still_crashes).count();
+    let fixed = results
+        .iter()
+        .filter(|r| r.verified && !r.still_crashes)
+        .count();
+    let inconclusive = results.iter().filter(|r| !r.verified).count();
+    format!(
+        "Checked {} stored crash(es): {still} still crashing, {fixed} no longer crashing, \
+         {inconclusive} inconclusive.",
+        results.len(),
+    )
 }
 
 /// A regression check gates CI: a stored crash that still reproduces fails it.
@@ -795,6 +803,21 @@ mod regression_verdict_tests {
             verified,
             summary: String::new(),
         }
+    }
+
+    /// The list holds every stored crash, and one whose input is gone was
+    /// not replayed: the headline counts crashes checked, not replays.
+    #[test]
+    fn the_headline_counts_stored_crashes_not_replays() {
+        let headline = super::regression_headline(&[
+            result(true, true),
+            result(false, true),
+            result(false, false),
+        ]);
+        assert_eq!(
+            headline,
+            "Checked 3 stored crash(es): 1 still crashing, 1 no longer crashing, 1 inconclusive."
+        );
     }
 
     #[test]
