@@ -1956,7 +1956,7 @@ export const [enExtra, zhExtra] = dictionaries({
   "triage.unscannedMany": ["The latest run reported {count} crashes that have not been scanned yet.","最近一次运行报告了 {count} 个崩溃，尚未扫描。"],
   "triage.unscannedHint": ["A crash becomes a finding once it is replayed and classified in the sandbox. Scanning does that without any AI call.","崩溃在沙箱中重放并分类后才会成为发现项。扫描会完成这一步，且不调用 AI。"],
   "triage.scanNeedsTarget": ["Select a target in Discover or Harness first; a scan reads that target's retained run output.","请先在“发现”或“Harness”中选择目标；扫描会读取该目标保留的运行输出。"],
-  "triage.scanLimitNotice": ["This scan did not cover every retained crash input. Collection stops at {collect} inputs and one replay pass covers at most {replay}.", "本次扫描未涵盖所有保留的崩溃输入。收集上限为 {collect} 个输入，单次重放最多处理 {replay} 个。"],
+  "triage.scanLimitNotice": ["This scan did not cover every retained crash input. Collection stops at {collect} inputs, one replay pass covers at most {replay}, and an analysis pass that fails partway leaves the inputs after it for the next scan.", "本次扫描未涵盖所有保留的崩溃输入。收集上限为 {collect} 个输入，单次重放最多处理 {replay} 个；分析中途失败时，其后的输入留待下次扫描。"],
   "triage.scanLimitedComplete": ["Scan finished with limited input collection", "扫描完成，输入收集受限"],
   "triage.scanScope": ["Scan classifies crashes without AI calls. Compose Report and Verify with AI are separate actions.", "扫描仅分类崩溃，不调用 AI。编写报告和 AI 验证为独立操作。"],
   "triage.stopScan": ["Stop scan", "停止扫描"],

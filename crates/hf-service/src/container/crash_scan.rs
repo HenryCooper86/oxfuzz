@@ -37,7 +37,8 @@ pub struct ScanProgress {
     pub input_limit_reached: bool,
     /// The most crash inputs one scan collects from a run's output.
     pub collection_limit: usize,
-    /// The most collected inputs one CASR pass replays.
+    /// The most collected inputs the replay pass of this scan covers: the
+    /// CASR pass's limit, or the plain replay's when that one ran.
     pub replay_limit: usize,
     pub processed_inputs: Option<usize>,
     pub findings: usize,

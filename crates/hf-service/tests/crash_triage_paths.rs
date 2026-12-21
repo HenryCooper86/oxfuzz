@@ -1983,6 +1983,8 @@ async fn a_scan_that_stopped_at_the_replay_cap_finishes_as_limited() {
     assert_eq!(last.total_inputs, Some(305));
     assert_eq!(last.processed_inputs, Some(300));
     assert!(last.input_limit_reached);
+    // The limit shown beside the notice is the one of the pass that ran.
+    assert_eq!(last.replay_limit, 300);
 }
 
 #[tokio::test]

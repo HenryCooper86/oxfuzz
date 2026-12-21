@@ -1520,6 +1520,7 @@ impl ServiceContainer {
         let mut since_new_signature = 0usize;
         self.scan_progress(|progress| {
             progress.phase = ScanPhase::Fallback;
+            progress.replay_limit = MAX_REPRODUCE;
             progress.total_inputs = Some(total_ingested);
             progress.input_limit_reached = input_limit_reached;
             progress.processed_inputs = Some(0);
