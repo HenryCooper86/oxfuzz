@@ -503,7 +503,9 @@ tokio::task_local! {
 ///
 /// The client chose that path and repeats it on every project-scoped request,
 /// so it is the browser's identity for the project, not a host secret. Outside
-/// this scope (events, background work, tests) every path is redacted.
+/// this scope (background work, tests) every path is redacted. SSE events do
+/// not pass through this redaction at all; see `web-api-security-design.md`
+/// section 5 for what they carry.
 pub(crate) async fn with_public_project_roots<F: std::future::Future>(
     roots: Arc<Vec<PathBuf>>,
     request: F,

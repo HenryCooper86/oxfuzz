@@ -223,7 +223,14 @@ blanket `cancel_all_runs` operation, preventing one client from stopping an
 unrelated operator's campaign.
 
 SSE uses a bounded broadcast channel. Oversized events are rejected before
-enqueueing. A slow subscriber receives a `stream:lagged` event with the number
+enqueueing. Events are not passed through the section 4 response redaction:
+`GET /events` sends each event's JSON as its producer built it, to
+authenticated subscribers only. Run events carry the run's absolute
+`project_root`, which the browser keys run output by, so redacting them by
+key would break that. Free text also reaches the stream unredacted: build and
+repair output lines (`fuzz:log`), chat turn steps including tool results
+(`chat:event`), approval prompt reasons, and campaign progress. Provider
+credentials travel in request headers and are not part of any event payload. A slow subscriber receives a `stream:lagged` event with the number
 of dropped messages, then continues from the channel's current position. The
 web transport exposes only channels with production producers: run progress,
 run lifecycle, stream lag, and (token mode only) chat approval prompts. Run progress and lifecycle events always carry
