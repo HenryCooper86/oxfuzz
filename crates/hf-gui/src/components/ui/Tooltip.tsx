@@ -1,3 +1,4 @@
+import { TOOLTIP_MARGIN, tooltipPlacement } from "../../lib/tooltipPlacement";
 import { createContext, useContext, useState, useCallback, type ReactNode } from "react";
 
 interface TooltipContextValue {
@@ -10,7 +11,7 @@ const TooltipContext = createContext<TooltipContextValue | null>(null);
 export function TooltipProvider({ children }: { children: ReactNode }) {
   const [tooltip, setTooltip] = useState<{ text: string; x: number; y: number } | null>(null);
   const show = useCallback((text: string, e: React.MouseEvent) => {
-    setTooltip({ text, x: e.clientX, y: e.clientY + 20 });
+    setTooltip({ text, x: e.clientX, y: e.clientY });
   }, []);
   const hide = useCallback(() => setTooltip(null), []);
   return (
@@ -20,13 +21,14 @@ export function TooltipProvider({ children }: { children: ReactNode }) {
         <div
           className="fixed z-9999 px-2 py-1 text-xs rounded-md pointer-events-none"
           style={{
-            left: tooltip.x,
-            top: tooltip.y,
+            ...tooltipPlacement(tooltip.x, tooltip.y, window.innerWidth, window.innerHeight),
+            width: "max-content",
+            maxWidth: `min(360px, calc(100vw - ${2 * TOOLTIP_MARGIN}px))`,
             background: "var(--surface-tertiary)",
             border: "1px solid var(--border)",
             color: "var(--text-primary)",
             boxShadow: "var(--shadow-sm)",
-            whiteSpace: "nowrap",
+            overflowWrap: "anywhere",
             animation: "fadeIn 0.1s ease",
           }}
         >

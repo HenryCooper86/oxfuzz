@@ -28,7 +28,7 @@ export function ServerPathDialog({ kind, title, onFinish }: { kind: PathKind; ti
   }
   return <Dialog.Root open onOpenChange={open => { if (!open) finish(null); }}>
     <Dialog.Portal>
-      <Dialog.Overlay className="fixed inset-0 z-50 bg-black/60" />
+      <Dialog.Overlay className="fixed inset-0 z-50" style={{ background: "var(--overlay)", backdropFilter: "blur(2px)" }} />
       <Dialog.Content className="surface-card fixed z-50 p-6 flex flex-col gap-4" style={{ width: "min(520px, calc(100vw - 32px))", left: "50%", top: "50%", transform: "translate(-50%, -50%)" }}>
         <Dialog.Title className="m-0 text-lg">{title ?? t("gui.serverPathTitle")}</Dialog.Title>
         <Dialog.Description className="m-0 text-sm text-text-secondary">{t("gui.serverPathHint")}</Dialog.Description>
