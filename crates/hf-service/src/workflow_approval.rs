@@ -39,7 +39,7 @@ pub fn with_user_approval(
     action: ExplicitAction,
 ) -> ServiceContainer {
     // A workflow click applies only to this command's clone. Keep configured
-    // policy and deny guards; unrelated requests never inherit this consent.
+    // policy; unrelated requests never inherit this consent.
     container.clone().with_guardrails(
         container
             .guardrails()
