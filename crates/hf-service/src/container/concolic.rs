@@ -332,6 +332,17 @@ impl ServiceContainer {
             "-c".to_owned(),
             concolic_build_script(&project, project_flags),
         ];
+        // The build and every exploration run one image, the one the runtime
+        // resolves now; a runtime with no image concept (a test double) runs
+        // unpinned.
+        let image = self
+            .runtime
+            .resolve_image_reference(hf_runtime::SANDBOX_IMAGE)
+            .await
+            .map_err(|error| {
+                ClassifiedError::Sandbox(format!("concolic pass has no sandbox image: {error}"))
+            })?
+            .map(|image| image.reference().to_owned());
         let build_limits = hf_core::runtime::ResourceLimits {
             max_mem_mb: 4096,
             max_cpus: 2,
@@ -341,9 +352,15 @@ impl ServiceContainer {
             env: HashMap::new(),
             ptrace: false,
         };
+        // The build writes the instrumented binary into the workspace, as
+        // every build does. It compiles; it does not run project code.
+        let build_options = hf_core::runtime::SandboxOptions {
+            image: image.clone(),
+            ..hf_core::runtime::SandboxOptions::default()
+        };
         match self
             .runtime
-            .run_command(&build, workspace, &build_limits)
+            .run_command_opts(&build, workspace, &build_limits, &build_options)
             .await
         {
             Ok(result)
@@ -368,6 +385,19 @@ impl ServiceContainer {
         // here, immediately before the loop that fills it.
         let out_dir = workspace.join(OUTPUT_DIR);
         reset_output_dir(&out_dir)?;
+        // Exploration executes the instrumented harness and project code. It
+        // sees the workspace read-only, so it cannot rewrite the binary, the
+        // corpus the pass folds into, or anything else there; the solver's
+        // output directory is its one writable path.
+        let explore_options = hf_core::runtime::SandboxOptions {
+            image,
+            workspace_read_only: true,
+            extra_mounts: vec![hf_core::runtime::SandboxMount::writable(
+                out_dir.clone(),
+                format!("/work/{OUTPUT_DIR}"),
+            )],
+            ..hf_core::runtime::SandboxOptions::default()
+        };
 
         let mut solved: Vec<Vec<u8>> = Vec::new();
         let mut collected: HashSet<PathBuf> = HashSet::new();
@@ -405,7 +435,10 @@ impl ServiceContainer {
             // An input that times out or faults is one input's loss, not
             // the pass's: the loop continues and the outcome counts what
             // was found.
-            let _ = self.runtime.run_command(&cmd, workspace, &limits).await;
+            let _ = self
+                .runtime
+                .run_command_opts(&cmd, workspace, &limits, &explore_options)
+                .await;
             explored += 1;
             collect_solved(&out_dir, &mut collected, &mut solved);
         }
