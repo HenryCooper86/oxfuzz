@@ -1740,9 +1740,11 @@ impl FuzzCampaignDispatcher {
         #[cfg(feature = "crash-alerts")]
         if self.container.notifications_configured() {
             let schedule = Some(params.schedule_id.as_str()).filter(|id| !id.is_empty());
+            // The alert counts the findings of the run that just ended, as
+            // the manual alert does; `crashes` is the engine's count.
             if let Err(e) = self
                 .container
-                .notify_crashes(project, target, crashes, schedule)
+                .notify_latest_run_of_schedule(project, target, schedule)
                 .await
             {
                 tracing::warn!("scheduled campaign crash alert failed: {e}");

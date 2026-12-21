@@ -1002,7 +1002,7 @@ impl ServiceContainer {
     /// unconfigured, the bearer token is missing, or the webhook rejects the
     /// request.
     #[cfg(feature = "crash-alerts")]
-    pub async fn notify_crashes(
+    async fn notify_crashes(
         &self,
         project: &Path,
         target: &str,
@@ -1034,6 +1034,24 @@ impl ServiceContainer {
         project: &Path,
         target: &str,
     ) -> Result<usize, ClassifiedError> {
+        self.notify_latest_run_of_schedule(project, target, None)
+            .await
+    }
+
+    /// [`Self::notify_latest_run`] for a run a schedule started: the alert
+    /// names the schedule. A scheduled campaign alerts through this and not
+    /// with its engine's crash count, which also counts faults of the
+    /// generated harness and faults held for usage review.
+    ///
+    /// # Errors
+    /// As [`Self::notify_latest_run`].
+    #[cfg(feature = "crash-alerts")]
+    pub(crate) async fn notify_latest_run_of_schedule(
+        &self,
+        project: &Path,
+        target: &str,
+        schedule_id: Option<&str>,
+    ) -> Result<usize, ClassifiedError> {
         let crashes = self
             .crashes_for_latest_run_matching(project, Some(target), None)
             .await?;
@@ -1046,7 +1064,8 @@ impl ServiceContainer {
             .filter(|crash| crate::advisory::is_reportable(crash))
             .count();
         if crashes > 0 {
-            self.notify_crashes(project, target, crashes, None).await?;
+            self.notify_crashes(project, target, crashes, schedule_id)
+                .await?;
         }
         Ok(crashes)
     }
