@@ -1426,10 +1426,17 @@ fn issue_description(
         || crash.input_path.to_string_lossy().into_owned(),
         |name| name.to_string_lossy().into_owned(),
     );
-    let severity = crash.casr.as_ref().map_or_else(
-        || "Unclassified".to_owned(),
-        |c| format!("{:?}", c.severity),
-    );
+    // Python, Java and JavaScript findings have no CASR record, so they get the
+    // estimate SARIF and DefectDojo publish for the same crash.
+    let severity = match crash.casr.as_ref().map(|c| c.severity) {
+        Some(severity) if severity != hf_core::crash::CrashSeverity::Undefined => {
+            format!("{severity:?}")
+        }
+        _ => format!(
+            "{} (estimated)",
+            crate::defectdojo::severity_bucket(crate::sarif::security_severity(crash))
+        ),
+    };
     let mut body = String::new();
     body.push_str("## Summary\n\n");
     if crash.summary.is_empty() {
@@ -1922,6 +1929,8 @@ mod tests {
 
         assert!(body.contains("- Project: `libwidget`"), "{body}");
         assert!(body.contains("- Input: `crash-abc`"), "{body}");
+        // No CASR record: the severity is the estimate SARIF scores, not a gap.
+        assert!(body.contains("- Severity: `Medium (estimated)`"), "{body}");
         assert!(!body.contains("/Users/someone"), "{body}");
         assert!(
             !body.contains("## Reproduce"),
