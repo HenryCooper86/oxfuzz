@@ -2971,7 +2971,8 @@ impl Store {
         Ok(())
     }
 
-    /// List persisted targets for a project, highest fit score first.
+    /// List persisted targets for a project, highest fit score first; targets
+    /// with equal scores list by file, then symbol, so the order is stable.
     ///
     /// # Errors
     /// Returns an error on a SQL failure or malformed stored data.
@@ -2980,7 +2981,8 @@ impl Store {
         project_root: &str,
     ) -> Result<Vec<TargetCandidate>, StorageError> {
         let rows = sqlx::query(
-            "SELECT data_json FROM targets WHERE project_root = ?1 ORDER BY fit_score DESC",
+            "SELECT data_json FROM targets WHERE project_root = ?1
+             ORDER BY fit_score DESC, file, symbol, id",
         )
         .bind(project_root)
         .fetch_all(&self.pool)
@@ -2990,14 +2992,18 @@ impl Store {
             .collect()
     }
 
-    /// List every persisted target across all projects, highest fit first.
+    /// List every persisted target across all projects, highest fit first, with
+    /// the same tiebreak as [`Self::list_targets`] after the project root.
     ///
     /// # Errors
     /// Returns an error on a SQL failure or malformed stored data.
     pub async fn list_all_targets(&self) -> Result<Vec<TargetCandidate>, StorageError> {
-        let rows = sqlx::query("SELECT data_json FROM targets ORDER BY fit_score DESC")
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(
+            "SELECT data_json FROM targets
+             ORDER BY fit_score DESC, project_root, file, symbol, id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         rows.iter().map(|r| json_col(r, "data_json")).collect()
     }
 
