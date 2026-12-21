@@ -603,7 +603,7 @@ fn collect_candidate_inputs(
 /// Whether a top-level engine-output filename is a coverage input rather than a
 /// crash artifact or engine bookkeeping file.
 fn is_coverage_input_name(name: &str) -> bool {
-    const ARTIFACT_PREFIXES: &[&str] = &["crash-", "leak-", "timeout-", "oom-"];
+    const ARTIFACT_PREFIXES: &[&str] = &["crash-", "leak-", "timeout-", "oom-", "slow-unit-"];
     const BOOKKEEPING: &[&str] = &[
         "fuzzer_stats",
         "fuzzer_setup",
