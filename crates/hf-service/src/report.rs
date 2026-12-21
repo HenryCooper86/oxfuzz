@@ -345,6 +345,8 @@ pub struct Labels {
     pub remediation_heading: &'static str,
     pub verification_heading: &'static str,
     pub verification_text: &'static str,
+    /// The verification step where no sanitizer build exists to rebuild.
+    pub verification_text_managed: &'static str,
     // Recommendations. `{name}` slots are filled by the renderer with data.
     pub recommendations_section: &'static str,
     /// `{n}` finding number, `{severity}`, `{cwe}`, `{name}`, `{location}`, `{step}`.
@@ -542,6 +544,10 @@ impl Labels {
                                 reproducer in the sandbox: the fixed build must no longer \
                                 crash. Keep the reproducer in the regression corpus so the \
                                 bug cannot return unnoticed.",
+            verification_text_managed: "Replay this finding's reproducer in the sandbox \
+                                        against the fixed code: it must no longer fail. \
+                                        Keep the reproducer in the regression corpus so \
+                                        the bug cannot return unnoticed.",
             recommendations_section: "Recommendations",
             rec_fix_finding: "Fix Finding {n} ({severity}, {cwe} {name}) at {location}: {step}",
             rec_more_findings: "Fix the remaining {n} finding(s) in the order of the findings \
@@ -766,6 +772,9 @@ impl Labels {
             verification_text: "使用相同的消毒器重新构建，并在沙箱中回放该发现项的复现输入：\
                                 修复后的构建不应再崩溃。将复现输入保留在回归语料库中，\
                                 以免该缺陷再次出现而不被察觉。",
+            verification_text_managed: "在沙箱中针对修复后的代码回放该发现项的复现输入：\
+                                        不应再失败。将复现输入保留在回归语料库中，\
+                                        以免该缺陷再次出现而不被察觉。",
             recommendations_section: "修复建议与后续工作",
             rec_fix_finding: "修复发现项 {n}（{severity}，{cwe} {name}，位置 {location}）：{step}",
             rec_more_findings: "按发现项表格的顺序修复其余 {n} 个发现项，并遵循各自的修复方法。",
@@ -1342,12 +1351,14 @@ fn render_run(md: &mut String, data: &ReportData, labels: &Labels) {
         let _ = writeln!(md, "| {} | {} |", labels.row_duration, human_duration(secs));
     }
     if let Some(cfg) = &r.config {
-        let _ = writeln!(
-            md,
-            "| {} | {} |",
-            labels.row_sanitizer,
-            cfg.sanitizer.as_str()
-        );
+        if guidance::builds_with_sanitizer(r.engine) {
+            let _ = writeln!(
+                md,
+                "| {} | {} |",
+                labels.row_sanitizer,
+                cfg.sanitizer.as_str()
+            );
+        }
         if let Some(d) = cfg.duration {
             let budget = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
             let _ = writeln!(md, "| {} | {} |", labels.row_budget, human_duration(budget));
@@ -2001,7 +2012,7 @@ fn render_crash_detail(md: &mut String, data: &ReportData, n: usize, c: &Crash, 
             let _ = writeln!(md);
         }
     }
-    guidance::render_finding_guidance(md, c, labels);
+    guidance::render_finding_guidance(md, c, guidance::reports_sanitizer_build(data), labels);
     let _ = writeln!(md);
 }
 
@@ -2296,6 +2307,85 @@ mod ensure_required_evidence_tests {
         );
         run.crash_count = Some(count);
         run
+    }
+
+    /// A finished one-minute run of `engine`, recorded with the sanitizer
+    /// every run configuration defaults to.
+    fn finished_run(engine: hf_core::engine::EngineKind) -> hf_storage::RunRecord {
+        let mut run =
+            hf_storage::RunRecord::new("libfoo".to_owned(), engine, None, chrono::Utc::now());
+        run.status = hf_storage::RunStatus::Done;
+        run.ended_at = Some(run.started_at + chrono::Duration::seconds(60));
+        run.crash_count = Some(1);
+        run.config = Some(
+            serde_json::from_value(serde_json::json!({
+                "harness_id": uuid::Uuid::new_v4(),
+                "engine": engine,
+                "duration": { "secs": 60, "nanos": 0 },
+                "max_mem_mb": 2048,
+                "max_cpus": 1,
+                "seed_corpus": null,
+                "sanitizer": hf_core::target::Sanitizer::Address,
+                "env": [],
+                "extra_args": [],
+            }))
+            .unwrap(),
+        );
+        run
+    }
+
+    /// The report of a Python target (the Atheris example library) said the
+    /// campaign "used `AddressSanitizer` only", advised an
+    /// `UndefinedBehaviorSanitizer` build, and told the reader to rebuild with
+    /// the same sanitizer. Nothing in a Python, Go, JVM or JavaScript run is
+    /// built with one.
+    #[test]
+    fn a_managed_language_report_does_not_speak_of_sanitizer_builds() {
+        use hf_core::engine::EngineKind;
+        for engine in [
+            EngineKind::Atheris,
+            EngineKind::GoNative,
+            EngineKind::Jazzer,
+            EngineKind::JazzerJs,
+        ] {
+            for labels in [Labels::english(), Labels::chinese()] {
+                let mut report = data(vec![crash(CrashOrigin::Target, true)]);
+                report.run = Some(finished_run(engine));
+                let markdown = render_markdown(&report, &labels);
+                for wrong in [
+                    "UndefinedBehaviorSanitizer",
+                    labels.verification_text,
+                    labels.row_sanitizer,
+                ] {
+                    assert!(
+                        !markdown.contains(wrong),
+                        "{engine:?} report says {wrong:?}:\n{markdown}"
+                    );
+                }
+                assert!(
+                    markdown.contains(labels.verification_text_managed),
+                    "{markdown}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_sanitizer_built_report_keeps_its_sanitizer_row_and_advice() {
+        let labels = Labels::english();
+        let mut report = data(vec![crash(CrashOrigin::Target, true)]);
+        report.run = Some(finished_run(hf_core::engine::EngineKind::LibFuzzer));
+        let markdown = render_markdown(&report, &labels);
+        assert!(markdown.contains("| Sanitizer | address |"), "{markdown}");
+        assert!(
+            markdown.contains(labels.rec_sanitizer_address_only),
+            "{markdown}"
+        );
+        assert!(markdown.contains(labels.verification_text), "{markdown}");
+        assert!(
+            !markdown.contains(labels.verification_text_managed),
+            "{markdown}"
+        );
     }
 
     /// A run whose every crash was triaged as a harness defect has been

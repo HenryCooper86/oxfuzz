@@ -115,7 +115,12 @@ pub(crate) fn weakness_label(crash: &Crash) -> String {
 
 /// Weakness and severity bullets, then impact, remediation, and verification
 /// for one finding.
-pub(super) fn render_finding_guidance(md: &mut String, crash: &Crash, labels: &Labels) {
+pub(super) fn render_finding_guidance(
+    md: &mut String,
+    crash: &Crash,
+    sanitizer_build: bool,
+    labels: &Labels,
+) {
     let class = classify(crash);
     let text = guidance(class, labels.language);
     let _ = writeln!(md);
@@ -130,8 +135,34 @@ pub(super) fn render_finding_guidance(md: &mut String, crash: &Crash, labels: &L
     let _ = writeln!(
         md,
         "**{}** {}",
-        labels.verification_heading, labels.verification_text
+        labels.verification_heading,
+        if sanitizer_build {
+            labels.verification_text
+        } else {
+            labels.verification_text_managed
+        }
     );
+}
+
+/// Whether a run of `engine` executes a native build made with the sanitizer
+/// its configuration names. Every run configuration carries a sanitizer, and
+/// the engines for Go, Python, the JVM and JavaScript, and the kernel engine,
+/// build nothing with it: a Python report said its campaign "used
+/// `AddressSanitizer` only".
+pub(super) const fn builds_with_sanitizer(engine: hf_core::engine::EngineKind) -> bool {
+    use hf_core::engine::EngineKind;
+    matches!(
+        engine,
+        EngineKind::AflPlusPlus | EngineKind::Honggfuzz | EngineKind::LibFuzzer
+    )
+}
+
+/// The same for the run a report describes. A report without a run keeps the
+/// native wording.
+pub(super) fn reports_sanitizer_build(data: &ReportData) -> bool {
+    data.run
+        .as_ref()
+        .is_none_or(|run| builds_with_sanitizer(run.engine))
 }
 
 /// The prioritized next steps for the campaign.
@@ -237,7 +268,12 @@ pub(super) fn render_recommendations(
                 );
             }
         }
-        match run.config.as_ref().map(|config| config.sanitizer) {
+        let sanitizer = run
+            .config
+            .as_ref()
+            .filter(|_| builds_with_sanitizer(run.engine))
+            .map(|config| config.sanitizer);
+        match sanitizer {
             Some(Sanitizer::Address) => items.push(labels.rec_sanitizer_address_only.to_owned()),
             Some(Sanitizer::None) => items.push(labels.rec_sanitizer_none.to_owned()),
             _ => {}

@@ -628,8 +628,8 @@ const fn english(class: WeaknessClass) -> Guidance {
         W::UncaughtException => (
             "A runtime panic or uncaught exception terminates the process: a denial of service.",
             &[
-                "Handle the error the panic reports (index, unwrap, type assertion) and return it to the caller.",
-                "Validate input before operations that panic on invalid values.",
+                "Handle the failure the panic or exception reports (an out-of-range index, a missing key, a failed conversion) and return an error to the caller.",
+                "Validate input before operations that panic or throw on invalid values.",
             ],
         ),
         W::PathTraversal => (
@@ -877,8 +877,8 @@ const fn chinese(class: WeaknessClass) -> Guidance {
         W::UncaughtException => (
             "运行时 panic 或未捕获的异常使进程终止：拒绝服务。",
             &[
-                "处理 panic 报告的错误（索引、unwrap、类型断言），并将其返回给调用方。",
-                "在会因非法值而 panic 的操作之前校验输入。",
+                "处理 panic 或异常报告的失败（索引越界、键不存在、转换失败），并向调用方返回错误。",
+                "在会因非法值而 panic 或抛出异常的操作之前校验输入。",
             ],
         ),
         W::PathTraversal => (
