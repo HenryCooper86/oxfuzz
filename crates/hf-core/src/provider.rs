@@ -474,15 +474,6 @@ pub struct RouteRequest {
 }
 
 impl RouteRequest {
-    /// Route requiring all of `tags`, at normal priority.
-    #[must_use]
-    pub fn with_tags(tags: &[&str]) -> Self {
-        Self {
-            required_tags: tags.iter().map(|t| (*t).to_owned()).collect(),
-            ..Self::default()
-        }
-    }
-
     /// Route that softly prefers providers carrying all of `tags`, falling back
     /// to any eligible provider when none match.
     #[must_use]

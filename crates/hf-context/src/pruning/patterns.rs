@@ -1,7 +1,6 @@
 //! Shared detection patterns for context pruning.
 //!
-//! Constants and helper functions used by both post-turn `PruningDetector`
-//! (operating on `ChatMessageRecord`) and intra-turn `IntraTurnPruner`
+//! Constants and helper functions used by the intra-turn `IntraTurnPruner`
 //! (operating on `Vec<Message>`).
 
 /// Error indicator patterns in tool result content.

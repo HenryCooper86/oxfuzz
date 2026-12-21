@@ -805,8 +805,7 @@ impl Agent {
     /// Prune dead tool-call branches (failed, empty, or repeated) from the
     /// assembled conversation via `hf-context`'s intra-turn pruner -- the only
     /// pruner operating on an in-memory `Vec<Message>`, which is the shape this
-    /// loop has (the store-backed `PruningEngine`/`ProgressivePruning` need a
-    /// `ChatMessageStore` and a subagent delegator this layer does not have).
+    /// loop has.
     /// Runs before [`Self::maybe_compact`] because it costs no model call;
     /// compaction stays the last resort when pruning alone cannot fit the
     /// budget. Gated on the same budget check as compaction, so under-budget

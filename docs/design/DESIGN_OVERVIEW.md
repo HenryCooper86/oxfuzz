@@ -53,7 +53,7 @@ all under human-in-the-loop supervision.
 | Service orchestration | hf-service | - | service-orchestration-design.md |
 | Durable one-time schedule occurrences | hf-scheduler + hf-storage + hf-service | `OneTimeOccurrence`, `OneTimeRecoveryView` | portfolio-campaigns.md + service-orchestration-design.md + DATABASE_SCHEMA.md |
 | Recurring schedule recovery | hf-scheduler + hf-service | `RecoveryCheckpoint`, checked checkpoint completion | portfolio-campaigns.md |
-| Agent loop | hf-agent | `AgentDelegator` | agent-prompt-security-design.md |
+| Agent loop | hf-agent | `Agent`, `AgentBackend` | agent-prompt-security-design.md |
 | Web API security / transport | hf-web | - | web-api-security-design.md |
 | Remediation handoff | hf-crash + hf-service | versioned remediation DTO | proof-carrying-campaign-intelligence.md |
 | Patch verification | hf-service + hf-crash + hf-storage | durable remediation operation and exact sandbox evidence | patch-to-proof-design.md |
