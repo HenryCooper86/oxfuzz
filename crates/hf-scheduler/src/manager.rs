@@ -678,6 +678,21 @@ impl SchedulerManager {
         changed
     }
 
+    /// Put the enabled flag back after a [`Self::pause`] or [`Self::resume`]
+    /// could not be saved, without touching the cursor a fire may have
+    /// advanced in the meantime.
+    pub async fn restore_enabled(&self, id: &str, enabled: bool) -> bool {
+        let mut store = self.store.lock().await;
+        let changed = store.restore_enabled(id, enabled);
+        let schedule = changed.then(|| store.get(id).cloned()).flatten();
+        drop(store);
+        if let Some(schedule) = &schedule {
+            let persistence = self.persistence.lock().await.clone();
+            Self::persist_schedule_definition(persistence.as_ref(), schedule).await;
+        }
+        changed
+    }
+
     /// Get a clone of a schedule by ID.
     pub async fn get_schedule(&self, id: &str) -> Option<Schedule> {
         let store = self.store.lock().await;
@@ -3952,6 +3967,32 @@ mod tests {
         .await;
         assert!(mgr.remove("s1").await);
         assert!(mgr.get_schedule("s1").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn restoring_the_enabled_flag_keeps_a_cursor_advanced_since() {
+        let mgr = SchedulerManager::with_defaults();
+        let earlier = Utc::now() - chrono::Duration::minutes(10);
+        let later = Utc::now();
+        let mut schedule = Schedule::new(
+            "s1",
+            "S1",
+            TriggerConfig::Interval { interval_secs: 60 },
+            "wf",
+        );
+        schedule.last_fire = Some(earlier);
+        mgr.register(schedule.clone()).await;
+        assert!(mgr.pause("s1").await);
+
+        // A fire moves the cursor while the pause is being saved.
+        let mut advanced = mgr.get_schedule("s1").await.unwrap();
+        advanced.last_fire = Some(later);
+        mgr.register(advanced).await;
+        assert!(mgr.restore_enabled("s1", true).await);
+
+        let restored = mgr.get_schedule("s1").await.unwrap();
+        assert!(restored.enabled);
+        assert_eq!(restored.last_fire, Some(later));
     }
 
     #[tokio::test]

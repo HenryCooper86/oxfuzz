@@ -253,6 +253,19 @@ impl ScheduleStore {
         }
     }
 
+    /// Set only the enabled flag, leaving the cursor and trigger untouched.
+    ///
+    /// For undoing a [`Self::set_enabled`] whose result could not be saved: a
+    /// fire may have moved the cursor since, and that must stay.
+    pub fn restore_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        let Some(schedule) = self.schedules.iter_mut().find(|s| s.id == id) else {
+            return false;
+        };
+        schedule.enabled = enabled;
+        self.notify_change();
+        true
+    }
+
     /// Remove a schedule.
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.schedules.len();

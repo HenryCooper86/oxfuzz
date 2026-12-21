@@ -3809,7 +3809,10 @@ impl CampaignScheduler {
         if ok {
             if let Err(error) = self.persist().await {
                 if let Some(previous) = previous {
-                    self.manager.register(previous).await;
+                    // Only the flag: a fire may have advanced the cursor since
+                    // the snapshot, and restoring the whole schedule would
+                    // replay that occurrence.
+                    self.manager.restore_enabled(id, previous.enabled).await;
                 }
                 return Err(error.into());
             }
