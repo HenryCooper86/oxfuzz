@@ -114,12 +114,12 @@ export function StatusBar() {
         {activeEngine && (
           <span className="flex items-center gap-1.5" style={{ color: "var(--accent)" }}>
             <span className="hf-status-dot" data-state="running" />
-            Fuzzing: {ENGINES.find((e) => e.runId === activeEngine)?.label ?? activeEngine}
+            {translate("status.fuzzing", { engine: ENGINES.find((e) => e.runId === activeEngine)?.label ?? activeEngine })}
           </span>
         )}
         {cost && cost.cost_usd > 0 && (
           <span
-            title={`LLM spend this session: $${cost.cost_usd.toFixed(4)} · ${cost.calls} calls · ${(cost.input_tokens + cost.output_tokens).toLocaleString()} tokens`}
+            title={translate("status.llmSpend", { cost: cost.cost_usd.toFixed(4), calls: cost.calls, tokens: (cost.input_tokens + cost.output_tokens).toLocaleString() })}
           >
             ${cost.cost_usd.toFixed(2)}
           </span>

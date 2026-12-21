@@ -104,13 +104,14 @@ function NavButton({
 
 /** Library row that opens the embedded in-app DefectDojo view. */
 function DefectDojoButton({ active, onOpen }: { active: boolean; onOpen: () => void }) {
+  const { t } = useI18n();
   return (
     <NavRow
       icon={<ShieldCheck size={16} />}
       label="DefectDojo"
       active={active}
       onClick={onOpen}
-      title="Open DefectDojo in the app"
+      title={t("sidebar.openDefectDojo")}
     />
   );
 }

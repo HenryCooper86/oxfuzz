@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { I18nContext } from "../i18nContext";
 
 interface Props {
   children: ReactNode;
@@ -37,12 +38,16 @@ export class ErrorBoundary extends Component<Props, State> {
     const { error } = this.state;
     if (!error) return this.props.children;
     return (
+      <I18nContext.Consumer>{(i18n) => {
+        // The boundary can sit above or outside the provider; fall back to English there.
+        const t = (key: string, fallback: string) => i18n?.t(key) ?? fallback;
+        return (
       <div className="flex-1 flex items-center justify-center" style={{ padding: "var(--space-xl)" }}>
         <div
           className="surface-card flex flex-col items-center gap-3 text-center"
           style={{ padding: "var(--space-xl)", maxWidth: 480 }}
         >
-          <span className="text-sm font-semibold">Something went wrong in this view</span>
+          <span className="text-sm font-semibold">{t("ui.viewError", "Something went wrong in this view")}</span>
           <p className="text-xs text-text-muted" style={{ overflowWrap: "anywhere" }}>
             {error.message || String(error)}
           </p>
@@ -51,10 +56,12 @@ export class ErrorBoundary extends Component<Props, State> {
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md"
             style={{ background: "var(--accent)", color: "var(--accent-contrast)", border: "none", cursor: "pointer" }}
           >
-            {this.props.recoveryAction?.label ?? "Reload view"}
+            {this.props.recoveryAction?.label ?? t("ui.reloadView", "Reload view")}
           </button>
         </div>
       </div>
+        );
+      }}</I18nContext.Consumer>
     );
   }
 }
