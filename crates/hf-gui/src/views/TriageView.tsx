@@ -1,3 +1,4 @@
+import { scanRun } from "../lib/scanRun";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fileRowName, isRedactedPath } from "../lib/publicPaths";
 import { groupFindings } from "../lib/findingGroups";
@@ -97,9 +98,10 @@ function ScopedTriageView({ embedded, initialRunId, onNavigate }: { embedded: bo
   const isKernelRun = lastEngine === "syzkaller";
 
   const [hasRuns, setHasRuns] = useState<boolean | null>(null);
-  // Crash artifacts the project's runs retained. They become findings only
-  // after a scan, so an empty queue beside a nonzero count needs a scan, not
-  // a different filter.
+  // Crashes the engine reported for the run a scan will read. They become
+  // findings only after a scan, so an empty queue beside a nonzero count needs
+  // a scan, not a different filter. Other runs are not counted: the scan does
+  // not read them.
   const [retainedCrashes, setRetainedCrashes] = useState(0);
   useEffect(() => {
     let active = true;
@@ -107,13 +109,14 @@ function ScopedTriageView({ embedded, initialRunId, onNavigate }: { embedded: bo
     void getTransport().invoke<RunHistoryItem[]>("run_history", { project: activeProject }).then(runs => {
       if (!active || !Array.isArray(runs)) return;
       setHasRuns(runs.length > 0);
-      setRetainedCrashes(runs.reduce((total, run) => total + (Number.isFinite(run.crashes) ? run.crashes : 0), 0));
+      const scanned = scanRun(runs, scanTarget);
+      setRetainedCrashes(scanned && Number.isFinite(scanned.crashes) ? scanned.crashes : 0);
     }).catch(() => {
       // Findings remain usable if the optional empty-state history check fails.
       if (active) { setHasRuns(null); setRetainedCrashes(0); }
     });
     return () => { active = false; };
-  }, [activeProject, reloadVersion, summary]);
+  }, [activeProject, reloadVersion, summary, scanTarget]);
 
   // Whether the project has any finding at all, asked only when the filtered
   // queue is empty beside retained crashes: resolved findings also empty the
