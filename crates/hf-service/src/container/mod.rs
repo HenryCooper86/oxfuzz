@@ -2081,7 +2081,8 @@ pub struct CampaignOutcome {
     /// `None` when no iteration's engine reported a hang count.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hangs: Option<u64>,
-    /// Why the final campaign iteration stopped.
+    /// The most severe way any iteration stopped: cancelled, then timed out,
+    /// then completed.
     pub termination: hf_core::runtime::CommandTermination,
     /// When the campaign plateaued on coverage without finding a crash, the
     /// result of the automatic targeted-refinement *proposal*. The refined

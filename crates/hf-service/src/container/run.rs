@@ -310,6 +310,22 @@ fn userspace_harness_binary(workspace: &Path, target: &str) -> Result<PathBuf, C
     Ok(binary)
 }
 
+/// The more severe of two iteration endings: a cancellation outranks a
+/// wall-clock expiry, which outranks a normal exit. A campaign reports the
+/// worst ending any of its iterations had, so a timed-out first iteration is
+/// not hidden by a clean last one.
+fn worse_termination(
+    earlier: hf_core::runtime::CommandTermination,
+    later: hf_core::runtime::CommandTermination,
+) -> hf_core::runtime::CommandTermination {
+    use hf_core::runtime::CommandTermination::{Cancelled, Completed, TimedOut};
+    match (earlier, later) {
+        (Cancelled, _) | (_, Cancelled) => Cancelled,
+        (TimedOut, _) | (_, TimedOut) => TimedOut,
+        (Completed, Completed) => Completed,
+    }
+}
+
 fn verify_current_run_harness(
     target: &str,
     resolved: &crate::config::ResolvedFuzzingRun,
@@ -2275,7 +2291,7 @@ impl ServiceContainer {
                     AiPolicy::Auto,
                 )
                 .await?;
-            termination = summary.termination;
+            termination = worse_termination(termination, summary.termination);
             edges = edges.max(summary.edges);
             // Hang findings are per run; the campaign total sums its
             // iterations. Engines that never report a hang count keep `None`.
@@ -2291,7 +2307,7 @@ impl ServiceContainer {
                 auto_reverts += 1;
             }
 
-            if termination == hf_core::runtime::CommandTermination::Cancelled {
+            if summary.termination == hf_core::runtime::CommandTermination::Cancelled {
                 break;
             }
 
@@ -5058,5 +5074,24 @@ mod cumulative_rate_tests {
             Some(100.0)
         );
         assert_eq!(rate.peak, Some(200.0));
+    }
+}
+
+#[cfg(test)]
+mod campaign_termination_tests {
+    use super::worse_termination;
+    use hf_core::runtime::CommandTermination::{Cancelled, Completed, TimedOut};
+
+    #[test]
+    fn a_timed_out_iteration_is_not_hidden_by_a_later_clean_one() {
+        assert_eq!(worse_termination(TimedOut, Completed), TimedOut);
+        assert_eq!(worse_termination(Completed, TimedOut), TimedOut);
+        assert_eq!(worse_termination(Completed, Completed), Completed);
+    }
+
+    #[test]
+    fn a_cancellation_outranks_every_other_ending() {
+        assert_eq!(worse_termination(TimedOut, Cancelled), Cancelled);
+        assert_eq!(worse_termination(Cancelled, Completed), Cancelled);
     }
 }
