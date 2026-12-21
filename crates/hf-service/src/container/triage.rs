@@ -1973,7 +1973,8 @@ impl ServiceContainer {
     /// the persisted crashes for the project's latest run; falls back to crash
     /// inputs staged under the run output directory. Requires a compiled
     /// harness binary, which must be the smoke-qualified build of the active
-    /// revision when one is recorded.
+    /// revision when one is recorded. A crash whose input is gone is in the
+    /// result as not checked.
     ///
     /// # Errors
     /// Returns `ClassifiedError` if the harness is missing or the action is
@@ -2046,7 +2047,16 @@ impl ServiceContainer {
             });
         let mut results = Vec::with_capacity(inputs.len());
         for (crash_id, input) in inputs {
+            // Named in the result rather than skipped: a check that replayed
+            // nothing must not read as one that found nothing still crashing.
             if !is_regular_file(&input) {
+                results.push(RegressionResult {
+                    crash_id,
+                    input: input.display().to_string(),
+                    still_crashes: false,
+                    verified: false,
+                    summary: "crash input is missing or not a regular file; not checked".to_owned(),
+                });
                 continue;
             }
             let binary = workspace.join(harness_binary_name(target));

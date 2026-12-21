@@ -2123,6 +2123,8 @@ pub struct RegressionResult {
     /// True if the input still triggers a crash (a regression / unfixed bug).
     pub still_crashes: bool,
     /// Whether the sandbox replay completed; this does not verify a patch.
+    /// `false` also for a crash whose input could not be checked at all, which
+    /// the summary says.
     pub verified: bool,
     /// A short trace/summary line from the replay.
     pub summary: String,

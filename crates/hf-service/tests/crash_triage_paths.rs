@@ -2569,3 +2569,50 @@ async fn a_regression_replay_refuses_an_active_revision_never_smoke_qualified() 
         "nothing replayed"
     );
 }
+
+#[tokio::test]
+async fn a_stored_crash_whose_input_is_gone_is_reported_as_not_checked() {
+    // "0 still crashing" must not be what a check that replayed nothing says.
+    let fixture = regression_fixture("regress-missing-input", true, RUN_BINARY).await;
+    let target_id = fixture
+        .store
+        .list_all_targets()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|target| target.symbol == fixture.symbol)
+        .unwrap()
+        .id;
+    let crash = hf_core::crash::Crash {
+        control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
+        reproduction: None,
+        id: Uuid::new_v4(),
+        run_id: fixture.run_id,
+        target_id,
+        input_path: fixture.project.join("deleted-crash-input"),
+        stack_signature: "sig".to_owned(),
+        kind: CrashKind::Asan,
+        summary: "overflow".to_owned(),
+        minimized: false,
+        bug_report: None,
+        casr: None,
+        origin: hf_core::crash::CrashOrigin::Target,
+    };
+    fixture.store.upsert_crash(&crash).await.unwrap();
+    let runtime = Arc::new(RegressionReplays::default());
+
+    let results = regress(&fixture, &runtime).await.unwrap();
+
+    assert_eq!(results.len(), 1, "the unchecked crash is in the result");
+    assert_eq!(results[0].crash_id, crash.id.to_string());
+    assert!(!results[0].verified);
+    assert!(!results[0].still_crashes);
+    assert!(
+        results[0].summary.contains("not checked"),
+        "{}",
+        results[0].summary
+    );
+    assert!(runtime.images.lock().unwrap().is_empty());
+}
