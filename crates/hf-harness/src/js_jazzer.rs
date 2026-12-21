@@ -847,21 +847,10 @@ fn guarded_call(call: &str, target: &JsTarget) -> String {
     )
 }
 
-/// The harness for a discovered candidate, with Jazzer.js's default filters:
-/// the project's own code is instrumented and no package is.
-///
-/// # Errors
-/// See [`target_of`].
-pub fn template(
-    candidate: &TargetCandidate,
-    target_source: &str,
-) -> Result<String, ClassifiedError> {
-    Ok(render(&target_of(candidate, target_source)?))
-}
-
 /// The harness for a discovered candidate of the project whose manifest text
-/// is `manifest`: [`template`], also instrumenting the packages the manifest
-/// names ([`instrumented_packages`]).
+/// is `manifest`: Jazzer.js's default filters (the project's own code is
+/// instrumented), plus the packages the manifest names
+/// ([`instrumented_packages`]).
 ///
 /// # Errors
 /// See [`target_of`].
@@ -1046,6 +1035,14 @@ pub fn build_command(source: &str, output_name: &str) -> Result<BuildCommand, Cl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The harness with Jazzer.js's default filters and no manifest.
+    fn template(
+        candidate: &TargetCandidate,
+        target_source: &str,
+    ) -> Result<String, ClassifiedError> {
+        Ok(render(&target_of(candidate, target_source)?))
+    }
     use hf_core::target::{InputSurface, Sanitizer, SourceLocation, TargetKind, TargetLanguage};
     use hf_engine::jazzerjs::PackageName;
 
