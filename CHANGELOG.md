@@ -18,6 +18,11 @@ retain only the current release; older entries remain here as the record.
 
 ### Changed
 
+- The guardrails layer no longer carries its deny guards, advisors and
+  callback gate. Nothing installed them, so every action was already decided
+  by the policy and the approval gate alone, and that is unchanged. Work
+  restored after a restart still waits for the scheduler to be armed.
+
 - A JavaScript harness instruments the packages the project's `package.json`
   names as dependencies, not only the project's own code. A function that hands
   its input to a package was fuzzed without coverage of the code that reads it.
