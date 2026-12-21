@@ -96,6 +96,48 @@ pub(crate) struct CampaignRunLimits {
     pub(crate) time: Option<std::time::Duration>,
 }
 
+/// A campaign that stopped on an error, with the fuzzing it had already done.
+///
+/// The scheduler charges that work to the schedule's budget; an error alone
+/// would let a campaign that fuzzed for hours before its triage failed cost
+/// nothing.
+#[derive(Debug)]
+pub(crate) struct CampaignFailure {
+    pub(crate) error: ClassifiedError,
+    /// Iterations whose fuzzing step finished before the error.
+    pub(crate) iterations_run: usize,
+}
+
+impl CampaignFailure {
+    /// The error alone, for callers with no budget to charge. The work the
+    /// campaign had done is logged so it is not lost.
+    fn into_error(self) -> ClassifiedError {
+        if self.iterations_run > 0 {
+            tracing::warn!(
+                iterations_run = self.iterations_run,
+                "campaign stopped on an error after fuzzing"
+            );
+        }
+        self.error
+    }
+}
+
+impl std::fmt::Display for CampaignFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl From<ClassifiedError> for CampaignFailure {
+    /// An error raised before any iteration fuzzed.
+    fn from(error: ClassifiedError) -> Self {
+        Self {
+            error,
+            iterations_run: 0,
+        }
+    }
+}
+
 fn notify_run_subscriber(callback: impl FnOnce()) {
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)).is_err() {
         tracing::warn!("fuzz run subscriber panicked");
@@ -2079,6 +2121,7 @@ impl ServiceContainer {
             &sink,
         )
         .await
+        .map_err(CampaignFailure::into_error)
     }
 
     /// Like [`Self::run_campaign`], but reports campaign-level progress:
@@ -2126,6 +2169,7 @@ impl ServiceContainer {
             on_progress,
         )
         .await
+        .map_err(CampaignFailure::into_error)
     }
 
     pub(crate) async fn run_campaign_with_limits(
@@ -2142,7 +2186,7 @@ impl ServiceContainer {
         seed: Option<u64>,
         limits: CampaignRunLimits,
         on_progress: &(dyn Fn(FuzzProgress) + Send + Sync),
-    ) -> Result<CampaignOutcome, ClassifiedError> {
+    ) -> Result<CampaignOutcome, CampaignFailure> {
         // A language without a harness build path can never have the promoted
         // harness a campaign requires; refuse before target selection so the
         // failure names the capability gap rather than "compile the harness
@@ -2153,7 +2197,8 @@ impl ServiceContainer {
                 "harness generation is not yet available for {} targets; harnessable languages: {}",
                 lang.as_str(),
                 TargetLanguage::harnessable_ids()
-            )));
+            ))
+            .into());
         }
         // Likewise for an engine that does not run the language: no harness
         // of that language can exist under it, so name the engine that does.
@@ -2169,7 +2214,8 @@ impl ServiceContainer {
                 "engine '{}' cannot drive {} targets{driver}",
                 engine.as_str(),
                 lang.as_str()
-            )));
+            ))
+            .into());
         }
         let started = tokio::time::Instant::now();
         let project_root = canonical_project_root(project)?;
@@ -2235,7 +2281,8 @@ impl ServiceContainer {
         if harness.language != lang || harness.status != HarnessStatus::Promoted {
             return Err(ClassifiedError::Validation(format!(
                 "campaign target '{target}' needs a smoke-qualified, explicitly promoted {lang:?} harness"
-            )));
+            ))
+            .into());
         }
         self.verify_harness_build_inputs(project, &harness, true)
             .await?;
@@ -2290,7 +2337,11 @@ impl ServiceContainer {
                     None,
                     AiPolicy::Auto,
                 )
-                .await?;
+                .await
+                .map_err(|error| CampaignFailure {
+                    error,
+                    iterations_run: iterations - 1,
+                })?;
             termination = worse_termination(termination, summary.termination);
             edges = edges.max(summary.edges);
             // Hang findings are per run; the campaign total sums its
@@ -2313,7 +2364,11 @@ impl ServiceContainer {
 
             let triaged = self
                 .triage_run(project, &target, summary.run_id, AiPolicy::Auto)
-                .await?;
+                .await
+                .map_err(|error| CampaignFailure {
+                    error,
+                    iterations_run: iterations,
+                })?;
             crashes = triaged.len();
             // Swallowed: feeding this iteration's crash reproducers back
             // into the corpus is enrichment, not the campaign's result --
@@ -5093,5 +5148,30 @@ mod campaign_termination_tests {
     fn a_cancellation_outranks_every_other_ending() {
         assert_eq!(worse_termination(TimedOut, Cancelled), Cancelled);
         assert_eq!(worse_termination(Cancelled, Completed), Cancelled);
+    }
+}
+
+#[cfg(test)]
+mod campaign_failure_tests {
+    use super::CampaignFailure;
+    use hf_core::error::ClassifiedError;
+
+    #[test]
+    fn an_error_before_any_iteration_carries_no_work() {
+        let failure = CampaignFailure::from(ClassifiedError::Validation("no target".to_owned()));
+        assert_eq!(failure.iterations_run, 0);
+    }
+
+    #[test]
+    fn a_failure_prints_as_its_error_so_callers_keep_their_message() {
+        let failure = CampaignFailure {
+            error: ClassifiedError::Validation("triage failed".to_owned()),
+            iterations_run: 2,
+        };
+        assert_eq!(failure.to_string(), failure.error.to_string());
+        assert_eq!(
+            failure.into_error().to_string(),
+            "validation error: triage failed"
+        );
     }
 }
