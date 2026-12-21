@@ -1869,6 +1869,28 @@ impl FuzzCampaignDispatcher {
         })
     }
 
+    /// Record a failed fire, best-effort: charge the fuzzing it did before it
+    /// failed to the schedule's budget, and move the rotation on so the next
+    /// fire tries another target. A campaign that fuzzed for hours before its
+    /// triage failed would otherwise cost the budget nothing and fire forever.
+    ///
+    /// A persistence failure here is logged rather than masking the original
+    /// campaign failure.
+    fn record_failed_fire(&self, schedule_id: &str, iterations_run: usize, elapsed: Duration) {
+        if iterations_run == 0 {
+            self.advance_rotation_after_failure(schedule_id);
+            return;
+        }
+        if let Err(error) =
+            self.state
+                .record_failure_after_fuzzing(schedule_id, iterations_run, elapsed)
+        {
+            tracing::warn!(
+                "could not persist the fuzzing of a failed fire on {schedule_id}: {error}"
+            );
+        }
+    }
+
     /// Advance the target-rotation cursor after a failed fire, best-effort.
     ///
     /// A persistence failure here is logged rather than masking the original
@@ -2044,8 +2066,8 @@ impl FuzzCampaignDispatcher {
 
         // 5. Run one promoted target. A successful outcome advances the rotation
         // and charges its actual iterations/measured elapsed time; a failed fire
-        // advances the cursor only (no charge) so a target that keeps failing
-        // yields to the next instead of pinning the rotation.
+        // advances the cursor so a target that keeps failing yields to the next
+        // instead of pinning the rotation, and charges only the fuzzing it did.
         let started = tokio::time::Instant::now();
         let campaign = Box::pin(
             self.container.run_campaign_with_limits(
@@ -2150,10 +2172,10 @@ impl FuzzCampaignDispatcher {
                 })
             }
             Err(e) => {
-                // The target's harness could not build/run; advance the cursor so
-                // the next fire tries a different target rather than re-picking
-                // this one forever.
-                self.advance_rotation_after_failure(&params.schedule_id);
+                // The campaign failed: move the rotation on so the next fire
+                // tries a different target rather than re-picking this one
+                // forever, and charge whatever fuzzing ran before the failure.
+                self.record_failed_fire(&params.schedule_id, e.iterations_run, elapsed);
                 Ok(DispatchResult {
                     success: false,
                     skipped: false,
@@ -9436,6 +9458,36 @@ mod fire_outcome_tests {
         assert_eq!(notices.len(), 1, "the crash follow-up must still run");
         assert_eq!(notices[0].crashes, 2);
         assert_eq!(state.snapshot("crashing"), CampaignRuntimeState::default());
+    }
+
+    /// A campaign whose triage failed after hours of fuzzing spent that time;
+    /// the schedule's budget must count it, or the schedule never runs out.
+    #[tokio::test]
+    async fn a_fire_that_failed_after_fuzzing_charges_the_work_it_did() {
+        let root = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            CampaignStateStore::try_load(root.path().join("campaign_state.json")).unwrap(),
+        );
+        let dispatcher = FuzzCampaignDispatcher {
+            container: ServiceContainer::stubbed(),
+            state: Arc::clone(&state),
+            gate: Arc::new(ConcurrencyGate::new(1)),
+            notifier: Arc::new(Mutex::new(None)),
+            schedules: Arc::new(ScheduleFileStore::new(root.path().join("schedules.json"))),
+            manager: Weak::new(),
+        };
+
+        // Failed before any fuzzing: the rotation moves on and nothing is charged.
+        dispatcher.record_failed_fire("unbuildable", 0, Duration::from_secs(9));
+        let unbuildable = state.snapshot("unbuildable");
+        assert_eq!(unbuildable.cursor, 1);
+        assert_eq!((unbuildable.runs_done, unbuildable.secs_done), (0, 0));
+
+        // Failed after two iterations: both, and the time they took, are charged.
+        dispatcher.record_failed_fire("fuzzed", 2, Duration::from_secs(40));
+        let fuzzed = state.snapshot("fuzzed");
+        assert_eq!(fuzzed.cursor, 1, "the rotation moves on once");
+        assert_eq!((fuzzed.runs_done, fuzzed.secs_done), (2, 40));
     }
 
     #[tokio::test]

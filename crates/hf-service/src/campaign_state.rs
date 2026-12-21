@@ -208,12 +208,40 @@ impl CampaignStateStore {
     ///
     /// One campaign fire advances the target cursor once, while `iterations`
     /// charges every completed fuzz iteration and `elapsed` charges measured
-    /// wall-clock work. Failed campaign attempts never call this method. The
-    /// result of a forgotten campaign is returned but not kept.
+    /// wall-clock work. The result of a forgotten campaign is returned but
+    /// not kept.
     ///
     /// # Errors
     /// Returns an error without changing in-memory state if persistence fails.
     pub fn record_success(
+        &self,
+        id: &str,
+        iterations: usize,
+        elapsed: Duration,
+    ) -> Result<CampaignRuntimeState, StateFileError> {
+        self.charge(id, iterations, elapsed)
+    }
+
+    /// Record a campaign fire that fuzzed and then failed, atomically.
+    ///
+    /// The fuzzing was real work: its `iterations` and `elapsed` time are
+    /// charged to the budget as for a success, and the target cursor advances
+    /// once. A fire that failed before any fuzzing calls
+    /// [`Self::advance_cursor`] instead.
+    ///
+    /// # Errors
+    /// Returns an error without changing in-memory state if persistence fails.
+    pub fn record_failure_after_fuzzing(
+        &self,
+        id: &str,
+        iterations: usize,
+        elapsed: Duration,
+    ) -> Result<CampaignRuntimeState, StateFileError> {
+        self.charge(id, iterations, elapsed)
+    }
+
+    /// Advance the cursor once and charge one fire's fuzzing to the budget.
+    fn charge(
         &self,
         id: &str,
         iterations: usize,
@@ -252,8 +280,8 @@ impl CampaignStateStore {
 
     /// Advance the target-rotation cursor by one without charging fuzz progress.
     ///
-    /// Used on a failed or unrunnable fire (build failure, unparseable engine)
-    /// so a target that cannot run yields to the next target on the following
+    /// Used on a fire that failed before it fuzzed (build failure, unparseable
+    /// engine) so a target that cannot run yields to the next target on the following
     /// fire instead of pinning the cursor forever and starving the rotation.
     /// Unlike [`Self::record_success`], it leaves `runs_done`/`secs_done` intact
     /// so the budget only ever counts real work.
