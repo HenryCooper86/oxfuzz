@@ -33,16 +33,14 @@ pub fn is_test_file(file_name: &str) -> bool {
     file_name.ends_with("_test.go")
 }
 
-/// Whether `name` is a fuzz test name this path accepts: `Fuzz` followed by
-/// ASCII letters, digits, or underscores, the first of them not a lowercase
-/// letter (Go's own rule for a test name).
+/// Whether `name` is a fuzz test name this path accepts: `Fuzz` alone, or
+/// followed by ASCII letters, digits, or underscores, the first of them not a
+/// lowercase letter (Go's own rule for a test name).
 #[must_use]
 pub fn is_fuzz_test_name(name: &str) -> bool {
     name.len() <= MAX_NAME_BYTES
         && name.strip_prefix("Fuzz").is_some_and(|rest| {
-            rest.chars()
-                .next()
-                .is_some_and(|first| !first.is_ascii_lowercase())
+            !rest.starts_with(|first: char| first.is_ascii_lowercase())
                 && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         })
 }
@@ -201,7 +199,6 @@ mod tests {
         for not_a_fuzz_test in [
             // Go requires the character after `Fuzz` not to be lowercase.
             "func Fuzzy(f *testing.F) {}\n",
-            "func Fuzz(f *testing.F) {}\n",
             "func FuzzX(t *testing.T) {}\n",
             "func FuzzX(f *testing.F, extra int) {}\n",
             "func (s *Suite) FuzzX(f *testing.F) {}\n",
@@ -214,6 +211,15 @@ mod tests {
         assert!(is_fuzz_test_name("FuzzReverse"));
         assert!(is_fuzz_test_name("Fuzz_reverse"));
         assert!(is_fuzz_test_name("Fuzz2"));
+        // `go test` accepts a test named exactly `Fuzz`.
+        assert!(is_fuzz_test_name("Fuzz"));
+        assert!(!is_fuzz_test_name("Fuzzy"));
+        assert!(!is_fuzz_test_name("Reverse"));
+        let bare = fuzz_tests(
+            "func Fuzz(f *testing.F) {\n\tf.Fuzz(func(t *testing.T, data []byte) {})\n}\n",
+        );
+        assert_eq!(bare.len(), 1);
+        assert_eq!(bare[0].name, "Fuzz");
         assert!(!is_fuzz_test_name(&format!("Fuzz{}", "A".repeat(200))));
         assert!(is_test_file("reverse_test.go"));
         assert!(!is_test_file("reverse.go"));
