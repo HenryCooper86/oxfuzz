@@ -165,16 +165,7 @@ impl ServiceContainer {
             if interrupted_ids.contains(&run.id) {
                 summary.interrupted.push(run.id);
             }
-            let conditions = store
-                .campaign_health_event_conditions(run.id)
-                .await
-                .map_err(|error| ClassifiedError::Storage(error.to_string()))?;
-            if conditions.iter().any(|condition| {
-                matches!(
-                    condition.as_str(),
-                    "coverage_plateau" | "managed_invocation_missing" | "worker_stats_stale"
-                )
-            }) {
+            if self.run_is_stalled(store, &run).await? {
                 summary.stalled.push(run.id);
             }
             // A run without a harness-backed config (a kernel campaign) is
@@ -494,6 +485,64 @@ fn health_event_from_record(
         observed_at: record.observed_at,
         evidence,
     })
+}
+
+impl ServiceContainer {
+    /// Whether a campaign's retained health events still describe it as
+    /// stalled.
+    ///
+    /// A run that ended `Done` finished, so stale stats and a missing
+    /// invocation no longer describe it, and a plateau counts only when the
+    /// run ended on it.
+    async fn run_is_stalled(
+        &self,
+        store: &hf_storage::Store,
+        run: &hf_storage::RunRecord,
+    ) -> Result<bool, ClassifiedError> {
+        let conditions = store
+            .campaign_health_event_conditions(run.id)
+            .await
+            .map_err(|error| ClassifiedError::Storage(error.to_string()))?;
+        let stalled_conditions = |wanted: &[&str]| {
+            conditions
+                .iter()
+                .any(|condition| wanted.contains(&condition.as_str()))
+        };
+        if run.status != hf_storage::RunStatus::Done {
+            return Ok(stalled_conditions(&[
+                "coverage_plateau",
+                "managed_invocation_missing",
+                "worker_stats_stale",
+            ]));
+        }
+        if !stalled_conditions(&["coverage_plateau"]) {
+            return Ok(false);
+        }
+        let plateau_edges = self
+            .campaign_health_events(run.id)
+            .await?
+            .into_iter()
+            .find(|event| {
+                event.condition == crate::campaign_health::HealthCondition::CoveragePlateau
+            })
+            .and_then(|event| {
+                event
+                    .evidence
+                    .coverage_samples
+                    .last()
+                    .map(|sample| sample.edges)
+            });
+        let final_edges = store
+            .run_telemetry(run.id)
+            .await
+            .map_err(|error| ClassifiedError::Storage(error.to_string()))?
+            .and_then(|telemetry| telemetry.edges);
+        // Without both figures nothing shows the run grew past its plateau.
+        Ok(match (plateau_edges, final_edges) {
+            (Some(plateau), Some(last)) => last <= plateau,
+            _ => true,
+        })
+    }
 }
 
 async fn closeout_is_unprocessed(
@@ -843,5 +892,110 @@ mod tests {
             "{:?}",
             report.events
         );
+    }
+
+    async fn retain_plateau_and_final_edges(
+        store: &hf_storage::Store,
+        run_id: Uuid,
+        plateau_edges: u64,
+        final_edges: u64,
+    ) {
+        let observed_at = Utc::now();
+        let evidence = hf_storage::CampaignHealthEvidenceRecord {
+            schema_version: 2,
+            run_id,
+            condition: "coverage_plateau".to_owned(),
+            observed_at,
+            run_status: hf_storage::RunStatus::Running,
+            plateau_window: 3,
+            stale_progress_secs: 180,
+            disk_floor_bytes: 1,
+            coverage_samples: (0..3)
+                .map(|index| hf_storage::RetainedHealthSample {
+                    elapsed_secs: f64::from(index),
+                    edges: plateau_edges,
+                    execs: 10.0,
+                })
+                .collect(),
+            last_progress_at: None,
+            progress_stale_secs: None,
+            current_execs: None,
+            mean_execs: None,
+            peak_execs: None,
+            throughput_sample_count: 0,
+            throughput_sample_sum: 0.0,
+            managed_invocations_expected: 0,
+            managed_invocations_alive: 0,
+            free_disk_bytes: None,
+        };
+        store
+            .insert_campaign_health_event(&hf_storage::CampaignHealthEventRecord {
+                schema_version: 2,
+                id: Uuid::new_v4(),
+                run_id,
+                dedup_key: format!("{run_id}:coverage_plateau:{plateau_edges}"),
+                condition: "coverage_plateau".to_owned(),
+                severity: "warning".to_owned(),
+                detail: "plateau".to_owned(),
+                evidence_json: serde_json::to_string(&evidence).unwrap(),
+                observed_at,
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_run_telemetry(&hf_storage::RunTelemetryRecord {
+                run_id,
+                observed_at,
+                last_progress_at: Some(observed_at),
+                samples_json: "[]".to_owned(),
+                current_execs: None,
+                mean_execs: None,
+                peak_execs: None,
+                edges: Some(final_edges),
+                throughput_sample_count: 0,
+                throughput_sample_sum: 0.0,
+                managed_invocations_expected: 0,
+                managed_invocations_alive: 0,
+                free_disk_bytes: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    /// A plateau the run grew out of is history, not a stall: only a run
+    /// that ended on its plateau is listed.
+    #[tokio::test]
+    async fn a_done_run_that_outgrew_its_plateau_is_not_listed_stalled() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(directory.path()).unwrap();
+        let store = Arc::new(
+            hf_storage::Store::connect(directory.path().join("recovered.db"))
+                .await
+                .unwrap(),
+        );
+        let recovered = Uuid::from_u128(71);
+        let stuck = Uuid::from_u128(72);
+        for id in [recovered, stuck] {
+            insert_summary_run(
+                &store,
+                id,
+                &project,
+                hf_storage::RunStatus::Done,
+                hf_storage::RunKind::Campaign,
+                Utc::now() - chrono::Duration::minutes(5),
+            )
+            .await;
+        }
+        retain_plateau_and_final_edges(&store, recovered, 100, 250).await;
+        retain_plateau_and_final_edges(&store, stuck, 100, 100).await;
+        let container =
+            ServiceContainer::new(Arc::new(hf_runtime::StubRuntime), None).with_store(store);
+
+        let summary = container
+            .morning_health_summary(&project, Utc::now())
+            .await
+            .unwrap();
+
+        assert_eq!(summary.stalled, vec![stuck]);
     }
 }
