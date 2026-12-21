@@ -57,8 +57,7 @@ pub(super) fn go_failing_input(workspace: &Path, input: &Path) -> Option<GoFaili
     };
     if fuzz_directory.file_name()? != "fuzz"
         || testdata.file_name()? != "testdata"
-        || !fuzz_test.starts_with("Fuzz")
-        || !plain(fuzz_test)
+        || !hf_core::go_fuzz_test::is_fuzz_test_name(fuzz_test)
         || !plain(name)
     {
         return None;
