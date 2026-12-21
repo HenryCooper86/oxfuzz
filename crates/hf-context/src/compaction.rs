@@ -537,4 +537,34 @@ mod tests {
             "a non-shrinking summary must be retried to the bound, not accepted or retried forever"
         );
     }
+
+    /// A conversation no longer than the window kept verbatim has nothing to
+    /// compact, with or without a model.
+    #[tokio::test]
+    async fn a_conversation_inside_the_retain_window_is_left_alone() {
+        let messages = vec!["first".to_owned(), "second".to_owned()];
+
+        let result = CompactionEngine::default()
+            .compact_async_with_retain(&messages, 2)
+            .await;
+
+        assert!(result.summary.is_empty());
+        assert_eq!(result.messages_compacted, 0);
+        assert_eq!(result.tokens_saved, 0);
+        assert_eq!(result.summary_tokens, 0);
+    }
+
+    /// Without a model the asynchronous path gives what the plain one gives.
+    #[tokio::test]
+    async fn without_a_model_the_async_path_compacts_like_the_plain_one() {
+        let messages: Vec<String> = (0..6).map(|i| format!("message number {i}")).collect();
+        let engine = CompactionEngine::default();
+
+        let plain = engine.compact_with_retain(&messages, 2);
+        let result = engine.compact_async_with_retain(&messages, 2).await;
+
+        assert_eq!(result.messages_compacted, 4);
+        assert_eq!(result.messages_compacted, plain.messages_compacted);
+        assert_eq!(result.summary, plain.summary);
+    }
 }
