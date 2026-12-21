@@ -16,12 +16,7 @@ use serde::Deserialize;
 pub fn bug_report_from_response(crash: &Crash, response: &str) -> BugReport {
     let Some(report) = parse_report_json(response) else {
         return BugReport {
-            // The crash's own summary names the class and the location.
-            title: if crash.summary.trim().is_empty() {
-                legacy_fallback_title(crash)
-            } else {
-                crash.summary.clone()
-            },
+            title: title_from_crash(crash),
             summary: crash.summary.clone(),
             // The report is meant for an issue tracker: name the input, never
             // its host path.
@@ -43,8 +38,19 @@ pub fn bug_report_from_response(crash: &Crash, response: &str) -> BugReport {
             suggested_fix: None,
         };
     };
+    // The title heads a tracker issue: one line, and the crash's own when the
+    // model gave none (`null`, an empty list or blank text all parse).
+    let title = report
+        .title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     BugReport {
-        title: report.title,
+        title: if title.is_empty() {
+            title_from_crash(crash)
+        } else {
+            title
+        },
         summary: report.summary,
         repro_steps: report.repro_steps,
         stack: report.stack,
@@ -60,6 +66,16 @@ pub fn bug_report_from_response(crash: &Crash, response: &str) -> BugReport {
 #[must_use]
 pub fn is_fallback_title(crash: &Crash, title: &str) -> bool {
     title == legacy_fallback_title(crash)
+}
+
+/// The title of a report the model did not title: the crash's own summary,
+/// which names the class and the location.
+fn title_from_crash(crash: &Crash) -> String {
+    if crash.summary.trim().is_empty() {
+        legacy_fallback_title(crash)
+    } else {
+        crash.summary.clone()
+    }
 }
 
 fn legacy_fallback_title(crash: &Crash) -> String {
@@ -186,6 +202,44 @@ mod tests {
         );
         assert!(is_fallback_title(&crash, "Asan in target"));
         assert!(!is_fallback_title(&crash, "Heap overflow in decode_utf8"));
+    }
+
+    /// A model with nothing to say for the title writes `null` or an empty
+    /// list, and one that splits it writes a list. The title is posted as an
+    /// issue title, so it is one line and never empty.
+    #[test]
+    fn an_answer_without_a_title_is_titled_by_the_crash_and_a_title_is_one_line() {
+        let crash = Crash {
+            control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
+            reproduction: None,
+            id: uuid::Uuid::nil(),
+            run_id: uuid::Uuid::nil(),
+            target_id: uuid::Uuid::nil(),
+            input_path: std::path::PathBuf::from("/work/out/crash-1"),
+            stack_signature: "/work/utf8.c:31:27".to_owned(),
+            kind: hf_core::crash::CrashKind::Asan,
+            summary: "heap-buffer-overflow(read) at /work/utf8.c:31:27".to_owned(),
+            minimized: false,
+            bug_report: None,
+            casr: None,
+            origin: hf_core::crash::CrashOrigin::Target,
+        };
+        let rest = r#""summary":"s","repro_steps":"r","stack":"st","severity_guess":"low""#;
+        for title in ["null", "\"  \"", "[]"] {
+            let report = bug_report_from_response(&crash, &format!("{{\"title\":{title},{rest}}}"));
+            assert_eq!(
+                report.title, "heap-buffer-overflow(read) at /work/utf8.c:31:27",
+                "title {title}"
+            );
+            assert_eq!(report.summary, "s", "the rest of the answer is kept");
+        }
+        let report = bug_report_from_response(
+            &crash,
+            &format!("{{\"title\":[\"Heap overflow\",\" in decode_utf8 \"],{rest}}}"),
+        );
+        assert_eq!(report.title, "Heap overflow in decode_utf8");
     }
 
     #[test]
