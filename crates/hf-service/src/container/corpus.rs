@@ -1322,6 +1322,16 @@ mod resource_exhaustion_tests {
             CrashKind::Asan,
             "heap-buffer-overflow at ares_create_query.c:201"
         )));
+        // A summary is cleaned and capped on its way into a finding; its
+        // leading words are what this check reads.
+        let detail = "malloc(4294967296)\u{1b}[0m ".repeat(20);
+        let log = format!("==1== ERROR: libFuzzer: out-of-memory ({detail})\n");
+        let (_, _, summary) = hf_crash::classify(&log);
+        assert!(summary.chars().count() <= 200, "{summary}");
+        assert!(super::is_resource_exhaustion(&crash(
+            CrashKind::Other,
+            &summary
+        )));
         for (name, expected) in [
             ("oom-7c1f", true),
             ("timeout-ab", true),
