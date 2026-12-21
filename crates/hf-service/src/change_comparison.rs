@@ -240,8 +240,11 @@ impl ServiceContainer {
         }
 
         let signatures = |crashes: Vec<hf_core::crash::Crash>| {
+            // The rule SARIF and `DefectDojo` apply: a fault of the generated
+            // harness or a held crash is not a finding of the project.
             let mut list: Vec<String> = crashes
                 .into_iter()
+                .filter(crate::advisory::is_reportable)
                 .map(|crash| crash.stack_signature)
                 .collect();
             list.sort();
