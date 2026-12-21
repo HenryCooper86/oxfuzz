@@ -1959,6 +1959,55 @@ async fn scan_progress_states_what_was_collected_and_what_was_replayed() {
     assert!(last.input_limit_reached);
 }
 
+#[tokio::test]
+async fn a_scan_that_stopped_at_the_replay_cap_finishes_as_limited() {
+    // Every input has a signature of its own, so the replay never saturates and
+    // only the cap of 300 replays stops it short of the 305 collected inputs.
+    let files: Vec<_> = (0..305).map(|i| format!("crash-{i:04}")).collect();
+    let fixture = triage_fixture("scan-legacy-cap", &files).await;
+    let service = ServiceContainer::new(Arc::new(LegacyReplayRuntime::new(true)), None)
+        .with_store(fixture.store.clone());
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = events.clone();
+    service
+        .scan_crashes(
+            &fixture.project,
+            &fixture.symbol,
+            Uuid::new_v4(),
+            Arc::new(move |event| captured.lock().unwrap().push(event)),
+        )
+        .await
+        .unwrap();
+    let events = events.lock().unwrap();
+    let last = events.last().unwrap();
+    assert_eq!(last.total_inputs, Some(305));
+    assert_eq!(last.processed_inputs, Some(300));
+    assert!(last.input_limit_reached);
+}
+
+#[tokio::test]
+async fn a_scan_whose_casr_run_failed_partway_finishes_as_limited() {
+    let files: Vec<_> = (0..3).map(|i| format!("crash-{i:04}")).collect();
+    let fixture = triage_fixture("scan-casr-partial", &files).await;
+    let service =
+        ServiceContainer::new(Arc::new(ScanCasrRuntime(1)), None).with_store(fixture.store.clone());
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = events.clone();
+    service
+        .scan_crashes(
+            &fixture.project,
+            &fixture.symbol,
+            Uuid::new_v4(),
+            Arc::new(move |event| captured.lock().unwrap().push(event)),
+        )
+        .await
+        .unwrap();
+    let events = events.lock().unwrap();
+    let last = events.last().unwrap();
+    assert_eq!(last.total_inputs, Some(3));
+    assert!(last.input_limit_reached);
+}
+
 /// How a fake honggfuzz replay ends.
 #[derive(Clone, Copy)]
 enum HonggfuzzReplay {

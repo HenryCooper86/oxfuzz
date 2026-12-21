@@ -1365,6 +1365,9 @@ impl ServiceContainer {
                     r.exit_code,
                     r.stderr.lines().last().unwrap_or_default()
                 );
+                // Reports it wrote before failing are kept, but inputs after the
+                // failure were not analysed, so the scan is not a whole one.
+                self.scan_progress(|progress| progress.input_limit_reached = true);
             }
             Ok(_) => {
                 // Inputs held back from this pass were not replayed.
@@ -1487,11 +1490,18 @@ impl ServiceContainer {
             progress.input_limit_reached = input_limit_reached;
             progress.processed_inputs = Some(0);
         });
+        let mut capped = false;
         for mut crash in crashes {
             if self.scan_cancelled() {
                 break;
             }
-            if reproduced.len() >= MAX_REPRODUCE || since_new_signature >= SIGNATURE_STAGNATION {
+            // Stopping on a saturated signature set is the strategy; stopping
+            // on the cap leaves inputs unreplayed that might hold another bug.
+            if reproduced.len() >= MAX_REPRODUCE {
+                capped = true;
+                break;
+            }
+            if since_new_signature >= SIGNATURE_STAGNATION {
                 break;
             }
             let log = self
@@ -1546,6 +1556,9 @@ impl ServiceContainer {
             }
             reproduced.push(crash);
             self.scan_progress(|progress| progress.processed_inputs = Some(reproduced.len()));
+        }
+        if capped {
+            self.scan_progress(|progress| progress.input_limit_reached = true);
         }
         if reproduced.len() < total_ingested {
             tracing::info!(
