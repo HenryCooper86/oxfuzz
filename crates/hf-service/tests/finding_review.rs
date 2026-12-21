@@ -1219,3 +1219,196 @@ async fn a_reproduction_bundle_builds_like_the_harness_build() {
         "{build}"
     );
 }
+
+/// The bundle of the latest finding of a harness `source` in `language`,
+/// exported for `engine`; the project's workspace holds `workspace_files`.
+async fn bundle_text(
+    language: TargetLanguage,
+    engine: EngineKind,
+    source: &str,
+    input: &[u8],
+    workspace_files: &[(&str, &str)],
+) -> (String, String) {
+    let (container, directory, mut target, mut harness) = fixture().await;
+    target.project_root = directory.path().to_path_buf();
+    target.language = language;
+    harness.id = Uuid::new_v4();
+    harness.language = language;
+    harness.engine = engine;
+    harness.source = source.to_owned();
+    let store = container.store().unwrap();
+    store.upsert_target(&target, Utc::now()).await.unwrap();
+    store.upsert_harness(&harness).await.unwrap();
+    let workspace = hf_service::workspace_dir(directory.path(), &target.symbol);
+    std::fs::create_dir_all(&workspace).unwrap();
+    for (name, contents) in workspace_files {
+        std::fs::write(workspace.join(name), contents).unwrap();
+    }
+    let retained = run(directory.path().to_str().unwrap(), harness.id, engine, 0);
+    store.insert_run(&retained).await.unwrap();
+    let mut finding = crash(&retained, &target, CrashOrigin::Target);
+    finding.input_path = directory.path().join("crash-input");
+    std::fs::write(&finding.input_path, input).unwrap();
+    store.upsert_crash(&finding).await.unwrap();
+    let bundle = container
+        .export_repro_bundle_for_latest(
+            directory.path(),
+            &target.symbol,
+            engine,
+            language,
+            Some(&finding.id.to_string()),
+            &directory.path().join("reproduction"),
+        )
+        .await
+        .unwrap();
+    (
+        std::fs::read_to_string(bundle.join("REPRODUCE.md")).unwrap(),
+        std::fs::read_to_string(bundle.join("ADVISORY.md")).unwrap(),
+    )
+}
+
+/// A harness that owns its input loop reads standard input outside its
+/// fuzzer, so `./fuzz_bin crash_input` would wait on an empty terminal. The
+/// bundle prints the replay the service itself runs.
+#[tokio::test]
+async fn a_persistent_harness_bundle_replays_it_on_standard_input() {
+    let source = "__AFL_FUZZ_INIT();\nint main(void) {\n  __AFL_INIT();\n  \
+                  while (__AFL_LOOP(1000)) { parse(__AFL_FUZZ_TESTCASE_BUF, \
+                  __AFL_FUZZ_TESTCASE_LEN); }\n  return 0;\n}\n";
+    let (reproduce, advisory) = bundle_text(
+        TargetLanguage::C,
+        EngineKind::AflPlusPlus,
+        source,
+        b"crash bytes",
+        &[],
+    )
+    .await;
+    let line = "ASAN_OPTIONS=handle_abort=1 UBSAN_OPTIONS=handle_abort=1 \
+                MSAN_OPTIONS=handle_abort=1 ./fuzz_bin crash_input < crash_input";
+    for (name, text) in [("REPRODUCE.md", reproduce), ("ADVISORY.md", advisory)] {
+        assert!(text.contains(line), "{name}: {text}");
+        // The loop-owning harness is built without the libFuzzer driver, as
+        // the run built it; the driver and the loop cannot link together.
+        assert!(!text.contains("-fsanitize=fuzzer"), "{name}: {text}");
+    }
+}
+
+#[cfg(feature = "go-native-fuzzing")]
+#[tokio::test]
+async fn a_go_bundle_replays_the_saved_input_by_name() {
+    let source = "// oxfuzz:package-dir internal/parse\npackage parse\n\n\
+                  func FuzzParsePacket(f *testing.F) {\n}\n";
+    let (reproduce, advisory) = bundle_text(
+        TargetLanguage::Go,
+        EngineKind::GoNative,
+        source,
+        b"go test fuzz v1\n[]byte(\"x\")\n",
+        &[],
+    )
+    .await;
+    for (name, text) in [("REPRODUCE.md", reproduce), ("ADVISORY.md", advisory)] {
+        assert!(
+            text.contains("go test -c '-fuzz=^FuzzParsePacket$' -o ./fuzz_bin ./internal/parse"),
+            "{name}: {text}"
+        );
+        assert!(
+            text.contains("./fuzz_bin '-test.run=^FuzzParsePacket$/^crash_input$' -test.v"),
+            "{name}: {text}"
+        );
+        assert!(!text.contains("python3 -I"), "{name}: {text}");
+        assert!(!text.contains("./fuzz_bin crash_input"), "{name}: {text}");
+    }
+}
+
+#[cfg(feature = "python-atheris")]
+#[tokio::test]
+async fn a_python_bundle_runs_the_script_and_says_what_it_lacks() {
+    let (reproduce, advisory) = bundle_text(
+        TargetLanguage::Python,
+        EngineKind::Atheris,
+        "#!/usr/bin/python3 -I\n",
+        b"crash bytes",
+        &[],
+    )
+    .await;
+    for (name, text) in [("REPRODUCE.md", reproduce), ("ADVISORY.md", advisory)] {
+        assert!(
+            text.contains("python3 -I harness.py crash_input"),
+            "{name}: {text}"
+        );
+        assert!(text.contains("pip install atheris=="), "{name}: {text}");
+        assert!(text.contains("not the project"), "{name}: {text}");
+        assert!(!text.contains("python3 -I harness.py -o"), "{name}: {text}");
+    }
+}
+
+#[cfg(feature = "jvm-jazzer")]
+#[tokio::test]
+async fn a_java_bundle_starts_jazzer_on_the_compiled_class() {
+    let (reproduce, _) = bundle_text(
+        TargetLanguage::Java,
+        EngineKind::Jazzer,
+        "public final class OxfuzzFuzzTarget {}\n",
+        b"crash bytes",
+        &[],
+    )
+    .await;
+    assert!(
+        reproduce.contains("--target_class=OxfuzzFuzzTarget"),
+        "{reproduce}"
+    );
+    assert!(reproduce.contains("javac -nowarn"), "{reproduce}");
+    assert!(
+        !reproduce.contains("javac -nowarn -encoding UTF-8 OxfuzzFuzzTarget.java"),
+        "{reproduce}"
+    );
+    assert!(reproduce.contains("not the project"), "{reproduce}");
+}
+
+#[cfg(feature = "js-jazzer")]
+#[tokio::test]
+async fn a_javascript_bundle_provides_the_launcher_its_harness_starts() {
+    let (reproduce, _) = bundle_text(
+        TargetLanguage::JavaScript,
+        EngineKind::JazzerJs,
+        "#!/bin/sh\n",
+        b"crash bytes",
+        &[],
+    )
+    .await;
+    assert!(
+        reproduce.contains("sh ./harness.mjs crash_input"),
+        "{reproduce}"
+    );
+    assert!(reproduce.contains("@jazzer.js/core@"), "{reproduce}");
+    assert!(reproduce.contains("not the project"), "{reproduce}");
+}
+
+#[tokio::test]
+async fn a_rust_bundle_lays_out_the_cargo_fuzz_crate_the_service_builds() {
+    let (reproduce, _) = bundle_text(
+        TargetLanguage::Rust,
+        EngineKind::LibFuzzer,
+        "#![no_main]\n",
+        b"crash bytes",
+        &[(
+            "Cargo.toml",
+            "[package]\nname = \"libfoo\"\nversion = \"0.1.0\"\n",
+        )],
+    )
+    .await;
+    assert!(
+        reproduce.contains("cargo +nightly fuzz build fuzz_bin"),
+        "{reproduce}"
+    );
+    assert!(
+        reproduce.contains("cp harness.rs fuzz/fuzz_targets/fuzz_bin.rs"),
+        "{reproduce}"
+    );
+    assert!(reproduce.contains("[dependencies.libfoo]"), "{reproduce}");
+    assert!(
+        reproduce.contains("./fuzz/target/*/release/fuzz_bin crash_input"),
+        "{reproduce}"
+    );
+    assert!(!reproduce.contains("cargo fuzz build -o"), "{reproduce}");
+}

@@ -29,36 +29,6 @@ const MAX_BUNDLE_SOURCES: usize = 4_000;
 /// Total bytes of project sources one bundle carries.
 const MAX_BUNDLE_SOURCE_BYTES: u64 = 64 * 1_024 * 1_024;
 
-/// Whether a bundled path is a header rather than a translation unit.
-fn is_header_path(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "h" | "hh" | "hpp" | "hxx"
-            )
-        })
-}
-
-/// Collect the staged project sources a bundle must carry, plus how many it had
-/// to leave out.
-///
-/// Reads the workspace the sandbox compiled from, so the bundle contains
-/// exactly the translation units that produced the finding. Headers come along
-/// with the sources: a nested `.c` compiles against its neighbours' `.h`, and
-/// omitting them turns a link error into a compile error.
-fn collect_bundle_sources(
-    workspace: &Path,
-    harness_filename: &str,
-) -> (Vec<crate::repro::BundledSource>, usize) {
-    let mut found = Vec::new();
-    collect_bundle_sources_in(workspace, workspace, harness_filename, &mut found);
-    found.sort_by(|a, b| a.0.cmp(&b.0));
-    read_bundle_sources(found)
-}
-
 /// The files a C or C++ harness build reads: the project units it links (in
 /// build order) and the project headers its include directories reach.
 /// Anything else in the staged tree -- tests, other programs, other
@@ -108,49 +78,20 @@ fn read_bundle_sources(
     (sources, omitted)
 }
 
-/// Walk the staged workspace for project sources and headers.
-///
-/// Skips the workspace's own machinery -- `runs/`, `corpus/`, the harness, the
-/// compiled binary -- so a bundle carries the project and nothing else. Symlinks
-/// are not followed: a bundle copies by value.
-fn collect_bundle_sources_in(
-    root: &Path,
-    directory: &Path,
-    harness_filename: &str,
-    found: &mut Vec<(PathBuf, PathBuf)>,
-) {
-    const SOURCE_EXTENSIONS: &[&str] = &["c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx"];
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(metadata) = path.symlink_metadata() else {
-            continue;
-        };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if metadata.file_type().is_dir() {
-            if matches!(name.as_str(), "runs" | "corpus" | "coverage" | "triage") {
-                continue;
-            }
-            collect_bundle_sources_in(root, &path, harness_filename, found);
-            continue;
-        }
-        if !metadata.file_type().is_file() || name == harness_filename {
-            continue;
-        }
-        let is_source = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| SOURCE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()));
-        if !is_source {
-            continue;
-        }
-        if let Ok(relative) = path.strip_prefix(root) {
-            found.push((relative.to_path_buf(), path.clone()));
-        }
-    }
+/// The `[package] name` of the Rust crate staged in `workspace`, from a
+/// manifest read without following a link and capped at 64 KiB.
+fn rust_crate_name(workspace: &Path) -> Option<String> {
+    use std::io::Read as _;
+
+    let file =
+        super::workspace_file::open_workspace_file(workspace, Path::new("Cargo.toml")).ok()?;
+    let mut manifest = String::new();
+    // Swallowed: an unreadable or non-text manifest names no crate, and the
+    // bundle then says how to write the fuzz manifest by hand.
+    file.take(64 * 1_024).read_to_string(&mut manifest).ok()?;
+    hf_harness::cargo_fuzz::crate_name_from_cargo_toml(&manifest)
 }
+
 use super::ServiceContainer;
 
 /// Findings a report carries from earlier runs, at most.
@@ -395,8 +336,9 @@ impl ServiceContainer {
         // fails to link on the very function the finding is about. The staged
         // workspace holds exactly what the sandbox compiled.
         // A C or C++ bundle carries what the harness build compiled and
-        // documents that build, rooted at the bundle; other languages keep the
-        // staged tree and the engine's compiler line.
+        // documents that build, rooted at the bundle. Every other language is
+        // started by its own toolchain and the bundle does not carry the
+        // project: its steps say so (`repro_recipe`).
         let project_flags = run_harness
             .map(|harness| harness.build_cmd.extra_flags)
             .unwrap_or_default();
@@ -404,47 +346,61 @@ impl ServiceContainer {
         let (sources, omitted_sources) = if linked_build {
             collect_linked_bundle_sources(&workspace, &harness_filename)
         } else {
-            collect_bundle_sources(&workspace, &harness_filename)
+            (Vec::new(), 0)
         };
         let bundled_sources: Vec<String> = sources
             .iter()
             .map(|source| source.relative_path.to_string_lossy().replace('\\', "/"))
             .collect();
-        // Headers ride along so the translation units can include them, but
-        // only translation units go on the command line: handing clang a `.h`
-        // makes it build a precompiled header instead of compiling the target.
-        let compiled_sources: Vec<&String> = bundled_sources
-            .iter()
-            .filter(|path| !is_header_path(path))
-            .collect();
-        let build = hf_harness::build_command(engine, lang, "fuzz_bin", sanitizer)?;
-        let linked_command = linked_build
-            .then(|| {
-                hf_harness::repro_build_script(
-                    lang,
-                    &project_flags,
-                    &workspace,
-                    &build.compiler,
-                    &build.args,
-                    "fuzz_bin",
-                )
-            })
-            .flatten();
-        let build_command = if let Some(command) = linked_command {
-            command
+        // Refuses an engine, language or sanitizer the sandbox cannot build.
+        // A C or C++ build reads the source: an AFL++ harness that owns its
+        // loop is built without the libFuzzer driver, as the run built it.
+        let build = if linked_build {
+            hf_harness::build_command_for_source(
+                engine,
+                lang,
+                "fuzz_bin",
+                sanitizer,
+                &harness_source,
+            )?
         } else {
-            format!(
-                "{} {} {} {} -o {}",
-                build.compiler,
-                build.args.join(" "),
-                harness_filename,
-                compiled_sources
-                    .iter()
-                    .map(|path| path.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                build.output.display()
+            hf_harness::build_command(engine, lang, "fuzz_bin", sanitizer)?
+        };
+        let rust_crate = (lang == TargetLanguage::Rust)
+            .then(|| rust_crate_name(&workspace))
+            .flatten();
+        let recipe = crate::repro_recipe::managed_recipe(
+            lang,
+            &crate::repro_recipe::BundleFiles {
+                harness_source: &harness_source,
+                harness_filename: &harness_filename,
+                input_filename: "crash_input",
+                binary_name: "fuzz_bin",
+                rust_crate: rust_crate.as_deref(),
+            },
+        );
+        let (build_command, replay) = if let Some(recipe) = recipe {
+            (recipe.build, recipe.replay)
+        } else {
+            // The script is `None` only for a language that is not C or C++,
+            // and those have a recipe.
+            let command = hf_harness::repro_build_script(
+                lang,
+                &project_flags,
+                &workspace,
+                &build.compiler,
+                &build.args,
+                "fuzz_bin",
             )
+            .unwrap_or_default();
+            let replay = if super::triage::CrashReplay::of_source(Some(&harness_source))
+                .reads_standard_input()
+            {
+                crate::repro::ReproReplay::Stdin
+            } else {
+                crate::repro::ReproReplay::Argument
+            };
+            (command, replay)
         };
         let manifest = crate::repro::ReproManifest {
             // The bundle is made to be sent: it names the project, not where
@@ -467,6 +423,7 @@ impl ServiceContainer {
             crash_summary: crate::advisory::public_text(&crash.summary, crash, candidate),
             stack_signature: crash.stack_signature.clone(),
             minimized: crash.minimized,
+            replay,
         };
         // Read before the bundle is written: only a directory that already held
         // a bundle can hold an advisory of ours.

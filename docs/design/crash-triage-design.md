@@ -182,6 +182,22 @@ over an earlier bundle removes that bundle's advisory when none is written. No
 advisory is written for a harness fault or a finding held for usage review, which is the
 rule SARIF and `DefectDojo` apply.
 
+The bundle's Build and Reproduce text follows the program it describes
+(`hf_service::repro`, `hf_service::repro_recipe`). A C or C++ harness built
+around `LLVMFuzzerTestOneInput` is run as `./fuzz_bin crash_input`. A harness
+that owns its input loop (`__AFL_LOOP`, `__AFL_FUZZ_INIT`) is run the way the
+service replays it: the input as the argument and on standard input, with
+`ASAN_OPTIONS`, `UBSAN_OPTIONS` and `MSAN_OPTIONS` set to `handle_abort=1`, and
+it is built without the libFuzzer driver. A Go, Python, Java, JavaScript or
+Rust bundle carries only the harness and the input, not the project, and says
+so. It prints the steps the service runs, restated for the language's own
+toolchain and the public fuzzing package at the version the sandbox image pins:
+`go test -c` with a replay by test name from `testdata/fuzz`, Atheris run as
+`python3 -I harness.py`, `javac` and the Jazzer launcher, the Jazzer.js
+launcher the harness starts, and a cargo-fuzz crate. It names what the reader
+supplies (the project checkout and its dependencies) and never a compiler line
+the language does not use.
+
 Rejected alternative: a separate `advisory` command. The bundle is what a
 maintainer is sent, and the advisory's commands need the bundle's files.
 
