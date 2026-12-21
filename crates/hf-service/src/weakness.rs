@@ -405,6 +405,7 @@ fn from_short_description(short: &str) -> Option<WeaknessClass> {
     } else if has("stack-use-after-return") || has("stack-use-after-scope") {
         W::StackAddressEscape
     } else if has("buffer-overflow")
+        || has("buffer-underflow")
         || has("container-overflow")
         || has("out-of-bounds")
         || has("index-out-of-bounds")
