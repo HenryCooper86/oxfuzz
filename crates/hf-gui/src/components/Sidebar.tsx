@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef, useState } from "react";
 import type { ViewType } from "../types";
 import { useProject } from "../providers/project";
 import { useTarget } from "../providers/target";
@@ -180,6 +181,41 @@ function TargetRow({
   );
 }
 
+// Row height of a target (.hf-nav-row padding and line plus its 1px margin).
+const TARGET_ROW_PX = 32;
+const TARGETS_VISIBLE_ROWS = 4;
+
+/**
+ * The recent targets scroll inside their own bounded area, so many of them
+ * never push the Workspace and Pipeline rows out of the window. A fade on the
+ * bottom edge shows that more rows wait below.
+ */
+function RecentTargets({ count, children }: { count: number; children: React.ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [moreBelow, setMoreBelow] = useState(false);
+  const measure = () => {
+    const el = ref.current;
+    if (el) setMoreBelow(el.scrollHeight - el.scrollTop - el.clientHeight > 1);
+  };
+  // Re-measure whenever the number of rows changes.
+  useLayoutEffect(measure, [count]);
+  const fade = "linear-gradient(to bottom, #000 calc(100% - 20px), transparent)";
+  return (
+    <div
+      ref={ref}
+      data-sidebar-targets
+      onScroll={measure}
+      style={{
+        maxHeight: TARGETS_VISIBLE_ROWS * TARGET_ROW_PX,
+        overflowY: "auto",
+        ...(moreBelow ? { WebkitMaskImage: fade, maskImage: fade } : {}),
+      }}
+    >
+      {children}
+    </div>
+  );
+}
+
 export function Sidebar({ activeView, onNavigate, onNewTarget, onSelectTarget }: SidebarProps) {
   const { activeProject, recentProjects, removeRecent } = useProject();
   const { target } = useTarget();
@@ -231,17 +267,19 @@ export function Sidebar({ activeView, onNavigate, onNewTarget, onSelectTarget }:
             {t("sidebar.noTargets")}
           </div>
         ) : (
-          recentProjects.map((path) => (
-            <TargetRow
-              key={path}
-              path={path}
-              name={labels.get(path) ?? { name: basename(path) }}
-              active={path === activeProject}
-              activeTarget={target}
-              onSelect={onSelectTarget}
-              onRemove={removeRecent}
-            />
-          ))
+          <RecentTargets count={recentProjects.length}>
+            {recentProjects.map((path) => (
+              <TargetRow
+                key={path}
+                path={path}
+                name={labels.get(path) ?? { name: basename(path) }}
+                active={path === activeProject}
+                activeTarget={target}
+                onSelect={onSelectTarget}
+                onRemove={removeRecent}
+              />
+            ))}
+          </RecentTargets>
         )}
 
         <SectionLabel>{t("sidebar.workspace")}</SectionLabel>
