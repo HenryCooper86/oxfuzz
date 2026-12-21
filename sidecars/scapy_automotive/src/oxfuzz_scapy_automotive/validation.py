@@ -245,7 +245,9 @@ def validate_operation_config(config_value: Any) -> dict[str, Any]:
             field="interface",
         )
     interface_pattern = _VCAN_INTERFACE if mode == "virtual_can" else _PHYSICAL_INTERFACE
-    if not interface_pattern.fullmatch(interface):
+    # "." and ".." match the character class but name a directory, and the
+    # interface name is joined into paths under /sys/class/net.
+    if interface in {".", ".."} or not interface_pattern.fullmatch(interface):
         raise validation_error(
             "interface name is not valid for the selected mode", field="interface"
         )
