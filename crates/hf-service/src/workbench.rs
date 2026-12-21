@@ -1388,14 +1388,16 @@ fn refuse_unreportable(crash: &Crash) -> Result<(), ClassifiedError> {
 }
 
 fn issue_title(crash: &Crash, target: Option<&TargetCandidate>) -> String {
+    // The title is posted to a tracker other people read, like the body.
+    let public = |text: &str| crate::advisory::public_text(text, crash, target);
     if let Some(report) = &crash.bug_report {
-        return report.title.clone();
+        return public(&report.title);
     }
     let target_name = target.map_or("unknown", |t| t.symbol.as_str());
     let summary = if crash.summary.is_empty() {
         format!("{:?}", crash.kind)
     } else {
-        crash.summary.clone()
+        public(&crash.summary)
     };
     format!("[oxfuzz] {target_name}: {summary}")
 }
@@ -1909,6 +1911,12 @@ mod tests {
             casr: None,
             origin: hf_core::crash::CrashOrigin::Unknown,
         };
+
+        let mut summarized = crash.clone();
+        summarized.summary = format!("overflow at {}/src/a.c:3", target.project_root.display());
+        let title = issue_title(&summarized, Some(&target));
+        assert!(!title.contains("/Users/someone"), "{title}");
+        assert!(title.contains("src/a.c"), "{title}");
 
         let body = issue_description(&crash, Some(&target), None);
 

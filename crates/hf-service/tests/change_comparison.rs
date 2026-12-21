@@ -439,7 +439,7 @@ fn defectdojo_document_qualifies_head_only_observations_with_comparison_evidence
         origin: CrashOrigin::Target,
     };
 
-    let document = change_comparison_defectdojo_document(&comparison, &[crash]);
+    let document = change_comparison_defectdojo_document(&comparison, &[crash], None);
     let finding = &document["findings"][0];
     assert_eq!(finding["unique_id_from_tool"], "head-only");
     assert_eq!(finding["vuln_id_from_tool"], crash_id.to_string());

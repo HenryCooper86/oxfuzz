@@ -41,6 +41,17 @@ pub fn is_reportable(crash: &Crash) -> bool {
 /// project or the sandbox mount by absolute path.
 #[must_use]
 pub fn public_text(text: &str, crash: &Crash, target: Option<&TargetCandidate>) -> String {
+    public_text_in(
+        text,
+        crash,
+        target.map(|target| target.project_root.as_path()),
+    )
+}
+
+/// [`public_text`] for a caller that knows the project's root but holds no
+/// target record.
+#[must_use]
+pub fn public_text_in(text: &str, crash: &Crash, project_root: Option<&std::path::Path>) -> String {
     let mut text = text.to_owned();
     if let Some(name) = crash.input_path.file_name() {
         text = text.replace(
@@ -48,7 +59,7 @@ pub fn public_text(text: &str, crash: &Crash, target: Option<&TargetCandidate>) 
             &name.to_string_lossy(),
         );
     }
-    if let Some(root) = target.map(|target| target.project_root.display().to_string()) {
+    if let Some(root) = project_root.map(|root| root.display().to_string()) {
         if root.len() > 1 {
             text = replace_path(&text, &format!("{root}/"), "");
             text = replace_path(&text, &root, "<project>");

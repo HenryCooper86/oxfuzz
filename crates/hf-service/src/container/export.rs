@@ -1123,7 +1123,11 @@ impl ServiceContainer {
             ));
         }
         let findings_held = crate::defectdojo::findings_held(&crashes)?;
-        let findings = crate::defectdojo::crashes_to_generic(&crashes);
+        // The stored root names the project in the text of the crashes; the path
+        // as given is the best available when it no longer resolves.
+        let project_root =
+            canonical_project_root(project).unwrap_or_else(|_| project.to_path_buf());
+        let findings = crate::defectdojo::crashes_to_generic(&crashes, Some(&project_root));
         let client = crate::defectdojo::DefectDojoClient::from_config(&cfg, &token)?;
         let product_name = cfg.resolved_product_name(project);
         let engagement_name = cfg.resolved_engagement_name();

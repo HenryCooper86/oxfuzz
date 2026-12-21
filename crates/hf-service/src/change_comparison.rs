@@ -418,7 +418,7 @@ impl ServiceContainer {
             ));
         }
         crate::defectdojo::findings_held(&crashes)?;
-        let findings = change_comparison_defectdojo_document(comparison, &crashes);
+        let findings = change_comparison_defectdojo_document(comparison, &crashes, Some(project));
         let client = crate::defectdojo::DefectDojoClient::from_config(&cfg, &token)?;
         let import = crate::defectdojo::ImportTarget {
             product_name: cfg.resolved_product_name(project),
@@ -660,10 +660,11 @@ fn comparison_issue_body(comparison: &RevisionComparisonView, signatures: &[&str
 pub fn change_comparison_defectdojo_document(
     comparison: &RevisionComparisonView,
     crashes: &[hf_core::crash::Crash],
+    project_root: Option<&std::path::Path>,
 ) -> serde_json::Value {
     use std::fmt::Write as _;
 
-    let mut document = crate::defectdojo::crashes_to_generic(crashes);
+    let mut document = crate::defectdojo::crashes_to_generic(crashes, project_root);
     let coverage = coverage_publication_text(comparison.coverage);
     if let Some(findings) = document["findings"].as_array_mut() {
         for finding in findings {
