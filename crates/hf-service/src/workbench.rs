@@ -484,6 +484,7 @@ pub(crate) async fn issue_export(
         .await
         .map_err(ClassifiedError::from)?;
     let target = targets.iter().find(|t| t.id == crash.target_id);
+    refuse_unreportable(&crash)?;
     let title = issue_title(&crash, target);
     let description = issue_description(&crash, target);
     Ok(tracker_export(
@@ -572,10 +573,6 @@ pub(crate) async fn file_issue(
     store: Option<&Store>,
     crash_id: &str,
 ) -> Result<crate::issue_tracker::CreatedIssue, ClassifiedError> {
-    let cfg = crate::issue_tracker::load_config()?;
-    let token = crate::issue_tracker::resolve_token(&cfg)?;
-    let client = crate::issue_tracker::IssueTrackerClient::from_config(&cfg, &token)?;
-
     let store =
         store.ok_or_else(|| ClassifiedError::Storage("no database configured".to_owned()))?;
     let crashes = store
@@ -586,6 +583,12 @@ pub(crate) async fn file_issue(
         .into_iter()
         .find(|c| c.id.to_string() == crash_id)
         .ok_or_else(|| ClassifiedError::Validation(format!("crash not found: {crash_id}")))?;
+    // Checked before the tracker is touched: a refused crash needs neither a
+    // token nor a connection.
+    refuse_unreportable(&crash)?;
+    let cfg = crate::issue_tracker::load_config()?;
+    let token = crate::issue_tracker::resolve_token(&cfg)?;
+    let client = crate::issue_tracker::IssueTrackerClient::from_config(&cfg, &token)?;
     let targets = store
         .list_all_targets()
         .await
@@ -1363,6 +1366,23 @@ fn plural_es_suffix(count: usize) -> &'static str {
     } else {
         "es"
     }
+}
+
+/// Refuse to draft or file an issue for a crash that is not a defect of the
+/// fuzzed project: a fault of the generated harness, or one held for review.
+fn refuse_unreportable(crash: &Crash) -> Result<(), ClassifiedError> {
+    if crate::advisory::is_reportable(crash) {
+        return Ok(());
+    }
+    let why = if crash.origin == hf_core::crash::CrashOrigin::Harness {
+        "it is a defect of the generated harness, not of the project"
+    } else {
+        "it is held for usage review because it does not depend on the input"
+    };
+    Err(ClassifiedError::Validation(format!(
+        "crash {} is not reportable to the project's tracker: {why}",
+        crash.id
+    )))
 }
 
 fn issue_title(crash: &Crash, target: Option<&TargetCandidate>) -> String {

@@ -1034,6 +1034,61 @@ async fn issue_export_returns_reviewable_payload() {
     );
 }
 
+async fn stored_crash_with_origin(
+    container: &ServiceContainer,
+    origin: hf_core::crash::CrashOrigin,
+) -> Crash {
+    let store = container.store().unwrap();
+    let target = sample_target("/proj");
+    let run = RunRecord::new("/proj", EngineKind::LibFuzzer, None, Utc::now());
+    let crash = Crash {
+        control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
+        reproduction: None,
+        id: Uuid::new_v4(),
+        run_id: run.id,
+        target_id: target.id,
+        input_path: PathBuf::from("out/crash-3"),
+        stack_signature: "stack".to_owned(),
+        kind: CrashKind::Segv,
+        summary: "segmentation fault".to_owned(),
+        minimized: false,
+        bug_report: None,
+        casr: None,
+        origin,
+    };
+    store.upsert_target(&target, Utc::now()).await.unwrap();
+    store.insert_run(&run).await.unwrap();
+    store.upsert_crash(&crash).await.unwrap();
+    crash
+}
+
+#[tokio::test]
+async fn issue_filing_and_drafting_refuse_a_defect_of_the_generated_harness() {
+    let (container, _dir) = test_container().await;
+    let crash = stored_crash_with_origin(&container, hf_core::crash::CrashOrigin::Harness).await;
+    let id = crash.id.to_string();
+
+    // No tracker is configured here, so a Validation error naming the crash
+    // can only come from the refusal, before any configuration or HTTP use.
+    for error in [
+        container
+            .file_issue(Path::new("/proj"), &id)
+            .await
+            .unwrap_err(),
+        container
+            .issue_export(Path::new("/proj"), &id)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(&error, hf_core::error::ClassifiedError::Validation(m) if m.contains("generated harness")),
+            "{error}"
+        );
+    }
+}
+
 fn isolate_workspace() {
     common::install_managed_workspace("oxfuzz_workbench_it");
 }
