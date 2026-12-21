@@ -78,12 +78,14 @@ pub(super) fn collect_discoveries(
         .filter_map(Result::ok)
         .filter(|entry| {
             entry.file_type().is_ok_and(|kind| kind.is_dir())
-                && is_fuzz_test_name(&entry.file_name().to_string_lossy())
+                && hf_core::go_fuzz_test::is_fuzz_test_name(&entry.file_name().to_string_lossy())
         })
         .map(|entry| entry.path())
-        .take(MAX_CACHE_DIRECTORIES)
         .collect();
+    // Sorted before the bound, so the directories kept do not depend on the
+    // order the file system lists them in.
     directories.sort();
+    directories.truncate(MAX_CACHE_DIRECTORIES);
     for directory in directories {
         hf_corpus::grow_decoded(run_corpus, &directory, &|file| {
             go_corpus::decode(file).ok().map(|(_, data)| data)
@@ -92,8 +94,50 @@ pub(super) fn collect_discoveries(
     Ok(())
 }
 
-fn is_fuzz_test_name(name: &str) -> bool {
-    name.strip_prefix("Fuzz").is_some_and(|rest| {
-        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    })
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hf_crash::go_corpus::GoInputKind;
+
+    fn cache_entry(output: &Path, test: &str, data: &[u8]) {
+        let directory = output.join(FUZZ_CACHE_DIR).join(test);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("entry"),
+            go_corpus::encode(GoInputKind::Bytes, data),
+        )
+        .unwrap();
+    }
+
+    fn corpus_files(corpus: &Path) -> usize {
+        std::fs::read_dir(corpus).map_or(0, Iterator::count)
+    }
+
+    #[test]
+    fn discoveries_of_the_first_eight_fuzz_tests_by_name_are_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let (corpus, output) = (temp.path().join("corpus"), temp.path().join("out"));
+        for (index, name) in [
+            "Fuzz", "FuzzB", "FuzzC", "FuzzD", "FuzzE", "FuzzF", "FuzzG", "FuzzH", "FuzzI", "FuzzJ",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cache_entry(&output, name, format!("input-{index}").as_bytes());
+        }
+        // Not a fuzz test name: its directory is ignored.
+        cache_entry(&output, "Fuzzy", b"ignored");
+        collect_discoveries(&corpus, &output).unwrap();
+        assert_eq!(corpus_files(&corpus), 8);
+        let kept: Vec<Vec<u8>> = std::fs::read_dir(&corpus)
+            .unwrap()
+            .map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
+            .collect();
+        for index in 0..8 {
+            assert!(
+                kept.contains(&format!("input-{index}").into_bytes()),
+                "input-{index} missing from {kept:?}"
+            );
+        }
+    }
 }
