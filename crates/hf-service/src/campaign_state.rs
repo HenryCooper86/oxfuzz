@@ -280,6 +280,12 @@ impl CampaignStateStore {
         Ok(())
     }
 
+    /// Whether this campaign was forgotten in this process.
+    #[must_use]
+    pub fn is_forgotten(&self, id: &str) -> bool {
+        self.lock().forgotten.contains(id)
+    }
+
     /// The configured concurrency cap (never below 1).
     #[must_use]
     pub fn max_concurrent(&self) -> usize {

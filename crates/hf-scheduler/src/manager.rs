@@ -630,9 +630,26 @@ impl SchedulerManager {
 
     /// Remove a schedule by ID. Returns `true` if found and removed.
     pub async fn remove(&self, id: &str) -> bool {
-        let mut store = self.store.lock().await;
-        info!(schedule_id = %id, "Removing schedule");
-        store.remove(id)
+        let removed = {
+            let mut store = self.store.lock().await;
+            info!(schedule_id = %id, "Removing schedule");
+            store.remove(id)
+        };
+        if removed {
+            // A one-time occurrence in flight is left to its own terminal
+            // transition; aborting it here would strand its journal receipt.
+            let persistence = self.persistence.lock().await.clone();
+            Self::cancel_dispatches(
+                &self.dispatch_tasks,
+                &self.execution_store,
+                persistence.as_ref(),
+                id,
+                false,
+                "cancelled because the schedule was removed",
+            )
+            .await;
+        }
+        removed
     }
 
     /// Pause a schedule (set enabled = false).
@@ -1480,6 +1497,7 @@ impl SchedulerManager {
     fn take_active_dispatches(
         dispatch_tasks: &DispatchTasks,
         schedule_id: &str,
+        include_one_time: bool,
     ) -> Vec<TrackedDispatch> {
         let mut tasks = dispatch_tasks
             .lock()
@@ -1490,7 +1508,8 @@ impl SchedulerManager {
             if task.handle.is_finished() {
                 continue;
             }
-            if task.schedule_id == schedule_id {
+            if task.schedule_id == schedule_id && (include_one_time || task.occurrence_id.is_none())
+            {
                 if let Some(failed) = &task.recovery_failed {
                     failed.store(true, Ordering::SeqCst);
                 }
@@ -1509,7 +1528,26 @@ impl SchedulerManager {
         persistence: Option<&Arc<dyn SchedulerPersistence>>,
         schedule_id: &str,
     ) {
-        let cancelled = Self::take_active_dispatches(dispatch_tasks, schedule_id);
+        Self::cancel_dispatches(
+            dispatch_tasks,
+            execution_store,
+            persistence,
+            schedule_id,
+            true,
+            "cancelled by newer schedule trigger",
+        )
+        .await;
+    }
+
+    async fn cancel_dispatches(
+        dispatch_tasks: &DispatchTasks,
+        execution_store: &Arc<Mutex<ExecutionStore>>,
+        persistence: Option<&Arc<dyn SchedulerPersistence>>,
+        schedule_id: &str,
+        include_one_time: bool,
+        reason: &'static str,
+    ) {
+        let cancelled = Self::take_active_dispatches(dispatch_tasks, schedule_id, include_one_time);
         for task in &cancelled {
             task.handle.abort();
         }
@@ -1524,11 +1562,10 @@ impl SchedulerManager {
                     ) {
                         record.status = ExecutionStatus::Cancelled;
                         record.completed_at = Some(Utc::now());
-                        record.error_message =
-                            Some("cancelled by newer schedule trigger".to_owned());
+                        record.error_message = Some(reason.to_owned());
                         record.response_summary = serde_json::json!({
                             "status": "cancelled",
-                            "reason": "cancelled by newer schedule trigger",
+                            "reason": reason,
                         });
                     }
                 })
@@ -7539,6 +7576,45 @@ mod tests {
             .error_message
             .as_deref()
             .is_some_and(|message| message.contains("stopped")));
+    }
+
+    #[tokio::test]
+    async fn removing_a_schedule_cancels_its_in_flight_dispatch() {
+        let mgr = SchedulerManager::with_defaults();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dispatcher = Arc::new(BlockingDispatcher {
+            calls: AtomicUsize::new(0),
+            dropped: Arc::clone(&dropped),
+        });
+        let dispatcher_trait: Arc<dyn WorkflowDispatcher> = dispatcher.clone();
+        mgr.set_dispatcher(dispatcher_trait).await;
+        mgr.register(Schedule::new(
+            "removed-mid-run",
+            "removed-mid-run",
+            TriggerConfig::Interval { interval_secs: 60 },
+            "wf",
+        ))
+        .await;
+        mgr.arm();
+        mgr.start(Duration::from_mins(1)).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while dispatcher.calls.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dispatch did not start");
+
+        assert!(mgr.remove("removed-mid-run").await);
+
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the dispatch of a removed schedule kept running"
+        );
+        let history = mgr.execution_history("removed-mid-run").await;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, ExecutionStatus::Cancelled);
+        mgr.stop().await;
     }
 
     #[tokio::test]

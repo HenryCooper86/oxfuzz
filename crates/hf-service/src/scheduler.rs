@@ -1856,7 +1856,8 @@ impl FuzzCampaignDispatcher {
         let recorded = self
             .state
             .record_success(&params.schedule_id, iterations, elapsed);
-        if crashes > 0 {
+        // A deleted schedule has no owner left to read a report or a notice.
+        if crashes > 0 && !self.state.is_forgotten(&params.schedule_id) {
             self.on_crashes(params, target, crashes).await;
         }
         recorded.map_err(|error| {
@@ -9302,5 +9303,40 @@ mod fire_outcome_tests {
         assert_eq!(notices.len(), 1, "the crash follow-up must still run");
         assert_eq!(notices[0].crashes, 2);
         assert_eq!(state.snapshot("crashing"), CampaignRuntimeState::default());
+    }
+
+    #[tokio::test]
+    async fn a_removed_schedules_late_result_gets_no_crash_follow_up() {
+        let root = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            CampaignStateStore::try_load(root.path().join("campaign_state.json")).unwrap(),
+        );
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&notices);
+        let notifier: CampaignNotifier = Arc::new(move |notice: CampaignNotice| {
+            sink.lock().unwrap().push(notice);
+        });
+        let dispatcher = FuzzCampaignDispatcher {
+            container: ServiceContainer::stubbed(),
+            state: Arc::clone(&state),
+            gate: Arc::new(ConcurrencyGate::new(1)),
+            notifier: Arc::new(Mutex::new(Some(notifier))),
+            schedules: Arc::new(ScheduleFileStore::new(root.path().join("schedules.json"))),
+            manager: Weak::new(),
+        };
+        let params = CampaignParams {
+            project: root.path().display().to_string(),
+            schedule_id: "deleted".to_owned(),
+            duration_secs: 60,
+            ..CampaignParams::default()
+        };
+        state.try_forget("deleted").unwrap();
+
+        dispatcher
+            .record_successful_fire(&params, "parse", 2, 1, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        assert!(notices.lock().unwrap().is_empty());
     }
 }
