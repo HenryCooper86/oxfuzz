@@ -32,6 +32,8 @@ export const [enExtra, zhExtra] = dictionaries({
   "ui.viewError": ["Something went wrong in this view","此视图出错了"],
   "ui.reloadView": ["Reload view","重新加载视图"],
   "approval.expired": ["That approval request had already expired and was denied.","该授权请求已过期，已被拒绝。"],
+  "runs.curveMin": ["Lowest {edges} edges","最低 {edges} 条边"],
+  "runs.curveMax": ["Highest {edges} edges","最高 {edges} 条边"],
   "sidebar.workspace": ["Workspace","工作区"],
   "replay.review": ["Review replay","审查重放"],
   "replay.start": ["Start reviewed replay","启动已审查的重放"],
