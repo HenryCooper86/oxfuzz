@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { enExtra, zhExtra } from "../i18n.extra";
+import { rawCrashSignalCount } from "../providers/runOutput";
 import { parseSummary } from "../providers/runOutputValidation";
 
 // Regressions for the run figures a check against retained engine evidence
@@ -66,5 +67,22 @@ describe("total executions", () => {
       expect(enExtra[key], key).toBeTruthy();
       expect(zhExtra[key], key).toBeTruthy();
     }
+  });
+});
+
+describe("raw crash signals tile", () => {
+  it("reads 0 for a finished run with no crashes and no events", () => {
+    expect(rawCrashSignalCount(null, 0)).toBe(0);
+  });
+
+  it("never shows less than the live count and stays unknown with nothing known", () => {
+    expect(rawCrashSignalCount(5, 3)).toBe(5);
+    expect(rawCrashSignalCount(2, 7)).toBe(7);
+    expect(rawCrashSignalCount(null, null)).toBeNull();
+    expect(rawCrashSignalCount(4, undefined)).toBe(4);
+  });
+
+  it("is fed to the tile from the summary", () => {
+    expect(source("../views/RunView.tsx")).toContain("value={rawCrashSignalCount(liveStats.rawCrashSignals, summary?.crashes)}");
   });
 });

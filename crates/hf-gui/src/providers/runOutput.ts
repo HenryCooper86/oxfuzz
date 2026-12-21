@@ -10,6 +10,16 @@ export interface RunStats {
   rawCrashSignals: number | null;
 }
 
+/**
+ * The Raw crash signals figure: the live count, raised to the finished run's
+ * crash count once a summary exists, so a run with zero crashes reads 0 and a
+ * reloaded run keeps its count. Null only while nothing is known.
+ */
+export function rawCrashSignalCount(live: number | null, summaryCrashes: number | null | undefined): number | null {
+  if (summaryCrashes === null || summaryCrashes === undefined) return live;
+  return Math.max(live ?? 0, summaryCrashes);
+}
+
 export interface AutoRevert {
   reverted_to_run: string;
   from_rev: string;

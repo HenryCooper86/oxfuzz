@@ -8,7 +8,7 @@ import { pickFile, getTransport, isTauriEnvironment } from "../lib";
 import { useProject } from "../providers/project";
 import { usePipeline } from "../providers/pipeline";
 import { usePrefs } from "../providers/prefs";
-import { useRunOutput } from "../providers/runOutput";
+import { rawCrashSignalCount, useRunOutput } from "../providers/runOutput";
 import { useTarget } from "../providers/target";
 import { Button, Input, Select, ViewHeader } from "../components/ui";
 import { SandboxBanner } from "../components/SandboxBanner";
@@ -129,7 +129,7 @@ export function RunView({
   const kernelNeedsDesktop = isSyz && !isTauriEnvironment();
   const maxCpus = fuzzingSettings?.sandbox.max_cpus ?? null;
   const runOptionsInvalid = !isSyz && runOptionsError(runOptions, { maxCpus }) !== null;
-  const hasRunMetrics = liveStats.edges !== null || liveStats.currentExecs !== null || liveStats.meanExecs !== null || liveStats.peakExecs !== null || liveStats.rawCrashSignals !== null;
+  const hasRunMetrics = liveStats.edges !== null || liveStats.currentExecs !== null || liveStats.meanExecs !== null || liveStats.peakExecs !== null || rawCrashSignalCount(liveStats.rawCrashSignals, summary?.crashes) !== null;
 
   // Target and engine are sourced directly from the shared validated context,
   // so Harness and Run cannot disagree about a persisted repair state.
@@ -463,7 +463,7 @@ export function RunView({
           style={{ animation: "slideInUp 0.2s ease", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))" }}
         >
           <StatCard icon={<Activity size={16} />} label={t("run.edgesCovered")} value={liveStats.edges ?? summary?.edges ?? null} color="var(--success)" />
-          <StatCard icon={<AlertTriangle size={16} />} label={t("run.rawCrashSignals")} value={liveStats.rawCrashSignals} color="var(--error)" />
+          <StatCard icon={<AlertTriangle size={16} />} label={t("run.rawCrashSignals")} value={rawCrashSignalCount(liveStats.rawCrashSignals, summary?.crashes)} color="var(--error)" />
           <StatCard icon={<Play size={16} />} label={t("run.currentExecs")} value={liveStats.currentExecs} color="var(--accent)" />
           <StatCard icon={<Play size={16} />} label={t("run.meanExecs")} value={liveStats.meanExecs} color="var(--accent)" />
           <StatCard icon={<Play size={16} />} label={t("run.execsPeak")} value={liveStats.peakExecs ?? (running ? null : summary?.execs ?? null)} color="var(--accent)" />
