@@ -257,6 +257,7 @@ impl ServiceContainer {
         self.authorize_recorded(Action::CorpusOp, "corpus_absorb_crashes", Some(project))
             .await?;
         prepare_configured_workspace_root()?;
+        let _target_revision = self.acquire_target_revision(project, target).await?;
         let workspace = workspace_dir(project, target);
         let corpus_dir = workspace.join("corpus");
 
@@ -372,6 +373,7 @@ impl ServiceContainer {
         self.authorize_recorded(Action::CorpusOp, "corpus_seed", Some(project))
             .await?;
         prepare_configured_workspace_root()?;
+        let _target_revision = self.acquire_target_revision(project, target).await?;
         let workspace = workspace_dir(project, target);
         let corpus_dir = workspace.join("corpus");
         let seeds = vec![
@@ -398,6 +400,7 @@ impl ServiceContainer {
         self.authorize_recorded(Action::CorpusOp, "corpus_grow", Some(project))
             .await?;
         prepare_configured_workspace_root()?;
+        let _target_revision = self.acquire_target_revision(project, target).await?;
         let workspace = workspace_dir(project, target);
         let corpus_dir = workspace.join("corpus");
         let latest_run = self.latest_run_record(project, Some(target)).await?;
@@ -1329,6 +1332,102 @@ mod resource_exhaustion_tests {
                 expected,
                 "{name}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod revision_lease_tests {
+    use std::future::Future;
+    use std::path::Path;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::ServiceContainer;
+
+    type Writer =
+        for<'a> fn(&'a ServiceContainer, &'a Path) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+    fn install_workspace() {
+        static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        let root = ROOT.get_or_init(|| {
+            let root =
+                std::env::temp_dir().join(format!("oxfuzz-corpus-lease-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let canonical = std::fs::canonicalize(&root).unwrap();
+            std::fs::write(
+                canonical.join(".oxfuzz-workspace.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "application": "oxfuzz",
+                    "version": 1,
+                    "canonical_root": canonical,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            canonical
+        });
+        std::env::set_var("HF_WORKSPACE_DIR", root);
+    }
+
+    /// A corpus write must wait while a harness rebuild holds the target's
+    /// revision lease, so the workspace is not swapped under it.
+    #[tokio::test]
+    async fn corpus_writers_wait_for_the_target_revision_lease() {
+        let _environment = ServiceContainer::workspace_environment_test_gate()
+            .lock()
+            .await;
+        install_workspace();
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("parse.c"),
+            "#include <stddef.h>\nint lease_target(const unsigned char *data, size_t size) { return size && data[0]; }\n",
+        )
+        .unwrap();
+        let store = hf_storage::Store::connect(dir.path().join("lease.db"))
+            .await
+            .unwrap();
+        let container = Arc::new(
+            ServiceContainer::new(Arc::new(hf_runtime::StubRuntime), None)
+                .with_store(Arc::new(store)),
+        );
+        let writers: [(&str, Writer); 3] = [
+            ("corpus_seed", |c, p| {
+                Box::pin(async move {
+                    // Only whether the call finishes matters here, not how.
+                    let _ = c.corpus_seed(p, "lease_target").await;
+                })
+            }),
+            ("corpus_grow", |c, p| {
+                Box::pin(async move {
+                    let _ = c.corpus_grow(p, "lease_target").await;
+                })
+            }),
+            ("corpus_absorb_crashes", |c, p| {
+                Box::pin(async move {
+                    let _ = c.corpus_absorb_crashes(p, "lease_target").await;
+                })
+            }),
+        ];
+        for (name, writer) in writers {
+            let lease = container
+                .acquire_target_revision(&project, "lease_target")
+                .await
+                .unwrap();
+            let mut write = Box::pin(writer(&container, &project));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), &mut write)
+                    .await
+                    .is_err(),
+                "{name} finished while a rebuild held the target revision lease"
+            );
+            drop(lease);
+            tokio::time::timeout(Duration::from_secs(10), write)
+                .await
+                .unwrap_or_else(|_| panic!("{name} did not resume after the lease was released"));
         }
     }
 }
