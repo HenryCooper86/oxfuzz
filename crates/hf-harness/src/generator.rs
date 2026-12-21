@@ -2601,6 +2601,12 @@ const COVERAGE_GROUP_TIMEOUT_SECS: u64 = 30;
 /// Seconds one file may run when its group is replayed file by file.
 const COVERAGE_FILE_TIMEOUT_SECS: u64 = 5;
 
+/// Profiles after which the replay starts no further group. Every process
+/// leaves one, and a corpus of crashing inputs runs one process per input:
+/// without a limit a large binary's profiles could fill the disk within the
+/// replay's time budget. What ran until then is what gets measured.
+const COVERAGE_MAX_PROFILES: usize = 1024;
+
 /// The script prefix that compiles [`COVERAGE_FLUSH_SOURCE`] to
 /// [`COVERAGE_FLUSH_OBJECT`], ending in `&&`. It is C whatever the harness
 /// language, compiled apart from the project so that no project flag applies
@@ -2636,22 +2642,38 @@ pub fn standalone_coverage_build_script(output_name: &str) -> String {
 ///
 /// Files run in groups of `COVERAGE_REPLAY_GROUP`; a group whose process
 /// ends early (an input crashed it or it ran out of time) runs again one
-/// file per process. An empty corpus still runs the binary's start-up once,
-/// so a harness nobody has fuzzed yet measures as reached-nothing rather
-/// than as unmeasurable.
+/// file per process. No group starts once `COVERAGE_MAX_PROFILES` profiles
+/// exist. An empty corpus still runs the binary's start-up once, so a harness
+/// nobody has fuzzed yet measures as reached-nothing rather than as
+/// unmeasurable.
 #[must_use]
 pub fn coverage_replay_script(binary: &str, corpus: &str, profile_dir: &str) -> String {
+    coverage_replay_script_within(binary, corpus, profile_dir, COVERAGE_MAX_PROFILES)
+}
+
+/// [`coverage_replay_script`] that starts no group once `max_profiles`
+/// profiles exist.
+fn coverage_replay_script_within(
+    binary: &str,
+    corpus: &str,
+    profile_dir: &str,
+    max_profiles: usize,
+) -> String {
+    // Status 255 is the one that makes xargs stop instead of going on to the
+    // next group.
     let each_group = format!(
-        "timeout {COVERAGE_GROUP_TIMEOUT_SECS} \"$0\" {COVERAGE_REPLAY_FLAGS} \"$@\" \
+        "[ \"$(ls {quoted_dir} | wc -l)\" -lt {max_profiles} ] || exit 255; \
+         timeout {COVERAGE_GROUP_TIMEOUT_SECS} \"$0\" {COVERAGE_REPLAY_FLAGS} \"$@\" \
          >/dev/null 2>&1 || for f in \"$@\"; do timeout {COVERAGE_FILE_TIMEOUT_SECS} \"$0\" \
-         {COVERAGE_REPLAY_FLAGS} \"$f\" >/dev/null 2>&1; done; true"
+         {COVERAGE_REPLAY_FLAGS} \"$f\" >/dev/null 2>&1; done; true",
+        quoted_dir = sh_quote(profile_dir),
     );
     let profile = sh_quote(&format!("{profile_dir}/%p.profraw"));
     let binary = sh_quote(binary);
     format!(
         "find {corpus} -type f -print0 2>/dev/null | sort -z \
          | LLVM_PROFILE_FILE={profile} xargs -0 -r -n {COVERAGE_REPLAY_GROUP} sh -c {each_group} \
-         {binary}; \
+         {binary} 2>/dev/null; \
          ls {profile_dir}/*.profraw >/dev/null 2>&1 \
          || LLVM_PROFILE_FILE={profile} timeout {COVERAGE_GROUP_TIMEOUT_SECS} {binary} -runs=0 \
          {COVERAGE_REPLAY_FLAGS} >/dev/null 2>&1; true",
@@ -4272,7 +4294,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::path::Path;
 
-        use super::super::coverage_replay_script;
+        use super::super::{coverage_replay_script, coverage_replay_script_within};
 
         const STAND_IN: &str = r#"#!/bin/sh
 out=$(printf '%s' "$LLVM_PROFILE_FILE" | sed "s/%p/$$/")
@@ -4298,6 +4320,15 @@ printf '%s' "$seen" > "$out"
         /// Replay `inputs` (name, content) and return the lines of every
         /// profile, sorted and deduplicated, with the number of profiles.
         fn replay(inputs: &[(&str, &str)]) -> (Vec<String>, usize) {
+            replay_with(inputs, None)
+        }
+
+        /// [`replay`] with at most `max_profiles` profiles, or the limit the
+        /// service uses.
+        fn replay_with(
+            inputs: &[(&str, &str)],
+            max_profiles: Option<usize>,
+        ) -> (Vec<String>, usize) {
             let dir = tempfile::tempdir().unwrap();
             let tools = dir.path().join("tools");
             std::fs::create_dir_all(&tools).unwrap();
@@ -4316,7 +4347,10 @@ printf '%s' "$seen" > "$out"
             );
             let status = std::process::Command::new("sh")
                 .arg("-c")
-                .arg(coverage_replay_script("./fuzz_cov", "corpus", "prof"))
+                .arg(match max_profiles {
+                    Some(max) => coverage_replay_script_within("./fuzz_cov", "corpus", "prof", max),
+                    None => coverage_replay_script("./fuzz_cov", "corpus", "prof"),
+                })
                 .current_dir(dir.path())
                 .env("PATH", path)
                 .status()
@@ -4362,6 +4396,24 @@ printf '%s' "$seen" > "$out"
             let (ran, profiles) = replay(&[("a", "x"), ("b", "y"), ("c", "z")]);
             assert_eq!(ran, ["a", "b", "c"]);
             assert_eq!(profiles, 1);
+        }
+
+        /// Every process leaves a profile, and a corpus of crashing inputs
+        /// runs one process per input: the replay stops starting groups once
+        /// the profiles reach the limit, so they cannot fill the disk.
+        #[test]
+        fn the_replay_stops_once_the_profiles_reach_the_limit() {
+            let names: Vec<String> = (0..130).map(|n| format!("in{n:03}")).collect();
+            let inputs: Vec<(&str, &str)> =
+                names.iter().map(|name| (name.as_str(), "crash")).collect();
+            let (ran, profiles) = replay_with(&inputs, Some(3));
+            // The first group of 64 crashed and ran again file by file; no
+            // other group started.
+            assert_eq!(profiles, 65);
+            assert_eq!(ran.len(), 64);
+            let (ran, profiles) = replay_with(&inputs, None);
+            assert_eq!(ran.len(), 130);
+            assert_eq!(profiles, 133);
         }
 
         #[test]
