@@ -80,7 +80,7 @@ pub(crate) enum Commands {
     #[cfg(feature = "campaign-health")]
     Health(HealthArgs),
     /// Run the post-run analysis chain for a finished run: triage, minimize,
-    /// corpus absorb, coverage, blockers, disposition, trust report. Resumes at
+    /// corpus absorb, edge set, disposition, trust report. Resumes at
     /// the first step that never finished.
     #[cfg(feature = "run-closeout")]
     Closeout(CloseoutArgs),
@@ -819,7 +819,7 @@ pub(crate) struct HealthArgs {
 }
 
 /// Run the post-run analysis chain for a finished run: triage, minimize,
-/// corpus absorb, coverage, blockers, disposition, trust report. Resumes at
+/// corpus absorb, edge set, disposition, trust report. Resumes at
 /// the first step that never finished.
 #[cfg(feature = "run-closeout")]
 #[derive(clap::Args)]
@@ -3775,5 +3775,25 @@ mod unread_flag_tests {
         assert!(Cli::try_parse_from(["oxfuzz", "notify", "--test"]).is_ok());
         assert!(Cli::try_parse_from(["oxfuzz", "notify"]).is_err());
         assert!(Cli::try_parse_from(["oxfuzz", "notify", "/p"]).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "run-closeout"))]
+mod closeout_help_tests {
+    use clap::CommandFactory as _;
+
+    use super::Cli;
+
+    #[test]
+    fn closeout_help_names_the_steps_the_service_runs() {
+        let help = Cli::command()
+            .find_subcommand("closeout")
+            .expect("closeout subcommand")
+            .get_about()
+            .expect("closeout help text")
+            .to_string();
+        assert!(help.contains("edge set"), "{help}");
+        assert!(!help.contains("blockers"), "{help}");
+        assert!(!help.contains("coverage"), "{help}");
     }
 }
