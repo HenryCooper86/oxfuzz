@@ -752,7 +752,6 @@ fn automotive_routes() -> Router<AppState> {
             "/automotive/analyze-capture",
             post(automotive_analyze_capture),
         )
-        .route("/automotive/analyze", post(automotive_analyze_capture))
         .route(
             "/automotive/import-capture",
             post(automotive_import_capture),

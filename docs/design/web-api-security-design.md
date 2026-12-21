@@ -239,6 +239,13 @@ the service-owned run id. The service emits `running` before execution and
 exactly one terminal lifecycle event (`done`, `failed`, or `cancelled`) after
 the background task returns.
 
+Some routes have no desktop command because the desktop shell reads the same
+data another way; they stay as scripting interfaces: `POST /agents/read` (one
+agent definition, as `POST /skills/read` does for skills), `GET /config/sections`
+(the names `POST /config/read` accepts), `GET /providers/status` (pool health
+and freeze state), and `POST /automotive/diff-captures` (the desktop-only capture
+diff). `POST /issues/export` is also served at the legacy `POST /gitlab/issue`.
+
 Every `ClassifiedError` crosses the HTTP boundary through one mapping:
 validation is `400`, harness/engine execution rejection is `422`, provider
 failure is `502`, sandbox unavailability is `503`, timeout is `504`, and
