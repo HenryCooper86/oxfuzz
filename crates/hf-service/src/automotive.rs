@@ -2402,7 +2402,6 @@ fn sandbox_options(
         image: Some(sidecar_image.reference().to_owned()),
         network_mode,
         workdir: Some(SIDECAR_WORKSPACE.to_owned()),
-        relax_hardening: false,
         capabilities,
         stdin: Some(stdin),
         workspace_read_only: true,

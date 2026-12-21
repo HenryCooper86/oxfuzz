@@ -359,7 +359,6 @@ pub(crate) fn sandbox_options(
         platform: Some(platform.to_owned()),
         network_mode: hf_core::runtime::SandboxNetworkMode::None,
         workdir: Some("/syzbench".to_owned()),
-        relax_hardening: false,
         capabilities: Vec::new(),
         stdin: None,
         devices: if use_kvm {
@@ -1647,7 +1646,6 @@ mod tests {
             sandbox.network_mode,
             hf_core::runtime::SandboxNetworkMode::None
         );
-        assert!(!sandbox.relax_hardening);
         assert!(sandbox.workspace_read_only);
         assert_eq!(
             sandbox.max_file_size_bytes,

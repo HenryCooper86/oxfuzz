@@ -565,13 +565,11 @@ fn build_exec_args_for_workspace(
     // Hardening: drop all Linux capabilities by default (re-added per-run only
     // when needed), forbid privilege escalation, and cap process count to blunt
     // fork bombs from a malicious harness. The container is also network-
-    // isolated, resource-limited, and ephemeral. Any relaxation remains an
-    // explicit exceptional option; the qemu-based syzkaller profile keeps it.
-    if !opts.relax_hardening {
-        args.push("--cap-drop=ALL".to_owned());
-        args.push("--security-opt".to_owned());
-        args.push("no-new-privileges".to_owned());
-    }
+    // isolated, resource-limited, and ephemeral. No option removes this
+    // baseline; a profile that needs a capability names it in `capabilities`.
+    args.push("--cap-drop=ALL".to_owned());
+    args.push("--security-opt".to_owned());
+    args.push("no-new-privileges".to_owned());
     let capabilities = opts
         .capabilities
         .iter()

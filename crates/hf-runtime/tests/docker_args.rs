@@ -188,7 +188,6 @@ fn build_exec_args_with_syzkaller_profile() {
         platform: Some("linux/amd64".to_owned()),
         network_mode: hf_core::runtime::SandboxNetworkMode::None,
         workdir: Some("/syzbench".to_owned()),
-        relax_hardening: false,
         capabilities: Vec::new(),
         stdin: None,
         devices: vec!["/dev/kvm".to_owned()],

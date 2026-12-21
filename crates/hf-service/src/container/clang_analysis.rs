@@ -809,9 +809,7 @@ mod executor_tests {
             _: &LineSink<'_>,
         ) -> Result<CommandResult, ClassifiedError> {
             assert_eq!(cmd, ["/usr/local/bin/oxfuzz-clang-analyze"]);
-            assert!(
-                opts.workspace_read_only && !opts.relax_hardening && opts.capabilities.is_empty()
-            );
+            assert!(opts.workspace_read_only && opts.capabilities.is_empty());
             assert_eq!(
                 opts.network_mode,
                 hf_core::runtime::SandboxNetworkMode::None

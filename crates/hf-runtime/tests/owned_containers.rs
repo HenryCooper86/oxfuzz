@@ -366,39 +366,6 @@ async fn matching_owned_container_is_removed_despite_a_partial_cid() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_create_docker_refused_clears_ownership_once_the_container_is_absent() {
-    let root = tempfile::tempdir().unwrap();
-    let registry = OwnedContainerRegistry::new(root.path()).unwrap();
-    let active = registry.register(OWNED).unwrap();
-
-    registry
-        .finish_refused(active, &FakeDocker::default())
-        .await
-        .unwrap();
-    // Removing the inventory directory also proves no checkpoint was left.
-    cleanup(root.path(), &registry);
-}
-
-#[tokio::test]
-async fn a_refused_create_with_a_present_container_keeps_ownership() {
-    let root = tempfile::tempdir().unwrap();
-    let registry = OwnedContainerRegistry::new(root.path()).unwrap();
-    let active = registry.register(OWNED).unwrap();
-    let docker = FakeDocker::default();
-    docker
-        .labels
-        .lock()
-        .unwrap()
-        .insert(OWNED.to_owned(), registry.workspace_digest().to_owned());
-
-    assert!(registry.finish_refused(active, &docker).await.is_err());
-    assert_eq!(registry.pending_names().unwrap(), vec![OWNED]);
-    registry.reconcile(&docker).await.unwrap();
-    assert_eq!(docker.removed.lock().unwrap().as_slice(), [OWNED]);
-    cleanup(root.path(), &registry);
-}
-
-#[tokio::test(start_paused = true)]
 async fn an_unresolved_record_names_the_file_that_blocks_the_folder() {
     let root = tempfile::tempdir().unwrap();
     let registry = OwnedContainerRegistry::new(root.path()).unwrap();

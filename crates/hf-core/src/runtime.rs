@@ -392,9 +392,6 @@ pub struct SandboxOptions {
     /// Override the in-container working directory (defaults to the config's
     /// `container_workspace`).
     pub workdir: Option<String>,
-    /// Skip the `cap-drop=ALL` / `no-new-privileges` baseline. Specialized
-    /// callers must justify this independently; syzkaller leaves it `false`.
-    pub relax_hardening: bool,
     /// Minimal capabilities added back after `--cap-drop=ALL`.
     pub capabilities: Vec<SandboxCapability>,
     /// Optional bytes delivered to the container process over stdin. The

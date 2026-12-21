@@ -352,7 +352,6 @@ mod tests {
         assert!(options.workspace_read_only);
         assert!(options.extra_mounts.is_empty());
         assert!(options.devices.is_empty());
-        assert!(!options.relax_hardening);
         assert_eq!(options.max_pids, Some(SIMULATOR_PIDS));
         // Never above what the sandbox allows any container.
         assert_eq!(simulator_options(&peer(), 8).max_pids, Some(8));
