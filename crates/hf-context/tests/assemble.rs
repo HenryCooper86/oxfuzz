@@ -49,3 +49,43 @@ fn over_budget_system_still_returned() {
     let out = assemble(&messages, 1);
     assert_eq!(out.len(), 1);
 }
+
+#[test]
+fn newest_user_message_over_budget_is_truncated_not_dropped() {
+    let huge = format!("HEAD{}TAIL", "u".repeat(40_000));
+    let messages = vec![
+        msg(Role::System, "system prompt"),
+        msg(Role::User, "an older question"),
+        msg(Role::Assistant, "an older answer"),
+        msg(Role::User, &huge),
+    ];
+    let budget = 500;
+
+    let out = assemble(&messages, budget);
+
+    let last = out.last().expect("the request is not empty");
+    assert_eq!(last.role, Role::User, "the newest user message is sent");
+    assert!(last.content.starts_with("HEAD"), "keeps the head");
+    assert!(last.content.ends_with("TAIL"), "keeps the tail");
+    assert!(last.content.contains("truncated"), "marks the cut");
+    assert!(total_tokens(&out) <= budget, "stays inside the budget");
+}
+
+#[test]
+fn newest_user_message_over_budget_keeps_the_tool_turns_after_it() {
+    let huge = "u".repeat(40_000);
+    let messages = vec![
+        msg(Role::System, "system prompt"),
+        msg(Role::User, &huge),
+        msg(Role::Assistant, "calling a tool"),
+        msg(Role::Tool, "tool output"),
+    ];
+
+    let out = assemble(&messages, 500);
+
+    let roles: Vec<Role> = out.iter().map(|m| m.role).collect();
+    assert_eq!(
+        roles,
+        vec![Role::System, Role::User, Role::Assistant, Role::Tool]
+    );
+}
