@@ -1,4 +1,4 @@
-import { TOOLTIP_MARGIN, tooltipPlacement } from "../../lib/tooltipPlacement";
+import { TOOLTIP_MARGIN, TOOLTIP_MAX_WIDTH, tooltipPlacement } from "../../lib/tooltipPlacement";
 import { createContext, useContext, useState, useCallback, type ReactNode } from "react";
 
 interface TooltipContextValue {
@@ -23,7 +23,7 @@ export function TooltipProvider({ children }: { children: ReactNode }) {
           style={{
             ...tooltipPlacement(tooltip.x, tooltip.y, window.innerWidth, window.innerHeight),
             width: "max-content",
-            maxWidth: `min(360px, calc(100vw - ${2 * TOOLTIP_MARGIN}px))`,
+            maxWidth: `min(${TOOLTIP_MAX_WIDTH}px, calc(100vw - ${2 * TOOLTIP_MARGIN}px))`,
             background: "var(--surface-tertiary)",
             border: "1px solid var(--border)",
             color: "var(--text-primary)",
