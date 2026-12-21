@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -12,7 +14,7 @@ const transport = vi.hoisted(() => ({
   close: undefined as undefined | ((payload: unknown) => void),
   streams: {} as Record<string, () => void>,
   pending: [] as unknown[],
-  invoke: vi.fn(async (...args: unknown[]) => (args[0] === "chat_pending_permissions" ? transport.pending : true)),
+  invoke: vi.fn(async (...args: unknown[]): Promise<unknown> => (args[0] === "chat_pending_permissions" ? transport.pending : true)),
 }));
 vi.mock("../lib", () => ({
   getTransport: () => ({
@@ -142,4 +144,26 @@ it("does not bring back a prompt answered or withdrawn before a stale list arriv
   transport.pending = [request("a", "run libfuzzer for 60s"), request("b", "write host file: /tmp/x")];
   await act(async () => transport.streams["stream:lagged"]());
   expect(dialog()).toBeNull();
+});
+
+it("closes a prompt that a reconnect read shows is no longer waiting", async () => {
+  await act(async () => transport.emit!(request("a", "run libfuzzer for 60s")));
+  await act(async () => { vi.advanceTimersByTime(5); });
+  transport.pending = [];
+  await act(async () => transport.streams["stream:connected"]());
+  expect(dialog()).toBeNull();
+});
+
+it("tells the user when an answer reaches a request that is no longer pending", async () => {
+  transport.invoke.mockImplementationOnce(async () => false);
+  await act(async () => transport.emit!(request("a")));
+  await act(async () => button("Approve").click());
+  expect(dialog()).toBeNull();
+  expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "That approval request had already expired and was denied." }));
+});
+
+it("keeps only the most recent few hundred settled ids", () => {
+  const source = readFileSync(resolve(__dirname, "../components/ApprovalPrompt.tsx"), "utf8");
+  expect(source).toContain("SETTLED_CAP = 300");
+  expect(source).toContain("settled.current.size > SETTLED_CAP");
 });

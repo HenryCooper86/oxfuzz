@@ -22,7 +22,13 @@ interface PermissionClosed {
 
 interface QueuedRequest extends PermissionRequest {
   deadline: number;
+  /** When this prompt reached the dialog; a pending list read earlier cannot speak for it. */
+  shownAt: number;
 }
+
+// Answered ids are remembered only to ignore a stale pending list; a request
+// stays pending for minutes, so a few hundred recent ids cover every race.
+const SETTLED_CAP = 300;
 
 const RISK_COLOR: Record<string, string> = {
   low: "var(--text-secondary)",
@@ -52,6 +58,13 @@ export function ApprovalPrompt() {
   // Requests answered here or withdrawn by the backend; a pending list read
   // before that happened must not show them again.
   const settled = useRef(new Set<string>());
+  const settle = useCallback((id: string) => {
+    settled.current.add(id);
+    if (settled.current.size > SETTLED_CAP) {
+      const oldest = settled.current.values().next().value;
+      if (oldest !== undefined) settled.current.delete(oldest);
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -68,7 +81,7 @@ export function ApprovalPrompt() {
         for (const request of requests) {
           if (shown.has(request.id) || settled.current.has(request.id)) continue;
           shown.add(request.id);
-          added.push({ ...request, deadline: current + request.timeout_secs * 1000 });
+          added.push({ ...request, deadline: current + request.timeout_secs * 1000, shownAt: current });
         }
         return added.length > 0 ? [...q, ...added] : q;
       });
@@ -86,7 +99,7 @@ export function ApprovalPrompt() {
     // elsewhere, timed out, or its chat turn was stopped).
     transport
       .listen<PermissionClosed>("chat:permission_closed", (ev) => {
-        settled.current.add(ev.payload.id);
+        settle(ev.payload.id);
         setQueue((q) => q.filter((r) => r.id !== ev.payload.id));
       })
       .then(keep)
@@ -97,10 +110,16 @@ export function ApprovalPrompt() {
     // Web mode only: the event stream drops events when it lags and misses
     // those sent while it reconnects, so the waiting requests are read back.
     const resync = () => {
+      const startedAt = Date.now();
       transport
         .invoke<PermissionRequest[]>("chat_pending_permissions")
         .then((requests) => {
-          if (active && Array.isArray(requests)) show(requests);
+          if (!active || !Array.isArray(requests)) return;
+          // A prompt shown before this read began and absent from it was
+          // answered or denied while the stream was down: close it.
+          const waiting = new Set(requests.map((r) => r.id));
+          setQueue((q) => q.filter((r) => waiting.has(r.id) || r.shownAt >= startedAt));
+          show(requests);
         })
         .catch(() => {
           // A prompt missed for good is denied by the backend at its deadline.
@@ -143,15 +162,18 @@ export function ApprovalPrompt() {
   const answer = useCallback(
     async (approved: boolean) => {
       if (!head) return;
-      settled.current.add(head.id);
+      settle(head.id);
       setQueue((q) => q.filter((r) => r.id !== head.id));
       try {
-        await getTransport().invoke("chat_answer_permission", { id: head.id, approved });
+        // The backend answers false when nothing was waiting any more: the
+        // request timed out or was withdrawn before the click arrived.
+        const delivered = await getTransport().invoke<boolean>("chat_answer_permission", { id: head.id, approved });
+        if (delivered === false) toast({ title: t("approval.expired"), variant: "default" });
       } catch (e) {
         toast({ title: t("chat.permissionDecisionFailed"), description: String(e), variant: "error" });
       }
     },
-    [head, t, toast],
+    [head, settle, t, toast],
   );
 
   if (!head) return null;
