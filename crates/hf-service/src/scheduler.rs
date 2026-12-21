@@ -1966,7 +1966,15 @@ impl FuzzCampaignDispatcher {
             .await
         {
             Ok(grant) => grant,
-            Err(error) => return Ok(skip_result(&error.to_string())),
+            Err(refusal) => {
+                // A revoked or spent allocation refuses every later tick the
+                // same way; pause like a spent budget instead of storing a
+                // skip row per tick.
+                if refusal.permanent {
+                    self.pause_self(&params.schedule_id);
+                }
+                return Ok(skip_result(&refusal.error.to_string()));
+            }
         };
 
         // 4. Pick the next target in priority rotation (promoted only).
@@ -8989,6 +8997,85 @@ mod allocation_dispatch_tests {
         assert_eq!(state.snapshot("direct").runs_done, 0);
         assert!(store.inspect().unwrap().unwrap().reservations.is_empty());
     }
+    #[tokio::test]
+    async fn a_spent_allocation_pauses_the_schedule_on_its_first_refusal() {
+        let _workspace = ServiceContainer::workspace_environment_test_gate()
+            .lock()
+            .await;
+        let root = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(root.path()).unwrap();
+        let candidate = crate::campaign_allocation::AllocationCandidate {
+            target: "parser.c::parser".into(),
+            dispatch_target: "parser".into(),
+            engine: "libfuzzer".into(),
+            language: "c".into(),
+            target_id: uuid::Uuid::new_v4(),
+            harness_id: uuid::Uuid::new_v4(),
+            source_sha256: "a".repeat(64),
+        };
+        let store = crate::campaign_allocation::AllocationStore::new(
+            &crate::container::workspace_root().join("allocations-v1"),
+            project.clone(),
+        );
+        let proposed = store
+            .propose(
+                crate::campaign_allocation::make_proposal(
+                    &project,
+                    vec![candidate.clone()],
+                    &[],
+                    1,
+                    10,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        store
+            .review(proposed.proposal.id, &proposed.digest, true)
+            .unwrap();
+        store.reserve("earlier", &[candidate], 10).unwrap().unwrap();
+
+        let manager = Arc::new(SchedulerManager::with_defaults());
+        manager
+            .register(Schedule::new(
+                "spent",
+                "spent",
+                parse_trigger("interval", "3600").unwrap(),
+                CAMPAIGN_KIND,
+            ))
+            .await;
+        let dispatcher = FuzzCampaignDispatcher {
+            container: ServiceContainer::stubbed(),
+            state: Arc::new(
+                CampaignStateStore::try_load(root.path().join("campaigns.json")).unwrap(),
+            ),
+            gate: Arc::new(ConcurrencyGate::new(1)),
+            notifier: Arc::new(Mutex::new(None)),
+            schedules: Arc::new(ScheduleFileStore::new(root.path().join("schedules.json"))),
+            manager: Arc::downgrade(&manager),
+        };
+        let result = dispatcher
+            .dispatch_campaign(
+                CAMPAIGN_KIND,
+                CampaignParams {
+                    project: project.to_string_lossy().into_owned(),
+                    schedule_id: "spent".into(),
+                    duration_secs: 10,
+                    ..CampaignParams::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(result.skipped, "{result:?}");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while manager.get_schedule("spent").await.unwrap().enabled {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a spent allocation left the schedule firing");
+    }
+
     #[test]
     fn single_target_schedule_preserves_selected_engine() {
         let entries = ["libfuzzer", "honggfuzz"]

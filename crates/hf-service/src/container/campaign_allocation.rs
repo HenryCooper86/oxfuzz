@@ -24,6 +24,17 @@ async fn blocking<T: Send + 'static>(
         .map_err(|error| ClassifiedError::Internal(format!("allocation worker failed: {error}")))?
 }
 
+/// Why a scheduled run was refused an allocation reservation.
+///
+/// `permanent` is set for a revoked allocation or one whose runs are all
+/// spent: nothing a later tick does changes the answer. A draft is not
+/// permanent, because approving it lets the same schedule run.
+#[derive(Debug)]
+pub(crate) struct AllocationRefusal {
+    pub(crate) error: ClassifiedError,
+    pub(crate) permanent: bool,
+}
+
 impl ServiceContainer {
     /// Resolve active, explicitly promoted harness identities for operator selection.
     ///
@@ -183,7 +194,42 @@ impl ServiceContainer {
         blocking(move || store.review(id, &digest, approve)).await
     }
 
+    /// Reserve one scheduled run against the project allocation.
+    ///
+    /// A refusal says whether it can ever clear without a new proposal, so the
+    /// caller can stop a schedule that would otherwise refuse on every tick.
     pub(crate) async fn admit_scheduled_allocation(
+        &self,
+        project: &Path,
+        target: Option<&str>,
+        engine: Option<hf_core::engine::EngineKind>,
+        schedule: &str,
+        requested_secs: u64,
+    ) -> Result<Option<AllocationGrant>, AllocationRefusal> {
+        match self
+            .try_admit_scheduled_allocation(project, target, engine, schedule, requested_secs)
+            .await
+        {
+            Ok(grant) => Ok(grant),
+            Err(error) => {
+                // A status that cannot be read here only means the refusal is
+                // not treated as permanent; the original error is still returned.
+                let permanent = self
+                    .allocation_status(project)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|view| {
+                        view.status == AllocationStatus::Revoked
+                            || (view.status == AllocationStatus::Approved
+                                && view.reservations.len() >= view.proposal.max_runs as usize)
+                    });
+                Err(AllocationRefusal { error, permanent })
+            }
+        }
+    }
+
+    async fn try_admit_scheduled_allocation(
         &self,
         project: &Path,
         target: Option<&str>,
