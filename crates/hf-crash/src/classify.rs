@@ -1,7 +1,9 @@
 //! Crash classification: parse sanitizer/engine logs into kind + signature.
 
 use hf_core::crash::CrashKind;
+use regex::Regex;
 use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
 
 /// The line a sandbox replay appends when the target was killed at the
 /// sandbox memory limit (exit 137) without printing a sanitizer report. A
@@ -758,6 +760,48 @@ const ATHERIS_EXCEPTION_MARK: &str = "=== Uncaught Python exception: ===";
 const HONGGFUZZ_DESCRIPTION_FIELD: &str = "DESCRIPTION:";
 
 fn extract_summary(log: &str, kind: CrashKind) -> String {
+    clean_summary(&summary_line(log, kind))
+}
+
+/// Characters of a stored summary: it is a finding's title in reports.
+const MAX_SUMMARY_CHARS: usize = 200;
+
+/// A summary as a finding stores and titles it: the program wrote it, so
+/// control characters are blanked, a sandbox path is named below the project
+/// as a frame is (the run's id would make one bug read differently on every
+/// run), and its length is capped on a character boundary.
+fn clean_summary(summary: &str) -> String {
+    static RETAINED: OnceLock<Regex> = OnceLock::new();
+    static MOUNT: OnceLock<Regex> = OnceLock::new();
+    let retained = RETAINED.get_or_init(|| {
+        Regex::new(&format!(
+            "{}runs/[^/\\s]+/input{}",
+            regex::escape(WORKSPACE_MOUNT),
+            regex::escape(RETAINED_SOURCES_MARK)
+        ))
+        .expect("pattern is a compile-time constant")
+    });
+    let mount = MOUNT.get_or_init(|| {
+        Regex::new(&format!(
+            "(^|[^A-Za-z0-9_.]){}",
+            regex::escape(WORKSPACE_MOUNT)
+        ))
+        .expect("pattern is a compile-time constant")
+    });
+    let blanked: String = summary
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let relative = retained.replace_all(&blanked, "");
+    let relative = mount.replace_all(&relative, "$1");
+    let trimmed = relative.trim();
+    match trimmed.char_indices().nth(MAX_SUMMARY_CHARS) {
+        Some((end, _)) => trimmed[..end].trim_end().to_owned(),
+        None => trimmed.to_owned(),
+    }
+}
+
+fn summary_line(log: &str, kind: CrashKind) -> String {
     // libFuzzer's resource limits are reported as its own error, not a
     // sanitizer's; name them instead of falling through to "Other".
     if let Some(detail) = log.lines().find_map(|line| {
@@ -1669,6 +1713,24 @@ SUMMARY: MemorySanitizer: use-of-uninitialized-value /work/msan.c:9:7 in parse
             summary.starts_with("AddressSanitizer: heap-use-after-free"),
             "{summary}"
         );
+    }
+
+    #[test]
+    fn a_managed_summary_is_cleaned_of_control_bytes_run_paths_and_length() {
+        let log = "Traceback (most recent call last):\n  File \"/work/a.py\", line 3, in f\n\
+ValueError: bad entry \u{1b}[31mx\u{0}\r in /work/runs/1234-abcd/input/source-context/pkg/x.js and /work/y.js\n";
+        let (_, _, summary) = classify(log);
+        assert_eq!(
+            summary,
+            "ValueError: bad entry  [31mx   in pkg/x.js and y.js"
+        );
+        let lengthy = format!(
+            "{}\nValueError: {}\n",
+            "Traceback (most recent call last):\n  File \"/work/a.py\", line 3, in f",
+            "\u{e9}".repeat(500)
+        );
+        let (_, _, summary) = classify(&lengthy);
+        assert_eq!(summary.chars().count(), 200);
     }
 
     #[test]
