@@ -19,3 +19,9 @@ it("has no unused provider 'Active' key and no dead PanelShell title", () => {
   expect(zhExtra["settings.providers.active"]).toBeUndefined();
   expect(source("../App.tsx")).not.toMatch(/<PanelShell title=/);
 });
+
+it("lets the side panels shrink with the window instead of a fixed 320 px", () => {
+  const app = source("../App.tsx");
+  expect(app).toContain('width: "clamp(220px, 30vw, 320px)"');
+  expect(app).not.toContain('width: "320px"');
+});

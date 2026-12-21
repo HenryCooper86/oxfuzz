@@ -464,7 +464,7 @@ export default function App() {
 
 function PanelShell({ children }: { children: React.ReactNode }) {
   return (
-    <div className="hf-side-panel" style={{ width: "320px", animation: "fadeIn 0.15s ease" }}>
+    <div className="hf-side-panel" style={{ width: "clamp(220px, 30vw, 320px)", animation: "fadeIn 0.15s ease" }}>
       {children}
     </div>
   );
