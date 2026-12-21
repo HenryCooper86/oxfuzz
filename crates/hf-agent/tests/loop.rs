@@ -1116,6 +1116,59 @@ async fn a_spilled_result_is_readable_by_its_own_agent_but_nothing_else_in_the_s
     );
 }
 
+/// The same agent definition serves every project. What it spilled while
+/// working on one project holds that project's sources and logs, so an agent
+/// working on another project must not be able to read it.
+#[tokio::test]
+async fn a_spilled_result_is_not_readable_by_the_same_agent_on_another_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let spill_root = dir.path().join("spill");
+    let full_result = format!("SPILL_HEAD\n{}SPILL_TAIL", "row of output\n".repeat(20_000));
+
+    let first_pool = Arc::new(ScriptedPool::new(vec![
+        r#"{"tool":"discover","args":{}}"#,
+        r#"{"final":"done"}"#,
+    ]));
+    let first_project = tempfile::tempdir().unwrap();
+    let first = Agent::new(
+        TestBackend::spilling(first_pool, full_result.clone(), spill_root.clone()),
+        Some(first_project.path().to_path_buf()),
+    );
+    let sink = CollectingSink::new();
+    first.run_turn(Vec::new(), "go", &sink).await.unwrap();
+    let spilled = walk_files(&spill_root).remove(0);
+
+    let second_pool = Arc::new(ScriptedPool::new(vec![
+        r#"{"tool":"discover","args":{}}"#,
+        r#"{"final":"done"}"#,
+    ]));
+    let captured = Arc::clone(&second_pool);
+    let second_project = tempfile::tempdir().unwrap();
+    let second = Agent::new(
+        TestBackend::spilling(second_pool, "short".to_owned(), spill_root.clone()),
+        Some(second_project.path().to_path_buf()),
+    );
+    {
+        let mut replies = captured.replies.lock().await;
+        replies.clear();
+        replies.push_back(
+            serde_json::json!({"tool":"FileRead","args":{"path": spilled, "limit": 5}}).to_string(),
+        );
+        replies.push_back(r#"{"final":"tried"}"#.to_owned());
+    }
+    second.run_turn(Vec::new(), "read it", &sink).await.unwrap();
+
+    let requests = captured.requests.lock().await;
+    let last = requests.last().expect("a request");
+    assert!(
+        !last
+            .messages
+            .iter()
+            .any(|m| m.content.contains("SPILL_HEAD")),
+        "another project's spill was read"
+    );
+}
+
 fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
     let Ok(entries) = std::fs::read_dir(root) else {

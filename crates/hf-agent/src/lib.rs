@@ -342,6 +342,19 @@ impl Agent {
         self
     }
 
+    /// Who owns what this agent spills: the agent definition on this project.
+    /// One definition serves every project, and a spilled result holds the
+    /// project's sources and logs, so the project is part of the owner: the
+    /// file tools are granted the owner's folder and nothing beside it.
+    fn spill_owner(&self) -> String {
+        let project = self
+            .project
+            .as_deref()
+            .map(|project| project.to_string_lossy())
+            .unwrap_or_default();
+        format!("{}\n{project}", self.definition.id)
+    }
+
     /// The spill store, built once from the backend's root.
     ///
     /// A backend that offers no root, or a root that cannot be created, yields
@@ -638,10 +651,10 @@ impl Agent {
                         // The notice that replaces an oversized result tells the
                         // model to read the spilled file; the file tools refuse a
                         // path outside the project unless its folder is granted.
-                        // Grant this agent's own spill folder only.
+                        // Grant only the folder of this agent on this project.
                         let spill_read_dirs: Vec<String> = self
                             .spill_store()
-                            .map(|store| store.owner_dir(&self.definition.id))
+                            .map(|store| store.owner_dir(&self.spill_owner()))
                             .and_then(|dir| dir.to_str().map(str::to_owned))
                             .into_iter()
                             .collect();
@@ -730,7 +743,7 @@ impl Agent {
                 &tool,
                 result,
                 self.spill_store().as_deref(),
-                &self.definition.id,
+                &self.spill_owner(),
             );
             // A DSML-decoded step is recorded in the JSON protocol: replaying the
             // markup would show the model its own off-protocol syntax to repeat.
