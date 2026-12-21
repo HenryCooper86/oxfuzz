@@ -4,7 +4,7 @@ import { getTransport, pickFolder } from "../lib";
 import { Button, IconButton } from "../components/ui";
 import { useToast } from "../components/ui/toastContext";
 import { useConfirm } from "../providers/confirm";
-import { useListboxNav } from "../hooks/useListboxNav";
+import { useListboxNav, useOutsidePress } from "../hooks/useListboxNav";
 import { useProject } from "../providers/project";
 import { usePrefs } from "../providers/prefs";
 import { useI18n } from "../i18nContext";
@@ -1050,8 +1050,7 @@ function WelcomeProjectSelector({
       </button>
       {open && (
         <>
-          <div className="fixed inset-0" style={{ zIndex: 40 }} onClick={() => setOpen(false)} />
-          <div
+                    <div
             ref={menuRef}
             role="listbox"
             onKeyDown={onMenuKey}
@@ -1200,8 +1199,7 @@ function AgentDropdown({
       </button>
       {open && (
         <>
-          <div className="fixed inset-0" style={{ zIndex: 40 }} onClick={() => setOpen(false)} />
-          <div
+                    <div
             ref={menuRef}
             role="listbox"
             onKeyDown={onMenuKey}
@@ -1269,6 +1267,7 @@ function Dropdown({
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  useOutsidePress(open, [triggerRef, menuRef], () => close(false));
 
   // On open, move focus to the selected option so the menu is keyboard-drivable.
   useEffect(() => {
@@ -1324,8 +1323,7 @@ function Dropdown({
       </button>
       {open && (
         <>
-          <div className="fixed inset-0" style={{ zIndex: 40 }} onClick={() => close(false)} />
-          <div
+                    <div
             ref={menuRef}
             role="listbox"
             onKeyDown={onMenuKey}

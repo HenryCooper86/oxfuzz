@@ -137,7 +137,7 @@ export function ApprovalPrompt() {
       active = false;
       unlisteners.forEach((u) => u());
     };
-  }, []);
+  }, [settle]);
 
   // Tick once a second while anything is pending, and drop requests whose
   // deadline has passed (the backend has already denied them).
@@ -181,8 +181,10 @@ export function ApprovalPrompt() {
 
   return (
     <div
-      className="fixed inset-0 z-9999 flex items-center justify-center"
-      style={{ background: "var(--overlay)", backdropFilter: "blur(2px)" }}
+      className="fixed inset-0 flex items-center justify-center"
+      // Above every other overlay (palette, confirm, toast all sit at 9999):
+      // an approval must never be hidden behind another dialog.
+      style={{ zIndex: 10000, background: "var(--overlay)", backdropFilter: "blur(2px)" }}
     >
       <div
         role="alertdialog"
