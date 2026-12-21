@@ -1285,6 +1285,20 @@ fn approved_project(state: &AppState, requested: &std::path::Path) -> Result<Pat
         .map_err(map_err(StatusCode::FORBIDDEN))
 }
 
+/// Keep only the entries of a map keyed by project path whose project is under
+/// an approved root, so a list route does not reveal other projects' records.
+fn retain_approved_projects<T>(
+    security: &WebSecurityConfig,
+    mut by_project: std::collections::HashMap<String, T>,
+) -> std::collections::HashMap<String, T> {
+    by_project.retain(|project, _| {
+        security
+            .approve_project(std::path::Path::new(project))
+            .is_ok()
+    });
+    by_project
+}
+
 #[derive(Deserialize, Serialize)]
 struct ProjectSelection {
     project: PathBuf,
@@ -3262,7 +3276,10 @@ async fn project_auto_revert_overrides(
         .project_auto_revert_overrides()
         .await
         .map_err(classified_api_error)?;
-    Ok(Json(public_value(overrides)?))
+    Ok(Json(public_value(retain_approved_projects(
+        &state.security,
+        overrides,
+    ))?))
 }
 
 async fn set_project_auto_revert_override(
@@ -4398,6 +4415,33 @@ mod chat_sink_tests {
         SseChatSink { state }
             .emit(hf_service::AgentEvent::Started)
             .await;
+    }
+}
+
+#[cfg(test)]
+mod approved_project_filter_tests {
+    use super::{retain_approved_projects, WebSecurityConfig};
+
+    #[test]
+    fn a_project_keyed_list_keeps_only_approved_projects() {
+        let approved = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let approved_root = std::fs::canonicalize(approved.path()).unwrap();
+        let other_root = std::fs::canonicalize(other.path()).unwrap();
+        let security =
+            WebSecurityConfig::new(None, true, Vec::new(), vec![approved_root.clone()]).unwrap();
+        let all = std::collections::HashMap::from([
+            (approved_root.display().to_string(), 1),
+            (other_root.display().to_string(), 2),
+            ("/no/such/project".to_owned(), 3),
+        ]);
+
+        let kept = retain_approved_projects(&security, all);
+
+        assert_eq!(
+            kept.keys().cloned().collect::<Vec<_>>(),
+            vec![approved_root.display().to_string()]
+        );
     }
 }
 
