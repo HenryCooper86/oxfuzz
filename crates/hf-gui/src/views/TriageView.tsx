@@ -41,6 +41,9 @@ function shortId(id: string): string {
   return id.length > 12 ? id.slice(0, 8) : id;
 }
 
+// Same box as the filter inputs beside them, filling its grid cell.
+const FILTER_SELECT_CLASS = "w-full min-w-0 px-3 py-1.5 text-12px border border-solid border-[var(--border-strong)] rounded-[var(--radius-md)] bg-[var(--surface-primary)] text-text-primary font-sans";
+
 export function TriageView({ embedded = false, initialRunId, onNavigate }: { embedded?: boolean; initialRunId?: string; onNavigate?: (view: ViewType) => void }) {
   const { activeProject } = useProject();
   return <ScopedTriageView key={`${activeProject}\0${initialRunId ?? ""}`} embedded={embedded} initialRunId={initialRunId} onNavigate={onNavigate} />;
@@ -546,15 +549,15 @@ function ScopedTriageView({ embedded, initialRunId, onNavigate }: { embedded: bo
         <span>{t("triage.scanFindings", { count: scanProgress.findings })}</span>
       </div>}
       <div className="surface-card grid gap-2" style={{ padding: "var(--space-sm)", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))" }}>
-        <Input aria-label={t("triage.searchFindings")} value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t("triage.searchFindings")} />
-        <select className="bg-surface-secondary text-text-primary border border-border rounded-md px-2 py-1 min-w-0" aria-label={t("triage.filterDisposition")} value={dispositionFilter} onChange={(event) => setDispositionFilter(event.target.value)}>
+        <Input style={{ gridColumn: "span 2" }} aria-label={t("triage.searchFindings")} value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t("triage.searchFindings")} />
+        <select className={FILTER_SELECT_CLASS} aria-label={t("triage.filterDisposition")} value={dispositionFilter} onChange={(event) => setDispositionFilter(event.target.value)}>
           <option value="open">{t("triage.filterOpen")}</option><option value="all">{t("triage.filterAll")}</option>
           {DISPOSITIONS.map((disposition) => <option key={disposition} value={`only:${disposition}`}>{t(`triage.disposition.${disposition}`)}</option>)}
         </select>
-        <select className="bg-surface-secondary text-text-primary border border-border rounded-md px-2 py-1 min-w-0" aria-label={t("triage.filterOrigin")} value={originFilter} onChange={(event) => setOriginFilter(event.target.value)}>
+        <select className={FILTER_SELECT_CLASS} aria-label={t("triage.filterOrigin")} value={originFilter} onChange={(event) => setOriginFilter(event.target.value)}>
           <option value="">{t("triage.filterAnyOrigin")}</option><option value="target">target</option><option value="unknown">unknown</option><option value="runtime">runtime</option><option value="harness">harness</option>
         </select>
-        <select className="bg-surface-secondary text-text-primary border border-border rounded-md px-2 py-1 min-w-0" aria-label={t("triage.filterSeverity")} value={severityFilter} onChange={(event) => setSeverityFilter(event.target.value)}>
+        <select className={FILTER_SELECT_CLASS} aria-label={t("triage.filterSeverity")} value={severityFilter} onChange={(event) => setSeverityFilter(event.target.value)}>
           <option value="">{t("triage.filterAnySeverity")}</option><option value="exploitable">exploitable</option><option value="probably_exploitable">probably exploitable</option><option value="not_exploitable">not exploitable</option><option value="undefined">undefined</option><option value="unavailable">unclassified</option>
         </select>
         <Input aria-label={t("triage.filterRun")} value={runFilter} onChange={(event) => setRunFilter(event.target.value)} placeholder={t("triage.filterRun")} mono />
