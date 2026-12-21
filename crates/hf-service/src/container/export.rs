@@ -1022,8 +1022,9 @@ impl ServiceContainer {
     }
 
     /// Alert on the latest run of `target`, when it has crashes. Returns the
-    /// number of distinct crashes the alert reported; `0` means the run was
-    /// clean and nothing was sent.
+    /// number of reportable findings the alert reported; `0` means the run had
+    /// none (it was clean, or kept only harness defects and held faults) and
+    /// nothing was sent.
     ///
     /// # Errors
     /// As [`Self::notify_crashes`], plus a storage failure reading the run.
@@ -1038,7 +1039,12 @@ impl ServiceContainer {
             .await?;
         self.refuse_untriaged_latest_run(project, target, &crashes)
             .await?;
-        let crashes = crashes.len();
+        // The alert counts what SARIF and `DefectDojo` would publish: a fault of
+        // the generated harness or one held for usage review is no finding.
+        let crashes = crashes
+            .iter()
+            .filter(|crash| crate::advisory::is_reportable(crash))
+            .count();
         if crashes > 0 {
             self.notify_crashes(project, target, crashes, None).await?;
         }

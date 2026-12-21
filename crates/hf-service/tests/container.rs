@@ -3419,6 +3419,44 @@ async fn exports_of_an_untriaged_crashing_run_refuse_and_name_triage() {
     assert!(sarif.contains("\"results\": []"), "{sarif}");
 }
 
+/// A latest run whose only crash is a defect of the generated harness has no
+/// finding to alert on: the webhook is neither configured nor called.
+#[cfg(feature = "crash-alerts")]
+#[tokio::test]
+async fn a_crash_alert_does_not_count_a_harness_defect() {
+    isolate_workspace();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("alert_project");
+    std::fs::create_dir_all(&project).unwrap();
+    let store = Arc::new(
+        hf_storage::Store::connect(dir.path().join("runs.db"))
+            .await
+            .unwrap(),
+    );
+    let container = ServiceContainer::new(Arc::new(hf_runtime::StubRuntime), None)
+        .with_store(Arc::clone(&store));
+    let target = stored_target(&project, "parse");
+    let harness = stored_harness(target.id, &target.symbol);
+    let mut run = stored_run(&project, harness.id, chrono::Utc::now());
+    run.crash_count = Some(1);
+    let mut crash = stored_crash(run.id, target.id, "harness");
+    crash.origin = hf_core::crash::CrashOrigin::Harness;
+    store
+        .upsert_target(&target, chrono::Utc::now())
+        .await
+        .unwrap();
+    store.upsert_harness(&harness).await.unwrap();
+    store.insert_run(&run).await.unwrap();
+    store.upsert_crash(&crash).await.unwrap();
+
+    // No webhook is configured here: an attempt to send would fail instead.
+    let reported = container
+        .notify_latest_run(&project, "parse")
+        .await
+        .expect("nothing reportable, so nothing is sent");
+    assert_eq!(reported, 0);
+}
+
 /// Reading cached coverage never creates a target workspace. The Discover
 /// view's "Unreached entry points" panel reads cached coverage for every
 /// discovered target and left one empty workspace folder per target (96 for
