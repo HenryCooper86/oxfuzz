@@ -3745,7 +3745,7 @@ impl CampaignScheduler {
             .await;
         let previous = self.manager.get_schedule(id).await;
         authorize_schedule_project(previous.as_ref(), roots)?;
-        let removed = self.manager.remove(id).await;
+        let removed = self.manager.remove_definition(id).await;
         if removed {
             if let Err(error) = self.persist().await {
                 if let Some(schedule) = previous {
@@ -3753,7 +3753,16 @@ impl CampaignScheduler {
                 }
                 return Err(error.into());
             }
-            self.state.try_forget(id)?;
+            // The schedule is gone from the definition file, so the removal
+            // has succeeded whatever happens to its progress sidecar. The
+            // forgotten marker is set before the write, so a failed write only
+            // leaves an orphaned entry that no later result can extend.
+            if let Err(error) = self.state.try_forget(id) {
+                tracing::warn!(
+                    "removed schedule {id} but could not clear its campaign progress: {error}"
+                );
+            }
+            self.manager.cancel_removed_dispatches(id).await;
         }
         Ok(removed)
     }
@@ -7683,6 +7692,38 @@ mod tests {
             Err(CampaignSchedulerError::Validation(_))
         ));
         assert!(!scheduler.is_armed());
+        scheduler.stop().await;
+    }
+
+    #[tokio::test]
+    async fn removal_succeeds_when_only_the_progress_sidecar_cannot_be_cleared() {
+        let fixture = scheduler_fixture_without_store();
+        let scheduler = fixture.start().await.unwrap();
+        let schedule = scheduler
+            .try_create(
+                "gone",
+                &fixture.params(),
+                parse_trigger("cron", "0 0 1 1 *").unwrap(),
+            )
+            .await
+            .unwrap();
+        scheduler
+            .state
+            .record_success(&schedule.id, 1, Duration::from_secs(3))
+            .unwrap();
+        // A directory in place of the sidecar makes its write fail.
+        let sidecar = fixture.directory.path().join("campaign_state.json");
+        std::fs::remove_file(&sidecar).unwrap();
+        std::fs::create_dir(&sidecar).unwrap();
+
+        assert!(scheduler.try_remove(&schedule.id).await.unwrap());
+
+        assert!(scheduler.manager.get_schedule(&schedule.id).await.is_none());
+        assert!(load_schedules(&fixture.schedules_path)
+            .unwrap()
+            .iter()
+            .all(|stored| stored.id != schedule.id));
+        assert!(scheduler.state.is_forgotten(&schedule.id));
         scheduler.stop().await;
     }
 

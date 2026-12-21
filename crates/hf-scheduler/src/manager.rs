@@ -628,28 +628,40 @@ impl SchedulerManager {
         store.register(schedule);
     }
 
-    /// Remove a schedule by ID. Returns `true` if found and removed.
+    /// Remove a schedule by ID and cancel its in-flight runs. Returns `true`
+    /// if found and removed.
     pub async fn remove(&self, id: &str) -> bool {
-        let removed = {
-            let mut store = self.store.lock().await;
-            info!(schedule_id = %id, "Removing schedule");
-            store.remove(id)
-        };
+        let removed = self.remove_definition(id).await;
         if removed {
-            // A one-time occurrence in flight is left to its own terminal
-            // transition; aborting it here would strand its journal receipt.
-            let persistence = self.persistence.lock().await.clone();
-            Self::cancel_dispatches(
-                &self.dispatch_tasks,
-                &self.execution_store,
-                persistence.as_ref(),
-                id,
-                false,
-                "cancelled because the schedule was removed",
-            )
-            .await;
+            self.cancel_removed_dispatches(id).await;
         }
         removed
+    }
+
+    /// Remove a schedule by ID but leave its in-flight runs alone, for a caller
+    /// that must still be able to put the schedule back if saving fails. Pair
+    /// with [`Self::cancel_removed_dispatches`] once the removal is durable.
+    pub async fn remove_definition(&self, id: &str) -> bool {
+        let mut store = self.store.lock().await;
+        info!(schedule_id = %id, "Removing schedule");
+        store.remove(id)
+    }
+
+    /// Cancel the in-flight runs of a schedule that was removed.
+    ///
+    /// A one-time occurrence in flight is left to its own terminal transition;
+    /// aborting it here would strand its journal receipt.
+    pub async fn cancel_removed_dispatches(&self, id: &str) {
+        let persistence = self.persistence.lock().await.clone();
+        Self::cancel_dispatches(
+            &self.dispatch_tasks,
+            &self.execution_store,
+            persistence.as_ref(),
+            id,
+            false,
+            "cancelled because the schedule was removed",
+        )
+        .await;
     }
 
     /// Pause a schedule (set enabled = false).
@@ -7655,6 +7667,43 @@ mod tests {
         let history = mgr.execution_history("removed-mid-run").await;
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].status, ExecutionStatus::Cancelled);
+        mgr.stop().await;
+    }
+
+    #[tokio::test]
+    async fn removing_the_definition_alone_leaves_the_run_until_cancelled() {
+        let mgr = SchedulerManager::with_defaults();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dispatcher = Arc::new(BlockingDispatcher {
+            calls: AtomicUsize::new(0),
+            dropped: Arc::clone(&dropped),
+        });
+        let dispatcher_trait: Arc<dyn WorkflowDispatcher> = dispatcher.clone();
+        mgr.set_dispatcher(dispatcher_trait).await;
+        mgr.register(Schedule::new(
+            "two-step",
+            "two-step",
+            TriggerConfig::Interval { interval_secs: 60 },
+            "wf",
+        ))
+        .await;
+        mgr.arm();
+        mgr.start(Duration::from_mins(1)).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while dispatcher.calls.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dispatch did not start");
+
+        assert!(mgr.remove_definition("two-step").await);
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "the run was cancelled before the removal was confirmed"
+        );
+        mgr.cancel_removed_dispatches("two-step").await;
+        assert!(dropped.load(Ordering::SeqCst));
         mgr.stop().await;
     }
 
