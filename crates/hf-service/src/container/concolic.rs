@@ -143,7 +143,7 @@ impl ServiceContainer {
         let mut inputs: Vec<PathBuf> = std::fs::read_dir(&corpus_dir)
             .map_err(|e| ClassifiedError::Validation(format!("read corpus: {e}")))?
             .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|p| p.is_file())
+            .filter(|p| is_regular_file(p))
             .collect();
         // Retained order, so two passes over identical state agree.
         inputs.sort();
@@ -205,7 +205,15 @@ impl ServiceContainer {
                 break;
             }
             let path = corpus_dir.join(format!("concolic-{digest}.bin"));
-            if std::fs::write(&path, bytes).is_ok() {
+            // Created new, never opened through whatever already holds the
+            // name: an existing file of this name either has this content,
+            // and is in `existing`, or is not this pass's to overwrite.
+            let created = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, bytes));
+            if created.is_ok() {
                 novel_written += 1;
             }
         }
@@ -399,8 +407,7 @@ impl ServiceContainer {
             ..hf_core::runtime::SandboxOptions::default()
         };
 
-        let mut solved: Vec<Vec<u8>> = Vec::new();
-        let mut collected: HashSet<PathBuf> = HashSet::new();
+        let mut solved = SolvedInputs::default();
         let mut explored = 0usize;
         // The build can itself consume the whole pass budget, so the deadline
         // is checked before the loop body runs at all: a pass with no time
@@ -414,7 +421,7 @@ impl ServiceContainer {
             // Checked after the deadline so a pass that ran out of time is
             // reported as the timeout it was, never as a cap that had merely
             // truncated the collection.
-            if solved.len() >= settings.max_solved_inputs {
+            if solved.inputs.len() >= settings.max_solved_inputs {
                 stop = ConcolicStopReason::SolvedInputCap;
                 break;
             }
@@ -440,11 +447,11 @@ impl ServiceContainer {
                 .run_command_opts(&cmd, workspace, &limits, &explore_options)
                 .await;
             explored += 1;
-            collect_solved(&out_dir, &mut collected, &mut solved);
+            solved.collect(&out_dir);
         }
 
         Ok(ExplorationRecord {
-            solved,
+            solved: solved.inputs,
             explored,
             stop,
         })
@@ -475,26 +482,93 @@ fn reset_output_dir(out_dir: &Path) -> Result<(), ClassifiedError> {
         .map_err(|e| ClassifiedError::Validation(format!("stage output dir: {e}")))
 }
 
-/// Read whatever the solver has written since the last look.
+/// Solved inputs larger than this are not read. The driver reads at most this
+/// many bytes of an input (`DRIVER_SOURCE`), so a longer file is not a solution
+/// the instrumented binary consumed.
+const MAX_SOLVED_INPUT_BYTES: u64 = 1 << 20;
+
+/// Bytes of solved inputs one pass reads in all.
+const MAX_SOLVED_BYTES_PER_PASS: u64 = 256 << 20;
+
+/// Output directory entries one pass examines in all.
+const MAX_SOLVED_ENTRIES_PER_PASS: usize = 20_000;
+
+/// The solved inputs a pass has read so far, and what it has spent reading
+/// them.
 ///
-/// Collecting inside the loop rather than once at the end is what makes
-/// `max_solved_inputs` a bound the pass can stop on instead of a truncation
-/// applied to a finished collection (spec sections 5 and 6).
-fn collect_solved(out_dir: &Path, collected: &mut HashSet<PathBuf>, solved: &mut Vec<Vec<u8>>) {
-    let Ok(entries) = std::fs::read_dir(out_dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.is_file() && !collected.contains(path))
-        .collect();
-    paths.sort();
-    for path in paths {
-        if let Ok(bytes) = std::fs::read(&path) {
-            solved.push(bytes);
-            collected.insert(path);
+/// The output directory is written by the program under exploration, so it
+/// is read like every other directory a sandbox wrote: only regular files,
+/// opened without following a link, each of bounded size, with a bound on
+/// the entries examined and the bytes read across the pass.
+#[derive(Default)]
+struct SolvedInputs {
+    inputs: Vec<Vec<u8>>,
+    /// Entry names already examined, read or not, so no entry is examined
+    /// twice.
+    examined: HashSet<std::ffi::OsString>,
+    bytes: u64,
+    exhausted: bool,
+}
+
+impl SolvedInputs {
+    /// Read whatever the solver has written since the last look.
+    ///
+    /// Collecting inside the loop rather than once at the end is what makes
+    /// `max_solved_inputs` a bound the pass can stop on instead of a
+    /// truncation applied to a finished collection (spec sections 5 and 6).
+    fn collect(&mut self, out_dir: &Path) {
+        if self.exhausted {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(out_dir) else {
+            return;
+        };
+        let mut names: Vec<std::ffi::OsString> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+            .filter(|name| !self.examined.contains(name))
+            .collect();
+        names.sort();
+        for name in names {
+            if self.examined.len() >= MAX_SOLVED_ENTRIES_PER_PASS {
+                self.stop_collecting("entry");
+                return;
+            }
+            let Some(bytes) = read_solved_input(out_dir, &name) else {
+                self.examined.insert(name);
+                continue;
+            };
+            let len = bytes.len() as u64;
+            if self.bytes + len > MAX_SOLVED_BYTES_PER_PASS {
+                self.stop_collecting("byte");
+                return;
+            }
+            self.examined.insert(name);
+            self.bytes += len;
+            self.inputs.push(bytes);
         }
     }
+
+    fn stop_collecting(&mut self, bound: &str) {
+        self.exhausted = true;
+        tracing::warn!(
+            bound,
+            "concolic output reached a per-pass cap; later solutions are not read"
+        );
+    }
+}
+
+/// One solved input, when `name` in `out_dir` is a regular file no larger than
+/// [`MAX_SOLVED_INPUT_BYTES`]. A link, a special file, an oversized file or one
+/// that cannot be read is not a solution.
+fn read_solved_input(out_dir: &Path, name: &std::ffi::OsStr) -> Option<Vec<u8>> {
+    let file = super::workspace_file::open_workspace_file(out_dir, Path::new(name)).ok()?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, MAX_SOLVED_INPUT_BYTES + 1),
+        &mut bytes,
+    )
+    .ok()?;
+    (bytes.len() as u64 <= MAX_SOLVED_INPUT_BYTES).then_some(bytes)
 }
 
 /// The `sh -c` script that builds the `SymCC`-instrumented target. The
