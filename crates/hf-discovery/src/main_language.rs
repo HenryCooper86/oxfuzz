@@ -3,10 +3,11 @@
 use std::path::Path;
 
 use hf_core::target::TargetLanguage;
-use ignore::WalkBuilder;
+
+use crate::scanner::{is_vendored, project_walker};
 
 /// Files looked at before the answer is taken as it stands. The walk follows
-/// the ignore rules of target discovery and reads file names only.
+/// the ignore and vendor rules of target discovery and reads file names only.
 const MAX_FILES: usize = 20_000;
 
 /// The languages discovery scans, in the order that decides a tie.
@@ -25,10 +26,10 @@ const LANGUAGES: [TargetLanguage; 7] = [
 #[must_use]
 pub fn main_language(root: &Path) -> Option<TargetLanguage> {
     let mut counts = [0usize; LANGUAGES.len()];
-    let files = WalkBuilder::new(root)
-        .build()
+    let files = project_walker(root)
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
+        .filter(|entry| !is_vendored(entry.path().strip_prefix(root).unwrap_or(entry.path())))
         .take(MAX_FILES);
     for file in files {
         let Some(extension) = file.path().extension().and_then(|ext| ext.to_str()) else {

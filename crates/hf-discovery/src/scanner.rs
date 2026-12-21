@@ -307,6 +307,7 @@ fn scan_lexical(
     root: &Path,
     exts: &'static [&'static str],
     skip_file: fn(&Path) -> bool,
+    harness_only: fn(&Path) -> bool,
     extract: fn(&str, &Path, &mut Vec<TargetCandidate>),
 ) -> Result<ScanResult, ClassifiedError> {
     let walker = project_walker(root);
@@ -344,6 +345,16 @@ fn scan_lexical(
         let first = candidates.len();
         extract(&src, &path, &mut candidates);
         keep_only_shipped_harness(&mut candidates, first);
+        // A file in a test directory offers the harness it ships and nothing
+        // else: its other functions are tests and their helpers.
+        if harness_only(path.strip_prefix(root).unwrap_or(&path)) {
+            let mut index = 0;
+            candidates.retain(|candidate| {
+                let keep = index < first || candidate.kind == TargetKind::ShippedHarness;
+                index += 1;
+                keep
+            });
+        }
     }
     Ok((candidates, std::collections::HashMap::new(), Vec::new()))
 }
@@ -413,6 +424,13 @@ fn read_source_lossy(path: &Path) -> Option<String> {
 /// The file `bazel vendor` writes at the top of a vendor directory.
 const BAZEL_VENDOR_MARKER: &str = "VENDOR.bazel";
 
+/// Whether `path`, taken below the project root, lies in a `vendor/` tree.
+/// That holds third-party dependencies rather than the project's own
+/// targets, and no language scan or main-language count may take it in.
+pub(crate) fn is_vendored(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == "vendor")
+}
+
 /// Walk a project's files, leaving out hidden and git-ignored paths and any
 /// Bazel vendor directory.
 ///
@@ -420,7 +438,7 @@ const BAZEL_VENDOR_MARKER: &str = "VENDOR.bazel";
 /// Bazel copied in, under whatever name the project chose, so its marker
 /// file identifies it. Those are the project's dependencies, not its own
 /// targets, in every language.
-fn project_walker(root: &Path) -> ignore::Walk {
+pub(crate) fn project_walker(root: &Path) -> ignore::Walk {
     WalkBuilder::new(root)
         .hidden(true)
         .git_ignore(true)
@@ -444,6 +462,7 @@ fn scan_rust(root: &Path) -> Result<ScanResult, ClassifiedError> {
     scan_lexical(
         root,
         exts_for(TargetLanguage::Rust),
+        is_vendored,
         |_| false,
         extract_rust_functions,
     )
@@ -456,17 +475,14 @@ fn scan_go(root: &Path) -> Result<ScanResult, ClassifiedError> {
     scan_lexical(
         root,
         exts_for(TargetLanguage::Go),
-        skip_go_file,
+        is_vendored,
+        |_| false,
         extract_go_functions,
     )
 }
 
-/// `vendor/` holds third-party dependencies rather than the project's own
-/// targets. A test file is scanned, for the fuzz tests it defines
-/// ([`extract_go_fuzz_tests`]).
-fn skip_go_file(path: &Path) -> bool {
-    path.components().any(|c| c.as_os_str() == "vendor")
-}
+// A Go test file is scanned, for the fuzz tests it defines
+// ([`extract_go_fuzz_tests`]).
 
 /// Whether `path` is a Go test file.
 fn is_go_test_file(path: &Path) -> bool {
@@ -523,15 +539,10 @@ fn scan_python(root: &Path) -> Result<ScanResult, ClassifiedError> {
     scan_lexical(
         root,
         exts_for(TargetLanguage::Python),
-        skip_python_file,
+        is_vendored,
+        |_| false,
         extract_python_functions,
     )
-}
-
-/// `vendor/` holds the third-party packages a project carries with it, not
-/// the project's own targets.
-fn skip_python_file(path: &Path) -> bool {
-    path.components().any(|c| c.as_os_str() == "vendor")
 }
 
 /// Discover Java fuzz targets with a dependency-free lexical scan, in the
@@ -544,19 +555,23 @@ fn scan_java(root: &Path) -> Result<ScanResult, ClassifiedError> {
         root,
         exts_for(TargetLanguage::Java),
         skip_java_file,
+        is_java_test_path,
         extract_java_methods,
     )
 }
 
-/// Test sources hold tests, not fuzzable library surface, and the module and
-/// package descriptors declare no methods.
+/// The module and package descriptors declare no methods.
 fn skip_java_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| matches!(n, "module-info.java" | "package-info.java"))
-        || path
-            .components()
-            .any(|c| c.as_os_str() == "test" || c.as_os_str() == "tests")
+}
+
+/// Test sources hold tests, not fuzzable library surface. A fuzz test the
+/// project ships there is still a harness it offers.
+fn is_java_test_path(path: &Path) -> bool {
+    path.components()
+        .any(|c| c.as_os_str() == "test" || c.as_os_str() == "tests")
 }
 
 /// The brace depth at the start of every line of Java source, counting only
@@ -682,8 +697,8 @@ fn extract_java_methods(src: &str, path: &Path, out: &mut Vec<TargetCandidate>) 
             continue;
         };
         let head = &trimmed[..open];
-        if head.contains('=') || head.contains('.') && !head.contains("java.lang.") {
-            continue; // a field initializer or a call, not a declaration
+        if head.contains('=') {
+            continue; // a field initializer, not a declaration
         }
         let words: Vec<&str> = head.split_whitespace().collect();
         if words.len() < 4 || !words.contains(&"public") || !words.contains(&"static") {
@@ -795,21 +810,29 @@ fn scan_javascript(root: &Path) -> Result<ScanResult, ClassifiedError> {
         root,
         exts_for(TargetLanguage::JavaScript),
         skip_javascript_file,
+        is_javascript_test_path,
         extract_javascript_functions,
     )
 }
 
 /// The packages a project carries are not its own targets, and neither are
-/// its tests, its minified bundles, or its tool configuration.
+/// its test files, its minified bundles, or its tool configuration.
 fn skip_javascript_file(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == "node_modules")
+        || path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            [".test.", ".spec.", ".min.", ".config."]
+                .iter()
+                .any(|marker| n.contains(marker))
+        })
+}
+
+/// Test directories hold tests, not fuzzable library surface. A Jazzer.js
+/// fuzz test the project ships there is still a harness it offers.
+fn is_javascript_test_path(path: &Path) -> bool {
     path.components().any(|c| {
-        ["node_modules", "test", "tests", "__tests__", "__mocks__"]
+        ["test", "tests", "__tests__", "__mocks__"]
             .iter()
-            .any(|skipped| c.as_os_str() == *skipped)
-    }) || path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-        [".test.", ".spec.", ".min.", ".config."]
-            .iter()
-            .any(|marker| n.contains(marker))
+            .any(|dir| c.as_os_str() == *dir)
     })
 }
 
@@ -949,6 +972,10 @@ fn javascript_declaration(line: &str) -> Option<JavascriptDeclaration> {
     let offset_of = |rest: &str| line.len() - rest.len();
     let function_parameters = |rest: &str| -> Option<(String, usize)> {
         let after = rest.strip_prefix("function")?;
+        // `functional(` is a call of another name, not a declaration.
+        if after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+            return None;
+        }
         if after.trim_start().starts_with('*') {
             return None;
         }
@@ -3159,7 +3186,7 @@ mod tests {
 
     #[test]
     fn java_skips_test_sources_and_descriptors() {
-        assert!(super::skip_java_file(Path::new(
+        assert!(super::is_java_test_path(Path::new(
             "src/test/java/com/example/FramesTest.java"
         )));
         assert!(super::skip_java_file(Path::new(
@@ -3276,10 +3303,14 @@ mod tests {
             Some("async function unpack(data, limit)")
         );
 
+        for test_dir in ["test/frames.js", "src/__tests__/frames.js"] {
+            assert!(
+                super::is_javascript_test_path(Path::new(test_dir)),
+                "{test_dir}"
+            );
+        }
         for skipped in [
             "node_modules/pkg/index.js",
-            "test/frames.js",
-            "src/__tests__/frames.js",
             "src/frames.test.js",
             "src/frames.spec.mjs",
             "dist/bundle.min.js",
@@ -4700,6 +4731,134 @@ func Parse(data []byte) int { return 0 }
                 .iter()
                 .all(|c| !c.location.file.ends_with("frames.h")),
             "headers feed the index only"
+        );
+    }
+    fn write_files(root: &Path, files: &[(&str, &str)]) {
+        for (name, text) in files {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+    }
+
+    #[test]
+    fn rust_scanner_skips_vendored_trees() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "src/lib.rs",
+                    "pub fn parse(data: &[u8]) -> usize { data.len() }\n",
+                ),
+                (
+                    "vendor/dep/src/lib.rs",
+                    "pub fn dep_parse(data: &[u8]) -> usize { data.len() }\n",
+                ),
+            ],
+        );
+        let (inventory, _) = super::discover_blocking(dir.path(), TargetLanguage::Rust).unwrap();
+        let symbols: Vec<&str> = inventory
+            .candidates
+            .iter()
+            .map(|c| c.symbol.as_str())
+            .collect();
+        assert_eq!(symbols, ["parse"]);
+    }
+
+    #[test]
+    fn shipped_harnesses_under_test_directories_are_found_but_tests_are_not_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "src/test/java/ExampleFuzzer.java",
+                    "public class ExampleFuzzer {\n\
+                     \x20 public static void fuzzerTestOneInput(FuzzedDataProvider data) {\n  }\n\
+                     \x20 public static int helper(byte[] data) {\n    return 1;\n  }\n}\n",
+                ),
+                (
+                    "src/test/java/FramesTest.java",
+                    "public class FramesTest {\n    public static int parse(byte[] d) { return 0; }\n}\n",
+                ),
+                (
+                    "test/fuzz.js",
+                    "const { FuzzedDataProvider } = require('@jazzer.js/core');\n\
+                     module.exports.fuzz = function (data) {};\n",
+                ),
+                (
+                    "test/frames.js",
+                    "function parse(data) { return data; }\nmodule.exports = { parse };\n",
+                ),
+            ],
+        );
+        let found = |lang| -> Vec<(String, String)> {
+            let (inventory, _) = super::discover_blocking(dir.path(), lang).unwrap();
+            inventory
+                .candidates
+                .iter()
+                .map(|c| (c.relative_file(), c.symbol.clone()))
+                .collect()
+        };
+        assert_eq!(
+            found(TargetLanguage::Java),
+            [(
+                "src/test/java/ExampleFuzzer.java".to_owned(),
+                "ExampleFuzzer.fuzzerTestOneInput".to_owned()
+            )]
+        );
+        assert_eq!(
+            found(TargetLanguage::JavaScript),
+            [("test/fuzz.js".to_owned(), "fuzz".to_owned())]
+        );
+    }
+
+    #[test]
+    fn javascript_function_keyword_needs_a_word_boundary() {
+        for line in [
+            "functional(data) {",
+            "function_name(data);",
+            "const parsed = functionFor(data);",
+        ] {
+            assert!(super::javascript_declaration(line).is_none(), "{line}");
+        }
+        assert_eq!(
+            super::javascript_declaration("function parse(data) {")
+                .unwrap()
+                .name,
+            "parse"
+        );
+    }
+
+    #[test]
+    fn java_method_with_a_qualified_return_type_is_a_candidate() {
+        let found = java_candidates(
+            "Frames.java",
+            "public class Frames {\n\
+             \x20   public static java.util.List<String> parse(byte[] d) { return null; }\n}\n",
+        );
+        let symbols: Vec<&str> = found.iter().map(|c| c.symbol.as_str()).collect();
+        assert_eq!(symbols, ["Frames.parse"]);
+    }
+
+    #[test]
+    fn main_language_ignores_vendored_trees() {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                ("a.rs", ""),
+                ("vendor/x/1.c", ""),
+                ("vendor/x/2.c", ""),
+                ("third_party/bazel/VENDOR.bazel", ""),
+                ("third_party/bazel/dep/1.c", ""),
+                ("third_party/bazel/dep/2.c", ""),
+            ],
+        );
+        assert_eq!(
+            crate::main_language::main_language(dir.path()),
+            Some(TargetLanguage::Rust)
         );
     }
 }
