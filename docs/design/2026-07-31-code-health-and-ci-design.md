@@ -25,7 +25,7 @@ Scope of this increment:
   current origin, GitHub Actions for the public repository;
 - `scripts/tests/gates.sh` gains selectable gate arguments so continuous
   integration and local runs share one definition;
-- `crates/hf-service/src/container.rs` becomes a `container/` module tree;
+- `crates/hf-service/src/container.rs` becomes a `container/` module tree (today `crates/hf-service/src/container/mod.rs` and its siblings);
 - security-relevant free functions in that file become named, independently
   testable modules;
 - the repository's Python script tests gain a gate that runs them;
