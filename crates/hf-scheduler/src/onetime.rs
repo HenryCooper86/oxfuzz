@@ -10,22 +10,20 @@ use serde::{Deserialize, Serialize};
 pub struct OneTimeSchedule {
     /// The target fire time.
     pub at: DateTime<Utc>,
-    /// Whether the trigger has already fired.
-    #[serde(default)]
-    pub fired: bool,
 }
 
 impl OneTimeSchedule {
     /// Create a new one-time trigger at the given time.
     pub fn new(at: DateTime<Utc>) -> Self {
-        Self { at, fired: false }
+        Self { at }
     }
 
     /// Check whether the trigger should fire at the given time.
     ///
-    /// Returns `true` if `now >= at` and the trigger hasn't fired yet.
+    /// Returns `true` if `now >= at`. Firing only once is the caller's job:
+    /// the schedule's `last_fire` cursor records that it already ran.
     pub fn should_fire(&self, now: DateTime<Utc>) -> bool {
-        !self.fired && now >= self.at
+        now >= self.at
     }
 }
 
