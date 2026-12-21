@@ -39,11 +39,12 @@ pub(crate) fn error_json(message: impl std::fmt::Display) -> String {
     serde_json::json!({ "error": message.to_string() }).to_string()
 }
 
-/// Whether a tool result is the `{"error": ...}` object [`error_json`] builds.
+/// Whether a tool result is the `{"error": "..."}` object [`error_json`]
+/// builds. A result that carries `"error": null` beside its data succeeded.
 #[must_use]
 pub(crate) fn is_error_result(result: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(result)
-        .is_ok_and(|value| value.as_object().is_some_and(|o| o.contains_key("error")))
+        .is_ok_and(|value| value.get("error").is_some_and(|error| !error.is_null()))
 }
 
 /// A one-line catalog entry per inspection tool, appended to the system prompt.
@@ -349,6 +350,14 @@ mod tests {
 
     fn test_backend() -> Arc<dyn crate::AgentBackend> {
         Arc::new(TestBackend)
+    }
+
+    #[test]
+    fn only_a_result_that_reports_an_error_counts_as_failed() {
+        assert!(is_error_result(&error_json("no such file")));
+        assert!(!is_error_result(r#"{"matches":[],"error":null}"#));
+        assert!(!is_error_result(r#"{"matches":["a.c:3"]}"#));
+        assert!(!is_error_result("plain text that mentions an error"));
     }
 
     #[test]
