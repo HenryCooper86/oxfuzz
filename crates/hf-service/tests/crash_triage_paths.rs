@@ -2098,6 +2098,9 @@ enum HonggfuzzReplay {
     Faults,
     Clean,
     Fails,
+    /// The replay leaves its report path as a link to a host file that holds
+    /// a fault report.
+    LinksReport,
 }
 
 /// A standalone replay is always clean, as it is for an over-read that only
@@ -2150,6 +2153,16 @@ impl RuntimeAdapter for HonggfuzzReplayRuntime {
                 std::fs::write(cwd.join(report), HONGGFUZZ_REPORT).unwrap();
                 Ok(completed(0, "", "", cwd))
             }
+            HonggfuzzReplay::LinksReport => {
+                let at = cmd.iter().position(|arg| arg == "--report").unwrap();
+                let report = cmd[at + 1].strip_prefix("/work/").unwrap();
+                let host_file =
+                    std::env::temp_dir().join(format!("hf-host-report-{}.txt", Uuid::new_v4()));
+                std::fs::write(&host_file, HONGGFUZZ_REPORT).unwrap();
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&host_file, cwd.join(report)).unwrap();
+                Ok(completed(0, "", "", cwd))
+            }
         }
     }
 }
@@ -2190,6 +2203,13 @@ async fn a_honggfuzz_replay_without_a_report_is_clean() {
     let result = regress_honggfuzz(HonggfuzzReplay::Clean).await;
     assert!(result.verified);
     assert!(!result.still_crashes);
+}
+
+#[tokio::test]
+async fn a_honggfuzz_report_left_as_a_link_is_not_followed() {
+    let result = regress_honggfuzz(HonggfuzzReplay::LinksReport).await;
+    assert!(!result.still_crashes, "{}", result.summary);
+    assert!(!result.verified, "{}", result.summary);
 }
 
 #[tokio::test]

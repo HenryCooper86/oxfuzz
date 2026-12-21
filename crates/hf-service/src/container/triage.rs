@@ -1202,7 +1202,13 @@ impl ServiceContainer {
                 return Ok(None);
             }
         }
-        let report = match std::fs::File::open(out_dir.join("HONGGFUZZ.REPORT.TXT")) {
+        // The replay could write anything into its output directory, so the
+        // report is opened there without following a link and only as a
+        // regular file, then read up to the sanitizer report cap.
+        let report = match super::workspace_file::open_workspace_file(
+            &out_dir,
+            Path::new("HONGGFUZZ.REPORT.TXT"),
+        ) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Some(String::new()));
