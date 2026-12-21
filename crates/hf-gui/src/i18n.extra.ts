@@ -1504,6 +1504,7 @@ export const [enExtra, zhExtra] = dictionaries({
   "run.stopping": ["Stopping...","正在停止…"],
   "run.targetSymbol": ["Target Symbol","目标符号"],
   "run.vmCount": ["VM count","VM 数量"],
+  "run.vmCountInvalid": ["Enter a whole number of at least 1.","请输入不小于 1 的整数。"],
   "runs.applyGlobal": ["These settings are the default for every project.","这些设置是所有项目的默认值。"],
   "runs.applyPerProjectPost": [", overriding the global default.","，将覆盖全局默认值。"],
   "runs.applyPerProjectPre": ["These settings apply only to ","这些设置仅适用于 "],

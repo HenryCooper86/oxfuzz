@@ -26,7 +26,7 @@ import { FuzzingPolicyNotice } from "../components/FuzzingPolicyNotice";
 import { TargetSelectionRepairNotice } from "../components/TargetSelectionRepairNotice";
 import { canonicalHarnessEngine, matchesTargetSelection } from "../lib/harnessScope";
 import { projectStorageKey } from "../lib/projectState";
-import { DEFAULT_RUN_OPTIONS, buildRunOptions, runOptionsError, type RunOptionsState } from "../lib/parityRun";
+import { DEFAULT_RUN_OPTIONS, buildRunOptions, parseVmCount, runOptionsError, type RunOptionsState } from "../lib/parityRun";
 import { RunOptionsFields } from "../components/RunOptionsFields";
 import { DictionaryPanel } from "../components/DictionaryPanel";
 import { CampaignPanel } from "../components/CampaignPanel";
@@ -129,6 +129,7 @@ export function RunView({
   const kernelNeedsDesktop = isSyz && !isTauriEnvironment();
   const maxCpus = fuzzingSettings?.sandbox.max_cpus ?? null;
   const runOptionsInvalid = !isSyz && runOptionsError(runOptions, { maxCpus }) !== null;
+  const vmCountInvalid = isSyz && parseVmCount(vmCount) === null;
   const hasRunMetrics = liveStats.edges !== null || liveStats.currentExecs !== null || liveStats.meanExecs !== null || liveStats.peakExecs !== null || rawCrashSignalCount(liveStats.rawCrashSignals, summary?.crashes) !== null;
 
   // Target and engine are sourced directly from the shared validated context,
@@ -186,7 +187,7 @@ export function RunView({
   }, [project, target, engine, isSyz, selectionBlocked, summary]);
 
   async function run() {
-    if (selectionBlocked || !validDuration || runOptionsInvalid) return;
+    if (selectionBlocked || !validDuration || runOptionsInvalid || vmCountInvalid) return;
     const policy = fuzzingSettings;
     if (!policy) return;
     if (!project) return;
@@ -203,7 +204,7 @@ export function RunView({
             disk_image: diskImage || null,
             ssh_key: sshKey || null,
             manager_cfg: managerCfg || null,
-            vm_count: Number(vmCount) || 2,
+            vm_count: parseVmCount(vmCount),
           })
         : await runFuzzer({
             project,
@@ -336,7 +337,10 @@ export function RunView({
               aria-label={t("run.vmCount")}
               value={vmCount}
               onChange={(e) => setVmCount(e.target.value)}
+              aria-invalid={vmCountInvalid || undefined}
+              aria-describedby={vmCountInvalid ? "run-vmcount-error" : undefined}
             />
+            {vmCountInvalid && <p id="run-vmcount-error" role="alert" className="text-xs text-error">{t("run.vmCountInvalid")}</p>}
           </div>
           <div className="flex flex-col gap-1" style={{ maxWidth: "260px" }}>
             <Label>{t("run.kernelArch")}</Label>
@@ -379,7 +383,7 @@ export function RunView({
           variant="primary"
           className="self-start"
           onClick={run}
-          disabled={kernelNeedsDesktop || selectionBlocked || !validDuration || runOptionsInvalid || !fuzzingSettings || running || !project || (!isSyz && (!target || !harnessBuilt || !harnessApproved))}
+          disabled={kernelNeedsDesktop || selectionBlocked || !validDuration || runOptionsInvalid || vmCountInvalid || !fuzzingSettings || running || !project || (!isSyz && (!target || !harnessBuilt || !harnessApproved))}
           loading={running}
         >
           {!running && <Play size={14} />}
