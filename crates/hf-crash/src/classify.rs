@@ -834,6 +834,9 @@ fn extract_summary(log: &str, kind: CrashKind) -> String {
     {
         return description.to_owned();
     }
+    if let Some(line) = sanitizer_headline(log) {
+        return asan_headline(line.trim()).to_owned();
+    }
     for line in log.lines() {
         let lower = line.to_ascii_lowercase();
         if lower.contains("error")
@@ -846,6 +849,15 @@ fn extract_summary(log: &str, kind: CrashKind) -> String {
         }
     }
     format!("{kind:?} crash detected")
+}
+
+/// The line of a sanitizer's own report that names the fault, which a log of
+/// the target's other output may print after an unrelated `error` line.
+fn sanitizer_headline(log: &str) -> Option<&str> {
+    log.lines().find(|line| {
+        let lower = line.to_ascii_lowercase();
+        has_sanitizer_headline(&lower) || lower.contains("runtime error:")
+    })
 }
 
 /// An `ASan` headline without the process id and the registers of the one
@@ -1642,6 +1654,20 @@ SUMMARY: MemorySanitizer: use-of-uninitialized-value /work/msan.c:9:7 in parse
         assert_eq!(
             summary,
             "==14==WARNING: MemorySanitizer: use-of-uninitialized-value"
+        );
+    }
+
+    #[test]
+    fn an_error_line_before_the_sanitizer_report_is_not_the_summary() {
+        let log = "error: invalid header\n\
+==7==ERROR: AddressSanitizer: heap-use-after-free on address 0x1 at pc 0x2 bp 0x3 sp 0x4\n\
+    #0 0x2 in parse /work/a.c:9:7\n\
+    #1 0x3 in LLVMFuzzerTestOneInput /work/a.c:13:5\n";
+        let (kind, _, summary) = classify(log);
+        assert_eq!(kind, CrashKind::Asan);
+        assert!(
+            summary.starts_with("AddressSanitizer: heap-use-after-free"),
+            "{summary}"
         );
     }
 
