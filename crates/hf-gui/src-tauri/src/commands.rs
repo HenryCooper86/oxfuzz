@@ -1453,7 +1453,7 @@ pub async fn delete_run(
 pub async fn clear_all_runs(
     state: tauri::State<'_, crate::state::AppState>,
     project: Option<String>,
-) -> Result<(), NativeRunHistoryError> {
+) -> Result<hf_service::RunClearOutcome, NativeRunHistoryError> {
     match project {
         Some(project) => state
             .container

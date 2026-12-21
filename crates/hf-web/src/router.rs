@@ -4017,14 +4017,14 @@ async fn delete_run(
 async fn clear_all_runs(
     State(state): State<AppState>,
     Json(req): Json<ProjectRequest>,
-) -> ApiResult<bool> {
+) -> ApiResult<hf_service::RunClearOutcome> {
     let project = approved_project(&state, std::path::Path::new(&req.project))?;
-    state
+    let outcome = state
         .container
         .clear_project_runs(&project)
         .await
         .map_err(run_history_api_error)?;
-    Ok(Json(true))
+    Ok(Json(outcome))
 }
 
 async fn sarif(State(state): State<AppState>, Json(req): Json<TriageRequest>) -> ApiResult<String> {

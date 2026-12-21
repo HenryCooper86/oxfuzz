@@ -176,11 +176,15 @@ function ScopedRunsView({ onNavigate, focusedId, onClearFocus, onReviewFindings 
       // session with no project selected asks for an intentional clear of
       // every project. The browser route rejects an unscoped request, so the
       // action is withheld there when no project is active.
-      await getTransport().invoke("clear_all_runs", { project: activeProject || undefined });
-      setRuns([]);
+      const outcome = await getTransport().invoke<{ cleared: number; kept: unknown[] } | null>("clear_all_runs", { project: activeProject || undefined });
+      const kept = outcome?.kept?.length ?? 0;
+      // Kept runs stay in the table, so the list is read again rather than emptied.
+      if (kept === 0) setRuns([]);
       setSelected([]);
       emitDataChanged();
-      toast({ title: t("runs.historyCleared"), variant: "success" });
+      toast(kept === 0
+        ? { title: t("runs.historyCleared"), variant: "success" }
+        : { title: t("runs.historyClearedKept", { cleared: outcome?.cleared ?? 0, kept }), description: t("runs.historyKeptWhy"), variant: "success" });
     } catch (e) {
       toast({ title: t("runs.clearFailed"), description: formatRunHistoryError(e), variant: "error" });
     } finally {

@@ -1566,6 +1566,8 @@ export const [enExtra, zhExtra] = dictionaries({
   "runs.harnessDiffRange": ["Harness diff: {from} → {to}","测试桩差异：{from} → {to}"],
   "runs.harnessRevTitle": ["Harness revision {rev}","测试桩修订版 {rev}"],
   "runs.historyCleared": ["Run history cleared","已清空运行历史"],
+  "runs.historyClearedKept": ["Cleared {cleared} runs and kept {kept}","已清空 {cleared} 条运行，保留 {kept} 条"],
+  "runs.historyKeptWhy": ["Kept runs are still active or are the smoke-test evidence of a harness.","保留的运行仍在进行，或是某个测试桩的冒烟测试证据。"],
   "runs.healthFailed": ["Failed","失败"],
   "runs.healthInterrupted": ["Interrupted","已中断"],
   "runs.healthLoading": ["Checking for runs that need attention…","正在检查需要关注的运行…"],

@@ -2029,6 +2029,41 @@ async fn run_deletion_rejects_live_and_qualification_records() {
 }
 
 #[tokio::test]
+async fn clearing_runs_keeps_qualification_evidence_and_deletes_the_rest() {
+    isolate_workspace();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("partial-clear-project");
+    std::fs::create_dir_all(&project).unwrap();
+    let store = Arc::new(
+        hf_storage::Store::connect(dir.path().join("partial.db"))
+            .await
+            .unwrap(),
+    );
+    let target = stored_target(&project, "parse_partial");
+    let mut harness = stored_harness(target.id, &target.symbol);
+    store
+        .upsert_target(&target, chrono::Utc::now())
+        .await
+        .unwrap();
+    let qualification = stored_run(&project, harness.id, chrono::Utc::now());
+    let ordinary = stored_run(&project, harness.id, chrono::Utc::now());
+    harness.smoke_run.as_mut().unwrap().run_id = Some(qualification.id);
+    store.upsert_harness(&harness).await.unwrap();
+    store.insert_run(&qualification).await.unwrap();
+    store.insert_run(&ordinary).await.unwrap();
+    let container = ServiceContainer::new(Arc::new(hf_runtime::StubRuntime), None)
+        .with_store(Arc::clone(&store));
+
+    let outcome = container.clear_all_runs().await.unwrap();
+
+    assert_eq!(outcome.cleared, 1);
+    assert_eq!(outcome.kept.len(), 1);
+    assert_eq!(outcome.kept[0].run_id, qualification.id);
+    assert!(store.get_run(ordinary.id).await.unwrap().is_none());
+    assert!(store.get_run(qualification.id).await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn verify_regressions_replays_stored_crash_inputs() {
     use std::fs;
     isolate_workspace();
