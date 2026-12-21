@@ -695,13 +695,19 @@ impl SchedulerManager {
         changed
     }
 
-    /// Put the enabled flag back after a [`Self::pause`] or [`Self::resume`]
-    /// could not be saved, without touching the cursor a fire may have
-    /// advanced in the meantime.
-    pub async fn restore_enabled(&self, id: &str, enabled: bool) -> bool {
+    /// Undo a [`Self::pause`] or [`Self::resume`] that could not be saved.
+    ///
+    /// `previous` is the schedule before the change and `cursor_after_change`
+    /// its cursor right after it. The flag goes back; the cursor goes back
+    /// only if no fire has moved it since the change.
+    pub async fn undo_enabled_change(
+        &self,
+        previous: &Schedule,
+        cursor_after_change: Option<DateTime<Utc>>,
+    ) -> bool {
         let mut store = self.store.lock().await;
-        let changed = store.restore_enabled(id, enabled);
-        let schedule = changed.then(|| store.get(id).cloned()).flatten();
+        let changed = store.undo_set_enabled(previous, cursor_after_change);
+        let schedule = changed.then(|| store.get(&previous.id).cloned()).flatten();
         drop(store);
         if let Some(schedule) = &schedule {
             let persistence = self.persistence.lock().await.clone();
@@ -4007,7 +4013,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restoring_the_enabled_flag_keeps_a_cursor_advanced_since() {
+    async fn undoing_a_failed_pause_keeps_a_cursor_a_fire_advanced_since() {
         let mgr = SchedulerManager::with_defaults();
         let earlier = Utc::now() - chrono::Duration::minutes(10);
         let later = Utc::now();
@@ -4020,16 +4026,46 @@ mod tests {
         schedule.last_fire = Some(earlier);
         mgr.register(schedule.clone()).await;
         assert!(mgr.pause("s1").await);
+        let after_pause = mgr.get_schedule("s1").await.unwrap().last_fire;
 
         // A fire moves the cursor while the pause is being saved.
         let mut advanced = mgr.get_schedule("s1").await.unwrap();
         advanced.last_fire = Some(later);
         mgr.register(advanced).await;
-        assert!(mgr.restore_enabled("s1", true).await);
+        assert!(mgr.undo_enabled_change(&schedule, after_pause).await);
 
         let restored = mgr.get_schedule("s1").await.unwrap();
         assert!(restored.enabled);
         assert_eq!(restored.last_fire, Some(later));
+    }
+
+    /// Enabling a cron schedule moves its cursor to the activation time. When
+    /// that enable cannot be saved, the cursor goes back with the flag.
+    #[tokio::test]
+    async fn undoing_a_failed_enable_puts_back_the_cursor_the_enable_moved() {
+        let mgr = SchedulerManager::with_defaults();
+        let earlier = Utc::now() - chrono::Duration::days(2);
+        let mut schedule = Schedule::new(
+            "s1",
+            "S1",
+            TriggerConfig::Cron {
+                expression: "0 2 * * *".to_owned(),
+                timezone: "UTC".to_owned(),
+            },
+            "wf",
+        );
+        schedule.last_fire = Some(earlier);
+        schedule.enabled = false;
+        mgr.register(schedule.clone()).await;
+        assert!(mgr.resume("s1").await);
+        let after_resume = mgr.get_schedule("s1").await.unwrap().last_fire;
+        assert_ne!(after_resume, Some(earlier), "enabling moved the cursor");
+
+        assert!(mgr.undo_enabled_change(&schedule, after_resume).await);
+
+        let restored = mgr.get_schedule("s1").await.unwrap();
+        assert!(!restored.enabled);
+        assert_eq!(restored.last_fire, Some(earlier));
     }
 
     #[tokio::test]

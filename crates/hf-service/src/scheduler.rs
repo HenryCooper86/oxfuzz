@@ -3840,12 +3840,20 @@ impl CampaignScheduler {
             self.manager.pause(id).await
         };
         if ok {
+            // Where the change itself left the cursor: enabling moves it.
+            let cursor_after_change = self
+                .manager
+                .get_schedule(id)
+                .await
+                .and_then(|schedule| schedule.last_fire);
             if let Err(error) = self.persist().await {
                 if let Some(previous) = previous {
-                    // Only the flag: a fire may have advanced the cursor since
-                    // the snapshot, and restoring the whole schedule would
-                    // replay that occurrence.
-                    self.manager.restore_enabled(id, previous.enabled).await;
+                    // The flag goes back, and the cursor with it unless a fire
+                    // has advanced it since: undoing that would replay the
+                    // occurrence.
+                    self.manager
+                        .undo_enabled_change(&previous, cursor_after_change)
+                        .await;
                 }
                 return Err(error.into());
             }
