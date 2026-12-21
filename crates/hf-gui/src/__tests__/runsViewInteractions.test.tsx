@@ -293,6 +293,10 @@ describe("RunsView destructive interactions", () => {
     ));
     await flush();
     const marker = container.querySelector<HTMLButtonElement>('[aria-label="runs.viewHarnessDiff"]');
+    // The glyph is 8 px: the button around it is padded to a size a pointer
+    // can hit, with the same margin taken back so the chart does not move.
+    expect(marker?.style.padding).toBe("6px");
+    expect(marker?.style.margin).toBe("-6px");
     expect(marker).not.toBeNull();
     await act(async () => marker!.click());
     await flush();

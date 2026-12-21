@@ -958,7 +958,9 @@ export function MiniTrend({
                   onClick={() => onMark(point.index)}
                   title={regressed ? t("runs.markRegressedTitle") : t("runs.markChangedTitle")}
                   aria-label={t("runs.viewHarnessDiff")}
-                  style={{ height: 8, lineHeight: "8px", fontSize: 8, color: markColor, background: "transparent", border: "none", cursor: "pointer", padding: 0 }}
+                  // Padded to a size a pointer can hit; the margin takes the
+                  // padding back so the bars keep their place.
+                  style={{ boxSizing: "content-box", height: 8, lineHeight: "8px", fontSize: 8, color: markColor, background: "transparent", border: "none", cursor: "pointer", padding: 6, margin: -6, position: "relative" }}
                 >
                   ▲
                 </button>
