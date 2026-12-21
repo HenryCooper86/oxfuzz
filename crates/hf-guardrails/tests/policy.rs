@@ -418,3 +418,117 @@ async fn from_env_with_gate_uses_the_given_gate_unless_permissive() {
     );
     std::env::remove_var("HF_GUARDRAILS");
 }
+
+/// The label is what a person reads in an approval prompt and the audit log,
+/// so it names the operation and carries the detail that sets one request
+/// apart from another.
+#[test]
+fn every_label_names_its_operation_and_carries_its_detail() {
+    let labels = [
+        (Action::Discover, "discover targets"),
+        (Action::DraftHarness, "draft harness"),
+        (Action::Triage, "triage crash artifacts"),
+        (Action::CorpusOp, "corpus operation"),
+        (Action::Chat, "chat turn"),
+        (
+            Action::WriteHostFile {
+                path: "out/report.md".to_owned(),
+            },
+            "write host file: out/report.md",
+        ),
+        (
+            Action::AgentTool {
+                name: "grep".to_owned(),
+            },
+            "agent tool: grep",
+        ),
+        (
+            Action::AutomotiveVirtualCan {
+                protocol: "uds".to_owned(),
+                duration_secs: 30,
+                simulator_sha256: Some("ab12".to_owned()),
+            },
+            "automotive virtual CAN uds for 30s with simulator program sha256:ab12",
+        ),
+    ];
+    for (action, label) in labels {
+        assert_eq!(action.label(), label);
+    }
+}
+
+/// A refusal reaches the service as a validation error that still says why.
+#[tokio::test]
+async fn a_refusal_becomes_a_validation_error_that_keeps_its_reason() {
+    let guardrails = Guardrails::new(GuardrailPolicy::default(), std::sync::Arc::new(DenyAll));
+
+    let refusal = guardrails
+        .authorize(run_fuzzer())
+        .await
+        .expect_err("the gate declines");
+    let reason = refusal.to_string();
+    let classified: hf_core::error::ClassifiedError = refusal.into();
+
+    assert!(matches!(
+        &classified,
+        hf_core::error::ClassifiedError::Validation(message) if *message == reason
+    ));
+}
+
+/// `require_approval` asks the gate even for an action the policy would let
+/// through, and the gate handed back is the one that was installed.
+#[tokio::test]
+async fn consent_can_be_required_for_an_action_the_policy_allows() {
+    let declining = Guardrails::new(GuardrailPolicy::permissive(), std::sync::Arc::new(DenyAll));
+    let approving = Guardrails::new(
+        GuardrailPolicy::permissive(),
+        std::sync::Arc::new(AutoApprove),
+    );
+
+    assert!(declining.authorize(Action::Discover).await.is_ok());
+    assert!(
+        !declining
+            .require_approval(&Action::Discover, "manual mode")
+            .await
+    );
+    assert!(
+        approving
+            .require_approval(&Action::Discover, "manual mode")
+            .await
+    );
+    assert!(
+        !declining
+            .approval_gate()
+            .request_approval(&Action::Discover, "manual mode")
+            .await
+    );
+}
+
+/// The pattern names are written to logs and events, so they stay fixed.
+#[test]
+fn loop_patterns_have_fixed_names() {
+    use hf_guardrails::LoopPattern;
+
+    let names = [
+        LoopPattern::Repetition,
+        LoopPattern::Oscillation,
+        LoopPattern::RedundantToolCall,
+        LoopPattern::Drift,
+    ]
+    .map(LoopPattern::as_str);
+
+    assert_eq!(
+        names,
+        ["repetition", "oscillation", "redundant_tool_call", "drift"]
+    );
+}
+
+/// A guard built with the defaults reports nothing for distinct steps.
+#[test]
+fn a_default_loop_guard_passes_distinct_steps() {
+    use hf_guardrails::{LoopGuard, StepRecord};
+
+    let mut guard = LoopGuard::with_defaults();
+
+    assert!(guard.record(StepRecord::action("discover")).is_none());
+    assert!(guard.record(StepRecord::action("draft")).is_none());
+}
