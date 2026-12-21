@@ -158,8 +158,9 @@ const MAX_EARLIER_FINDINGS: usize = 50;
 
 /// Target findings from runs other than `reported_run` whose stack signature
 /// the reported run did not produce, first occurrence (newest run) kept.
-/// Harness defects of earlier harness revisions say nothing about the target
-/// and are left out.
+/// Harness defects of earlier harness revisions say nothing about the target,
+/// and faults held for usage review are not confirmed findings; both are left
+/// out, as they are from the reported run.
 fn earlier_findings(
     newest_first: Vec<hf_core::crash::Crash>,
     reported_run: Option<Uuid>,
@@ -170,7 +171,7 @@ fn earlier_findings(
     let earlier: Vec<_> = newest_first
         .into_iter()
         .filter(|crash| Some(crash.run_id) != reported_run)
-        .filter(|crash| crash.origin != hf_core::crash::CrashOrigin::Harness)
+        .filter(crate::advisory::is_reportable)
         .filter(|crash| {
             hf_crash::identity_keys(crash)
                 .iter()
@@ -1166,4 +1167,95 @@ fn notification_client() -> Result<crate::notifications::WebhookClient, Classifi
     let cfg = crate::notifications::load_config()?;
     let token = crate::notifications::resolve_token(&cfg)?;
     crate::notifications::WebhookClient::from_config(&cfg, token)
+}
+
+#[cfg(test)]
+mod earlier_findings_tests {
+    use hf_core::crash::{
+        Crash, CrashControlKind, CrashControlObservation, CrashControlReplay, CrashKind,
+        CrashOrigin, CrashReplayObservation,
+    };
+    use hf_core::runtime::CommandTermination;
+    use sha2::{Digest, Sha256};
+    use uuid::Uuid;
+
+    const FAULT: &str = "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000118\n    #0 0x4f1a2b in parse_entry /work/parse.c:2:3\n    #1 0x51b3c4 in LLVMFuzzerTestOneInput /work/harness.c:2:5\n";
+
+    fn crash(run_id: Uuid, signature: &str, origin: CrashOrigin) -> Crash {
+        Crash {
+            control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
+            reproduction: None,
+            id: Uuid::new_v4(),
+            run_id,
+            target_id: Uuid::new_v4(),
+            input_path: "out/crash".into(),
+            stack_signature: signature.to_owned(),
+            kind: CrashKind::Asan,
+            summary: "overflow".to_owned(),
+            minimized: true,
+            bug_report: None,
+            casr: None,
+            origin,
+        }
+    }
+
+    fn replay() -> CrashReplayObservation {
+        CrashReplayObservation {
+            exit_code: Some(1),
+            termination: Some(CommandTermination::Completed),
+            log: FAULT.to_owned(),
+            matches_reference: true,
+            error: None,
+        }
+    }
+
+    /// A target fault that every benign control reproduced, with no review.
+    fn held(run_id: Uuid, signature: &str) -> Crash {
+        let mut crash = crash(run_id, signature, CrashOrigin::Target);
+        crash.control_replay = Some(CrashControlReplay {
+            version: 1,
+            input_path: crash.input_path.clone(),
+            input_sha256: format!("{:x}", Sha256::digest(b"xyz")),
+            input_len: 3,
+            binary_sha256: "c".repeat(64),
+            image: hf_test_utils::immutable_test_image()
+                .unwrap()
+                .reference()
+                .to_owned(),
+            baseline: vec![replay(), replay()],
+            observations: CrashControlKind::ALL
+                .into_iter()
+                .map(|kind| CrashControlObservation {
+                    kind,
+                    input_sha256: format!("{:x}", Sha256::digest(kind.input(3))),
+                    observation: replay(),
+                })
+                .collect(),
+            usage_review: None,
+        });
+        crash
+    }
+
+    #[test]
+    fn earlier_runs_contribute_only_reportable_findings() {
+        let reported = Uuid::new_v4();
+        let earlier = Uuid::new_v4();
+        let held = held(earlier, "held-only");
+        assert!(crate::finding_proof::held_for_usage_review(&held));
+        let kept = crash(earlier, "confirmed", CrashOrigin::Target);
+        let crashes = vec![
+            held,
+            crash(earlier, "harness-only", CrashOrigin::Harness),
+            kept.clone(),
+        ];
+
+        let found = super::earlier_findings(crashes, Some(reported), &[]);
+
+        assert_eq!(
+            found.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![kept.id]
+        );
+    }
 }
