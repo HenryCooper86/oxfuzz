@@ -1065,6 +1065,57 @@ async fn an_oversized_tool_result_is_spilled_and_replaced_by_a_locator() {
     );
 }
 
+#[tokio::test]
+async fn a_spilled_result_is_readable_by_its_own_agent_but_nothing_else_in_the_store() {
+    let pool = Arc::new(ScriptedPool::new(vec![
+        r#"{"tool":"discover","args":{}}"#,
+        r#"{"final":"done"}"#,
+    ]));
+    let captured = Arc::clone(&pool);
+    let provider: Arc<dyn ProviderPool> = pool;
+    let dir = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let spill_root = dir.path().join("spill");
+    let full_result = format!("SPILL_HEAD\n{}SPILL_TAIL", "row of output\n".repeat(20_000));
+    let backend = TestBackend::spilling(provider, full_result, spill_root.clone());
+    let agent = Agent::new(backend, Some(project.path().to_path_buf()));
+    let sink = CollectingSink::new();
+    agent.run_turn(Vec::new(), "go", &sink).await.unwrap();
+    let spilled = walk_files(&spill_root).remove(0);
+    // A neighbouring session's artifact in the same store.
+    let other_dir = spill_root.join("session-other");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let other = other_dir.join("secret");
+    std::fs::write(&other, "OTHER_SESSION_SECRET").unwrap();
+
+    {
+        let mut replies = captured.replies.lock().await;
+        replies.push_back(
+            serde_json::json!({"tool":"FileRead","args":{"path": spilled, "limit": 5}}).to_string(),
+        );
+        replies
+            .push_back(serde_json::json!({"tool":"FileRead","args":{"path": other}}).to_string());
+        replies.push_back(r#"{"final":"read both"}"#.to_owned());
+    }
+    agent.run_turn(Vec::new(), "read it", &sink).await.unwrap();
+
+    let requests = captured.requests.lock().await;
+    let last = requests.last().expect("a request");
+    let transcript: Vec<&str> = last.messages.iter().map(|m| m.content.as_str()).collect();
+    assert!(
+        transcript
+            .iter()
+            .any(|c| c.contains("result of FileRead") && c.contains("SPILL_HEAD")),
+        "the spill the notice points at must be readable: {transcript:?}"
+    );
+    assert!(
+        !transcript
+            .iter()
+            .any(|c| c.contains("OTHER_SESSION_SECRET")),
+        "a file beside it in the store must stay unreadable"
+    );
+}
+
 fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
     let Ok(entries) = std::fs::read_dir(root) else {

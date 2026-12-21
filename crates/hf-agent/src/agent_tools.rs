@@ -248,12 +248,14 @@ impl Tool for ProjectStatusTool {
 /// Execute an inspection tool through the registry executor, returning the
 /// tool output (or error) rendered as a JSON string for the agent transcript.
 /// The caller owns `executor` so its compiled-schema cache survives across calls.
+/// `additional_read_dirs` are read roots beyond the workspace.
 pub async fn dispatch_inspection(
     registry: &ToolRegistryImpl,
     executor: &mut ToolExecutor,
     name: &str,
     args: &serde_json::Value,
     working_dir: Option<&str>,
+    additional_read_dirs: &[String],
 ) -> String {
     let tool_name = ToolName::from_string(name);
     let input = ToolInput {
@@ -262,7 +264,7 @@ pub async fn dispatch_inspection(
         arguments: args.clone(),
         session_id: SessionId::new(),
         working_dir: working_dir.map(str::to_owned),
-        additional_read_dirs: Vec::new(),
+        additional_read_dirs: additional_read_dirs.to_vec(),
         command_runner: None,
     };
     match executor.execute(registry, &tool_name, input).await {
@@ -382,6 +384,7 @@ mod tests {
                 "FileRead",
                 &args,
                 dir.path().to_str(),
+                &[],
             )
             .await;
         }
@@ -408,6 +411,7 @@ mod tests {
             "FileRead",
             &args,
             dir.path().to_str(),
+            &[],
         )
         .await;
 
@@ -487,6 +491,7 @@ mod tests {
             "KnowledgeSearch",
             &args,
             dir.path().to_str(),
+            &[],
         )
         .await;
 
@@ -514,6 +519,7 @@ mod tests {
             "ProjectStatus",
             &serde_json::json!({}),
             dir.path().to_str(),
+            &[],
         )
         .await;
 

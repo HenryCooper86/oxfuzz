@@ -635,6 +635,16 @@ impl Agent {
                                 agent_tools::build_inspection_registry(backend, self.grep_limits)
                             })
                             .await;
+                        // The notice that replaces an oversized result tells the
+                        // model to read the spilled file; the file tools refuse a
+                        // path outside the project unless its folder is granted.
+                        // Grant this agent's own spill folder only.
+                        let spill_read_dirs: Vec<String> = self
+                            .spill_store()
+                            .map(|store| store.owner_dir(&self.definition.id))
+                            .and_then(|dir| dir.to_str().map(str::to_owned))
+                            .into_iter()
+                            .collect();
                         let mut executor = self.inspection_executor.lock().await;
                         agent_tools::dispatch_inspection(
                             registry,
@@ -642,6 +652,7 @@ impl Agent {
                             &tool,
                             &args,
                             Some(wd),
+                            &spill_read_dirs,
                         )
                         .await
                     }

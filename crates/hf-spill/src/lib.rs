@@ -145,6 +145,14 @@ impl SpillStore {
         &self.root
     }
 
+    /// The directory holding the artifacts `owner` saved. A caller that lets a
+    /// read tool open spilled files grants that directory and no wider part of
+    /// the store, so one owner cannot read another owner's artifacts.
+    #[must_use]
+    pub fn owner_dir(&self, owner: &str) -> PathBuf {
+        self.root.join(format!("session-{}", digest_of(owner)))
+    }
+
     /// Write `content` to the store and return where it landed.
     ///
     /// `owner` scopes the artifact (a session or run id); it is hashed rather
@@ -161,7 +169,7 @@ impl SpillStore {
         suggested_name: &str,
         content: &str,
     ) -> Result<Spilled, SpillError> {
-        let dir = self.root.join(format!("session-{}", digest_of(owner)));
+        let dir = self.owner_dir(owner);
         create_private_dir(&dir)?;
 
         let path = dir.join(format!(
