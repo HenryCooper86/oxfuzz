@@ -379,16 +379,30 @@ fn reports_undefined_behavior(lower: &str) -> bool {
 /// `panicked at`, or a Python/Atheris uncaught exception. Distinct from a native
 /// abort so a Go/Python crash is not misfiled as `Abort`/`Segv`/`Other`.
 fn reports_panic(lower: &str) -> bool {
-    lower.lines().any(|raw| {
-        let line = raw.trim_start();
-        line.starts_with("panic:")
-            || is_go_test_panic_line(line)
-            || line.contains("panicked at")
-            || line.contains("uncaught python exception")
-            || line.starts_with("traceback (most recent call last)")
-            || line.starts_with(&JAVA_EXCEPTION_MARK.to_ascii_lowercase())
-            || jazzer_js_report(line).is_some()
-    })
+    go_fatal_error(lower).is_some()
+        || lower.lines().any(|raw| {
+            let line = raw.trim_start();
+            line.starts_with("panic:")
+                || is_go_test_panic_line(line)
+                || line.contains("panicked at")
+                || line.contains("uncaught python exception")
+                || line.starts_with("traceback (most recent call last)")
+                || line.starts_with(&JAVA_EXCEPTION_MARK.to_ascii_lowercase())
+                || jazzer_js_report(line).is_some()
+        })
+}
+
+/// The line with which the Go runtime ends a process it cannot recover
+/// (`fatal error: concurrent map writes`, a deadlock, a stack overflow),
+/// which it follows with the goroutine stacks. Nothing panics, so the log has
+/// no `panic:` line; a compiler's `fatal error:` comes with no goroutines.
+fn go_fatal_error(log: &str) -> Option<&str> {
+    if !log.contains("goroutine ") {
+        return None;
+    }
+    log.lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("fatal error: "))
 }
 
 /// What Jazzer.js prints after its process mark when a fuzz callback ended
@@ -465,15 +479,15 @@ impl GoTestFailure<'_> {
 }
 
 /// The failed Go fuzz test `log` reports, if it reports one. Only a test
-/// named `Fuzz...` counts: a failing `Test...` function says nothing about
-/// an input.
+/// `go test` runs as a fuzz test counts: a failing `Test...` function says
+/// nothing about an input.
 fn go_test_failure(log: &str) -> Option<GoTestFailure<'_>> {
     let mut failure: Option<GoTestFailure<'_>> = None;
     for line in log.lines() {
         let line = line.trim();
         if let Some(failed) = line.strip_prefix("--- FAIL: ") {
             let test = failed.split([' ', '/']).next().unwrap_or(failed);
-            if failure.is_none() && test.starts_with("Fuzz") {
+            if failure.is_none() && hf_core::go_fuzz_test::is_fuzz_test_name(test) {
                 failure = Some(GoTestFailure {
                     test,
                     reports: Vec::new(),
@@ -506,7 +520,9 @@ fn go_test_report(line: &str) -> Option<(&str, &str)> {
 /// every distinct Go/Python crash would route through dedup's "keep all" path.
 fn extract_frames(log: &str, n: usize) -> Vec<String> {
     let lower = log.to_ascii_lowercase();
-    if lower.contains("goroutine ") && lower.contains("panic:") {
+    if lower.contains("goroutine ")
+        && (lower.contains("panic:") || go_fatal_error(&lower).is_some())
+    {
         return extract_go_frames(log, n);
     }
     if lower.contains("traceback (most recent call last)") {
@@ -918,6 +934,9 @@ fn summary_line(log: &str, kind: CrashKind) -> String {
                     return trimmed[at..].to_owned();
                 }
             }
+        }
+        if let Some(fatal) = go_fatal_error(log) {
+            return fatal.to_owned();
         }
         // Jazzer names the exception on its marker line.
         if let Some(exception) = log
@@ -1422,6 +1441,41 @@ exit status 1
             summary.starts_with("panic:"),
             "summary is the panic line: {summary}"
         );
+    }
+
+    /// The Go runtime ends a process it cannot recover (`concurrent map
+    /// writes`, a deadlock, a stack overflow) with `fatal error:` and the
+    /// goroutine stacks, and `go test` then reports the fuzz test as failed.
+    /// The stack tells two such faults in one test apart; the test's name
+    /// does not.
+    #[test]
+    fn a_go_fatal_error_is_signed_by_its_stack_not_by_the_fuzz_test_alone() {
+        let log = |function: &str| {
+            format!(
+                "fatal error: concurrent map writes\n\n\
+                 goroutine 21 [running]:\n\
+                 example.com/kv.{function}(0xc0000b4000)\n\t/src/kv.go:42 +0x1d\n\
+                 example.com/kv.FuzzStore.func1(0xc0000a2000)\n\t/src/kv_test.go:10 +0x40\n\
+                 --- FAIL: FuzzStore (0.31s)\n\
+                 \x20   fuzzing process hung or terminated unexpectedly: exit status 2\n"
+            )
+        };
+        let (kind, put, summary) = classify(&log("put"));
+        let (_, drop, _) = classify(&log("drop"));
+        assert_eq!(kind, CrashKind::Panic, "a runtime fault, as a panic is");
+        assert!(!put.is_empty());
+        assert_ne!(put, drop, "two faults in one fuzz test are two findings");
+        assert!(summary.contains("concurrent map writes"), "{summary}");
+    }
+
+    #[test]
+    fn a_go_test_that_only_begins_with_fuzz_is_not_a_fuzz_test() {
+        let log = "--- FAIL: Fuzzy (0.00s)\n    fuzzy_test.go:9: boom\n";
+        let (_, _, summary) = classify(log);
+        assert!(!summary.contains("Go fuzz test"), "{summary}");
+        let named_fuzz = "--- FAIL: Fuzz (0.00s)\n    fuzz_test.go:9: boom\n";
+        let (_, _, summary) = classify(named_fuzz);
+        assert!(summary.contains("Go fuzz test Fuzz failed"), "{summary}");
     }
 
     #[test]
