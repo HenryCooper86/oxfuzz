@@ -2048,7 +2048,10 @@ const PATH_PARAMETER_NAMES: [&str; 10] = [
 /// first input is a path, after every bonus, so the library's own data
 /// entry points rank first whatever their language.
 fn deprioritize_secondary_surface(candidates: &mut [TargetCandidate], root: &Path) {
-    for candidate in candidates {
+    for candidate in candidates
+        .iter_mut()
+        .filter(|candidate| candidate.kind != TargetKind::ShippedHarness)
+    {
         let relative = candidate
             .location
             .file
@@ -2465,8 +2468,9 @@ fn extract_functions(
 }
 
 /// Heuristic score of a shipped harness: above a function that only has
-/// parameters, below one with the shape of a parser. The pipeline prefers
-/// library targets over it whatever the scores.
+/// parameters, below one with the shape of a parser. One-click orders by tier
+/// before score, so this only orders the list. The penalty for auxiliary
+/// directories does not apply to it: fuzz harnesses live there.
 const SHIPPED_HARNESS_FIT: f64 = 0.4;
 
 /// The candidate of a fuzz harness the project ships.

@@ -785,3 +785,35 @@ async fn a_c_signature_carries_its_return_type() {
         "int ares_create_query(const char *name, int dnsclass)"
     );
 }
+
+/// A fuzz directory is where a project keeps its harnesses, so the penalty for
+/// auxiliary directories must not cost a shipped fuzz test its score there.
+#[tokio::test]
+async fn a_shipped_fuzz_test_scores_the_same_in_a_fuzz_directory_as_at_the_root() {
+    let mut scores = Vec::new();
+    for directory in ["", "fuzz/"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{directory}reverse_test.go"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            "package main\n\nimport \"testing\"\n\nfunc FuzzReverse(f *testing.F) {\n\tf.Fuzz(func(t *testing.T, orig string) {})\n}\n",
+        )
+        .unwrap();
+        let inv = hf_discovery::discover(dir.path(), TargetLanguage::Go)
+            .await
+            .unwrap();
+        let shipped = inv
+            .candidates
+            .iter()
+            .find(|candidate| candidate.symbol == "FuzzReverse")
+            .unwrap_or_else(|| panic!("{directory:?}: {:?}", inv.candidates));
+        scores.push(shipped.fit_score);
+    }
+    assert!(
+        (scores[0] - scores[1]).abs() < f64::EPSILON,
+        "root {} and fuzz/ {} differ",
+        scores[0],
+        scores[1]
+    );
+}
