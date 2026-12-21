@@ -47,6 +47,9 @@ export function CommandPalette({ onNavigate }: { onNavigate: (view: ViewType) =>
     function onKey(e: KeyboardEvent) {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
+        // An approval prompt waits for its answer: a palette opened over it
+        // would take the clicks and the focus from it.
+        if (!open && document.querySelector('[role="alertdialog"]')) return;
         if (!open) {
           previousFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
           setQuery("");

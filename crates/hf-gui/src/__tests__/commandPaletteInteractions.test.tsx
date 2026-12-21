@@ -51,6 +51,20 @@ it("keeps keyboard focus in the modal and restores the origin on Escape", async 
   expect(document.activeElement).toBe(host.querySelector("button"));
 });
 
+// An approval prompt is the one thing on screen that must be answered. A
+// palette opened over it by the shortcut took the clicks and the focus, and
+// the prompt stayed visible on top of it and could not be answered.
+it("does not open over a waiting approval prompt", async () => {
+  const prompt = document.createElement("div");
+  prompt.setAttribute("role", "alertdialog");
+  document.body.append(prompt);
+  await open();
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  prompt.remove();
+  await open();
+  expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+});
+
 it("lets keyboard users open the change-comparison workspace", async () => {
   await open();
   const input = document.querySelector<HTMLInputElement>('[role="dialog"] input')!;
