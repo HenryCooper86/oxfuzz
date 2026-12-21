@@ -1,3 +1,4 @@
+import * as Dialog from "@radix-ui/react-dialog";
 import { TrustReportPanel } from "../components/TrustReportPanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { engineDisplayName } from "../lib/harnessScope";
@@ -175,11 +176,15 @@ function ScopedRunsView({ onNavigate, focusedId, onClearFocus, onReviewFindings 
       // session with no project selected asks for an intentional clear of
       // every project. The browser route rejects an unscoped request, so the
       // action is withheld there when no project is active.
-      await getTransport().invoke("clear_all_runs", { project: activeProject || undefined });
-      setRuns([]);
+      const outcome = await getTransport().invoke<{ cleared: number; kept: unknown[] } | null>("clear_all_runs", { project: activeProject || undefined });
+      const kept = outcome?.kept?.length ?? 0;
+      // Kept runs stay in the table, so the list is read again rather than emptied.
+      if (kept === 0) setRuns([]);
       setSelected([]);
       emitDataChanged();
-      toast({ title: t("runs.historyCleared"), variant: "success" });
+      toast(kept === 0
+        ? { title: t("runs.historyCleared"), variant: "success" }
+        : { title: t("runs.historyClearedKept", { cleared: outcome?.cleared ?? 0, kept }), description: t("runs.historyKeptWhy"), variant: "success" });
     } catch (e) {
       toast({ title: t("runs.clearFailed"), description: formatRunHistoryError(e), variant: "error" });
     } finally {
@@ -538,25 +543,30 @@ function ScopedRunsView({ onNavigate, focusedId, onClearFocus, onReviewFindings 
         </div>
       )}
 
-      {diff !== null && (
-        <div
-          className="fixed inset-0 z-9999 flex items-center justify-center"
-          style={{ background: "var(--overlay)", backdropFilter: "blur(2px)" }}
-          onClick={() => setDiff(null)}
-        >
-          <div
-            className="surface-card flex flex-col"
-            style={{ width: "min(820px, 94vw)", maxHeight: "86vh", padding: 0, boxShadow: "var(--shadow-lg)", animation: "dialogContentIn 0.15s ease" }}
-            onClick={(e) => e.stopPropagation()}
+      {/* Radix portals the dialog to the body: .view-scroll's mask makes it a
+          containing block, which clipped a fixed overlay to the content panel. */}
+      <Dialog.Root open={diff !== null} onOpenChange={(open) => { if (!open) setDiff(null); }}>
+        <Dialog.Portal>
+          <Dialog.Overlay
+            className="fixed inset-0 z-9999"
+            style={{ background: "var(--overlay)", backdropFilter: "blur(2px)" }}
+          />
+          <Dialog.Content
+            aria-describedby={undefined}
+            className="surface-card fixed z-9999 flex flex-col"
+            style={{ width: "min(820px, 94vw)", maxHeight: "86vh", left: "50%", top: "50%", transform: "translate(-50%, -50%)", padding: 0, boxShadow: "var(--shadow-lg)", animation: "dialogContentIn 0.15s ease" }}
           >
+            {diff !== null && (<>
             <div className="flex items-center justify-between border-b border-border" style={{ padding: "var(--space-md)" }}>
-              <span className="text-sm font-semibold flex items-center gap-2">
+              <Dialog.Title className="text-sm font-semibold flex items-center gap-2 m-0">
                 <GitCompare size={15} style={{ color: "var(--accent)" }} />
                 {diff !== "loading" ? t("runs.harnessDiffRange", { from: diff.from, to: diff.to }) : t("runs.harnessDiff")}
-              </span>
-              <button onClick={() => setDiff(null)} className="hf-action-btn" title={t("common.close")} aria-label={t("common.close")}>
-                <X size={16} />
-              </button>
+              </Dialog.Title>
+              <Dialog.Close asChild>
+                <button type="button" className="hf-action-btn" title={t("common.close")} aria-label={t("common.close")}>
+                  <X size={16} />
+                </button>
+              </Dialog.Close>
             </div>
             <div className="overflow-auto" style={{ padding: "var(--space-md)" }}>
               {diff === "loading" ? (
@@ -584,9 +594,10 @@ function ScopedRunsView({ onNavigate, focusedId, onClearFocus, onReviewFindings 
                 )}
               </div>
             )}
-          </div>
-        </div>
-      )}
+            </>)}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
     </div>
   );
 }
@@ -947,7 +958,9 @@ export function MiniTrend({
                   onClick={() => onMark(point.index)}
                   title={regressed ? t("runs.markRegressedTitle") : t("runs.markChangedTitle")}
                   aria-label={t("runs.viewHarnessDiff")}
-                  style={{ height: 8, lineHeight: "8px", fontSize: 8, color: markColor, background: "transparent", border: "none", cursor: "pointer", padding: 0 }}
+                  // Padded to a size a pointer can hit; the margin takes the
+                  // padding back so the bars keep their place.
+                  style={{ boxSizing: "content-box", height: 8, lineHeight: "8px", fontSize: 8, color: markColor, background: "transparent", border: "none", cursor: "pointer", padding: 6, margin: -6, position: "relative" }}
                 >
                   ▲
                 </button>

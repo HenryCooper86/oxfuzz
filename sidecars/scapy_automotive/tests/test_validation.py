@@ -123,6 +123,14 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaises(SidecarError):
             validate_operation_config(config)
 
+    def test_a_physical_interface_may_not_be_a_path_component(self) -> None:
+        for name in (".", ".."):
+            config = physical_config()
+            config["interface"] = name
+            config["interface_allowlist"] = [name]
+            with self.subTest(name=name), self.assertRaises(SidecarError):
+                validate_operation_config(config)
+
     def test_physical_mode_is_disabled_by_default_and_requires_scoped_approval(self) -> None:
         disabled = physical_config()
         disabled["physical_enabled"] = False

@@ -245,6 +245,8 @@ pub struct Labels {
     pub row_budget: &'static str,
     // Coverage table
     pub no_coverage_data: &'static str,
+    /// The same where the run's engine has no source-coverage measurement.
+    pub no_coverage_for_engine: &'static str,
     pub col_metric: &'static str,
     pub col_covered: &'static str,
     pub col_total: &'static str,
@@ -345,6 +347,8 @@ pub struct Labels {
     pub remediation_heading: &'static str,
     pub verification_heading: &'static str,
     pub verification_text: &'static str,
+    /// The verification step where no sanitizer build exists to rebuild.
+    pub verification_text_managed: &'static str,
     // Recommendations. `{name}` slots are filled by the renderer with data.
     pub recommendations_section: &'static str,
     /// `{n}` finding number, `{severity}`, `{cwe}`, `{name}`, `{location}`, `{step}`.
@@ -463,8 +467,13 @@ impl Labels {
             row_duration: "Duration",
             row_sanitizer: "Sanitizer",
             row_budget: "Budget",
-            no_coverage_data:
-                "Coverage was not available (no harness built, or coverage tooling absent).",
+            no_coverage_data: "Source coverage was not measured: no C or C++ harness is \
+                               built, the harness owns its input loop and has no coverage \
+                               build, the measurement was not approved, or it did not \
+                               complete.",
+            no_coverage_for_engine: "Source coverage is measured for C and C++ harnesses \
+                                     only. For this engine, the coverage figure is the \
+                                     engine's own counter in the run summary.",
             col_metric: "Metric",
             col_covered: "Covered",
             col_total: "Total",
@@ -542,6 +551,10 @@ impl Labels {
                                 reproducer in the sandbox: the fixed build must no longer \
                                 crash. Keep the reproducer in the regression corpus so the \
                                 bug cannot return unnoticed.",
+            verification_text_managed: "Replay this finding's reproducer in the sandbox \
+                                        against the fixed code: it must no longer fail. \
+                                        Keep the reproducer in the regression corpus so \
+                                        the bug cannot return unnoticed.",
             recommendations_section: "Recommendations",
             rec_fix_finding: "Fix Finding {n} ({severity}, {cwe} {name}) at {location}: {step}",
             rec_more_findings: "Fix the remaining {n} finding(s) in the order of the findings \
@@ -732,7 +745,10 @@ impl Labels {
             corpus_input_unit: "个输入",
             line_coverage_unit: "行",
             row_reachable_functions: "可达函数",
-            no_coverage_data: "覆盖率不可用（未构建测试桩，或缺少覆盖率工具）。",
+            no_coverage_data: "未测量源码覆盖率：尚未构建 C 或 C++ 测试桩，测试桩自行管理输入循环\
+                               而没有覆盖率构建，测量未获批准，或测量未能完成。",
+            no_coverage_for_engine: "源码覆盖率仅针对 C 和 C++ 测试桩测量。对于该引擎，\
+                                     覆盖率数值为运行摘要中引擎自身的计数器。",
             functions_exercised: "个项目函数被语料库覆盖。",
             bool_yes: "是",
             bool_no: "否",
@@ -766,6 +782,9 @@ impl Labels {
             verification_text: "使用相同的消毒器重新构建，并在沙箱中回放该发现项的复现输入：\
                                 修复后的构建不应再崩溃。将复现输入保留在回归语料库中，\
                                 以免该缺陷再次出现而不被察觉。",
+            verification_text_managed: "在沙箱中针对修复后的代码回放该发现项的复现输入：\
+                                        不应再失败。将复现输入保留在回归语料库中，\
+                                        以免该缺陷再次出现而不被察觉。",
             recommendations_section: "修复建议与后续工作",
             rec_fix_finding: "修复发现项 {n}（{severity}，{cwe} {name}，位置 {location}）：{step}",
             rec_more_findings: "按发现项表格的顺序修复其余 {n} 个发现项，并遵循各自的修复方法。",
@@ -840,10 +859,7 @@ fn partition_harness_defects(data: &ReportData) -> Partition<'_> {
         crashes: data
             .crashes
             .iter()
-            .filter(|crash| {
-                crash.origin != CrashOrigin::Harness
-                    && !crate::finding_proof::held_for_usage_review(crash)
-            })
+            .filter(|crash| crate::advisory::is_reportable(crash))
             .cloned()
             .collect(),
         ..data.clone()
@@ -1342,12 +1358,14 @@ fn render_run(md: &mut String, data: &ReportData, labels: &Labels) {
         let _ = writeln!(md, "| {} | {} |", labels.row_duration, human_duration(secs));
     }
     if let Some(cfg) = &r.config {
-        let _ = writeln!(
-            md,
-            "| {} | {} |",
-            labels.row_sanitizer,
-            cfg.sanitizer.as_str()
-        );
+        if guidance::builds_with_sanitizer(r.engine) {
+            let _ = writeln!(
+                md,
+                "| {} | {} |",
+                labels.row_sanitizer,
+                cfg.sanitizer.as_str()
+            );
+        }
         if let Some(d) = cfg.duration {
             let budget = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
             let _ = writeln!(md, "| {} | {} |", labels.row_budget, human_duration(budget));
@@ -1397,7 +1415,12 @@ fn render_coverage(md: &mut String, data: &ReportData, labels: &Labels) {
     let _ = writeln!(md, "## {}", labels.coverage_section);
     let _ = writeln!(md);
     let Some(c) = data.coverage else {
-        let _ = writeln!(md, "_{}_", labels.no_coverage_data);
+        let reason = if guidance::reports_sanitizer_build(data) {
+            labels.no_coverage_data
+        } else {
+            labels.no_coverage_for_engine
+        };
+        let _ = writeln!(md, "_{reason}_");
         let _ = writeln!(md);
         return;
     };
@@ -1808,14 +1831,32 @@ fn replay_command(data: &ReportData, crash: &Crash) -> Option<String> {
         return None;
     }
     let candidate = data.candidate.as_ref()?;
-    Some(format!(
-        "oxfuzz repro {} --target {} --engine {} --lang {} --crash {}",
-        shell_word(&data.project),
-        shell_word(&data.target),
-        run.engine.as_str(),
-        candidate.language.as_str(),
-        crash.id
+    Some(repro_command(
+        &shell_word(&data.project),
+        &data.target,
+        run.engine,
+        candidate.language,
+        crash.id,
     ))
+}
+
+/// The `oxfuzz repro` command line that exports one finding's bundle. The
+/// project is passed already written as a shell word so a caller that must not
+/// name a host path can put a placeholder there. The engine and language are
+/// always spelled out: the command's defaults are libFuzzer and C.
+pub(crate) fn repro_command(
+    project_word: &str,
+    target: &str,
+    engine: hf_core::engine::EngineKind,
+    language: hf_core::target::TargetLanguage,
+    crash_id: uuid::Uuid,
+) -> String {
+    format!(
+        "oxfuzz repro {project_word} --target {} --engine {} --lang {} --crash {crash_id}",
+        shell_word(target),
+        engine.as_str(),
+        language.as_str(),
+    )
 }
 
 /// `value` as one POSIX shell word, quoted only when it needs to be.
@@ -1983,7 +2024,7 @@ fn render_crash_detail(md: &mut String, data: &ReportData, n: usize, c: &Crash, 
             let _ = writeln!(md);
         }
     }
-    guidance::render_finding_guidance(md, c, labels);
+    guidance::render_finding_guidance(md, c, guidance::reports_sanitizer_build(data), labels);
     let _ = writeln!(md);
 }
 
@@ -2278,6 +2319,115 @@ mod ensure_required_evidence_tests {
         );
         run.crash_count = Some(count);
         run
+    }
+
+    /// A finished one-minute run of `engine`, recorded with the sanitizer
+    /// every run configuration defaults to.
+    fn finished_run(engine: hf_core::engine::EngineKind) -> hf_storage::RunRecord {
+        let mut run =
+            hf_storage::RunRecord::new("libfoo".to_owned(), engine, None, chrono::Utc::now());
+        run.status = hf_storage::RunStatus::Done;
+        run.ended_at = Some(run.started_at + chrono::Duration::seconds(60));
+        run.crash_count = Some(1);
+        run.config = Some(
+            serde_json::from_value(serde_json::json!({
+                "harness_id": uuid::Uuid::new_v4(),
+                "engine": engine,
+                "duration": { "secs": 60, "nanos": 0 },
+                "max_mem_mb": 2048,
+                "max_cpus": 1,
+                "seed_corpus": null,
+                "sanitizer": hf_core::target::Sanitizer::Address,
+                "env": [],
+                "extra_args": [],
+            }))
+            .unwrap(),
+        );
+        run
+    }
+
+    /// The report of a Python target (the Atheris example library) said the
+    /// campaign "used `AddressSanitizer` only", advised an
+    /// `UndefinedBehaviorSanitizer` build, and told the reader to rebuild with
+    /// the same sanitizer. Nothing in a Python, Go, JVM or JavaScript run is
+    /// built with one.
+    #[test]
+    fn a_managed_language_report_does_not_speak_of_sanitizer_builds() {
+        use hf_core::engine::EngineKind;
+        for engine in [
+            EngineKind::Atheris,
+            EngineKind::GoNative,
+            EngineKind::Jazzer,
+            EngineKind::JazzerJs,
+        ] {
+            for labels in [Labels::english(), Labels::chinese()] {
+                let mut report = data(vec![crash(CrashOrigin::Target, true)]);
+                report.run = Some(finished_run(engine));
+                let markdown = render_markdown(&report, &labels);
+                for wrong in [
+                    "UndefinedBehaviorSanitizer",
+                    labels.verification_text,
+                    labels.row_sanitizer,
+                ] {
+                    assert!(
+                        !markdown.contains(wrong),
+                        "{engine:?} report says {wrong:?}:\n{markdown}"
+                    );
+                }
+                assert!(
+                    markdown.contains(labels.verification_text_managed),
+                    "{markdown}"
+                );
+            }
+        }
+    }
+
+    /// A Python report said coverage was unavailable because "no harness
+    /// built, or coverage tooling absent"; the harness was built and no
+    /// tooling measures source coverage for it.
+    #[test]
+    fn a_report_without_coverage_says_why_for_the_engine_that_ran() {
+        use hf_core::engine::EngineKind;
+        for labels in [Labels::english(), Labels::chinese()] {
+            let mut report = data(Vec::new());
+            report.run = Some(finished_run(EngineKind::Atheris));
+            let markdown = render_markdown(&report, &labels);
+            assert!(
+                markdown.contains(labels.no_coverage_for_engine),
+                "{markdown}"
+            );
+            assert!(!markdown.contains(labels.no_coverage_data), "{markdown}");
+
+            report.run = Some(finished_run(EngineKind::AflPlusPlus));
+            let markdown = render_markdown(&report, &labels);
+            assert!(markdown.contains(labels.no_coverage_data), "{markdown}");
+            assert!(
+                !markdown.contains(labels.no_coverage_for_engine),
+                "{markdown}"
+            );
+        }
+        let native = Labels::english().no_coverage_data;
+        for cause in ["owns its input loop", "not approved"] {
+            assert!(native.contains(cause), "{native}");
+        }
+    }
+
+    #[test]
+    fn a_sanitizer_built_report_keeps_its_sanitizer_row_and_advice() {
+        let labels = Labels::english();
+        let mut report = data(vec![crash(CrashOrigin::Target, true)]);
+        report.run = Some(finished_run(hf_core::engine::EngineKind::LibFuzzer));
+        let markdown = render_markdown(&report, &labels);
+        assert!(markdown.contains("| Sanitizer | address |"), "{markdown}");
+        assert!(
+            markdown.contains(labels.rec_sanitizer_address_only),
+            "{markdown}"
+        );
+        assert!(markdown.contains(labels.verification_text), "{markdown}");
+        assert!(
+            !markdown.contains(labels.verification_text_managed),
+            "{markdown}"
+        );
     }
 
     /// A run whose every crash was triaged as a harness defect has been

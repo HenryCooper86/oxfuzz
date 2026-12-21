@@ -18,12 +18,8 @@ use hf_core::types::{ProviderId, TokenUsage};
 pub enum MockBehaviour {
     /// Always return a fixed text response.
     FixedResponse(String),
-    /// Echo the last user message.
-    Echo,
     /// Return an error on every call.
     AlwaysFail(String),
-    /// Cycle through responses in order.
-    Cycle(Vec<String>),
 }
 
 /// A configurable mock LLM provider.
@@ -62,12 +58,6 @@ impl MockProvider {
         Self::new(MockBehaviour::FixedResponse(response.into()))
     }
 
-    /// Create a mock that echoes user input.
-    #[must_use]
-    pub fn echo() -> Self {
-        Self::new(MockBehaviour::Echo)
-    }
-
     /// Create a mock that always fails.
     #[must_use]
     pub fn failing(msg: impl Into<String>) -> Self {
@@ -79,29 +69,12 @@ impl MockProvider {
         self.call_count.load(Ordering::Relaxed)
     }
 
-    fn next_response(&self, request: &ChatRequest, count: usize) -> Result<String, ProviderError> {
+    fn next_response(&self) -> Result<String, ProviderError> {
         match &self.behaviour {
             MockBehaviour::FixedResponse(text) => Ok(text.clone()),
-            MockBehaviour::Echo => {
-                let last = request
-                    .messages
-                    .last()
-                    .map(|m| m.content.clone())
-                    .unwrap_or_default();
-                Ok(format!("echo: {last}"))
-            }
             MockBehaviour::AlwaysFail(msg) => Err(ProviderError::Other {
                 message: msg.clone(),
             }),
-            MockBehaviour::Cycle(responses) => {
-                if responses.is_empty() {
-                    return Err(ProviderError::Other {
-                        message: "mock response cycle cannot be empty".to_owned(),
-                    });
-                }
-                let idx = count % responses.len();
-                Ok(responses[idx].clone())
-            }
         }
     }
 }
@@ -109,8 +82,8 @@ impl MockProvider {
 #[async_trait]
 impl LlmProvider for MockProvider {
     async fn chat_completion(&self, request: &ChatRequest) -> Result<ChatResponse, ProviderError> {
-        let count = self.call_count.fetch_add(1, Ordering::Relaxed);
-        let text = self.next_response(request, count)?;
+        self.call_count.fetch_add(1, Ordering::Relaxed);
+        let text = self.next_response()?;
         let output_tokens = u32::try_from(text.len() / 4).unwrap_or(u32::MAX);
         Ok(ChatResponse {
             id: uuid::Uuid::new_v4().to_string(),
@@ -139,10 +112,10 @@ impl LlmProvider for MockProvider {
 
     async fn chat_completion_stream(
         &self,
-        request: &ChatRequest,
+        _request: &ChatRequest,
     ) -> Result<ChatStreamResponse, ProviderError> {
-        let count = self.call_count.fetch_add(1, Ordering::Relaxed);
-        let text = self.next_response(request, count)?;
+        self.call_count.fetch_add(1, Ordering::Relaxed);
+        let text = self.next_response()?;
         let chunk = ChatStreamChunk {
             delta_content: Some(text),
             delta_reasoning_content: None,
@@ -210,36 +183,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_echo_behaviour() {
-        let provider = MockProvider::echo();
-        let resp = provider.chat_completion(&make_req("ping")).await.unwrap();
-        assert_eq!(resp.content.as_deref(), Some("echo: ping"));
-    }
-
-    #[tokio::test]
     async fn test_failing_provider() {
         let provider = MockProvider::failing("simulated outage");
         let err = provider.chat_completion(&make_req("hi")).await.unwrap_err();
         assert!(err.to_string().contains("simulated outage"));
-    }
-
-    #[tokio::test]
-    async fn test_cycle_responses() {
-        let provider =
-            MockProvider::new(MockBehaviour::Cycle(vec!["first".into(), "second".into()]));
-        let req = make_req("hi");
-        let r1 = provider.chat_completion(&req).await.unwrap();
-        assert_eq!(r1.content.as_deref(), Some("first"));
-        let r2 = provider.chat_completion(&req).await.unwrap();
-        assert_eq!(r2.content.as_deref(), Some("second"));
-        let r3 = provider.chat_completion(&req).await.unwrap();
-        assert_eq!(r3.content.as_deref(), Some("first"));
-    }
-
-    #[tokio::test]
-    async fn empty_cycle_returns_an_error_instead_of_panicking() {
-        let provider = MockProvider::new(MockBehaviour::Cycle(Vec::new()));
-        let result = provider.chat_completion(&make_req("hi")).await;
-        assert!(matches!(result, Err(ProviderError::Other { .. })));
     }
 }

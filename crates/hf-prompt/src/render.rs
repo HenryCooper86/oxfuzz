@@ -470,15 +470,6 @@ pub struct TargetUsage {
     pub types: Vec<String>,
 }
 
-/// Render the project's own calls of the target.
-///
-/// Each caller is bounded as a whole: one that does not fit is left out rather
-/// than cut where its cleanup would be. Empty without callers.
-#[must_use]
-pub fn render_target_calls_section(calls: &[TargetCall]) -> String {
-    render_calls(calls, MAX_TARGET_USAGE_CHARS)
-}
-
 fn render_calls(calls: &[TargetCall], budget: usize) -> String {
     let mut body = String::new();
     for call in calls {

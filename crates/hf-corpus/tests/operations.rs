@@ -355,6 +355,27 @@ async fn grow_pulls_afl_queue_and_skips_artifacts() {
 }
 
 #[tokio::test]
+async fn grow_leaves_every_libfuzzer_artifact_out_of_the_corpus() {
+    let dir = TempDir::new().unwrap();
+    let corpus_root = dir.path().join("corpus");
+    let out = dir.path().join("out");
+    fs::create_dir_all(&corpus_root).unwrap();
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join("0123abcd"), b"coverage-input").unwrap();
+    for name in ["crash-a", "leak-b", "timeout-c", "oom-d", "slow-unit-e"] {
+        fs::write(out.join(name), b"artifact").unwrap();
+    }
+
+    let grown = grow(&corpus_root, &out).unwrap();
+    let contents: Vec<String> = grown
+        .entries
+        .iter()
+        .map(|e| fs::read_to_string(&e.path).unwrap_or_default())
+        .collect();
+    assert_eq!(contents, ["coverage-input"]);
+}
+
+#[tokio::test]
 async fn grow_rejects_an_oversized_engine_input_without_copying_it() {
     let dir = TempDir::new().unwrap();
     let corpus_root = dir.path().join("corpus");

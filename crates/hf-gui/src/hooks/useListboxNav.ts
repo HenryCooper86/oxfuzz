@@ -1,4 +1,30 @@
-import { useEffect, useRef, type KeyboardEvent } from "react";
+import { useEffect, useRef, type KeyboardEvent, type RefObject } from "react";
+
+/**
+ * Close a floating menu on a press outside it. A document listener sees the
+ * press and lets it continue to whatever was clicked, unlike a full-screen
+ * catcher, which swallowed the first click on anything beneath it.
+ */
+export function useOutsidePress(
+  open: boolean,
+  inside: ReadonlyArray<RefObject<HTMLElement | null>>,
+  close: () => void,
+) {
+  const latest = useRef({ inside, close });
+  useEffect(() => {
+    latest.current = { inside, close };
+  });
+  useEffect(() => {
+    if (!open) return;
+    const onPress = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target && latest.current.inside.some((ref) => ref.current?.contains(target))) return;
+      latest.current.close();
+    };
+    document.addEventListener("pointerdown", onPress);
+    return () => document.removeEventListener("pointerdown", onPress);
+  }, [open]);
+}
 
 // Keyboard support for a custom listbox-style dropdown. Wire the returned refs
 // and handlers onto the trigger button and the menu container; options must
@@ -8,6 +34,7 @@ import { useEffect, useRef, type KeyboardEvent } from "react";
 export function useListboxNav(open: boolean, close: () => void) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  useOutsidePress(open, [triggerRef, menuRef], close);
 
   useEffect(() => {
     if (!open || !menuRef.current) return;

@@ -57,8 +57,7 @@ pub(super) fn go_failing_input(workspace: &Path, input: &Path) -> Option<GoFaili
     };
     if fuzz_directory.file_name()? != "fuzz"
         || testdata.file_name()? != "testdata"
-        || !fuzz_test.starts_with("Fuzz")
-        || !plain(fuzz_test)
+        || !hf_core::go_fuzz_test::is_fuzz_test_name(fuzz_test)
         || !plain(name)
     {
         return None;
@@ -99,7 +98,9 @@ fn restore_confirmed_minimization(
     let Some(evidence) = &crash.reproduction else {
         return;
     };
-    if crash.minimized || !evidence.confirmed {
+    // Evidence of the original input has no minimized file to go back to.
+    if crash.minimized || !evidence.confirmed || evidence.candidate_input == evidence.original_input
+    {
         return;
     }
     let candidate = evidence.candidate_input.clone();
@@ -417,7 +418,15 @@ impl ServiceContainer {
             Vec<hf_core::crash::Crash>,
             std::collections::HashMap<PathBuf, String>,
         ) = match self
-            .run_casr_triage_locked(&workspace, &out_dir, &run_binary, engine, run_id, target_id)
+            .run_casr_triage_locked(
+                &workspace,
+                &out_dir,
+                &run_binary,
+                engine,
+                run_id,
+                target_id,
+                run_replay,
+            )
             .await?
         {
             Some((crashes, logs)) if !crashes.is_empty() || self.scan_cancelled() => {
@@ -734,7 +743,8 @@ impl ServiceContainer {
                 }
             };
             let minimized = match prepared {
-                PreparedMinimization::Unsupported => break,
+                // No minimizer: the finding is still replayed on its own input.
+                PreparedMinimization::Unsupported => None,
                 PreparedMinimization::Complete(path) => Some(path),
                 PreparedMinimization::Run(mut run) => {
                     run.sandbox.image = Some(image.reference().to_owned());
@@ -778,41 +788,53 @@ impl ServiceContainer {
                     }
                 }
             };
-            if let Some(path) = minimized {
-                let evidence = self
-                    .confirm_minimized_crash(
-                        workspace,
-                        run,
-                        binary,
-                        (&original, &path),
-                        &image,
-                        &policy,
-                        crash,
-                        logs.get(&original).map(String::as_str),
-                    )
-                    .await?;
-                if !evidence.any_replay_ran() && crash.reproduction.is_some() {
-                    tracing::warn!(
-                        crash_id = %crash.id,
-                        "no confirmation replay could run; keeping the earlier confirmation"
-                    );
-                    continue;
+            // Without a minimized input the finding's own input is replayed, so
+            // its reproduction is recorded for every engine that can replay it.
+            // Confirmed evidence of an earlier pass stays: it names a minimized
+            // input this pass could not rebuild.
+            if minimized.is_none()
+                && crash
+                    .reproduction
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.confirmed)
+            {
+                continue;
+            }
+            let shrunk = minimized.is_some();
+            let path = minimized.unwrap_or_else(|| original.clone());
+            let evidence = self
+                .confirm_minimized_crash(
+                    workspace,
+                    run,
+                    binary,
+                    (&original, &path),
+                    &image,
+                    &policy,
+                    crash,
+                    logs.get(&original).map(String::as_str),
+                )
+                .await?;
+            if !evidence.any_replay_ran() && crash.reproduction.is_some() {
+                tracing::warn!(
+                    crash_id = %crash.id,
+                    "no confirmation replay could run; keeping the earlier confirmation"
+                );
+                continue;
+            }
+            if evidence.confirmed && shrunk {
+                if let Some(observation) = evidence.candidate.first() {
+                    logs.insert(path.clone(), observation.log.clone());
                 }
-                if evidence.confirmed {
-                    if let Some(observation) = evidence.candidate.first() {
-                        logs.insert(path.clone(), observation.log.clone());
-                    }
-                    crash.input_path = path;
-                    crash.minimized = true;
-                }
+                crash.input_path = path;
+                crash.minimized = true;
+            }
 
-                crash.reproduction = Some(evidence);
-                if let Some(store) = &self.store {
-                    store
-                        .upsert_crash(crash)
-                        .await
-                        .map_err(|e| ClassifiedError::Storage(e.to_string()))?;
-                }
+            crash.reproduction = Some(evidence);
+            if let Some(store) = &self.store {
+                store
+                    .upsert_crash(crash)
+                    .await
+                    .map_err(|e| ClassifiedError::Storage(e.to_string()))?;
             }
         }
         // Controls are judged against the input the finding ends up naming.
@@ -887,16 +909,31 @@ impl ServiceContainer {
         Some(json)
     }
 
-    /// Run the C source-coverage pipeline (build with instrumentation -> replay
-    /// the corpus -> `llvm-cov export`) in the sandbox for an already-resolved
-    /// `workspace`, returning the raw export JSON. `None` when the pipeline does
-    /// not complete cleanly (so the caller does not cache a transient failure).
+    /// Run the C source-coverage measurement (build with instrumentation ->
+    /// replay the corpus -> `llvm-cov export`) in the sandbox for an
+    /// already-resolved `workspace`, returning the raw export JSON. `None`
+    /// when it does not complete cleanly (so the caller does not cache a
+    /// transient failure) or the active harness has no coverage build.
     /// The caller holds the workspace-operation guard and has verified a harness
     /// exists. Prefer [`Self::coverage_export_json_cached`], which adds the
     /// guard, harness check, and per-signature cache.
+    ///
+    /// Two sandbox commands: the build writes the coverage binary into the
+    /// workspace, as every build does; the replay, which executes harness and
+    /// project code, sees the workspace read-only and writes its profiles and
+    /// the export into one service-owned directory.
     async fn run_coverage_export(&self, project: &Path, workspace: &Path) -> Option<String> {
-        // The pipeline compiles the staged sources and executes the result, so
-        // it is an execution and needs the approval the smoke path requires
+        // Resolved before the approval gate is asked: a harness with no
+        // coverage build has nothing to approve.
+        let build = match self.coverage_build_for_active_revision(workspace).await {
+            CoverageBuild::Recorded(script) => script,
+            CoverageBuild::Unrecorded => {
+                hf_harness::generator::standalone_coverage_build_script(COVERAGE_BINARY)
+            }
+            CoverageBuild::Unsupported => return None,
+        };
+        // The measurement compiles the staged sources and executes the result,
+        // so it is an execution and needs the approval the smoke path requires
         // before it runs a harness. Enforced in this operation rather than in a
         // caller, so refinement, blocker exploration, and every transport reach
         // the same decision.
@@ -912,23 +949,6 @@ impl ServiceContainer {
             tracing::warn!(%error, "coverage measurement refused by the approval gate");
             return None;
         }
-        // Build what the active revision's fuzzing build compiled (its
-        // project flags and linked project units), so a real project with a
-        // generated config header and several `main`s builds for coverage.
-        // A workspace without a recorded revision keeps the self-contained
-        // single-directory build.
-        let build = match self.coverage_build_for_active_revision(workspace).await {
-            Some(script) => script,
-            None => "clang -g -O1 -fsanitize=fuzzer -fprofile-instr-generate \
-                     -fcoverage-mapping *.c -o fuzz_cov"
-                .to_owned(),
-        };
-        // The export goes to a workspace file, not stdout: a real project's
-        // export runs to megabytes, past the sandbox's captured-output cap,
-        // and a truncated JSON parses as "no line data".
-        let pipeline = coverage_pipeline(&build);
-        tracing::debug!(%pipeline, "source-coverage pipeline");
-        let cmd = vec!["sh".to_owned(), "-c".to_owned(), pipeline];
         let limits = hf_core::runtime::ResourceLimits {
             max_mem_mb: 4096,
             max_cpus: 2,
@@ -936,26 +956,66 @@ impl ServiceContainer {
             env: std::collections::HashMap::new(),
             ptrace: false,
         };
-        match self.runtime.run_command(&cmd, workspace, &limits).await {
-            Ok(result)
-                if result.termination == hf_core::runtime::CommandTermination::Completed
-                    && result.exit_code == 0 =>
-            {
-                coverage_export_output(workspace, result.stdout)
-            }
-            Ok(result) => {
-                tracing::warn!(
-                    termination = ?result.termination,
-                    exit_code = result.exit_code,
-                    "coverage collection did not complete cleanly; not caching so it retries"
-                );
-                None
-            }
-            Err(e) => {
-                tracing::warn!("coverage collection failed: {e}");
-                None
-            }
+        let build = coverage_build_command(&build);
+        tracing::debug!(%build, "source-coverage build");
+        let build = vec!["sh".to_owned(), "-c".to_owned(), build];
+        if !coverage_step_completed(
+            "build",
+            self.runtime.run_command(&build, workspace, &limits).await,
+        ) {
+            return None;
         }
+
+        let output = match super::workspace::ensure_workspace_directory(
+            workspace,
+            Path::new(COVERAGE_OUTPUT_DIR),
+        ) {
+            Ok(output) => output,
+            Err(error) => {
+                tracing::warn!(%error, "coverage output directory is unavailable");
+                return None;
+            }
+        };
+        let image = match self
+            .runtime
+            .resolve_image_reference(hf_runtime::SANDBOX_IMAGE)
+            .await
+        {
+            // A runtime with no image concept (a test double) runs unpinned.
+            Ok(image) => image.map(|image| image.reference().to_owned()),
+            Err(error) => {
+                tracing::warn!(%error, "coverage replay has no resolvable sandbox image");
+                return None;
+            }
+        };
+        let options = hf_core::runtime::SandboxOptions {
+            image,
+            workspace_read_only: true,
+            max_file_size_bytes: Some(MAX_COVERAGE_EXPORT_BYTES),
+            extra_mounts: vec![hf_core::runtime::SandboxMount::writable(
+                output.clone(),
+                COVERAGE_OUTPUT_MOUNT,
+            )],
+            ..hf_core::runtime::SandboxOptions::default()
+        };
+        // The export goes to a file, not stdout: a real project's export runs
+        // to megabytes, past the sandbox's captured-output cap, and a
+        // truncated JSON parses as "no line data".
+        let replay = coverage_replay_command(COVERAGE_OUTPUT_MOUNT);
+        tracing::debug!(%replay, "source-coverage replay");
+        let replay = vec!["sh".to_owned(), "-c".to_owned(), replay];
+        let result = self
+            .runtime
+            .run_command_opts(&replay, workspace, &limits, &options)
+            .await;
+        let stdout = match &result {
+            Ok(result) => result.stdout.clone(),
+            Err(_) => String::new(),
+        };
+        if !coverage_step_completed("replay", result) {
+            return None;
+        }
+        coverage_export_output(&output, stdout)
     }
 
     /// A harness the project ships is project code, so a fault in it is the
@@ -983,12 +1043,26 @@ impl ServiceContainer {
         Ok(())
     }
 
-    /// The coverage build script of the workspace's active harness revision,
-    /// when one is recorded and has an LLVM source-coverage build.
-    async fn coverage_build_for_active_revision(&self, workspace: &Path) -> Option<String> {
+    /// The coverage build of the workspace's active harness revision. A
+    /// workspace without a recorded revision keeps the self-contained
+    /// single-directory build.
+    async fn coverage_build_for_active_revision(&self, workspace: &Path) -> CoverageBuild {
+        let Some(harness) = self.active_harness_record(workspace).await else {
+            return CoverageBuild::Unrecorded;
+        };
+        // Build what the revision's fuzzing build compiled (its project flags
+        // and linked project units), so a real project with a generated
+        // config header and several `main`s builds for coverage.
+        hf_harness::generator::coverage_build_script(&harness, workspace, COVERAGE_BINARY)
+            .map_or(CoverageBuild::Unsupported, CoverageBuild::Recorded)
+    }
+
+    /// The stored record of the workspace's active harness revision.
+    async fn active_harness_record(&self, workspace: &Path) -> Option<hf_core::harness::Harness> {
         let id = super::harness_workspace::read_current_harness_id(workspace)?;
-        let harness = self.store.as_ref()?.get_harness(id).await.ok()??;
-        hf_harness::generator::coverage_build_script(&harness, workspace, "fuzz_cov")
+        // A store that cannot answer leaves the revision unknown, which the
+        // callers treat as "no recorded revision".
+        self.store.as_ref()?.get_harness(id).await.ok()?
     }
 
     /// Replay a single crash input through the compiled harness in the sandbox
@@ -1001,6 +1075,20 @@ impl ServiceContainer {
         binary_host: &Path,
         input_host_path: &Path,
         replay: CrashReplay,
+    ) -> Option<String> {
+        self.reproduce_crash_on_image_locked(workspace, binary_host, input_host_path, replay, None)
+            .await
+    }
+
+    /// [`Self::reproduce_crash_locked`] on `image`, a resolved sandbox image,
+    /// or on the runtime's configured image when `None`.
+    async fn reproduce_crash_on_image_locked(
+        &self,
+        workspace: &Path,
+        binary_host: &Path,
+        input_host_path: &Path,
+        replay: CrashReplay,
+        image: Option<String>,
     ) -> Option<String> {
         if !binary_host.is_file() {
             return None;
@@ -1027,6 +1115,7 @@ impl ServiceContainer {
             ptrace: false,
         };
         let sandbox = hf_core::runtime::SandboxOptions {
+            image,
             workspace_read_only: true,
             workdir,
             ..hf_core::runtime::SandboxOptions::default()
@@ -1057,10 +1146,11 @@ impl ServiceContainer {
         input: &Path,
         run_id: Uuid,
         input_timeout: Option<std::time::Duration>,
+        image: Option<&str>,
     ) -> Option<String> {
         let root = regress_replay_root(workspace, run_id);
         let trace = self
-            .run_honggfuzz_replay(workspace, binary_host, input, &root, input_timeout)
+            .run_honggfuzz_replay(workspace, binary_host, input, &root, input_timeout, image)
             .await;
         // Best effort: no later replay reads it. One left by an interrupted
         // replay stays in the run's triage directory.
@@ -1081,6 +1171,7 @@ impl ServiceContainer {
         input: &Path,
         root: &Path,
         input_timeout: Option<std::time::Duration>,
+        image: Option<&str>,
     ) -> std::io::Result<Option<String>> {
         let input_dir = root.join("in");
         let out_dir = root.join("out");
@@ -1103,6 +1194,7 @@ impl ServiceContainer {
             ptrace: false,
         };
         let sandbox = hf_core::runtime::SandboxOptions {
+            image: image.map(str::to_owned),
             workspace_read_only: true,
             extra_mounts: vec![hf_core::runtime::SandboxMount::writable(
                 out_dir.clone(),
@@ -1127,7 +1219,13 @@ impl ServiceContainer {
                 return Ok(None);
             }
         }
-        let report = match std::fs::File::open(out_dir.join("HONGGFUZZ.REPORT.TXT")) {
+        // The replay could write anything into its output directory, so the
+        // report is opened there without following a link and only as a
+        // regular file, then read up to the sanitizer report cap.
+        let report = match super::workspace_file::open_workspace_file(
+            &out_dir,
+            Path::new("HONGGFUZZ.REPORT.TXT"),
+        ) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Some(String::new()));
@@ -1154,6 +1252,7 @@ impl ServiceContainer {
         engine: EngineKind,
         run_id: Uuid,
         target_id: Uuid,
+        replay: CrashReplay,
     ) -> Result<
         Option<(
             Vec<hf_core::crash::Crash>,
@@ -1253,7 +1352,9 @@ impl ServiceContainer {
             max_mem_mb: 4096,
             max_cpus: 2,
             max_duration_secs: 240,
-            env: std::collections::HashMap::new(),
+            // The environment a plain replay of this harness gets, so CASR sees
+            // the stack of an abort the harness's own driver does not handle.
+            env: replay.env(),
             ptrace: true,
         };
         let sandbox = hf_core::runtime::SandboxOptions {
@@ -1298,6 +1399,9 @@ impl ServiceContainer {
                     r.exit_code,
                     r.stderr.lines().last().unwrap_or_default()
                 );
+                // Reports it wrote before failing are kept, but inputs after the
+                // failure were not analysed, so the scan is not a whole one.
+                self.scan_progress(|progress| progress.input_limit_reached = true);
             }
             Ok(_) => {
                 // Inputs held back from this pass were not replayed.
@@ -1416,15 +1520,23 @@ impl ServiceContainer {
         let mut since_new_signature = 0usize;
         self.scan_progress(|progress| {
             progress.phase = ScanPhase::Fallback;
+            progress.replay_limit = MAX_REPRODUCE;
             progress.total_inputs = Some(total_ingested);
             progress.input_limit_reached = input_limit_reached;
             progress.processed_inputs = Some(0);
         });
+        let mut capped = false;
         for mut crash in crashes {
             if self.scan_cancelled() {
                 break;
             }
-            if reproduced.len() >= MAX_REPRODUCE || since_new_signature >= SIGNATURE_STAGNATION {
+            // Stopping on a saturated signature set is the strategy; stopping
+            // on the cap leaves inputs unreplayed that might hold another bug.
+            if reproduced.len() >= MAX_REPRODUCE {
+                capped = true;
+                break;
+            }
+            if since_new_signature >= SIGNATURE_STAGNATION {
                 break;
             }
             let log = self
@@ -1479,6 +1591,9 @@ impl ServiceContainer {
             }
             reproduced.push(crash);
             self.scan_progress(|progress| progress.processed_inputs = Some(reproduced.len()));
+        }
+        if capped {
+            self.scan_progress(|progress| progress.input_limit_reached = true);
         }
         if reproduced.len() < total_ingested {
             tracing::info!(
@@ -1852,10 +1967,14 @@ impl ServiceContainer {
     /// Regression check: replay stored crash inputs against the current harness
     /// and report which ones still crash.
     ///
-    /// The workflow is: fix the bug, recompile the harness, then run this to
-    /// confirm the fix (and catch re-introductions). Prefers the persisted
-    /// crashes for the project's latest run; falls back to crash inputs staged
-    /// under the run output directory. Requires a compiled harness binary.
+    /// The workflow is: fix the bug, recompile the harness, smoke-qualify the
+    /// new build (the approval every build needs before it first executes),
+    /// then run this to confirm the fix (and catch re-introductions). Prefers
+    /// the persisted crashes for the project's latest run; falls back to crash
+    /// inputs staged under the run output directory. Requires a compiled
+    /// harness binary, which must be the smoke-qualified build of the active
+    /// revision when one is recorded. A crash whose input is gone is in the
+    /// result as not checked.
     ///
     /// # Errors
     /// Returns `ClassifiedError` if the harness is missing or the action is
@@ -1878,6 +1997,15 @@ impl ServiceContainer {
                 "Compiled harness '{binary_name}' not found -- compile the harness first."
             )));
         }
+        self.verify_regression_build(project, target, &workspace)
+            .await?;
+        // Every replay runs the image the runtime resolves now; a runtime with
+        // no image concept (a test double) runs unpinned.
+        let image = self
+            .runtime
+            .resolve_image_reference(hf_runtime::SANDBOX_IMAGE)
+            .await?
+            .map(|image| image.reference().to_owned());
 
         // (crash_id, input_path) pairs: persisted crashes first, else staged.
         let mut inputs: Vec<(String, PathBuf)> = Vec::new();
@@ -1919,7 +2047,16 @@ impl ServiceContainer {
             });
         let mut results = Vec::with_capacity(inputs.len());
         for (crash_id, input) in inputs {
+            // Named in the result rather than skipped: a check that replayed
+            // nothing must not read as one that found nothing still crashing.
             if !is_regular_file(&input) {
+                results.push(RegressionResult {
+                    crash_id,
+                    input: input.display().to_string(),
+                    still_crashes: false,
+                    verified: false,
+                    summary: "crash input is missing or not a regular file; not checked".to_owned(),
+                });
                 continue;
             }
             let binary = workspace.join(harness_binary_name(target));
@@ -1931,15 +2068,17 @@ impl ServiceContainer {
                         &input,
                         run_id,
                         input_timeout,
+                        image.as_deref(),
                     )
                     .await
                 }
                 None => {
-                    self.reproduce_crash_locked(
+                    self.reproduce_crash_on_image_locked(
                         &workspace,
                         &binary,
                         &input,
                         CrashReplay::of_workspace(&workspace),
+                        image.clone(),
                     )
                     .await
                 }
@@ -1962,6 +2101,74 @@ impl ServiceContainer {
             });
         }
         Ok(results)
+    }
+
+    /// Refuse a regression replay of a build no human approved.
+    ///
+    /// A regression check asks whether the current build still crashes, so
+    /// it replays the workspace binary rather than a run's retained one. That
+    /// binary runs only when it is the smoke-qualified build of the active
+    /// revision, the one a human approved to execute: a later compile, of a
+    /// new draft or of the same source, is a build nobody reviewed. The
+    /// workspace names the active revision in a file any build can remove, so
+    /// its absence is trusted only for a target with no recorded revision,
+    /// from before revisions were recorded: that one has nothing to check
+    /// against and replays as before.
+    async fn verify_regression_build(
+        &self,
+        project: &Path,
+        target: &str,
+        workspace: &Path,
+    ) -> Result<(), ClassifiedError> {
+        let refused = |reason: String| {
+            ClassifiedError::Validation(format!(
+                "regression replay runs only the smoke-qualified build of the active harness: \
+                 {reason}"
+            ))
+        };
+        let Some(id) = super::harness_workspace::read_current_harness_id(workspace) else {
+            return if self.target_has_recorded_harness(project, target).await? {
+                Err(refused(
+                    "the workspace no longer names its active harness revision; compile and \
+                     smoke the harness again"
+                        .to_owned(),
+                ))
+            } else {
+                Ok(())
+            };
+        };
+        let store = self.store.as_ref().ok_or_else(|| {
+            refused("the persistent service store is needed to confirm it".to_owned())
+        })?;
+        let harness = store
+            .get_harness(id)
+            .await?
+            .ok_or_else(|| refused(format!("active harness revision {id} is not recorded")))?;
+        self.verify_harness_qualification_files_locked(project, target, &harness)
+            .await
+            .map_err(|error| refused(error.to_string()))
+    }
+
+    /// Whether the store holds a harness revision of `target`. Reads stored
+    /// discovery only: a target the store does not know has no revision.
+    async fn target_has_recorded_harness(
+        &self,
+        project: &Path,
+        target: &str,
+    ) -> Result<bool, ClassifiedError> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(false);
+        };
+        let project = canonical_project_root(project)?;
+        for candidate in store.list_all_targets().await? {
+            if candidate.symbol == target
+                && stored_project_matches(&candidate.project_root, &project)
+                && !store.list_harnesses(candidate.id).await?.is_empty()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Functions covered by a fuzz run, for the call-tree coverage overlay.
@@ -2078,9 +2285,8 @@ impl ServiceContainer {
     /// a language whose engine is not an LLVM build ([`coverage_unmeasured`]).
     async fn coverage_unmeasured_reason(&self, project: &Path, target: &str) -> Option<String> {
         let workspace = workspace_dir(project, target);
-        let id = super::harness_workspace::read_current_harness_id(&workspace)?;
-        let harness = self.store.as_deref()?.get_harness(id).await.ok()??;
-        coverage_unmeasured(harness.language, harness.engine)
+        let harness = self.active_harness_record(&workspace).await?;
+        coverage_unmeasured(&harness)
     }
 
     /// The line-by-line coverage of `target` as an lcov tracefile and one
@@ -2625,25 +2831,96 @@ fn replay_reports_a_fault(log: &str, input: &Path) -> bool {
     hf_crash::replay_reports_fault(log, input.file_name().and_then(|name| name.to_str()))
 }
 
-/// The workspace file the source-coverage pipeline writes its export to.
+/// The file the source-coverage replay writes its export to, in
+/// [`COVERAGE_OUTPUT_DIR`].
 const COVERAGE_EXPORT_FILE: &str = "cov.json";
 
-/// The sandbox shell line that builds the coverage binary, replays the corpus
-/// through it, and exports the result to [`COVERAGE_EXPORT_FILE`].
+/// The coverage binary the build leaves in the workspace.
+const COVERAGE_BINARY: &str = "fuzz_cov";
+
+/// Workspace directory holding what a coverage replay writes: its raw
+/// profiles, the merged profile and the export. It is the replay's only
+/// writable path.
+const COVERAGE_OUTPUT_DIR: &str = "coverage";
+
+/// Where the replay container sees [`COVERAGE_OUTPUT_DIR`].
+const COVERAGE_OUTPUT_MOUNT: &str = "/cov";
+
+/// How the active harness revision of a workspace is built for coverage.
+enum CoverageBuild {
+    /// The build script of the recorded revision.
+    Recorded(String),
+    /// No revision is recorded for the workspace.
+    Unrecorded,
+    /// The recorded revision has no coverage build (a language without one,
+    /// or a harness that owns its input loop).
+    Unsupported,
+}
+
+/// Whether a sandbox step of the coverage measurement ran to a clean end. A
+/// step that did not is logged and not cached, so the next read retries.
+fn coverage_step_completed(
+    step: &str,
+    result: Result<hf_core::runtime::CommandResult, ClassifiedError>,
+) -> bool {
+    match result {
+        Ok(result)
+            if result.termination == hf_core::runtime::CommandTermination::Completed
+                && result.exit_code == 0 =>
+        {
+            true
+        }
+        Ok(result) => {
+            tracing::warn!(
+                step,
+                termination = ?result.termination,
+                exit_code = result.exit_code,
+                "coverage collection did not complete cleanly; not caching so it retries"
+            );
+            false
+        }
+        Err(error) => {
+            tracing::warn!(step, %error, "coverage collection failed");
+            false
+        }
+    }
+}
+
+/// The sandbox shell line that builds the coverage binary in the workspace.
 ///
-/// The replay's exit status is not chained: a corpus input that crashes the
-/// harness still leaves the counters of the inputs before it. The binary and
-/// profiles of an earlier measurement are therefore removed first; left in
-/// place, a failed build would skip the replay and export the old binary and
-/// profile with exit status 0, which reads as a fresh measurement.
-fn coverage_pipeline(build: &str) -> String {
+/// The binary of an earlier measurement is removed first: left in place, a
+/// failed build would be followed by a replay of the old binary, which reads
+/// as a fresh measurement. The profile files an earlier version of the
+/// measurement left in the workspace root go with it.
+fn coverage_build_command(build: &str) -> String {
     format!(
-        "rm -f {COVERAGE_EXPORT_FILE} fuzz_cov cov.profraw cov.profdata; \
-         ( {build} ) >/dev/null 2>&1 \
-         && LLVM_PROFILE_FILE=cov.profraw ./fuzz_cov -runs=0 corpus 2>/dev/null; \
-         llvm-profdata merge -sparse cov.profraw -o cov.profdata 2>/dev/null \
-         && llvm-cov export ./fuzz_cov -instr-profile=cov.profdata \
-            > {COVERAGE_EXPORT_FILE} 2>/dev/null"
+        "rm -f {COVERAGE_BINARY} {COVERAGE_EXPORT_FILE} cov.profraw cov.profdata; \
+         ( {build} ) >/dev/null 2>&1"
+    )
+}
+
+/// The sandbox shell line that replays the corpus through the coverage binary
+/// and exports the result to [`COVERAGE_EXPORT_FILE`] in `output`, the
+/// directory the replay may write to.
+///
+/// It fails when no replay process left profile data. `llvm-profdata` merges
+/// empty profiles without complaint, and the export of that merge reads as a
+/// measurement of 0%: a honggfuzz corpus whose inputs all overflowed a buffer
+/// was reported as "0 of 3 functions reached" beside two findings inside one
+/// of them.
+fn coverage_replay_command(output: &str) -> String {
+    let replay = hf_harness::generator::coverage_replay_script(
+        &format!("./{COVERAGE_BINARY}"),
+        "corpus",
+        output,
+    );
+    format!(
+        "rm -f {output}/*.profraw {output}/cov.profdata {output}/{COVERAGE_EXPORT_FILE}; \
+         test -x ./{COVERAGE_BINARY} && {{ {replay}; }} \
+         && find {output} -maxdepth 1 -name '*.profraw' -size +0 | grep -q . \
+         && llvm-profdata merge -sparse {output}/*.profraw -o {output}/cov.profdata 2>/dev/null \
+         && llvm-cov export ./{COVERAGE_BINARY} -instr-profile={output}/cov.profdata \
+            > {output}/{COVERAGE_EXPORT_FILE} 2>/dev/null"
     )
 }
 
@@ -2652,11 +2929,11 @@ fn coverage_pipeline(build: &str) -> String {
 /// rather than read without bound.
 const MAX_COVERAGE_EXPORT_BYTES: u64 = 256 * 1024 * 1024;
 
-/// The export a finished pipeline produced: the workspace file when the
+/// The export a finished replay produced: the file in `output` when the
 /// sandbox wrote one (read with a size cap, then removed), else the captured
 /// stdout (a runtime that writes no files, as in tests).
-fn coverage_export_output(workspace: &Path, stdout: String) -> Option<String> {
-    let path = workspace.join(COVERAGE_EXPORT_FILE);
+fn coverage_export_output(output: &Path, stdout: String) -> Option<String> {
+    let path = output.join(COVERAGE_EXPORT_FILE);
     let Ok(metadata) = std::fs::symlink_metadata(&path) else {
         return Some(stdout);
     };
@@ -2672,6 +2949,8 @@ fn coverage_export_output(workspace: &Path, stdout: String) -> Option<String> {
     } else {
         std::fs::read_to_string(&path).ok()
     };
+    // The next replay removes the file itself before it writes a new one, so
+    // a failed removal here leaves nothing a later read could mistake.
     let _ = std::fs::remove_file(&path);
     read
 }
@@ -2681,28 +2960,17 @@ mod coverage_pipeline_tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
-    use super::{coverage_pipeline, COVERAGE_EXPORT_FILE};
+    use super::{coverage_build_command, coverage_replay_command, COVERAGE_EXPORT_FILE};
+
+    const OUTPUT: &str = "cov-out";
 
     fn executable(path: &Path, body: &str) {
         std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// Run the pipeline in `workspace` with stand-ins for the LLVM tools that
-    /// behave like the real ones as far as the pipeline can tell: the merge
-    /// needs a raw profile, the export needs the binary and the merged
-    /// profile.
-    fn run(workspace: &Path, build: &str) -> bool {
+    fn sh(workspace: &Path, line: &str) -> bool {
         let tools = workspace.join("tools");
-        std::fs::create_dir_all(&tools).unwrap();
-        executable(
-            &tools.join("llvm-profdata"),
-            "test -f cov.profraw && : > cov.profdata",
-        );
-        executable(
-            &tools.join("llvm-cov"),
-            "test -x ./fuzz_cov && test -f cov.profdata && echo '{\"data\":[]}'",
-        );
         let path = format!(
             "{}:{}",
             tools.display(),
@@ -2710,7 +2978,7 @@ mod coverage_pipeline_tests {
         );
         std::process::Command::new("sh")
             .arg("-c")
-            .arg(coverage_pipeline(build))
+            .arg(line)
             .current_dir(workspace)
             .env("PATH", path)
             .status()
@@ -2718,14 +2986,67 @@ mod coverage_pipeline_tests {
             .success()
     }
 
-    const BUILD_OK: &str =
-        "printf '#!/bin/sh\\n: > \"$LLVM_PROFILE_FILE\"\\n' > fuzz_cov && chmod +x fuzz_cov";
+    /// Build, then replay when the build succeeded, as the service does, with
+    /// stand-ins for the tools that behave like the real ones as far as the
+    /// lines can tell: the merge keeps whatever the profiles hold (empty
+    /// profiles included), the export needs the binary and the merged
+    /// profile and prints what the profile holds.
+    fn run(workspace: &Path, build: &str) -> bool {
+        let tools = workspace.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::create_dir_all(workspace.join(OUTPUT)).unwrap();
+        executable(
+            &tools.join("llvm-profdata"),
+            "out=; prev=; for a in \"$@\"; do [ \"$prev\" = -o ] && out=$a; prev=$a; done\n\
+             : > \"$out\"\n\
+             for a in \"$@\"; do case \"$a\" in *.profraw) cat \"$a\" >> \"$out\" ;; esac; done",
+        );
+        executable(
+            &tools.join("llvm-cov"),
+            "test -x ./fuzz_cov || exit 1\n\
+             for a in \"$@\"; do case \"$a\" in -instr-profile=*) cat \"${a#-instr-profile=}\" ;; esac; done",
+        );
+        // macOS has no `timeout`; the sandbox image does.
+        executable(&tools.join("timeout"), "shift\nexec \"$@\"");
+        sh(workspace, &coverage_build_command(build))
+            && sh(workspace, &coverage_replay_command(OUTPUT))
+    }
+
+    fn export(workspace: &Path) -> Option<String> {
+        std::fs::read_to_string(workspace.join(OUTPUT).join(COVERAGE_EXPORT_FILE)).ok()
+    }
+
+    fn corpus(workspace: &Path, inputs: &[(&str, &str)]) {
+        std::fs::create_dir_all(workspace.join("corpus")).unwrap();
+        for (name, content) in inputs {
+            std::fs::write(workspace.join("corpus").join(name), content).unwrap();
+        }
+    }
+
+    /// A coverage binary stand-in: the profile starts empty, as the LLVM
+    /// runtime leaves it, and names the inputs that ran once the process
+    /// exits. An input holding `die` ends the process with nothing written.
+    const BUILD_OK: &str = r#"cat > fuzz_cov <<'BIN'
+#!/bin/sh
+out=$(printf '%s' "$LLVM_PROFILE_FILE" | sed "s/%p/$$/")
+: > "$out"
+seen="start "
+for a in "$@"; do
+  case "$a" in -*) continue ;; esac
+  [ "$(cat "$a")" = die ] && exit 9
+  seen="$seen$(basename "$a") "
+done
+printf '%s' "$seen" > "$out"
+BIN
+chmod +x fuzz_cov"#;
 
     #[test]
     fn a_clean_build_and_replay_exports() {
         let workspace = tempfile::tempdir().unwrap();
+        corpus(workspace.path(), &[("a", "x"), ("b", "y")]);
         assert!(run(workspace.path(), BUILD_OK));
-        assert!(workspace.path().join(COVERAGE_EXPORT_FILE).exists());
+        let export = export(workspace.path()).unwrap();
+        assert!(export.contains("a ") && export.contains("b "), "{export}");
     }
 
     #[test]
@@ -2733,9 +3054,45 @@ mod coverage_pipeline_tests {
         let workspace = tempfile::tempdir().unwrap();
         assert!(run(workspace.path(), BUILD_OK));
         // The harness changed and no longer builds; the earlier binary and
-        // profiles are still in the workspace.
+        // export are still on disk.
         assert!(!run(workspace.path(), "false"));
-        assert!(!workspace.path().join(COVERAGE_EXPORT_FILE).exists());
+        assert!(!workspace.path().join("fuzz_cov").exists());
+        // The service does not replay after a failed build, and a replay run
+        // anyway finds no binary and removes the old export.
+        assert!(!sh(workspace.path(), &coverage_replay_command(OUTPUT)));
+        assert!(export(workspace.path()).is_none());
+    }
+
+    #[test]
+    fn an_input_that_ends_the_replay_process_does_not_empty_the_measurement() {
+        let workspace = tempfile::tempdir().unwrap();
+        corpus(
+            workspace.path(),
+            &[("a_ok", "x"), ("b_die", "die"), ("c_ok", "y")],
+        );
+        assert!(run(workspace.path(), BUILD_OK));
+        let export = export(workspace.path()).unwrap();
+        assert!(
+            export.contains("a_ok") && export.contains("c_ok"),
+            "the inputs before and after the fatal one are measured: {export}"
+        );
+    }
+
+    #[test]
+    fn a_replay_that_leaves_no_profile_data_is_not_a_measurement() {
+        let workspace = tempfile::tempdir().unwrap();
+        corpus(workspace.path(), &[("only", "die")]);
+        // Every replay process died with an empty profile. The merge of empty
+        // profiles succeeds and its export would read as 0% covered.
+        assert!(!run(workspace.path(), BUILD_OK));
+        assert!(export(workspace.path()).is_none());
+    }
+
+    #[test]
+    fn an_empty_corpus_measures_the_start_up() {
+        let workspace = tempfile::tempdir().unwrap();
+        assert!(run(workspace.path(), BUILD_OK));
+        assert_eq!(export(workspace.path()).as_deref(), Some("start "));
     }
 }
 
@@ -2987,58 +3344,112 @@ mod replay_command_tests {
     }
 }
 
-/// Why a harness of `language` built for `engine` has no source coverage
-/// report, or `None` when one is measured (C, C++ and Rust build with LLVM's
-/// source-based coverage). The run summary still reports the engine's own
-/// coverage counter.
-fn coverage_unmeasured(
-    language: hf_core::target::TargetLanguage,
-    engine: hf_core::engine::EngineKind,
-) -> Option<String> {
+/// Why `harness` has no source coverage report, or `None` when one is
+/// measured (C and C++ harnesses with a libFuzzer entry point build with
+/// LLVM's source-based coverage). The run summary still reports the engine's
+/// own coverage counter.
+fn coverage_unmeasured(harness: &hf_core::harness::Harness) -> Option<String> {
     use hf_core::target::TargetLanguage;
-    let name = match language {
+    let engine = harness.engine.as_str();
+    let name = match harness.language {
         TargetLanguage::Go => "Go",
         TargetLanguage::Python => "Python",
         TargetLanguage::Java => "Java",
         TargetLanguage::JavaScript => "JavaScript",
         TargetLanguage::Rust => "Rust",
-        TargetLanguage::C | TargetLanguage::Cpp => return None,
+        TargetLanguage::C | TargetLanguage::Cpp => {
+            // The coverage build links the libFuzzer driver, which a harness
+            // with its own `main` and input loop cannot take.
+            return hf_harness::persistent::is_persistent_source(&harness.source).then(|| {
+                format!(
+                    "source coverage is measured through a libFuzzer entry point; this harness \
+                     owns its input loop (AFL++ persistent mode) and has no coverage build, so \
+                     its coverage is the edge count {engine} reports in each run summary"
+                )
+            });
+        }
     };
     Some(format!(
         "source coverage is measured for C and C++ harnesses, built with LLVM; this {name} \
          harness runs under {engine}, whose own coverage counter is the edge count in each run \
-         summary",
-        engine = engine.as_str()
+         summary"
     ))
 }
 
 #[cfg(test)]
 mod coverage_unmeasured_tests {
     use hf_core::engine::EngineKind;
-    use hf_core::target::TargetLanguage;
+    use hf_core::harness::{BuildCommand, Harness, HarnessStatus};
+    use hf_core::target::{Sanitizer, TargetLanguage};
+
+    fn harness(language: TargetLanguage, engine: EngineKind, source: &str) -> Harness {
+        Harness {
+            id: uuid::Uuid::new_v4(),
+            target_id: uuid::Uuid::new_v4(),
+            engine,
+            source: source.to_owned(),
+            language,
+            build_cmd: BuildCommand {
+                compiler: "clang".to_owned(),
+                args: Vec::new(),
+                output: "harness".into(),
+                extra_flags: Vec::new(),
+            },
+            sanitizer: Sanitizer::Address,
+            status: HarnessStatus::Compiled,
+            smoke_run: None,
+            cmplog: None,
+            custom_mutator: None,
+        }
+    }
+
+    const ENTRY_POINT: &str =
+        "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }\n";
+
+    fn reason(language: TargetLanguage, engine: EngineKind) -> Option<String> {
+        super::coverage_unmeasured(&harness(language, engine, ENTRY_POINT))
+    }
 
     #[test]
     fn managed_language_harnesses_say_why_they_have_no_source_coverage() {
         // BurntSushi/toml under go-native: `oxfuzz coverage` said to "ensure
         // the sandbox has clang/llvm-cov", which no Go harness can use.
-        let reason = super::coverage_unmeasured(TargetLanguage::Go, EngineKind::GoNative).unwrap();
-        assert!(reason.contains("C and C++"), "{reason}");
-        assert!(
-            reason.contains("Go harness runs under go-native"),
-            "{reason}"
-        );
+        let go = reason(TargetLanguage::Go, EngineKind::GoNative).unwrap();
+        assert!(go.contains("C and C++"), "{go}");
+        assert!(go.contains("Go harness runs under go-native"), "{go}");
         for (language, engine) in [
             (TargetLanguage::Python, EngineKind::Atheris),
             (TargetLanguage::Java, EngineKind::Jazzer),
             (TargetLanguage::JavaScript, EngineKind::JazzerJs),
         ] {
-            assert!(super::coverage_unmeasured(language, engine).is_some());
+            assert!(reason(language, engine).is_some());
         }
-        assert!(super::coverage_unmeasured(TargetLanguage::C, EngineKind::LibFuzzer).is_none());
-        assert!(super::coverage_unmeasured(TargetLanguage::Cpp, EngineKind::LibFuzzer).is_none());
+        assert!(reason(TargetLanguage::C, EngineKind::LibFuzzer).is_none());
+        assert!(reason(TargetLanguage::Cpp, EngineKind::LibFuzzer).is_none());
         // No coverage build exists for a cargo-fuzz harness, so "compile a
         // harness" was advice a Rust project could not follow.
-        assert!(super::coverage_unmeasured(TargetLanguage::Rust, EngineKind::LibFuzzer).is_some());
+        assert!(reason(TargetLanguage::Rust, EngineKind::LibFuzzer).is_some());
+    }
+
+    #[test]
+    fn a_harness_that_owns_its_input_loop_says_why_it_has_no_source_coverage() {
+        // AFLplusplus utils/persistent_mode: the report said "no harness
+        // built, or coverage tooling absent" after the operator had approved
+        // a run of the harness for the measurement.
+        let source = "int main(void) {\n  while (__AFL_LOOP(1000)) { }\n  return 0;\n}\n";
+        let persistent = harness(TargetLanguage::C, EngineKind::AflPlusPlus, source);
+        let why = super::coverage_unmeasured(&persistent).unwrap();
+        assert!(why.contains("owns its input loop"), "{why}");
+        assert!(why.contains("afl++"), "{why}");
+        assert!(
+            hf_harness::generator::coverage_build_script(
+                &persistent,
+                std::path::Path::new("/nonexistent"),
+                "fuzz_cov"
+            )
+            .is_none(),
+            "the reason is given exactly where no coverage build exists"
+        );
     }
 }
 

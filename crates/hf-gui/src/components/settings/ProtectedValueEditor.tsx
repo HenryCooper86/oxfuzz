@@ -9,14 +9,27 @@ export function ProtectedValueEditor({
   placeholder,
   secret = false,
   multiline = false,
+  readOnlyNote,
 }: {
   value: ProtectedValueDraft;
   onChange: (next: ProtectedValueDraft) => void;
   placeholder?: string;
   secret?: boolean;
   multiline?: boolean;
+  /** Shows only whether a value is configured, with this note, and offers no change. */
+  readOnlyNote?: string;
 }) {
   const { t } = useI18n();
+  const state = value.current ?? (value.configured ? t("settings.protected.configured") : t("settings.protected.notConfigured"));
+
+  if (readOnlyNote !== undefined) {
+    return (
+      <div className="flex flex-col gap-1">
+        <span className="text-xs text-text-secondary">{state}</span>
+        <span className="text-xs text-text-secondary">{readOnlyNote}</span>
+      </div>
+    );
+  }
 
   if (value.change === "clear") {
     return (
@@ -60,9 +73,7 @@ export function ProtectedValueEditor({
 
   return (
     <div className="flex items-center gap-2 flex-wrap">
-      <span className="text-xs text-text-secondary">
-        {value.current ?? (value.configured ? t("settings.protected.configured") : t("settings.protected.notConfigured"))}
-      </span>
+      <span className="text-xs text-text-secondary">{state}</span>
       <Button size="sm" variant="outline" onClick={() => onChange({
         ...value,
         change: "replace",

@@ -13,7 +13,6 @@
 //! | [`runtime`] | `RuntimeAdapter` | runtime-design.md |
 //! | [`tool`] | `Tool`, `ToolRegistry` | TOOL_CALL_PROTOCOL.md |
 //! | [`session`] | `SessionStore`, `TranscriptStore` | - |
-//! | [`checkpoint`] | `CheckpointStorage` | - |
 //! | [`build`] | `BuildContext`, `CompileEntry` | harness-generation-design.md |
 //! | [`target`] | `TargetCandidate`, `TargetInventory` | TARGET_TAXONOMY.md |
 //! | [`harness`] | `Harness`, `HarnessDraft` | HARNESS_STANDARD.md |
@@ -23,11 +22,9 @@
 //! | [`corpus`] | `Corpus`, `CorpusEntry` | corpus-coverage-design.md |
 //! | [`coverage`] | `CoverageReport` | corpus-coverage-design.md |
 
-pub mod agent;
 pub mod armed;
 pub mod build;
 pub mod c_unit;
-pub mod checkpoint;
 pub mod clang_analysis;
 pub mod corpus;
 pub mod coverage;

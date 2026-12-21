@@ -487,15 +487,39 @@ pub fn is_generator_function(module_source: &str, name: &str) -> bool {
     }) {
         return false;
     }
+    // The indentation of a nested def or class whose body is being skipped: a
+    // `yield` there makes the nested function a generator, not this one.
+    let mut nested: Option<usize> = None;
+    let mut in_string: Option<&str> = None;
     for line in lines {
         let trimmed = line.trim_start();
-        if !line.is_empty() && trimmed.len() == line.len() && !trimmed.starts_with('#') {
+        if in_string.is_none()
+            && !line.is_empty()
+            && trimmed.len() == line.len()
+            && !trimmed.starts_with('#')
+        {
             // The next top-level statement ends the function body.
             if !trimmed.starts_with(')') {
                 break;
             }
         }
-        let code = trimmed.split('#').next().unwrap_or_default();
+        let indent = line.len() - trimmed.len();
+        if in_string.is_none() {
+            if let Some(at) = nested {
+                if trimmed.is_empty() || indent > at {
+                    continue;
+                }
+                nested = None;
+            }
+            if ["def ", "async def ", "class "]
+                .iter()
+                .any(|keyword| trimmed.starts_with(keyword))
+            {
+                nested = Some(indent);
+                continue;
+            }
+        }
+        let code = code_outside_strings(line, &mut in_string);
         if code
             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .any(|word| word == "yield")
@@ -504,6 +528,55 @@ pub fn is_generator_function(module_source: &str, name: &str) -> bool {
         }
     }
     false
+}
+
+/// `line` without its comment and the text of its string literals.
+/// `triple` carries an unclosed triple-quoted string (a docstring) from one
+/// line to the next.
+fn code_outside_strings(line: &str, triple: &mut Option<&str>) -> String {
+    let mut code = String::new();
+    let mut rest = line;
+    loop {
+        if let Some(quote) = *triple {
+            let Some(end) = rest.find(quote) else {
+                return code;
+            };
+            rest = &rest[end + 3..];
+            *triple = None;
+            continue;
+        }
+        let Some((at, c)) = rest
+            .char_indices()
+            .find(|(_, c)| matches!(c, '#' | '"' | '\''))
+        else {
+            code.push_str(rest);
+            return code;
+        };
+        code.push_str(&rest[..at]);
+        if c == '#' {
+            return code;
+        }
+        let triple_quote = if c == '"' { "\"\"\"" } else { "'''" };
+        if rest[at..].starts_with(triple_quote) {
+            *triple = Some(triple_quote);
+            rest = &rest[at + 3..];
+            continue;
+        }
+        // A one-line string runs to its closing quote, past escaped quotes.
+        let mut escaped = false;
+        let mut end = rest.len();
+        for (offset, ch) in rest[at + 1..].char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == c {
+                end = at + 1 + offset + 1;
+                break;
+            }
+        }
+        rest = &rest[end..];
+    }
 }
 
 /// The sibling modules `module_source` star-imports with a single-dot
@@ -951,6 +1024,19 @@ mod tests {
                       finally:\n        loader.dispose()\n\ndef compose(stream):\n    return 1\n";
         assert!(super::is_generator_function(module, "parse"));
         assert!(!super::is_generator_function(module, "compose"));
+        // A `yield` in a docstring, a string, or a nested function is not
+        // this function's.
+        let not_generators = "def doc(x):\n    \"\"\"Yield each item.\n    yield from x\n    \"\"\"\n    return x\n\n\
+                              def text(x):\n    return \"yield\" + 'yield'\n\n\
+                              def outer(x):\n    def inner():\n        yield 1\n    return list(inner())\n";
+        for name in ["doc", "text", "outer"] {
+            assert!(
+                !super::is_generator_function(not_generators, name),
+                "{name}"
+            );
+        }
+        let after_nested = "def gen(x):\n    def helper():\n        return 1\n    yield helper()\n";
+        assert!(super::is_generator_function(after_nested, "gen"));
         let target = candidate(
             "lib/yaml/__init__.py",
             "parse",

@@ -1126,6 +1126,8 @@ export interface ScanProgress {
   phase: "queued" | "staging" | "casr" | "fallback" | "persisting" | "completed" | "cancelled" | "failed";
   total_inputs: number | null;
   input_limit_reached: boolean;
+  collection_limit: number;
+  replay_limit: number;
   processed_inputs: number | null;
   findings: number;
   elapsed_secs: number;

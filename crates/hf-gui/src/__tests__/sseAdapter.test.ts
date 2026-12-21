@@ -226,4 +226,44 @@ describe("SseAdapter", () => {
       globalThis.fetch = originalFetch;
     }
   });
+  it("delivers a scheduled campaign crash notice as the payload the desktop shell emits", async () => {
+    const originalFetch = globalThis.fetch;
+    const encoder = new TextEncoder();
+    globalThis.fetch = (async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                'event: campaign:crash\ndata: {"type":"CampaignCrash","data":{"schedule_id":"nightly","campaign":"nightly","project":"/p","target":"parse_header","crashes":3,"report_saved":true,"defectdojo_pushed":false}}\n\n',
+              ),
+            );
+            controller.close();
+          },
+        }),
+        { status: 200 },
+      )) as typeof fetch;
+    try {
+      const adapter = new SseAdapter("http://localhost:8081");
+      let unlisten = () => {};
+      const payload = await new Promise<Record<string, unknown>>((resolve) => {
+        unlisten = adapter.listen<Record<string, unknown>>(
+          "campaign:crash",
+          (event) => resolve(event.payload),
+        );
+      });
+      unlisten();
+      expect(payload).toEqual({
+        schedule_id: "nightly",
+        campaign: "nightly",
+        project: "/p",
+        target: "parse_header",
+        crashes: 3,
+        report_saved: true,
+        defectdojo_pushed: false,
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

@@ -914,7 +914,7 @@ fn go_native_selects_the_recorded_fuzz_test_by_its_exact_name() {
         "{args:?}"
     );
     // The name becomes a pattern: anything but a plain test name is refused.
-    for forged in ["FuzzA|FuzzB", "Reverse", "Fuzz", "FuzzA$ -test.v", "Fuzzy"] {
+    for forged in ["FuzzA|FuzzB", "Reverse", "FuzzA$ -test.v", "Fuzzy"] {
         c.fuzz_test = Some(forged.to_owned());
         let error = hf_engine::go_native::build_run_args(&c, "/work/h", "/work/c", "/work/o")
             .expect_err("a name that is not a fuzz test name must be refused");

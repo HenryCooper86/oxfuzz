@@ -121,7 +121,22 @@ pub(crate) fn trace(log: &str) -> Option<ManagedTrace> {
 pub(crate) fn is_generated_python_harness(path: &str) -> bool {
     let name = Path::new(path);
     !path.contains(RETAINED_SOURCES_MARK)
-        && (name.extension().is_none() || name.file_name().is_some_and(|f| f == "harness.py"))
+        && (name.extension().is_none()
+            || (name.file_name().is_some_and(|f| f == "harness.py") && !in_project_package(path)))
+}
+
+/// Whether `path` lies in a subdirectory of the project mount, where the
+/// project's own `harness.py` would be. The generated script sits in the
+/// mount's root, or in a run's build directory (`runs/<run>/input/`).
+fn in_project_package(path: &str) -> bool {
+    let Some(below) = path.strip_prefix(WORKSPACE_MOUNT) else {
+        return false;
+    };
+    let in_build_dir = below
+        .strip_prefix("runs/")
+        .and_then(|rest| rest.split_once('/'))
+        .and_then(|(_, rest)| rest.strip_prefix("input/"));
+    in_build_dir.unwrap_or(below).contains('/')
 }
 
 fn pattern(cell: &'static OnceLock<Regex>, source: &str) -> &'static Regex {

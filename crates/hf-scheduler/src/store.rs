@@ -253,6 +253,28 @@ impl ScheduleStore {
         }
     }
 
+    /// Undo a [`Self::set_enabled`] whose result could not be saved.
+    ///
+    /// The enabled flag goes back to what `previous` had. Enabling moves the
+    /// cursor, so that goes back too, but only while it is still at
+    /// `cursor_after_change`, where the failed change left it: a fire may
+    /// have moved it since, and undoing that would replay the occurrence.
+    pub fn undo_set_enabled(
+        &mut self,
+        previous: &Schedule,
+        cursor_after_change: Option<DateTime<Utc>>,
+    ) -> bool {
+        let Some(schedule) = self.schedules.iter_mut().find(|s| s.id == previous.id) else {
+            return false;
+        };
+        schedule.enabled = previous.enabled;
+        if schedule.last_fire == cursor_after_change {
+            schedule.last_fire = previous.last_fire;
+        }
+        self.notify_change();
+        true
+    }
+
     /// Remove a schedule.
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.schedules.len();

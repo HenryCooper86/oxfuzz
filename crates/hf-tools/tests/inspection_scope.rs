@@ -30,7 +30,6 @@ async fn inspect(
                 session_id: SessionId::new(),
                 working_dir: Some(project.display().to_string()),
                 additional_read_dirs: Vec::new(),
-                command_runner: None,
             },
         )
         .await

@@ -141,6 +141,7 @@ export function IntegrationsTab({ value, onChange }: { value: DefectDojoDraft; o
             value={value.lifecycle.compose_files}
             onChange={(composeFiles) => onChange({ ...value, lifecycle: { ...value.lifecycle, compose_files: composeFiles } })}
             placeholder={t("settings.integrations.composeFilesPlaceholder")}
+            readOnlyNote={isTauriEnvironment() ? undefined : t("settings.integrations.composeFilesDesktopOnly")}
           />
         </SettingsItem>
         <SettingsItem title={t("settings.integrations.startupTimeout")}>

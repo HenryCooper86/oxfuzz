@@ -845,6 +845,33 @@ const FORBIDDEN_CALLS: [(&str, &str, &str); 4] = [
     ),
 ];
 
+/// Whether `line` calls `method` on a value named exactly `receiver`, not on
+/// a longer name or a field that merely ends with it (`buf.Add(`).
+fn calls_on_receiver(line: &str, receiver: &str, method: &str) -> bool {
+    let call = format!("{receiver}.{method}(");
+    line.match_indices(&call).any(|(at, _)| {
+        !line[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    })
+}
+
+/// The name the fuzz test gives its `*testing.F` parameter, `f` when the
+/// declaration is not found.
+fn fuzz_receiver(source: &str) -> &str {
+    source
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("func Fuzz")?
+                .split_once('(')?
+                .1
+                .split_once(')')
+        })
+        .find_map(|(parameters, _)| {
+            let (name, kind) = parameters.trim().split_once(' ')?;
+            (kind.trim() == "*testing.F").then_some(name)
+        })
+        .unwrap_or("f")
+}
+
 /// [`lint`] for a caller that does not know the selected function: the fuzz
 /// test's own name decides which function the callback must call. The
 /// service separately requires that name to match the selected target.
@@ -948,6 +975,7 @@ pub fn lint(source: &str, symbol: &str) -> Vec<LintFinding> {
     if let Err(reason) = recorded_package_dir(source) {
         error(1, "go-package-dir", reason.to_string());
     }
+    let fuzz_receiver = fuzz_receiver(source);
     let mut calls_target = false;
     let mut in_import_block = false;
     for (index, raw) in source.lines().enumerate() {
@@ -980,7 +1008,7 @@ pub fn lint(source: &str, symbol: &str) -> Vec<LintFinding> {
                     .to_owned(),
             );
         }
-        if line.contains("f.Add(") {
+        if calls_on_receiver(line, fuzz_receiver, "Add") {
             error(
                 number,
                 "go-inline-seed",
@@ -1626,6 +1654,20 @@ mod tests {
         );
         assert_eq!(
             rules(&base.replace("\tf.Fuzz(", "\tf.Add([]byte{})\n\tf.Fuzz(")),
+            ["go-inline-seed"]
+        );
+        // `Add` on any other value is not a seed of the fuzz test.
+        assert!(rules(&base.replace(
+            "\tf.Fuzz(",
+            "\tvar buf bytes.Buffer\n\tbuf.Add(1)\n\tf.Fuzz("
+        ))
+        .is_empty());
+        assert_eq!(
+            rules(
+                &base
+                    .replace("f *testing.F", "fz *testing.F")
+                    .replace("\tf.Fuzz(", "\tfz.Add([]byte{})\n\tfz.Fuzz(")
+            ),
             ["go-inline-seed"]
         );
         assert_eq!(

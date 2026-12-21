@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use super::crash_inputs::is_regular_file;
 use super::harness_workspace::read_current_harness_source;
+use super::project_identity::canonical_project_root;
 use super::project_identity::retained_run_target_selector;
-use super::project_identity::{canonical_project_root, defectdojo_project_name};
 use super::workspace::workspace_dir;
 use super::AiPolicy;
 /// How many project files (translation units and headers) one reproduction
@@ -158,8 +158,9 @@ const MAX_EARLIER_FINDINGS: usize = 50;
 
 /// Target findings from runs other than `reported_run` whose stack signature
 /// the reported run did not produce, first occurrence (newest run) kept.
-/// Harness defects of earlier harness revisions say nothing about the target
-/// and are left out.
+/// Harness defects of earlier harness revisions say nothing about the target,
+/// and faults held for usage review are not confirmed findings; both are left
+/// out, as they are from the reported run.
 fn earlier_findings(
     newest_first: Vec<hf_core::crash::Crash>,
     reported_run: Option<Uuid>,
@@ -170,7 +171,7 @@ fn earlier_findings(
     let earlier: Vec<_> = newest_first
         .into_iter()
         .filter(|crash| Some(crash.run_id) != reported_run)
-        .filter(|crash| crash.origin != hf_core::crash::CrashOrigin::Harness)
+        .filter(crate::advisory::is_reportable)
         .filter(|crash| {
             hf_crash::identity_keys(crash)
                 .iter()
@@ -928,9 +929,9 @@ impl ServiceContainer {
     ) -> Result<crate::workbench::IssueExport, ClassifiedError> {
         let crash_id_value = Uuid::parse_str(crash_id)
             .map_err(|error| ClassifiedError::Validation(format!("bad crash id: {error}")))?;
-        self.ensure_crash_owned_by_project(project, crash_id_value)
-            .await?;
-        crate::workbench::issue_export(self.store.as_deref(), project, crash_id).await
+        let repro = self.issue_repro_command(project, crash_id_value).await?;
+        crate::workbench::issue_export(self.store.as_deref(), project, crash_id, repro.as_deref())
+            .await
     }
 
     /// Whether a usable issue-tracker integration is configured (provider + repo).
@@ -970,8 +971,8 @@ impl ServiceContainer {
         .await?;
         let id = Uuid::parse_str(crash_id)
             .map_err(|error| ClassifiedError::Validation(format!("bad crash id: {error}")))?;
-        self.ensure_crash_owned_by_project(project, id).await?;
-        crate::workbench::file_issue(self.store.as_deref(), crash_id).await
+        let repro = self.issue_repro_command(project, id).await?;
+        crate::workbench::file_issue(self.store.as_deref(), crash_id, repro.as_deref()).await
     }
 
     /// Whether a usable crash-alert webhook is configured.
@@ -1001,7 +1002,7 @@ impl ServiceContainer {
     /// unconfigured, the bearer token is missing, or the webhook rejects the
     /// request.
     #[cfg(feature = "crash-alerts")]
-    pub async fn notify_crashes(
+    async fn notify_crashes(
         &self,
         project: &Path,
         target: &str,
@@ -1021,25 +1022,50 @@ impl ServiceContainer {
     }
 
     /// Alert on the latest run of `target`, when it has crashes. Returns the
-    /// number of distinct crashes the alert reported; `0` means the run was
-    /// clean and nothing was sent.
+    /// number of reportable findings the alert reported; `0` means the run had
+    /// none (it was clean, or kept only harness defects and held faults) and
+    /// nothing was sent.
     ///
     /// # Errors
-    /// As [`Self::notify_crashes`], plus a storage failure reading the run.
+    /// As `notify_crashes`, plus a storage failure reading the run.
     #[cfg(feature = "crash-alerts")]
     pub async fn notify_latest_run(
         &self,
         project: &Path,
         target: &str,
     ) -> Result<usize, ClassifiedError> {
+        self.notify_latest_run_of_schedule(project, target, None)
+            .await
+    }
+
+    /// [`Self::notify_latest_run`] for a run a schedule started: the alert
+    /// names the schedule. A scheduled campaign alerts through this and not
+    /// with its engine's crash count, which also counts faults of the
+    /// generated harness and faults held for usage review.
+    ///
+    /// # Errors
+    /// As [`Self::notify_latest_run`].
+    #[cfg(feature = "crash-alerts")]
+    pub(crate) async fn notify_latest_run_of_schedule(
+        &self,
+        project: &Path,
+        target: &str,
+        schedule_id: Option<&str>,
+    ) -> Result<usize, ClassifiedError> {
         let crashes = self
             .crashes_for_latest_run_matching(project, Some(target), None)
             .await?;
         self.refuse_untriaged_latest_run(project, target, &crashes)
             .await?;
-        let crashes = crashes.len();
+        // The alert counts what SARIF and `DefectDojo` would publish: a fault of
+        // the generated harness or one held for usage review is no finding.
+        let crashes = crashes
+            .iter()
+            .filter(|crash| crate::advisory::is_reportable(crash))
+            .count();
         if crashes > 0 {
-            self.notify_crashes(project, target, crashes, None).await?;
+            self.notify_crashes(project, target, crashes, schedule_id)
+                .await?;
         }
         Ok(crashes)
     }
@@ -1122,18 +1148,14 @@ impl ServiceContainer {
             ));
         }
         let findings_held = crate::defectdojo::findings_held(&crashes)?;
-        let findings = crate::defectdojo::crashes_to_generic(&crashes);
+        // The stored root names the project in the text of the crashes; the path
+        // as given is the best available when it no longer resolves.
+        let project_root =
+            canonical_project_root(project).unwrap_or_else(|_| project.to_path_buf());
+        let findings = crate::defectdojo::crashes_to_generic(&crashes, Some(&project_root));
         let client = crate::defectdojo::DefectDojoClient::from_config(&cfg, &token)?;
-        let product_name = cfg
-            .product_name
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| defectdojo_project_name(project));
-        let engagement_name = cfg
-            .engagement_name
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Fuzzing".to_owned());
+        let product_name = cfg.resolved_product_name(project);
+        let engagement_name = cfg.resolved_engagement_name();
         let test_title =
             Some(target.map_or_else(|| "oxfuzz".to_owned(), |t| format!("oxfuzz: {t}")));
         let import = crate::defectdojo::ImportTarget {
@@ -1174,4 +1196,95 @@ fn notification_client() -> Result<crate::notifications::WebhookClient, Classifi
     let cfg = crate::notifications::load_config()?;
     let token = crate::notifications::resolve_token(&cfg)?;
     crate::notifications::WebhookClient::from_config(&cfg, token)
+}
+
+#[cfg(test)]
+mod earlier_findings_tests {
+    use hf_core::crash::{
+        Crash, CrashControlKind, CrashControlObservation, CrashControlReplay, CrashKind,
+        CrashOrigin, CrashReplayObservation,
+    };
+    use hf_core::runtime::CommandTermination;
+    use sha2::{Digest, Sha256};
+    use uuid::Uuid;
+
+    const FAULT: &str = "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000118\n    #0 0x4f1a2b in parse_entry /work/parse.c:2:3\n    #1 0x51b3c4 in LLVMFuzzerTestOneInput /work/harness.c:2:5\n";
+
+    fn crash(run_id: Uuid, signature: &str, origin: CrashOrigin) -> Crash {
+        Crash {
+            control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
+            reproduction: None,
+            id: Uuid::new_v4(),
+            run_id,
+            target_id: Uuid::new_v4(),
+            input_path: "out/crash".into(),
+            stack_signature: signature.to_owned(),
+            kind: CrashKind::Asan,
+            summary: "overflow".to_owned(),
+            minimized: true,
+            bug_report: None,
+            casr: None,
+            origin,
+        }
+    }
+
+    fn replay() -> CrashReplayObservation {
+        CrashReplayObservation {
+            exit_code: Some(1),
+            termination: Some(CommandTermination::Completed),
+            log: FAULT.to_owned(),
+            matches_reference: true,
+            error: None,
+        }
+    }
+
+    /// A target fault that every benign control reproduced, with no review.
+    fn held(run_id: Uuid, signature: &str) -> Crash {
+        let mut crash = crash(run_id, signature, CrashOrigin::Target);
+        crash.control_replay = Some(CrashControlReplay {
+            version: 1,
+            input_path: crash.input_path.clone(),
+            input_sha256: format!("{:x}", Sha256::digest(b"xyz")),
+            input_len: 3,
+            binary_sha256: "c".repeat(64),
+            image: hf_test_utils::immutable_test_image()
+                .unwrap()
+                .reference()
+                .to_owned(),
+            baseline: vec![replay(), replay()],
+            observations: CrashControlKind::ALL
+                .into_iter()
+                .map(|kind| CrashControlObservation {
+                    kind,
+                    input_sha256: format!("{:x}", Sha256::digest(kind.input(3))),
+                    observation: replay(),
+                })
+                .collect(),
+            usage_review: None,
+        });
+        crash
+    }
+
+    #[test]
+    fn earlier_runs_contribute_only_reportable_findings() {
+        let reported = Uuid::new_v4();
+        let earlier = Uuid::new_v4();
+        let held = held(earlier, "held-only");
+        assert!(crate::finding_proof::held_for_usage_review(&held));
+        let kept = crash(earlier, "confirmed", CrashOrigin::Target);
+        let crashes = vec![
+            held,
+            crash(earlier, "harness-only", CrashOrigin::Harness),
+            kept.clone(),
+        ];
+
+        let found = super::earlier_findings(crashes, Some(reported), &[]);
+
+        assert_eq!(
+            found.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![kept.id]
+        );
+    }
 }

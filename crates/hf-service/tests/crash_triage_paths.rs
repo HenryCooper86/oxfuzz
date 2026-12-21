@@ -1898,12 +1898,211 @@ async fn scan_reports_when_artifact_collection_is_limited() {
     assert_eq!(last.total_inputs, Some(hf_crash::MAX_CRASH_ARTIFACTS));
 }
 
+/// An interactive scan's CASR run: it writes one report and exits with `0`.
+struct ScanCasrRuntime(i32);
+
+#[async_trait]
+impl RuntimeAdapter for ScanCasrRuntime {
+    async fn run_command(
+        &self,
+        cmd: &[String],
+        cwd: &Path,
+        _limits: &ResourceLimits,
+    ) -> Result<CommandResult, ClassifiedError> {
+        assert!(!is_casr(cmd), "a scan streams its CASR run");
+        Ok(completed(0, "", "", cwd))
+    }
+    async fn write_file(&self, _path: &Path, _content: &str) -> Result<(), ClassifiedError> {
+        Ok(())
+    }
+    async fn read_file(&self, _path: &Path) -> Result<String, ClassifiedError> {
+        Ok(String::new())
+    }
+    async fn run_command_streaming_opts(
+        &self,
+        _cmd: &[String],
+        cwd: &Path,
+        _limits: &ResourceLimits,
+        opts: &SandboxOptions,
+        _cancel: &tokio_util::sync::CancellationToken,
+        _on_line: &hf_core::runtime::LineSink<'_>,
+    ) -> Result<CommandResult, ClassifiedError> {
+        let host = &casr_out_mount(opts).host_path;
+        std::fs::write(host.join("crash-one.casrep"), CASREP_CLUSTER1).unwrap();
+        Ok(completed(self.0, "", "", cwd))
+    }
+}
+
+#[tokio::test]
+async fn scan_progress_states_what_was_collected_and_what_was_replayed() {
+    let files: Vec<_> = (0..130).map(|i| format!("crash-{i:04}")).collect();
+    let fixture = triage_fixture("scan-replay-limit", &files).await;
+    let service =
+        ServiceContainer::new(Arc::new(ScanCasrRuntime(0)), None).with_store(fixture.store.clone());
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = events.clone();
+    service
+        .scan_crashes(
+            &fixture.project,
+            &fixture.symbol,
+            Uuid::new_v4(),
+            Arc::new(move |event| captured.lock().unwrap().push(event)),
+        )
+        .await
+        .unwrap();
+    let events = events.lock().unwrap();
+    let last = events.last().unwrap();
+    assert_eq!(last.total_inputs, Some(130));
+    assert_eq!(last.processed_inputs, Some(last.replay_limit));
+    assert_eq!(last.replay_limit, 128);
+    assert_eq!(last.collection_limit, hf_crash::MAX_CRASH_ARTIFACTS);
+    assert!(last.input_limit_reached);
+}
+
+#[tokio::test]
+async fn a_scan_that_stopped_at_the_replay_cap_finishes_as_limited() {
+    // Every input has a signature of its own, so the replay never saturates and
+    // only the cap of 300 replays stops it short of the 305 collected inputs.
+    let files: Vec<_> = (0..305).map(|i| format!("crash-{i:04}")).collect();
+    let fixture = triage_fixture("scan-legacy-cap", &files).await;
+    let service = ServiceContainer::new(Arc::new(LegacyReplayRuntime::new(true)), None)
+        .with_store(fixture.store.clone());
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = events.clone();
+    service
+        .scan_crashes(
+            &fixture.project,
+            &fixture.symbol,
+            Uuid::new_v4(),
+            Arc::new(move |event| captured.lock().unwrap().push(event)),
+        )
+        .await
+        .unwrap();
+    let events = events.lock().unwrap();
+    let last = events.last().unwrap();
+    assert_eq!(last.total_inputs, Some(305));
+    assert_eq!(last.processed_inputs, Some(300));
+    assert!(last.input_limit_reached);
+    // The limit shown beside the notice is the one of the pass that ran.
+    assert_eq!(last.replay_limit, 300);
+}
+
+#[tokio::test]
+async fn a_scan_whose_casr_run_failed_partway_finishes_as_limited() {
+    let files: Vec<_> = (0..3).map(|i| format!("crash-{i:04}")).collect();
+    let fixture = triage_fixture("scan-casr-partial", &files).await;
+    let service =
+        ServiceContainer::new(Arc::new(ScanCasrRuntime(1)), None).with_store(fixture.store.clone());
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = events.clone();
+    service
+        .scan_crashes(
+            &fixture.project,
+            &fixture.symbol,
+            Uuid::new_v4(),
+            Arc::new(move |event| captured.lock().unwrap().push(event)),
+        )
+        .await
+        .unwrap();
+    let events = events.lock().unwrap();
+    let last = events.last().unwrap();
+    assert_eq!(last.total_inputs, Some(3));
+    assert!(last.input_limit_reached);
+}
+
+/// Records the environment each CASR run was given.
+struct CasrEnvRuntime {
+    envs: std::sync::Mutex<Vec<std::collections::HashMap<String, String>>>,
+}
+
+#[async_trait]
+impl RuntimeAdapter for CasrEnvRuntime {
+    async fn resolve_image_reference(
+        &self,
+        _image: &str,
+    ) -> Result<Option<hf_core::runtime::ImmutableImageReference>, ClassifiedError> {
+        Ok(Some(hf_test_utils::immutable_test_image()?))
+    }
+
+    async fn run_command(
+        &self,
+        cmd: &[String],
+        cwd: &Path,
+        limits: &ResourceLimits,
+    ) -> Result<CommandResult, ClassifiedError> {
+        self.run_command_opts(cmd, cwd, limits, &SandboxOptions::default())
+            .await
+    }
+
+    async fn write_file(&self, _path: &Path, _content: &str) -> Result<(), ClassifiedError> {
+        Ok(())
+    }
+
+    async fn read_file(&self, _path: &Path) -> Result<String, ClassifiedError> {
+        Ok(String::new())
+    }
+
+    async fn run_command_opts(
+        &self,
+        cmd: &[String],
+        cwd: &Path,
+        limits: &ResourceLimits,
+        opts: &SandboxOptions,
+    ) -> Result<CommandResult, ClassifiedError> {
+        if is_casr(cmd) {
+            self.envs.lock().unwrap().push(limits.env.clone());
+            let host = &casr_out_mount(opts).host_path;
+            std::fs::write(host.join("crash-a.casrep"), CASREP_CLUSTER1).unwrap();
+        }
+        Ok(completed(0, "", "", cwd))
+    }
+}
+
+#[tokio::test]
+async fn casr_replays_a_persistent_harness_with_the_environment_of_a_plain_replay() {
+    // Without libFuzzer's driver nothing handles SIGABRT, so a CASR run that
+    // lacks the plain replay's environment sees no stack for an abort.
+    const PERSISTENT: &str = "int main(void) { while (__AFL_LOOP(1000)) { } return 0; }";
+    let fixture = triage_fixture_with(
+        "casr-persistent-env",
+        EngineKind::LibFuzzer,
+        &["crash-a".to_owned()],
+        Some((PERSISTENT, PERSISTENT)),
+    )
+    .await;
+    let runtime = Arc::new(CasrEnvRuntime {
+        envs: std::sync::Mutex::new(Vec::new()),
+    });
+    let container =
+        ServiceContainer::new(runtime.clone(), None).with_store(Arc::clone(&fixture.store));
+
+    container
+        .triage_run(
+            &fixture.project,
+            &fixture.symbol,
+            fixture.run_id,
+            hf_service::AiPolicy::Off,
+        )
+        .await
+        .unwrap();
+
+    let envs = runtime.envs.lock().unwrap();
+    assert_eq!(envs.len(), 1);
+    assert_eq!(
+        envs[0].get("ASAN_OPTIONS").map(String::as_str),
+        Some("handle_abort=1")
+    );
+}
+
 /// How a fake honggfuzz replay ends.
 #[derive(Clone, Copy)]
 enum HonggfuzzReplay {
     Faults,
     Clean,
     Fails,
+    /// The replay leaves its report path as a link to a host file that holds
+    /// a fault report.
+    LinksReport,
 }
 
 /// A standalone replay is always clean, as it is for an over-read that only
@@ -1956,19 +2155,29 @@ impl RuntimeAdapter for HonggfuzzReplayRuntime {
                 std::fs::write(cwd.join(report), HONGGFUZZ_REPORT).unwrap();
                 Ok(completed(0, "", "", cwd))
             }
+            HonggfuzzReplay::LinksReport => {
+                let at = cmd.iter().position(|arg| arg == "--report").unwrap();
+                let report = cmd[at + 1].strip_prefix("/work/").unwrap();
+                let host_file =
+                    std::env::temp_dir().join(format!("hf-host-report-{}.txt", Uuid::new_v4()));
+                std::fs::write(&host_file, HONGGFUZZ_REPORT).unwrap();
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&host_file, cwd.join(report)).unwrap();
+                Ok(completed(0, "", "", cwd))
+            }
         }
     }
 }
 
 async fn regress_honggfuzz(replay: HonggfuzzReplay) -> hf_service::RegressionResult {
-    let fixture = triage_fixture_for(
-        &format!("honggfuzz-regress-{}", Uuid::new_v4()),
+    let fixture = regression_fixture_for(
+        "honggfuzz-regress",
         EngineKind::Honggfuzz,
-        &[HONGGFUZZ_CRASH.to_owned()],
+        HONGGFUZZ_CRASH,
+        true,
+        RUN_BINARY,
     )
     .await;
-    let workspace = hf_service::workspace_dir(&fixture.project, &fixture.symbol);
-    std::fs::write(workspace.join(format!("fuzz_{}", fixture.symbol)), b"bin").unwrap();
     let container = ServiceContainer::new(Arc::new(HonggfuzzReplayRuntime(replay)), None)
         .with_store(Arc::clone(&fixture.store));
     let mut results = container
@@ -1996,6 +2205,13 @@ async fn a_honggfuzz_replay_without_a_report_is_clean() {
     let result = regress_honggfuzz(HonggfuzzReplay::Clean).await;
     assert!(result.verified);
     assert!(!result.still_crashes);
+}
+
+#[tokio::test]
+async fn a_honggfuzz_report_left_as_a_link_is_not_followed() {
+    let result = regress_honggfuzz(HonggfuzzReplay::LinksReport).await;
+    assert!(!result.still_crashes, "{}", result.summary);
+    assert!(!result.verified, "{}", result.summary);
 }
 
 #[tokio::test]
@@ -2201,4 +2417,239 @@ async fn program_output_of_a_clean_replay_does_not_title_a_finding() {
         crashes[0].summary
     );
     assert!(!crashes[0].summary.contains("TIFFReadDirectory"));
+}
+
+// --- Regression replay runs the reviewed build ------------------------------
+
+/// The harness source every triage fixture records.
+const FIXTURE_HARNESS_SOURCE: &str =
+    "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return n && d[0]; }";
+
+/// Every replay is clean; keeps the image each one ran.
+#[derive(Default)]
+struct RegressionReplays {
+    images: std::sync::Mutex<Vec<Option<String>>>,
+}
+
+#[async_trait]
+impl RuntimeAdapter for RegressionReplays {
+    async fn resolve_image_reference(
+        &self,
+        _image: &str,
+    ) -> Result<Option<hf_core::runtime::ImmutableImageReference>, ClassifiedError> {
+        Ok(Some(hf_test_utils::immutable_test_image()?))
+    }
+
+    async fn run_command(
+        &self,
+        _cmd: &[String],
+        cwd: &Path,
+        _limits: &ResourceLimits,
+    ) -> Result<CommandResult, ClassifiedError> {
+        Ok(completed(0, "", "", cwd))
+    }
+
+    async fn run_command_opts(
+        &self,
+        _cmd: &[String],
+        cwd: &Path,
+        _limits: &ResourceLimits,
+        opts: &SandboxOptions,
+    ) -> Result<CommandResult, ClassifiedError> {
+        self.images.lock().unwrap().push(opts.image.clone());
+        Ok(completed(0, "", "", cwd))
+    }
+
+    async fn write_file(&self, _path: &Path, _content: &str) -> Result<(), ClassifiedError> {
+        Ok(())
+    }
+
+    async fn read_file(&self, _path: &Path) -> Result<String, ClassifiedError> {
+        Ok(String::new())
+    }
+}
+
+/// A finished run with one crash input whose harness is the workspace's
+/// active revision, smoke-qualified by that run when `qualified`, with
+/// `workspace_binary` as the current build.
+async fn regression_fixture(name: &str, qualified: bool, workspace_binary: &[u8]) -> TriageFixture {
+    regression_fixture_for(
+        name,
+        EngineKind::LibFuzzer,
+        "crash-1",
+        qualified,
+        workspace_binary,
+    )
+    .await
+}
+
+async fn regression_fixture_for(
+    name: &str,
+    engine: EngineKind,
+    crash_file: &str,
+    qualified: bool,
+    workspace_binary: &[u8],
+) -> TriageFixture {
+    let fixture = triage_fixture_with(
+        &format!("{name}-{}", Uuid::new_v4()),
+        engine,
+        &[crash_file.to_owned()],
+        Some((FIXTURE_HARNESS_SOURCE, FIXTURE_HARNESS_SOURCE)),
+    )
+    .await;
+    let run = fixture
+        .store
+        .get_run(fixture.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let harness_id = run.config.as_ref().unwrap().harness_id;
+    if qualified {
+        let mut harness = fixture
+            .store
+            .get_harness(harness_id)
+            .await
+            .unwrap()
+            .unwrap();
+        harness.smoke_run = Some(hf_core::harness::SmokeRunSummary {
+            duration_secs: 1,
+            execs_per_sec: 1.0,
+            crashes: 0,
+            passed: true,
+            source_sha256: run.harness_rev.clone(),
+            binary_sha256: run.binary_rev.clone(),
+            run_id: Some(run.id),
+        });
+        fixture.store.upsert_harness(&harness).await.unwrap();
+        fixture
+            .store
+            .set_run_harness_source(run.id, FIXTURE_HARNESS_SOURCE)
+            .await
+            .unwrap();
+    }
+    let workspace = hf_service::workspace_dir(&fixture.project, &fixture.symbol);
+    std::fs::write(workspace.join("harness.active"), harness_id.to_string()).unwrap();
+    std::fs::write(workspace.join("fuzz_parse_input"), workspace_binary).unwrap();
+    fixture
+}
+
+async fn regress(
+    fixture: &TriageFixture,
+    runtime: &Arc<RegressionReplays>,
+) -> Result<Vec<hf_service::RegressionResult>, ClassifiedError> {
+    ServiceContainer::new(Arc::clone(runtime) as Arc<dyn RuntimeAdapter>, None)
+        .with_store(Arc::clone(&fixture.store))
+        .verify_regressions(&fixture.project, &fixture.symbol)
+        .await
+}
+
+#[tokio::test]
+async fn a_regression_replay_runs_the_smoke_qualified_build_on_the_resolved_image() {
+    let fixture = regression_fixture("regress-qualified", true, RUN_BINARY).await;
+    let runtime = Arc::new(RegressionReplays::default());
+
+    let results = regress(&fixture, &runtime).await.unwrap();
+
+    assert_eq!(results.len(), 1);
+    assert!(results[0].verified, "{}", results[0].summary);
+    let pinned = hf_test_utils::immutable_test_image().unwrap();
+    assert_eq!(
+        *runtime.images.lock().unwrap(),
+        [Some(pinned.reference().to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn a_regression_replay_refuses_a_build_other_than_the_qualified_one() {
+    // The workspace binary was rebuilt after the human approved the smoke run
+    // of this revision: it is not the build anyone reviewed.
+    let fixture = regression_fixture("regress-rebuilt", true, b"a later, unreviewed build").await;
+    let runtime = Arc::new(RegressionReplays::default());
+
+    let error = regress(&fixture, &runtime).await.unwrap_err();
+
+    assert!(error.to_string().contains("smoke qualification"), "{error}");
+    assert!(
+        runtime.images.lock().unwrap().is_empty(),
+        "nothing replayed"
+    );
+}
+
+#[tokio::test]
+async fn a_regression_replay_refuses_an_active_revision_never_smoke_qualified() {
+    let fixture = regression_fixture("regress-unqualified", false, RUN_BINARY).await;
+    let runtime = Arc::new(RegressionReplays::default());
+
+    let error = regress(&fixture, &runtime).await.unwrap_err();
+
+    assert!(error.to_string().contains("smoke qualification"), "{error}");
+    assert!(
+        runtime.images.lock().unwrap().is_empty(),
+        "nothing replayed"
+    );
+}
+
+#[tokio::test]
+async fn a_regression_replay_refuses_a_recorded_target_whose_active_marker_is_gone() {
+    // Every build in the sandbox can write the workspace, the marker included:
+    // a build that removed it must not get its binary replayed unchecked.
+    let fixture = regression_fixture("regress-no-marker", true, RUN_BINARY).await;
+    let workspace = hf_service::workspace_dir(&fixture.project, &fixture.symbol);
+    std::fs::remove_file(workspace.join("harness.active")).unwrap();
+    let runtime = Arc::new(RegressionReplays::default());
+
+    let error = regress(&fixture, &runtime).await.unwrap_err();
+
+    assert!(error.to_string().contains("active harness"), "{error}");
+    assert!(
+        runtime.images.lock().unwrap().is_empty(),
+        "nothing replayed"
+    );
+}
+
+#[tokio::test]
+async fn a_stored_crash_whose_input_is_gone_is_reported_as_not_checked() {
+    // "0 still crashing" must not be what a check that replayed nothing says.
+    let fixture = regression_fixture("regress-missing-input", true, RUN_BINARY).await;
+    let target_id = fixture
+        .store
+        .list_all_targets()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|target| target.symbol == fixture.symbol)
+        .unwrap()
+        .id;
+    let crash = hf_core::crash::Crash {
+        control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
+        reproduction: None,
+        id: Uuid::new_v4(),
+        run_id: fixture.run_id,
+        target_id,
+        input_path: fixture.project.join("deleted-crash-input"),
+        stack_signature: "sig".to_owned(),
+        kind: CrashKind::Asan,
+        summary: "overflow".to_owned(),
+        minimized: false,
+        bug_report: None,
+        casr: None,
+        origin: hf_core::crash::CrashOrigin::Target,
+    };
+    fixture.store.upsert_crash(&crash).await.unwrap();
+    let runtime = Arc::new(RegressionReplays::default());
+
+    let results = regress(&fixture, &runtime).await.unwrap();
+
+    assert_eq!(results.len(), 1, "the unchecked crash is in the result");
+    assert_eq!(results[0].crash_id, crash.id.to_string());
+    assert!(!results[0].verified);
+    assert!(!results[0].still_crashes);
+    assert!(
+        results[0].summary.contains("not checked"),
+        "{}",
+        results[0].summary
+    );
+    assert!(runtime.images.lock().unwrap().is_empty());
 }

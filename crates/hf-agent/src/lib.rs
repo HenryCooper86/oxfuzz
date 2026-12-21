@@ -342,6 +342,19 @@ impl Agent {
         self
     }
 
+    /// Who owns what this agent spills: the agent definition on this project.
+    /// One definition serves every project, and a spilled result holds the
+    /// project's sources and logs, so the project is part of the owner: the
+    /// file tools are granted the owner's folder and nothing beside it.
+    fn spill_owner(&self) -> String {
+        let project = self
+            .project
+            .as_deref()
+            .map(|project| project.to_string_lossy())
+            .unwrap_or_default();
+        format!("{}\n{project}", self.definition.id)
+    }
+
     /// The spill store, built once from the backend's root.
     ///
     /// A backend that offers no root, or a root that cannot be created, yields
@@ -635,6 +648,16 @@ impl Agent {
                                 agent_tools::build_inspection_registry(backend, self.grep_limits)
                             })
                             .await;
+                        // The notice that replaces an oversized result tells the
+                        // model to read the spilled file; the file tools refuse a
+                        // path outside the project unless its folder is granted.
+                        // Grant only the folder of this agent on this project.
+                        let spill_read_dirs: Vec<String> = self
+                            .spill_store()
+                            .map(|store| store.owner_dir(&self.spill_owner()))
+                            .and_then(|dir| dir.to_str().map(str::to_owned))
+                            .into_iter()
+                            .collect();
                         let mut executor = self.inspection_executor.lock().await;
                         agent_tools::dispatch_inspection(
                             registry,
@@ -642,6 +665,7 @@ impl Agent {
                             &tool,
                             &args,
                             Some(wd),
+                            &spill_read_dirs,
                         )
                         .await
                     }
@@ -664,19 +688,7 @@ impl Agent {
                 match self.project.as_deref() {
                     Some(project) => {
                         match self.backend.dispatch_tool(project, &tool, &args).await {
-                            Ok(response) => {
-                                // A completion-required tool counts only once it
-                                // has actually run (L4), not when merely named.
-                                if self
-                                    .definition
-                                    .completion_requirement
-                                    .as_ref()
-                                    .is_some_and(|req| req.tool == tool)
-                                {
-                                    required_tool_called = true;
-                                }
-                                response
-                            }
+                            Ok(response) => response,
                             Err(error) => agent_tools::error_json(error),
                         }
                     }
@@ -685,6 +697,18 @@ impl Agent {
                     ),
                 }
             };
+            // A completion-required tool counts only once it has actually run (L4),
+            // not when merely named, declined or refused; every dispatch path
+            // reports a refusal or failure as an `{"error": ...}` object.
+            if self
+                .definition
+                .completion_requirement
+                .as_ref()
+                .is_some_and(|req| req.tool == tool)
+                && !agent_tools::is_error_result(&result)
+            {
+                required_tool_called = true;
+            }
             sink.emit(AgentEvent::ToolResult {
                 name: tool.clone(),
                 summary: truncate(&result, 400),
@@ -719,7 +743,7 @@ impl Agent {
                 &tool,
                 result,
                 self.spill_store().as_deref(),
-                &self.definition.id,
+                &self.spill_owner(),
             );
             // A DSML-decoded step is recorded in the JSON protocol: replaying the
             // markup would show the model its own off-protocol syntax to repeat.
@@ -794,8 +818,7 @@ impl Agent {
     /// Prune dead tool-call branches (failed, empty, or repeated) from the
     /// assembled conversation via `hf-context`'s intra-turn pruner -- the only
     /// pruner operating on an in-memory `Vec<Message>`, which is the shape this
-    /// loop has (the store-backed `PruningEngine`/`ProgressivePruning` need a
-    /// `ChatMessageStore` and a subagent delegator this layer does not have).
+    /// loop has.
     /// Runs before [`Self::maybe_compact`] because it costs no model call;
     /// compaction stays the last resort when pruning alone cannot fit the
     /// budget. Gated on the same budget check as compaction, so under-budget
@@ -1006,23 +1029,27 @@ fn parse_step(content: &str) -> Option<Step> {
     if let Some(step) = parse_dsml_step(content) {
         return Some(step);
     }
-    // Find the first `{` and parse the first complete JSON value from there.
-    // The streaming deserializer stops at the end of the first value, so it
-    // ignores any trailing characters (closing fences, extra braces, prose).
-    let start = content.find('{')?;
-    let mut values = serde_json::Deserializer::from_str(&content[start..]).into_iter::<Step>();
-    if let Ok(mut step) = values.next()? {
-        if !step.is_protocol_step() {
-            return None;
+    // Try each `{` in turn: prose before the step may itself contain braces or
+    // other JSON objects. The streaming deserializer stops at the end of the
+    // first value, so it ignores any trailing characters (closing fences, extra
+    // braces, prose).
+    let starts: Vec<usize> = content.match_indices('{').map(|(index, _)| index).collect();
+    for &start in &starts {
+        let mut values = serde_json::Deserializer::from_str(&content[start..]).into_iter::<Step>();
+        if let Some(Ok(mut step)) = values.next() {
+            if !step.is_protocol_step() {
+                continue;
+            }
+            if step.tool.is_some() {
+                let end = start + values.byte_offset();
+                step.unexecuted = later_tool_names(&content[end..]);
+            }
+            return Some(step);
         }
-        if step.tool.is_some() {
-            let end = start + values.byte_offset();
-            step.unexecuted = later_tool_names(&content[end..]);
-        }
-        return Some(step);
     }
-
-    parse_relaxed_final_step(&content[start..])
+    starts
+        .into_iter()
+        .find_map(|start| parse_relaxed_final_step(&content[start..]))
 }
 
 /// Tool names of the further step objects that follow the first in a reply.
@@ -1406,5 +1433,34 @@ mod spill_tests {
             bounded,
             hf_context::cap_fresh_tool_result(&oversized()).unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+mod parse_step_tests {
+    use super::parse_step;
+
+    #[test]
+    fn a_brace_in_the_prose_before_the_step_does_not_hide_the_step() {
+        let reply = r#"I will call the map helper `fn main() { ... }` first.
+{"thought": "look around", "tool": "FileRead", "args": {"path": "src/lib.rs"}}"#;
+
+        let step = parse_step(reply).expect("the step after the prose brace is found");
+
+        assert_eq!(step.tool.as_deref(), Some("FileRead"));
+    }
+
+    #[test]
+    fn a_non_step_object_before_the_step_does_not_hide_the_step() {
+        let reply = r#"Config is {"depth": 3}. {"final": "done"}"#;
+
+        let step = parse_step(reply).expect("the final step after the other object is found");
+
+        assert_eq!(step.final_answer.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn a_reply_without_any_step_still_parses_to_none() {
+        assert!(parse_step(r#"just {"depth": 3} and prose"#).is_none());
     }
 }

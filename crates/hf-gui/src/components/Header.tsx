@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { ThemeButton } from "./ThemeButton";
 import type { Theme } from "../providers/prefs";
 import { IconButton } from "./ui/IconButton";
+import { useI18n } from "../i18nContext";
 
 interface HeaderProps {
   title: string;
@@ -21,6 +22,7 @@ interface HeaderProps {
 // inset, rounded bar with its own border, so content scrolls in its own area
 // below it instead of sliding under a frame.
 export function Header({ title, context, icon, theme, onThemeChange, actions, onToggleSidebar, reserveLeftInset }: HeaderProps) {
+  const { t } = useI18n();
   return (
     <header
       data-tauri-drag-region
@@ -29,7 +31,7 @@ export function Header({ title, context, icon, theme, onThemeChange, actions, on
     >
       <div className="flex items-center gap-2 min-w-0" data-tauri-drag-region>
         {onToggleSidebar && (
-          <IconButton size={30} onClick={onToggleSidebar} title="Toggle sidebar" aria-label="Toggle sidebar">
+          <IconButton size={30} onClick={onToggleSidebar} title={t("header.toggleSidebar")} aria-label={t("header.toggleSidebar")}>
             <PanelLeft size={17} />
           </IconButton>
         )}

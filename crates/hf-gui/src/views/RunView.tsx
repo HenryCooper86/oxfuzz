@@ -8,7 +8,7 @@ import { pickFile, getTransport, isTauriEnvironment } from "../lib";
 import { useProject } from "../providers/project";
 import { usePipeline } from "../providers/pipeline";
 import { usePrefs } from "../providers/prefs";
-import { useRunOutput } from "../providers/runOutput";
+import { rawCrashSignalCount, useRunOutput } from "../providers/runOutput";
 import { useTarget } from "../providers/target";
 import { Button, Input, Select, ViewHeader } from "../components/ui";
 import { SandboxBanner } from "../components/SandboxBanner";
@@ -26,7 +26,7 @@ import { FuzzingPolicyNotice } from "../components/FuzzingPolicyNotice";
 import { TargetSelectionRepairNotice } from "../components/TargetSelectionRepairNotice";
 import { canonicalHarnessEngine, matchesTargetSelection } from "../lib/harnessScope";
 import { projectStorageKey } from "../lib/projectState";
-import { DEFAULT_RUN_OPTIONS, buildRunOptions, runOptionsError, type RunOptionsState } from "../lib/parityRun";
+import { DEFAULT_RUN_OPTIONS, buildRunOptions, parseVmCount, runOptionsError, type RunOptionsState } from "../lib/parityRun";
 import { RunOptionsFields } from "../components/RunOptionsFields";
 import { DictionaryPanel } from "../components/DictionaryPanel";
 import { CampaignPanel } from "../components/CampaignPanel";
@@ -129,7 +129,8 @@ export function RunView({
   const kernelNeedsDesktop = isSyz && !isTauriEnvironment();
   const maxCpus = fuzzingSettings?.sandbox.max_cpus ?? null;
   const runOptionsInvalid = !isSyz && runOptionsError(runOptions, { maxCpus }) !== null;
-  const hasRunMetrics = liveStats.edges !== null || liveStats.currentExecs !== null || liveStats.meanExecs !== null || liveStats.peakExecs !== null || liveStats.rawCrashSignals !== null;
+  const vmCountInvalid = isSyz && parseVmCount(vmCount) === null;
+  const hasRunMetrics = liveStats.edges !== null || liveStats.currentExecs !== null || liveStats.meanExecs !== null || liveStats.peakExecs !== null || rawCrashSignalCount(liveStats.rawCrashSignals, summary?.crashes) !== null;
 
   // Target and engine are sourced directly from the shared validated context,
   // so Harness and Run cannot disagree about a persisted repair state.
@@ -186,7 +187,7 @@ export function RunView({
   }, [project, target, engine, isSyz, selectionBlocked, summary]);
 
   async function run() {
-    if (selectionBlocked || !validDuration || runOptionsInvalid) return;
+    if (selectionBlocked || !validDuration || runOptionsInvalid || vmCountInvalid) return;
     const policy = fuzzingSettings;
     if (!policy) return;
     if (!project) return;
@@ -203,7 +204,7 @@ export function RunView({
             disk_image: diskImage || null,
             ssh_key: sshKey || null,
             manager_cfg: managerCfg || null,
-            vm_count: Number(vmCount) || 2,
+            vm_count: parseVmCount(vmCount),
           })
         : await runFuzzer({
             project,
@@ -328,15 +329,20 @@ export function RunView({
             onChange={setSshKey} onPick={() => pickFile(t("run.selectSshKey")).then((p) => p && setSshKey(p))} />
           <FileField label={t("run.managerCfg")} placeholder="/path/to/manager.cfg" value={managerCfg}
             onChange={setManagerCfg} onPick={() => pickFile(t("run.selectManagerCfg")).then((p) => p && setManagerCfg(p))} />
-          <div className="flex flex-col gap-1" style={{ maxWidth: "160px" }}>
+          <div className="flex flex-col gap-1">
             <Label>{t("run.vmCount")}</Label>
-            <Input
-              type="number"
-              min={1}
-              aria-label={t("run.vmCount")}
-              value={vmCount}
-              onChange={(e) => setVmCount(e.target.value)}
-            />
+            <div style={{ maxWidth: "160px" }}>
+              <Input
+                type="number"
+                min={1}
+                aria-label={t("run.vmCount")}
+                value={vmCount}
+                onChange={(e) => setVmCount(e.target.value)}
+                aria-invalid={vmCountInvalid || undefined}
+                aria-describedby={vmCountInvalid ? "run-vmcount-error" : undefined}
+              />
+            </div>
+            {vmCountInvalid && <p id="run-vmcount-error" role="alert" className="text-xs text-error">{t("run.vmCountInvalid")}</p>}
           </div>
           <div className="flex flex-col gap-1" style={{ maxWidth: "260px" }}>
             <Label>{t("run.kernelArch")}</Label>
@@ -369,7 +375,7 @@ export function RunView({
       {!validDuration && fuzzingSettings && <p id="run-duration-error" role="alert" className="text-sm text-error">{t("run.invalidDuration", { max: formatDuration(fuzzingSettings.sandbox.max_duration_secs) })}</p>}
       {fuzzingSettings && project && <section className="surface-card p-3 text-sm" aria-label={t("run.approvalTitle")}>
         <p className="font-semibold">{t("run.approvalTitle")}</p>
-        <p className="break-all">{project} · {isSyz ? t("run.kernelArtifacts") : target} · <span className="whitespace-nowrap">{engineDisplayName(engine)}</span></p>
+        <p className="break-all">{[project, isSyz ? t("run.kernelArtifacts") : target].filter(Boolean).join(" · ")} · <span className="whitespace-nowrap">{engineDisplayName(engine)}</span></p>
         <p>{validDuration ? formatDuration(durationSeconds) : t("run.invalidBudget")} · {fuzzingSettings.sandbox.max_mem_mb} MiB · {fuzzingSettings.sandbox.max_cpus} CPU</p>
         <p>{t(isSyz ? "run.approvalKernel" : "run.approvalDetail")}</p>
       </section>}
@@ -379,7 +385,7 @@ export function RunView({
           variant="primary"
           className="self-start"
           onClick={run}
-          disabled={kernelNeedsDesktop || selectionBlocked || !validDuration || runOptionsInvalid || !fuzzingSettings || running || !project || (!isSyz && (!target || !harnessBuilt || !harnessApproved))}
+          disabled={kernelNeedsDesktop || selectionBlocked || !validDuration || runOptionsInvalid || vmCountInvalid || !fuzzingSettings || running || !project || (!isSyz && (!target || !harnessBuilt || !harnessApproved))}
           loading={running}
         >
           {!running && <Play size={14} />}
@@ -463,7 +469,7 @@ export function RunView({
           style={{ animation: "slideInUp 0.2s ease", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))" }}
         >
           <StatCard icon={<Activity size={16} />} label={t("run.edgesCovered")} value={liveStats.edges ?? summary?.edges ?? null} color="var(--success)" />
-          <StatCard icon={<AlertTriangle size={16} />} label={t("run.rawCrashSignals")} value={liveStats.rawCrashSignals} color="var(--error)" />
+          <StatCard icon={<AlertTriangle size={16} />} label={t("run.rawCrashSignals")} value={rawCrashSignalCount(liveStats.rawCrashSignals, summary?.crashes)} color="var(--error)" />
           <StatCard icon={<Play size={16} />} label={t("run.currentExecs")} value={liveStats.currentExecs} color="var(--accent)" />
           <StatCard icon={<Play size={16} />} label={t("run.meanExecs")} value={liveStats.meanExecs} color="var(--accent)" />
           <StatCard icon={<Play size={16} />} label={t("run.execsPeak")} value={liveStats.peakExecs ?? (running ? null : summary?.execs ?? null)} color="var(--accent)" />

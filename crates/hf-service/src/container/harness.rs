@@ -531,6 +531,35 @@ fn project_compile_failure(target: &str, error: &str, lang: TargetLanguage) -> S
     )
 }
 
+/// Why a build that fails to link cannot be repaired by editing the harness.
+/// The remedy names the desktop app and the command, as the compile failure
+/// text does, because either front end shows this text.
+fn link_failure_message(target: &str, error: &str) -> String {
+    format!(
+        "the project's own sources do not link next to the harness for '{target}', so no \
+         harness edit can fix it: {error}. A library the project's build links is missing \
+         from the harness link, or two project units define the same symbol; the build \
+         history (Build Doctor in the desktop app, or `oxfuzz build history <project> \
+         --json`) shows the configured build"
+    )
+}
+
+/// The failure of a harness the project ships and builds unchanged.
+/// `lint_blocked` tells a lint finding from a compiler diagnostic, so a
+/// harness a lint rule refuses is not reported as a compile error.
+fn shipped_harness_failure(relative_file: &str, diagnostics: &str, lint_blocked: bool) -> String {
+    let (cause, source) = if lint_blocked {
+        ("a lint rule refuses it", "The lint said")
+    } else {
+        ("it does not build here", "The compiler said")
+    };
+    format!(
+        "{relative_file} is the project's own fuzz harness and is built unchanged, but {cause}. \
+         A harness that tests a library needs that library's source in the same project \
+         folder. {source}: {diagnostics}"
+    )
+}
+
 #[cfg(test)]
 mod project_compile_failure_tests {
     use hf_core::target::TargetLanguage;
@@ -559,6 +588,39 @@ mod project_compile_failure_tests {
         assert!(super::go_module_failure(diagnostics, TargetLanguage::C).is_none());
         let message = super::project_compile_failure("Unmarshal", &line, TargetLanguage::Go);
         assert!(message.contains("go mod tidy"), "{message}");
+    }
+}
+
+#[cfg(test)]
+mod build_failure_message_tests {
+    use super::AiPolicy;
+
+    #[test]
+    fn a_link_failure_points_to_the_build_history_in_the_app_as_well_as_the_command() {
+        let message = super::link_failure_message("parse", "undefined reference to `inflate'");
+        assert!(
+            message.contains("undefined reference to `inflate'"),
+            "{message}"
+        );
+        assert!(message.contains("Build Doctor"), "{message}");
+        assert!(message.contains("oxfuzz build history"), "{message}");
+    }
+
+    #[test]
+    fn a_shipped_harness_that_fails_lint_is_not_blamed_on_the_compiler() {
+        let linted = super::shipped_harness_failure("fuzz/h.c", "no-network: socket", true);
+        assert!(!linted.contains("ompiler said"), "{linted}");
+        assert!(linted.contains("no-network: socket"), "{linted}");
+        let built = super::shipped_harness_failure("fuzz/h.c", "error: x", false);
+        assert!(built.contains("The compiler said: error: x"), "{built}");
+    }
+
+    #[tokio::test]
+    async fn no_repair_is_announced_without_a_model_provider_or_with_the_model_off() {
+        let container =
+            crate::ServiceContainer::new(std::sync::Arc::new(hf_runtime::StubRuntime), None);
+        assert!(!container.model_repair_possible(AiPolicy::Auto));
+        assert!(!container.model_repair_possible(AiPolicy::Off));
     }
 }
 
@@ -1157,13 +1219,12 @@ impl ServiceContainer {
             .collect()
     }
 
-    /// Compile `initial_source` in the sandbox, and on a compile failure feed the
-    /// diagnostics back to the LLM for up to `max_repairs` corrective passes.
-    /// Shared by harness generation and coverage-guided refinement.
-    ///
-    /// # Errors
-    /// Returns `ClassifiedError::Harness` if the harness still fails to build
-    /// after `max_repairs` attempts, or an infrastructure error from the sandbox.
+    /// Whether a model repair can run: the AI policy allows model calls and a
+    /// provider is configured. Without both, no "Repairing" step is announced.
+    fn model_repair_possible(&self, policy: AiPolicy) -> bool {
+        policy != AiPolicy::Off && self.provider_pool().is_some()
+    }
+
     /// One LLM repair pass over failing harness source under an explicit
     /// [`AiPolicy`].
     ///
@@ -1226,6 +1287,13 @@ impl ServiceContainer {
         }
     }
 
+    /// Compile `initial_source` in the sandbox, and on a compile failure feed the
+    /// diagnostics back to the LLM for up to `max_repairs` corrective passes.
+    /// Shared by harness generation and coverage-guided refinement.
+    ///
+    /// # Errors
+    /// Returns `ClassifiedError::Harness` if the harness still fails to build
+    /// after `max_repairs` attempts, or an infrastructure error from the sandbox.
     #[cfg(any(test, feature = "harness-tournament"))]
     async fn compile_source_with_repair(
         &self,
@@ -1318,6 +1386,8 @@ impl ServiceContainer {
         let mut source = initial_source;
         let mut repairs_used = 0usize;
         let mut last_diagnostics = String::new();
+        // Whether the diagnostics are lint findings rather than compiler output.
+        let mut failed_on_lint = false;
 
         loop {
             let attempt = repairs_used + 1;
@@ -1332,6 +1402,7 @@ impl ServiceContainer {
                 // container round-trip that would have produced a clean build
                 // of an unusable harness.
                 last_diagnostics = hf_harness::render_findings(&lint);
+                failed_on_lint = true;
                 observer.report_lines(&last_diagnostics);
                 (observer.on_step)(HarnessStep::CompileFailed { attempt });
                 // Check the budget before the provider call: a repair that
@@ -1339,10 +1410,12 @@ impl ServiceContainer {
                 if repairs_used >= max_repairs {
                     break;
                 }
-                (observer.on_step)(HarnessStep::Repairing {
-                    repair: repairs_used + 1,
-                    max: max_repairs,
-                });
+                if self.model_repair_possible(policy) {
+                    (observer.on_step)(HarnessStep::Repairing {
+                        repair: repairs_used + 1,
+                        max: max_repairs,
+                    });
+                }
                 match self
                     .repair_harness_source(
                         candidate,
@@ -1459,6 +1532,7 @@ impl ServiceContainer {
                 }
                 hf_harness::CompileResult::Failed(failure) => {
                     last_diagnostics = failure.diagnostics();
+                    failed_on_lint = false;
                     (observer.on_step)(HarnessStep::CompileFailed { attempt });
                     // The project's own code does not compile: no harness
                     // edit fixes that, so no repair is spent on it.
@@ -1471,13 +1545,7 @@ impl ServiceContainer {
                         let link_failure = error.contains("undefined reference to")
                             || error.contains("multiple definition of");
                         return Err(ClassifiedError::Harness(if link_failure {
-                            format!(
-                                "the project's own sources do not link next to the harness for \
-                                 '{target}', so no harness edit can fix it: {error}. A library \
-                                 the project's build links is missing from the harness link, or \
-                                 two project units define the same symbol; `oxfuzz build \
-                                 history <project> --json` shows the configured build"
-                            )
+                            link_failure_message(target, &error)
                         } else {
                             project_compile_failure(target, &error, lang)
                         }));
@@ -1485,10 +1553,12 @@ impl ServiceContainer {
                     if repairs_used >= max_repairs {
                         break;
                     }
-                    (observer.on_step)(HarnessStep::Repairing {
-                        repair: repairs_used + 1,
-                        max: max_repairs,
-                    });
+                    if self.model_repair_possible(policy) {
+                        (observer.on_step)(HarnessStep::Repairing {
+                            repair: repairs_used + 1,
+                            max: max_repairs,
+                        });
+                    }
                     match self
                         .repair_harness_source(
                             candidate,
@@ -1514,11 +1584,10 @@ impl ServiceContainer {
 
         let diag: String = last_diagnostics.chars().take(600).collect();
         if super::shipped_harness::is_native(candidate) {
-            return Err(ClassifiedError::Harness(format!(
-                "{} is the project's own fuzz harness and is built unchanged, but it does not \
-                 build here. A harness that tests a library needs that library's source in the \
-                 same project folder. The compiler said: {diag}",
-                candidate.relative_file()
+            return Err(ClassifiedError::Harness(shipped_harness_failure(
+                &candidate.relative_file(),
+                &diag,
+                failed_on_lint,
             )));
         }
         Err(ClassifiedError::Harness(build_failure_reason(
@@ -2729,10 +2798,10 @@ impl ServiceContainer {
         *smoke_run_id = Some(smoke_record.id);
         // Journal the smoke run like a campaign run. Without this, a process
         // kill/crash during the ~60s smoke window leaves a permanent `Running`
-        // row: clear_all_runs and delete_run both reject a run with no crash
-        // evidence, so that orphan makes clear_all_runs fail forever and cannot
-        // be removed via the service API. Journaling lets bootstrap reconcile it
-        // to Failed on the next launch, exactly like a full run.
+        // row: clear_all_runs keeps a run it takes for active and delete_run
+        // refuses it, so that orphan could never be removed through the
+        // service API. Journaling lets bootstrap reconcile it to Failed on the
+        // next launch, exactly like a full run.
         self.run_journal
             .open_run(smoke_record.id, project, target, engine);
         if let Err(error) = ensure_run_journal_durable(&self.run_journal) {

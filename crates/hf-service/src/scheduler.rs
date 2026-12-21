@@ -1740,9 +1740,11 @@ impl FuzzCampaignDispatcher {
         #[cfg(feature = "crash-alerts")]
         if self.container.notifications_configured() {
             let schedule = Some(params.schedule_id.as_str()).filter(|id| !id.is_empty());
+            // The alert counts the findings of the run that just ended, as
+            // the manual alert does; `crashes` is the engine's count.
             if let Err(e) = self
                 .container
-                .notify_crashes(project, target, crashes, schedule)
+                .notify_latest_run_of_schedule(project, target, schedule)
                 .await
             {
                 tracing::warn!("scheduled campaign crash alert failed: {e}");
@@ -1856,7 +1858,8 @@ impl FuzzCampaignDispatcher {
         let recorded = self
             .state
             .record_success(&params.schedule_id, iterations, elapsed);
-        if crashes > 0 {
+        // A deleted schedule has no owner left to read a report or a notice.
+        if crashes > 0 && !self.state.is_forgotten(&params.schedule_id) {
             self.on_crashes(params, target, crashes).await;
         }
         recorded.map_err(|error| {
@@ -1864,6 +1867,28 @@ impl FuzzCampaignDispatcher {
                 "campaign completed but progress could not be persisted: {error}"
             ))
         })
+    }
+
+    /// Record a failed fire, best-effort: charge the fuzzing it did before it
+    /// failed to the schedule's budget, and move the rotation on so the next
+    /// fire tries another target. A campaign that fuzzed for hours before its
+    /// triage failed would otherwise cost the budget nothing and fire forever.
+    ///
+    /// A persistence failure here is logged rather than masking the original
+    /// campaign failure.
+    fn record_failed_fire(&self, schedule_id: &str, iterations_run: usize, elapsed: Duration) {
+        if iterations_run == 0 {
+            self.advance_rotation_after_failure(schedule_id);
+            return;
+        }
+        if let Err(error) =
+            self.state
+                .record_failure_after_fuzzing(schedule_id, iterations_run, elapsed)
+        {
+            tracing::warn!(
+                "could not persist the fuzzing of a failed fire on {schedule_id}: {error}"
+            );
+        }
     }
 
     /// Advance the target-rotation cursor after a failed fire, best-effort.
@@ -1965,7 +1990,15 @@ impl FuzzCampaignDispatcher {
             .await
         {
             Ok(grant) => grant,
-            Err(error) => return Ok(skip_result(&error.to_string())),
+            Err(refusal) => {
+                // A revoked or spent allocation refuses every later tick the
+                // same way; pause like a spent budget instead of storing a
+                // skip row per tick.
+                if refusal.permanent {
+                    self.pause_self(&params.schedule_id);
+                }
+                return Ok(skip_result(&refusal.error.to_string()));
+            }
         };
 
         // 4. Pick the next target in priority rotation (promoted only).
@@ -2033,8 +2066,8 @@ impl FuzzCampaignDispatcher {
 
         // 5. Run one promoted target. A successful outcome advances the rotation
         // and charges its actual iterations/measured elapsed time; a failed fire
-        // advances the cursor only (no charge) so a target that keeps failing
-        // yields to the next instead of pinning the rotation.
+        // advances the cursor so a target that keeps failing yields to the next
+        // instead of pinning the rotation, and charges only the fuzzing it did.
         let started = tokio::time::Instant::now();
         let campaign = Box::pin(
             self.container.run_campaign_with_limits(
@@ -2139,10 +2172,10 @@ impl FuzzCampaignDispatcher {
                 })
             }
             Err(e) => {
-                // The target's harness could not build/run; advance the cursor so
-                // the next fire tries a different target rather than re-picking
-                // this one forever.
-                self.advance_rotation_after_failure(&params.schedule_id);
+                // The campaign failed: move the rotation on so the next fire
+                // tries a different target rather than re-picking this one
+                // forever, and charge whatever fuzzing ran before the failure.
+                self.record_failed_fire(&params.schedule_id, e.iterations_run, elapsed);
                 Ok(DispatchResult {
                     success: false,
                     skipped: false,
@@ -3736,7 +3769,7 @@ impl CampaignScheduler {
             .await;
         let previous = self.manager.get_schedule(id).await;
         authorize_schedule_project(previous.as_ref(), roots)?;
-        let removed = self.manager.remove(id).await;
+        let removed = self.manager.remove_definition(id).await;
         if removed {
             if let Err(error) = self.persist().await {
                 if let Some(schedule) = previous {
@@ -3744,7 +3777,16 @@ impl CampaignScheduler {
                 }
                 return Err(error.into());
             }
-            self.state.try_forget(id)?;
+            // The schedule is gone from the definition file, so the removal
+            // has succeeded whatever happens to its progress sidecar. The
+            // forgotten marker is set before the write, so a failed write only
+            // leaves an orphaned entry that no later result can extend.
+            if let Err(error) = self.state.try_forget(id) {
+                tracing::warn!(
+                    "removed schedule {id} but could not clear its campaign progress: {error}"
+                );
+            }
+            self.manager.cancel_removed_dispatches(id).await;
         }
         Ok(removed)
     }
@@ -3792,20 +3834,23 @@ impl CampaignScheduler {
             .await;
         let previous = self.manager.get_schedule(id).await;
         authorize_schedule_project(previous.as_ref(), roots)?;
-        let ok = if enabled {
-            self.manager.resume(id).await
-        } else {
-            self.manager.pause(id).await
-        };
-        if ok {
+        let changed = self.manager.set_enabled(id, enabled).await;
+        if let Some(changed) = &changed {
+            // Where the change itself left the cursor: enabling moves it.
+            let cursor_after_change = changed.last_fire;
             if let Err(error) = self.persist().await {
                 if let Some(previous) = previous {
-                    self.manager.register(previous).await;
+                    // The flag goes back, and the cursor with it unless a fire
+                    // has advanced it since: undoing that would replay the
+                    // occurrence.
+                    self.manager
+                        .undo_enabled_change(&previous, cursor_after_change)
+                        .await;
                 }
                 return Err(error.into());
             }
         }
-        Ok(ok)
+        Ok(changed.is_some())
     }
 
     async fn admit_schedule_mutation(
@@ -7675,6 +7720,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removal_succeeds_when_only_the_progress_sidecar_cannot_be_cleared() {
+        let fixture = scheduler_fixture_without_store();
+        let scheduler = fixture.start().await.unwrap();
+        let schedule = scheduler
+            .try_create(
+                "gone",
+                &fixture.params(),
+                parse_trigger("cron", "0 0 1 1 *").unwrap(),
+            )
+            .await
+            .unwrap();
+        scheduler
+            .state
+            .record_success(&schedule.id, 1, Duration::from_secs(3))
+            .unwrap();
+        // A directory in place of the sidecar makes its write fail.
+        let sidecar = fixture.directory.path().join("campaign_state.json");
+        std::fs::remove_file(&sidecar).unwrap();
+        std::fs::create_dir(&sidecar).unwrap();
+
+        assert!(scheduler.try_remove(&schedule.id).await.unwrap());
+
+        assert!(scheduler.manager.get_schedule(&schedule.id).await.is_none());
+        assert!(load_schedules(&fixture.schedules_path)
+            .unwrap()
+            .iter()
+            .all(|stored| stored.id != schedule.id));
+        assert!(scheduler.state.is_forgotten(&schedule.id));
+        scheduler.stop().await;
+    }
+
+    #[tokio::test]
     async fn definition_registration_waits_for_mutation_admission() {
         let fixture = scheduler_fixture_without_store();
         let scheduler = Arc::new(fixture.start().await.unwrap());
@@ -8988,6 +9065,85 @@ mod allocation_dispatch_tests {
         assert_eq!(state.snapshot("direct").runs_done, 0);
         assert!(store.inspect().unwrap().unwrap().reservations.is_empty());
     }
+    #[tokio::test]
+    async fn a_spent_allocation_pauses_the_schedule_on_its_first_refusal() {
+        let _workspace = ServiceContainer::workspace_environment_test_gate()
+            .lock()
+            .await;
+        let root = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(root.path()).unwrap();
+        let candidate = crate::campaign_allocation::AllocationCandidate {
+            target: "parser.c::parser".into(),
+            dispatch_target: "parser".into(),
+            engine: "libfuzzer".into(),
+            language: "c".into(),
+            target_id: uuid::Uuid::new_v4(),
+            harness_id: uuid::Uuid::new_v4(),
+            source_sha256: "a".repeat(64),
+        };
+        let store = crate::campaign_allocation::AllocationStore::new(
+            &crate::container::workspace_root().join("allocations-v1"),
+            project.clone(),
+        );
+        let proposed = store
+            .propose(
+                crate::campaign_allocation::make_proposal(
+                    &project,
+                    vec![candidate.clone()],
+                    &[],
+                    1,
+                    10,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        store
+            .review(proposed.proposal.id, &proposed.digest, true)
+            .unwrap();
+        store.reserve("earlier", &[candidate], 10).unwrap().unwrap();
+
+        let manager = Arc::new(SchedulerManager::with_defaults());
+        manager
+            .register(Schedule::new(
+                "spent",
+                "spent",
+                parse_trigger("interval", "3600").unwrap(),
+                CAMPAIGN_KIND,
+            ))
+            .await;
+        let dispatcher = FuzzCampaignDispatcher {
+            container: ServiceContainer::stubbed(),
+            state: Arc::new(
+                CampaignStateStore::try_load(root.path().join("campaigns.json")).unwrap(),
+            ),
+            gate: Arc::new(ConcurrencyGate::new(1)),
+            notifier: Arc::new(Mutex::new(None)),
+            schedules: Arc::new(ScheduleFileStore::new(root.path().join("schedules.json"))),
+            manager: Arc::downgrade(&manager),
+        };
+        let result = dispatcher
+            .dispatch_campaign(
+                CAMPAIGN_KIND,
+                CampaignParams {
+                    project: project.to_string_lossy().into_owned(),
+                    schedule_id: "spent".into(),
+                    duration_secs: 10,
+                    ..CampaignParams::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(result.skipped, "{result:?}");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while manager.get_schedule("spent").await.unwrap().enabled {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a spent allocation left the schedule firing");
+    }
+
     #[test]
     fn single_target_schedule_preserves_selected_engine() {
         let entries = ["libfuzzer", "honggfuzz"]
@@ -9302,5 +9458,70 @@ mod fire_outcome_tests {
         assert_eq!(notices.len(), 1, "the crash follow-up must still run");
         assert_eq!(notices[0].crashes, 2);
         assert_eq!(state.snapshot("crashing"), CampaignRuntimeState::default());
+    }
+
+    /// A campaign whose triage failed after hours of fuzzing spent that time;
+    /// the schedule's budget must count it, or the schedule never runs out.
+    #[tokio::test]
+    async fn a_fire_that_failed_after_fuzzing_charges_the_work_it_did() {
+        let root = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            CampaignStateStore::try_load(root.path().join("campaign_state.json")).unwrap(),
+        );
+        let dispatcher = FuzzCampaignDispatcher {
+            container: ServiceContainer::stubbed(),
+            state: Arc::clone(&state),
+            gate: Arc::new(ConcurrencyGate::new(1)),
+            notifier: Arc::new(Mutex::new(None)),
+            schedules: Arc::new(ScheduleFileStore::new(root.path().join("schedules.json"))),
+            manager: Weak::new(),
+        };
+
+        // Failed before any fuzzing: the rotation moves on and nothing is charged.
+        dispatcher.record_failed_fire("unbuildable", 0, Duration::from_secs(9));
+        let unbuildable = state.snapshot("unbuildable");
+        assert_eq!(unbuildable.cursor, 1);
+        assert_eq!((unbuildable.runs_done, unbuildable.secs_done), (0, 0));
+
+        // Failed after two iterations: both, and the time they took, are charged.
+        dispatcher.record_failed_fire("fuzzed", 2, Duration::from_secs(40));
+        let fuzzed = state.snapshot("fuzzed");
+        assert_eq!(fuzzed.cursor, 1, "the rotation moves on once");
+        assert_eq!((fuzzed.runs_done, fuzzed.secs_done), (2, 40));
+    }
+
+    #[tokio::test]
+    async fn a_removed_schedules_late_result_gets_no_crash_follow_up() {
+        let root = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            CampaignStateStore::try_load(root.path().join("campaign_state.json")).unwrap(),
+        );
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&notices);
+        let notifier: CampaignNotifier = Arc::new(move |notice: CampaignNotice| {
+            sink.lock().unwrap().push(notice);
+        });
+        let dispatcher = FuzzCampaignDispatcher {
+            container: ServiceContainer::stubbed(),
+            state: Arc::clone(&state),
+            gate: Arc::new(ConcurrencyGate::new(1)),
+            notifier: Arc::new(Mutex::new(Some(notifier))),
+            schedules: Arc::new(ScheduleFileStore::new(root.path().join("schedules.json"))),
+            manager: Weak::new(),
+        };
+        let params = CampaignParams {
+            project: root.path().display().to_string(),
+            schedule_id: "deleted".to_owned(),
+            duration_secs: 60,
+            ..CampaignParams::default()
+        };
+        state.try_forget("deleted").unwrap();
+
+        dispatcher
+            .record_successful_fire(&params, "parse", 2, 1, Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        assert!(notices.lock().unwrap().is_empty());
     }
 }

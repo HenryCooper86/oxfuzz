@@ -79,6 +79,20 @@ struct Rule {
     /// language must not fire on another (`Command::new` in a C file is an
     /// ordinary call).
     languages: &'static [TargetLanguage],
+    /// How a C or C++ call must be spelled to count.
+    callee: Callee,
+}
+
+/// Which spellings of a call a C or C++ rule matches. Rust and Python rules
+/// match path-qualified calls on purpose (`std::process::exit`, `time.sleep`).
+#[derive(Clone, Copy)]
+enum Callee {
+    /// Any call of the name, however it is reached.
+    Anywhere,
+    /// The free function: not a member call (`x.accept(`, `p->connect(`) and
+    /// not another namespace's function (`std::bind(`). The global `::name(`
+    /// is the free function; `std::name(` is it too when `std_namespace`.
+    FreeFunction { std_namespace: bool },
 }
 
 /// The harness rules.
@@ -98,8 +112,11 @@ const RULES: [Rule; 13] = [
         severity: LintSeverity::Error,
         message: "do not terminate the process on malformed input: every such input then \
                   looks like a crash, and the fuzz run ends. Return early instead.",
-        pattern: r"(?:^|[^A-Za-z0-9_])(?:_exit|exit|abort)\s*\(",
+        pattern: r"(?:^|[^A-Za-z0-9_])((?:_exit|exit|abort))\s*\(",
         languages: LANGS_ALL,
+        callee: Callee::FreeFunction {
+            std_namespace: true,
+        },
     },
     Rule {
         id: "no-shell",
@@ -108,22 +125,29 @@ const RULES: [Rule; 13] = [
                   authority, and a shell escapes what the fuzzer is measuring.",
         pattern: r"(?:^|[^A-Za-z0-9_])(?:system|popen|execlp|execl|execvp|execv)\s*\(",
         languages: LANGS_C_CPP_PYTHON,
+        callee: Callee::Anywhere,
     },
     Rule {
         id: "no-sleep",
         severity: LintSeverity::Error,
         message: "do not sleep in the fuzz loop: it destroys throughput and a slow input \
                   is reported as a hang.",
-        pattern: r"(?:^|[^A-Za-z0-9_])(?:nanosleep|usleep|sleep)\s*\(",
+        pattern: r"(?:^|[^A-Za-z0-9_])((?:nanosleep|usleep|sleep))\s*\(",
         languages: LANGS_ALL,
+        callee: Callee::FreeFunction {
+            std_namespace: false,
+        },
     },
     Rule {
         id: "no-network",
         severity: LintSeverity::Error,
         message: "do not open a socket from a harness: it reaches outside the sandbox and \
                   makes the result depend on a service the run does not control.",
-        pattern: r"(?:^|[^A-Za-z0-9_])(?:socket|connect|listen|accept|bind)\s*\(",
+        pattern: r"(?:^|[^A-Za-z0-9_])((?:socket|connect|listen|accept|bind))\s*\(",
         languages: LANGS_ALL,
+        callee: Callee::FreeFunction {
+            std_namespace: false,
+        },
     },
     Rule {
         id: "no-signal-handler",
@@ -132,6 +156,7 @@ const RULES: [Rule; 13] = [
                   turning a real crash into a silent pass.",
         pattern: r"(?:^|[^A-Za-z0-9_])(?:sigaction|signal)\s*\(",
         languages: LANGS_C_CPP,
+        callee: Callee::Anywhere,
     },
     Rule {
         id: "no-nondeterminism",
@@ -140,6 +165,7 @@ const RULES: [Rule; 13] = [
                   irreproducible and breaks corpus minimization.",
         pattern: r"(?:^|[^A-Za-z0-9_])(?:srandom|srand|random|rand|clock|time)\s*\(",
         languages: LANGS_C_CPP_RUST,
+        callee: Callee::Anywhere,
     },
     Rule {
         id: "no-catch-all",
@@ -148,6 +174,7 @@ const RULES: [Rule; 13] = [
                   catch only what the API documents as expected.",
         pattern: r"catch\s*\(\s*\.\.\.\s*\)",
         languages: LANGS_CPP,
+        callee: Callee::Anywhere,
     },
     Rule {
         id: "no-strlen-on-fuzz-data",
@@ -156,6 +183,7 @@ const RULES: [Rule; 13] = [
                   the buffer inside the harness itself; use the size argument.",
         pattern: r"strlen\s*\(\s*(?:\([^)]*\)\s*)?(?:data|Data|buf)\s*\)",
         languages: LANGS_C_CPP,
+        callee: Callee::Anywhere,
     },
     Rule {
         id: "no-process-spawn",
@@ -165,6 +193,7 @@ const RULES: [Rule; 13] = [
                   measuring.",
         pattern: r"(?:^|[^A-Za-z0-9_])Command\s*::\s*new\s*\(",
         languages: LANGS_RUST,
+        callee: Callee::Anywhere,
     },
     Rule {
         id: "no-catch-unwind",
@@ -173,6 +202,7 @@ const RULES: [Rule; 13] = [
                   turning a real crash into a silent pass; let the panic propagate.",
         pattern: r"(?:^|[^A-Za-z0-9_])catch_unwind\s*\(",
         languages: LANGS_RUST,
+        callee: Callee::Anywhere,
     },
     Rule {
         id: "no-subprocess",
@@ -182,6 +212,7 @@ const RULES: [Rule; 13] = [
                   measuring.",
         pattern: r"(?:^|[^A-Za-z0-9_])subprocess\s*\.",
         languages: LANGS_PYTHON,
+        callee: Callee::Anywhere,
     },
     Rule {
         id: "no-random-module",
@@ -190,6 +221,7 @@ const RULES: [Rule; 13] = [
                   irreproducible and breaks corpus minimization.",
         pattern: r"(?:^|[^A-Za-z0-9_])random\s*\.",
         languages: LANGS_PYTHON,
+        callee: Callee::Anywhere,
     },
     Rule {
         id: "no-bare-except",
@@ -198,6 +230,7 @@ const RULES: [Rule; 13] = [
                   only what the API documents as expected.",
         pattern: r"except\s*:",
         languages: LANGS_PYTHON,
+        callee: Callee::Anywhere,
     },
 ];
 
@@ -364,6 +397,40 @@ pub(crate) fn comment_lines(source: &str, language: TargetLanguage) -> Vec<bool>
         .collect()
 }
 
+/// Whether `rule` fires on `line`. A C or C++ rule that wants the free
+/// function reads the text before each match to rule out member calls and
+/// other namespaces.
+fn rule_matches(rule: &Rule, pattern: &Regex, line: &str, language: TargetLanguage) -> bool {
+    let Callee::FreeFunction { std_namespace } = rule.callee else {
+        return pattern.is_match(line);
+    };
+    if !matches!(language, TargetLanguage::C | TargetLanguage::Cpp) {
+        return pattern.is_match(line);
+    }
+    pattern.captures_iter(line).any(|captures| {
+        captures
+            .get(1)
+            .is_some_and(|name| is_free_call(&line[..name.start()], std_namespace))
+    })
+}
+
+/// Whether a call whose name follows `before` reaches the free function.
+fn is_free_call(before: &str, std_namespace: bool) -> bool {
+    let before = before.trim_end();
+    if before.ends_with('.') || before.ends_with("->") {
+        return false;
+    }
+    let Some(qualified) = before.strip_suffix("::") else {
+        return true;
+    };
+    let namespace = qualified
+        .trim_end()
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or_default();
+    namespace.is_empty() || (std_namespace && namespace == "std")
+}
+
 /// Check generated harness source against the harness rules.
 ///
 /// Rules are scoped per language: C, C++, Rust (cargo-fuzz/libFuzzer targets),
@@ -391,7 +458,7 @@ pub fn lint_harness_source(source: &str, language: TargetLanguage) -> Vec<LintFi
             if !rule.languages.contains(&language) {
                 continue;
             }
-            if pattern.is_match(line) && seen.insert((number, rule.id)) {
+            if rule_matches(rule, pattern, line, language) && seen.insert((number, rule.id)) {
                 findings.push(LintFinding {
                     severity: rule.severity,
                     rule: rule.id.to_owned(),
@@ -658,6 +725,42 @@ mod tests {
             .into_iter()
             .map(|finding| finding.rule)
             .collect()
+    }
+
+    #[test]
+    fn call_rules_match_free_functions_and_not_members_or_other_namespaces() {
+        let flagged = |line: &str, rule: &str, language| {
+            lint_harness_source(line, language)
+                .iter()
+                .any(|finding| finding.rule == rule)
+        };
+        for language in [TargetLanguage::C, TargetLanguage::Cpp] {
+            for (line, rule) in [
+                ("auto f = std::bind(g, 1);", "no-network"),
+                ("server.accept(conn);", "no-network"),
+                ("obj->connect(addr);", "no-network"),
+                ("ptr->listen();", "no-network"),
+                ("app::sleep(3);", "no-sleep"),
+                ("timer.sleep(3);", "no-sleep"),
+                ("ctx->exit(1);", "no-process-exit"),
+                ("loop.abort();", "no-process-exit"),
+                ("app::exit(1);", "no-process-exit"),
+            ] {
+                assert!(!flagged(line, rule, language), "{line} {language:?}");
+            }
+            for (line, rule) in [
+                ("int fd = socket(AF_INET, SOCK_STREAM, 0);", "no-network"),
+                ("x = ::connect(fd, a, n);", "no-network"),
+                ("if (r) { bind(fd, a, n); }", "no-network"),
+                ("usleep(10);", "no-sleep"),
+                ("::sleep(1);", "no-sleep"),
+                ("std::exit(1);", "no-process-exit"),
+                ("::abort();", "no-process-exit"),
+                ("a.exit_code(); exit(2);", "no-process-exit"),
+            ] {
+                assert!(flagged(line, rule, language), "{line} {language:?}");
+            }
+        }
     }
 
     #[test]

@@ -10,16 +10,6 @@ use std::path::{Path, PathBuf};
 use hf_core::error::ClassifiedError;
 use hf_core::target::TargetCandidate;
 
-/// A human-readable `DefectDojo` product name for a project: its directory
-/// basename, falling back to the full path when there is no basename.
-pub(super) fn defectdojo_project_name(project: &Path) -> String {
-    project
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| project.to_string_lossy().into_owned())
-}
-
 pub(crate) fn canonical_project_root(project: &Path) -> Result<PathBuf, ClassifiedError> {
     let canonical = std::fs::canonicalize(project).map_err(|error| {
         ClassifiedError::Validation(format!(

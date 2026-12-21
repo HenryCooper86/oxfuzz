@@ -64,6 +64,21 @@ fn casr_classes_map_to_the_weakness_they_name() {
     }
 }
 
+/// An access below a buffer is out of bounds in the direction CASR names. A
+/// read below the buffer used to fall back to the kind's default, a write.
+#[test]
+fn a_buffer_underflow_is_out_of_bounds_in_the_direction_it_names() {
+    for (short, cwe) in [
+        ("heap-buffer-underflow(read)", "CWE-125"),
+        ("stack-buffer-underflow(read)", "CWE-125"),
+        ("stack-buffer-underflow(write)", "CWE-787"),
+        ("heap-buffer-underflow", "CWE-787"),
+    ] {
+        let finding = crash(CrashKind::Asan, CrashSeverity::Exploitable, short);
+        assert_eq!(cwe_for(&finding).id, cwe, "{short}");
+    }
+}
+
 #[test]
 fn a_crash_without_casr_falls_back_to_its_kind() {
     let mut finding = crash(CrashKind::Timeout, CrashSeverity::Undefined, "");
@@ -167,6 +182,34 @@ fn an_abort_asan_only_handled_is_a_reachable_assertion() {
     finding.fault = None;
     assert_eq!(cwe_for(&finding).id, "CWE-787");
     assert!(security_severity(&finding) >= 6.0);
+}
+
+/// Without a CASR report the sanitizer's own error class decides the weakness;
+/// it used to be filed as the kind's default, an out-of-bounds write.
+#[test]
+fn an_asan_finding_without_casr_is_filed_by_its_error_class() {
+    let mut finding = without_casr(CrashKind::Asan, "AddressSanitizer: heap-use-after-free");
+    for (class, cwe) in [
+        ("heap-use-after-free", "CWE-416"),
+        ("double-free", "CWE-415"),
+        ("alloc-dealloc-mismatch", "CWE-762"),
+        ("stack-use-after-return", "CWE-562"),
+    ] {
+        finding.fault =
+            Some(serde_json::from_value(serde_json::json!({ "class": class })).unwrap());
+        assert_eq!(cwe_for(&finding).id, cwe, "{class}");
+    }
+    finding.fault = Some(
+        serde_json::from_value(
+            serde_json::json!({ "class": "heap-buffer-overflow", "access": "read" }),
+        )
+        .unwrap(),
+    );
+    assert_eq!(cwe_for(&finding).id, "CWE-125");
+    // A class nothing maps keeps the serious default.
+    finding.fault =
+        Some(serde_json::from_value(serde_json::json!({ "class": "odd-new-class" })).unwrap());
+    assert_eq!(cwe_for(&finding).id, "CWE-787");
 }
 
 /// Jazzer's `ExamplePathTraversalFuzzer` and Jazzer.js's `path-traversal`

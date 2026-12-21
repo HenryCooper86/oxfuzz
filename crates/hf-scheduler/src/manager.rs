@@ -247,6 +247,11 @@ struct PendingOneTimeAdmission {
 
 type SerialLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
 type DispatchTasks = Arc<StdMutex<Vec<TrackedDispatch>>>;
+
+/// Schedules whose time trigger is queued or being handled. The evaluation loop
+/// skips them, so a slow executor sees one trigger per due occurrence instead
+/// of one per tick.
+type PendingTimeTriggers = Arc<StdMutex<HashSet<String>>>;
 type OneTimeAdmissions = Arc<StdMutex<HashMap<String, PendingOneTimeAdmission>>>;
 type RecoveryFailures = Arc<HashMap<String, Arc<AtomicBool>>>;
 type SerialRequest =
@@ -628,31 +633,79 @@ impl SchedulerManager {
         store.register(schedule);
     }
 
-    /// Remove a schedule by ID. Returns `true` if found and removed.
+    /// Remove a schedule by ID and cancel its in-flight runs. Returns `true`
+    /// if found and removed.
     pub async fn remove(&self, id: &str) -> bool {
+        let removed = self.remove_definition(id).await;
+        if removed {
+            self.cancel_removed_dispatches(id).await;
+        }
+        removed
+    }
+
+    /// Remove a schedule by ID but leave its in-flight runs alone, for a caller
+    /// that must still be able to put the schedule back if saving fails. Pair
+    /// with [`Self::cancel_removed_dispatches`] once the removal is durable.
+    pub async fn remove_definition(&self, id: &str) -> bool {
         let mut store = self.store.lock().await;
         info!(schedule_id = %id, "Removing schedule");
         store.remove(id)
     }
 
+    /// Cancel the in-flight runs of a schedule that was removed.
+    ///
+    /// A one-time occurrence in flight is left to its own terminal transition;
+    /// aborting it here would strand its journal receipt.
+    pub async fn cancel_removed_dispatches(&self, id: &str) {
+        let persistence = self.persistence.lock().await.clone();
+        Self::cancel_dispatches(
+            &self.dispatch_tasks,
+            &self.execution_store,
+            persistence.as_ref(),
+            id,
+            false,
+            "cancelled because the schedule was removed",
+        )
+        .await;
+    }
+
     /// Pause a schedule (set enabled = false).
     pub async fn pause(&self, id: &str) -> bool {
+        self.set_enabled(id, false).await.is_some()
+    }
+
+    /// Resume a schedule (set enabled = true).
+    pub async fn resume(&self, id: &str) -> bool {
+        self.set_enabled(id, true).await.is_some()
+    }
+
+    /// Pause or resume a schedule and return it as the change left it, read
+    /// under the same lock as the change. `None` when no schedule has `id`.
+    pub async fn set_enabled(&self, id: &str, enabled: bool) -> Option<Schedule> {
         let mut store = self.store.lock().await;
-        let changed = store.set_enabled(id, false);
+        let changed = store.set_enabled(id, enabled);
         let schedule = changed.then(|| store.get(id).cloned()).flatten();
         drop(store);
         if let Some(schedule) = &schedule {
             let persistence = self.persistence.lock().await.clone();
             Self::persist_schedule_definition(persistence.as_ref(), schedule).await;
         }
-        changed
+        schedule
     }
 
-    /// Resume a schedule (set enabled = true).
-    pub async fn resume(&self, id: &str) -> bool {
+    /// Undo a [`Self::pause`] or [`Self::resume`] that could not be saved.
+    ///
+    /// `previous` is the schedule before the change and `cursor_after_change`
+    /// its cursor right after it. The flag goes back; the cursor goes back
+    /// only if no fire has moved it since the change.
+    pub async fn undo_enabled_change(
+        &self,
+        previous: &Schedule,
+        cursor_after_change: Option<DateTime<Utc>>,
+    ) -> bool {
         let mut store = self.store.lock().await;
-        let changed = store.set_enabled(id, true);
-        let schedule = changed.then(|| store.get(id).cloned()).flatten();
+        let changed = store.undo_set_enabled(previous, cursor_after_change);
+        let schedule = changed.then(|| store.get(&previous.id).cloned()).flatten();
         drop(store);
         if let Some(schedule) = &schedule {
             let persistence = self.persistence.lock().await.clone();
@@ -915,6 +968,8 @@ impl SchedulerManager {
                 .collect::<HashMap<_, _>>(),
         );
         let exec_recovery_failures = recovery_failures.clone();
+        let pending_time_triggers: PendingTimeTriggers = Arc::new(StdMutex::new(HashSet::new()));
+        let exec_pending_time_triggers = Arc::clone(&pending_time_triggers);
         let exec_handle = tokio::spawn(async move {
             Self::executor_loop(
                 rx,
@@ -934,6 +989,7 @@ impl SchedulerManager {
                 exec_owner_id,
                 max_event_cascade_depth,
                 exec_recovery_failures,
+                exec_pending_time_triggers,
                 exec_shutdown,
             )
             .await;
@@ -1026,6 +1082,17 @@ impl SchedulerManager {
                         let fired = evaluate_all(&schedules, now);
 
                         for trigger in fired {
+                            let newly_pending = pending_time_triggers
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(trigger.schedule_id.clone());
+                            if !newly_pending {
+                                debug!(
+                                    schedule_id = %trigger.schedule_id,
+                                    "Trigger already queued for this schedule, skipping"
+                                );
+                                continue;
+                            }
                             debug!(schedule_id = %trigger.schedule_id, "Trigger fired");
                             if tx.send(trigger).await.is_err() {
                                 warn!("Trigger queue closed, stopping evaluation");
@@ -1330,6 +1397,7 @@ impl SchedulerManager {
         owner_id: String,
         max_event_cascade_depth: u32,
         recovery_failures: RecoveryFailures,
+        pending_time_triggers: PendingTimeTriggers,
         shutdown: Arc<Notify>,
     ) {
         loop {
@@ -1341,6 +1409,7 @@ impl SchedulerManager {
                 trigger = rx.recv() => trigger,
             };
             if let Some(mut fired) = trigger {
+                let handled_schedule = fired.schedule_id.clone();
                 fired.is_recovery = false;
                 let recovery_failed = recovery_failures
                     .get(&fired.schedule_id)
@@ -1371,6 +1440,10 @@ impl SchedulerManager {
                     None,
                 )
                 .await;
+                pending_time_triggers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&handled_schedule);
             } else {
                 info!("Trigger queue closed, executor stopping");
                 break;
@@ -1480,6 +1553,7 @@ impl SchedulerManager {
     fn take_active_dispatches(
         dispatch_tasks: &DispatchTasks,
         schedule_id: &str,
+        include_one_time: bool,
     ) -> Vec<TrackedDispatch> {
         let mut tasks = dispatch_tasks
             .lock()
@@ -1490,7 +1564,8 @@ impl SchedulerManager {
             if task.handle.is_finished() {
                 continue;
             }
-            if task.schedule_id == schedule_id {
+            if task.schedule_id == schedule_id && (include_one_time || task.occurrence_id.is_none())
+            {
                 if let Some(failed) = &task.recovery_failed {
                     failed.store(true, Ordering::SeqCst);
                 }
@@ -1509,7 +1584,26 @@ impl SchedulerManager {
         persistence: Option<&Arc<dyn SchedulerPersistence>>,
         schedule_id: &str,
     ) {
-        let cancelled = Self::take_active_dispatches(dispatch_tasks, schedule_id);
+        Self::cancel_dispatches(
+            dispatch_tasks,
+            execution_store,
+            persistence,
+            schedule_id,
+            true,
+            "cancelled by newer schedule trigger",
+        )
+        .await;
+    }
+
+    async fn cancel_dispatches(
+        dispatch_tasks: &DispatchTasks,
+        execution_store: &Arc<Mutex<ExecutionStore>>,
+        persistence: Option<&Arc<dyn SchedulerPersistence>>,
+        schedule_id: &str,
+        include_one_time: bool,
+        reason: &'static str,
+    ) {
+        let cancelled = Self::take_active_dispatches(dispatch_tasks, schedule_id, include_one_time);
         for task in &cancelled {
             task.handle.abort();
         }
@@ -1524,11 +1618,10 @@ impl SchedulerManager {
                     ) {
                         record.status = ExecutionStatus::Cancelled;
                         record.completed_at = Some(Utc::now());
-                        record.error_message =
-                            Some("cancelled by newer schedule trigger".to_owned());
+                        record.error_message = Some(reason.to_owned());
                         record.response_summary = serde_json::json!({
                             "status": "cancelled",
-                            "reason": "cancelled by newer schedule trigger",
+                            "reason": reason,
                         });
                     }
                 })
@@ -3915,6 +4008,66 @@ mod tests {
         .await;
         assert!(mgr.remove("s1").await);
         assert!(mgr.get_schedule("s1").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn undoing_a_failed_pause_keeps_a_cursor_a_fire_advanced_since() {
+        let mgr = SchedulerManager::with_defaults();
+        let earlier = Utc::now() - chrono::Duration::minutes(10);
+        let later = Utc::now();
+        let mut schedule = Schedule::new(
+            "s1",
+            "S1",
+            TriggerConfig::Interval { interval_secs: 60 },
+            "wf",
+        );
+        schedule.last_fire = Some(earlier);
+        mgr.register(schedule.clone()).await;
+        assert!(mgr.pause("s1").await);
+        let after_pause = mgr.get_schedule("s1").await.unwrap().last_fire;
+
+        // A fire moves the cursor while the pause is being saved.
+        let mut advanced = mgr.get_schedule("s1").await.unwrap();
+        advanced.last_fire = Some(later);
+        mgr.register(advanced).await;
+        assert!(mgr.undo_enabled_change(&schedule, after_pause).await);
+
+        let restored = mgr.get_schedule("s1").await.unwrap();
+        assert!(restored.enabled);
+        assert_eq!(restored.last_fire, Some(later));
+    }
+
+    /// Enabling a cron schedule moves its cursor to the activation time. When
+    /// that enable cannot be saved, the cursor goes back with the flag.
+    #[tokio::test]
+    async fn undoing_a_failed_enable_puts_back_the_cursor_the_enable_moved() {
+        let mgr = SchedulerManager::with_defaults();
+        let earlier = Utc::now() - chrono::Duration::days(2);
+        let mut schedule = Schedule::new(
+            "s1",
+            "S1",
+            TriggerConfig::Cron {
+                expression: "0 2 * * *".to_owned(),
+                timezone: "UTC".to_owned(),
+            },
+            "wf",
+        );
+        schedule.last_fire = Some(earlier);
+        schedule.enabled = false;
+        mgr.register(schedule.clone()).await;
+        // The cursor the change left comes back with the change itself: read
+        // in a second step, it could already be the cursor of a fire.
+        let resumed = mgr.set_enabled("s1", true).await.expect("known schedule");
+        assert!(resumed.enabled);
+        let after_resume = resumed.last_fire;
+        assert_ne!(after_resume, Some(earlier), "enabling moved the cursor");
+        assert!(mgr.set_enabled("unknown", true).await.is_none());
+
+        assert!(mgr.undo_enabled_change(&schedule, after_resume).await);
+
+        let restored = mgr.get_schedule("s1").await.unwrap();
+        assert!(!restored.enabled);
+        assert_eq!(restored.last_fire, Some(earlier));
     }
 
     #[tokio::test]
@@ -7539,6 +7692,126 @@ mod tests {
             .error_message
             .as_deref()
             .is_some_and(|message| message.contains("stopped")));
+    }
+
+    #[tokio::test]
+    async fn removing_a_schedule_cancels_its_in_flight_dispatch() {
+        let mgr = SchedulerManager::with_defaults();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dispatcher = Arc::new(BlockingDispatcher {
+            calls: AtomicUsize::new(0),
+            dropped: Arc::clone(&dropped),
+        });
+        let dispatcher_trait: Arc<dyn WorkflowDispatcher> = dispatcher.clone();
+        mgr.set_dispatcher(dispatcher_trait).await;
+        mgr.register(Schedule::new(
+            "removed-mid-run",
+            "removed-mid-run",
+            TriggerConfig::Interval { interval_secs: 60 },
+            "wf",
+        ))
+        .await;
+        mgr.arm();
+        mgr.start(Duration::from_mins(1)).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while dispatcher.calls.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dispatch did not start");
+
+        assert!(mgr.remove("removed-mid-run").await);
+
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the dispatch of a removed schedule kept running"
+        );
+        let history = mgr.execution_history("removed-mid-run").await;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, ExecutionStatus::Cancelled);
+        mgr.stop().await;
+    }
+
+    #[tokio::test]
+    async fn removing_the_definition_alone_leaves_the_run_until_cancelled() {
+        let mgr = SchedulerManager::with_defaults();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dispatcher = Arc::new(BlockingDispatcher {
+            calls: AtomicUsize::new(0),
+            dropped: Arc::clone(&dropped),
+        });
+        let dispatcher_trait: Arc<dyn WorkflowDispatcher> = dispatcher.clone();
+        mgr.set_dispatcher(dispatcher_trait).await;
+        mgr.register(Schedule::new(
+            "two-step",
+            "two-step",
+            TriggerConfig::Interval { interval_secs: 60 },
+            "wf",
+        ))
+        .await;
+        mgr.arm();
+        mgr.start(Duration::from_mins(1)).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while dispatcher.calls.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dispatch did not start");
+
+        assert!(mgr.remove_definition("two-step").await);
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "the run was cancelled before the removal was confirmed"
+        );
+        mgr.cancel_removed_dispatches("two-step").await;
+        assert!(dropped.load(Ordering::SeqCst));
+        mgr.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_executor_sees_one_trigger_per_due_occurrence() {
+        let mgr = SchedulerManager::with_defaults();
+        let dispatcher = attached_counting_dispatcher(&mgr).await;
+        let mut schedule = Schedule::new(
+            "stalled",
+            "stalled",
+            TriggerConfig::Interval {
+                interval_secs: 3600,
+            },
+            "stalled",
+        );
+        schedule.last_fire = Some(Utc::now() - chrono::Duration::hours(2));
+        // The executor waits on this schedule's admission lock before it
+        // advances the cursor, which is what a contended lease looks like.
+        let lock = mgr
+            .admission_locks
+            .lock()
+            .await
+            .entry("stalled".to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        let held = lock.lock().await;
+        mgr.arm();
+        mgr.start(Duration::from_millis(10)).await;
+        // Registered after startup so recovery does not consume the due
+        // occurrence before the evaluation loop sees it.
+        mgr.register(schedule).await;
+
+        // Many evaluation ticks pass while the first trigger is stuck.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(held);
+        wait_for_dispatches(&dispatcher, 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        mgr.stop().await;
+
+        assert_eq!(dispatcher.total_calls().await, 1);
+        assert_eq!(
+            mgr.execution_history("stalled").await.len(),
+            1,
+            "the same occurrence was enqueued more than once"
+        );
     }
 
     #[tokio::test]

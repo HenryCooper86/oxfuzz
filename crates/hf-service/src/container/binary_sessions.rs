@@ -26,8 +26,6 @@ use super::ServiceContainer;
 const MAX_BINARIES: usize = 256;
 const MAX_SESSIONS_PER_BINARY: usize = 256;
 const MAX_LISTED_SESSIONS: usize = 200;
-/// Largest `fuzzer_stats` snapshot read for progress.
-const MAX_STATS_BYTES: u64 = 64 * 1024;
 
 fn invalid(message: impl Into<String>) -> ClassifiedError {
     ClassifiedError::Validation(message.into())
@@ -137,14 +135,14 @@ pub struct BinarySessionSummary {
 }
 
 fn progress_of(id: Uuid, active: &ActiveBinarySession, now: DateTime<Utc>) -> BinaryProgress {
-    let stats_path = active.root.join("out").join("default").join("fuzzer_stats");
     // AFL++ writes the file once it is fuzzing; before that, and when it is
-    // unreadable or malformed mid-write, the progress has no counters.
-    let stats = std::fs::metadata(&stats_path)
+    // unreadable or malformed mid-write, the progress has no counters. The
+    // fuzzer in the sandbox owns this directory, so the file is read as the
+    // final statistics are: real directories and a regular file of bounded
+    // size, never a link.
+    let stats = hf_engine::afl::read_fuzzer_stats(&active.root.join("out"))
         .ok()
-        .filter(|metadata| metadata.is_file() && metadata.len() <= MAX_STATS_BYTES)
-        .and_then(|_| std::fs::read(&stats_path).ok())
-        .and_then(|contents| hf_engine::afl::parse_fuzzer_stats(&contents).ok());
+        .flatten();
     let elapsed = now
         .signed_duration_since(active.started_at)
         .num_seconds()
@@ -584,6 +582,35 @@ mod tests {
         let read: BinaryFuzzOutcome = serde_json::from_value(value).unwrap();
         assert!(read.started_at.is_none() && read.finished_at.is_none());
         assert_eq!(read.dictionary_tokens, 0);
+    }
+
+    /// The fuzzer in the sandbox writes the output directory, so a progress
+    /// poll must not read whatever file a link it left there points at.
+    #[cfg(unix)]
+    #[test]
+    fn progress_does_not_read_statistics_through_a_link_the_fuzzer_left() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let elsewhere = outside.path().join("fuzzer_stats");
+        std::fs::write(&elsewhere, "execs_done : 42\n").unwrap();
+        let instance = root.path().join("out/default");
+        std::fs::create_dir_all(&instance).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, instance.join("fuzzer_stats")).unwrap();
+        let active = ActiveBinarySession {
+            project: "demo".to_owned(),
+            binary_name: "picinfo".to_owned(),
+            root: root.path().to_path_buf(),
+            started_at: DateTime::from_timestamp(1_000, 0).unwrap(),
+            duration_secs: 60,
+            stage: BinaryStage::Fuzzing,
+            cancel: CancellationToken::new(),
+            stopping: false,
+        };
+        let now = DateTime::from_timestamp(1_030, 0).unwrap();
+
+        assert!(progress_of(Uuid::new_v4(), &active, now)
+            .execs_done
+            .is_none());
     }
 
     #[test]

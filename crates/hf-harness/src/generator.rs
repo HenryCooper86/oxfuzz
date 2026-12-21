@@ -1575,9 +1575,11 @@ pub async fn smoke_fuzz_in_paths_with_config_and_sandbox_image(
         sandbox.image.as_deref(),
     )?;
     hf_engine::managed_mutator::validate(harness.engine, config, workspace, &sandbox)?;
+    let started = std::time::Instant::now();
     let result = rt
         .run_command_opts(&cmd, workspace, &limits, &sandbox)
         .await?;
+    let ran_secs = started.elapsed().as_secs();
     match result.termination {
         hf_core::runtime::CommandTermination::Completed => {}
         hf_core::runtime::CommandTermination::TimedOut => {
@@ -1689,7 +1691,7 @@ pub async fn smoke_fuzz_in_paths_with_config_and_sandbox_image(
     }
     let passed = crashes == 0 && ran && mutator_exercised;
     let summary = SmokeRunSummary {
-        duration_secs,
+        duration_secs: ran_secs,
         execs_per_sec: execs,
         crashes,
         passed,
@@ -2496,6 +2498,31 @@ fn compile_script(
     output_name: &str,
     project: &ProjectLinkInputs,
 ) -> String {
+    compile_script_linking(
+        compiler,
+        args,
+        extra_flags,
+        container_ws,
+        source_name,
+        output_name,
+        project,
+        None,
+    )
+}
+
+/// [`compile_script`] with one more object on the link line: `extra_object`,
+/// an absolute path inside the sandbox, built by the caller's own script
+/// before this one runs.
+fn compile_script_linking(
+    compiler: &str,
+    args: &[String],
+    extra_flags: &[String],
+    container_ws: &str,
+    source_name: &str,
+    output_name: &str,
+    project: &ProjectLinkInputs,
+    extra_object: Option<&str>,
+) -> String {
     let prefix = |flags: &[String]| {
         format!(
             "{compiler} {args} {quoted_flags} -I{container_ws}",
@@ -2519,16 +2546,17 @@ fn compile_script(
         .as_deref()
         .map(|foreign| (foreign, harness_cpp));
     format!(
-        "{precompile}{compile_prefix} {container_ws}/{source_q} {link_args} -o /tmp/{output_q} \
+        "{precompile}{compile_prefix} {container_ws}/{source_q} {link_args}{extra} -o /tmp/{output_q} \
          && cp /tmp/{output_q} {container_ws}/{output_q} && chmod +x {container_ws}/{output_q}",
         precompile = project.precompile_script_with(&compile_prefix, foreign, container_ws),
         link_args = project.link_args_with(container_ws, split.as_ref().map(|_| harness_cpp)),
+        extra = extra_object.map_or_else(String::new, |object| format!(" {object}")),
     )
 }
 
 /// Flags of a source-coverage build: debug info for line mapping, the
-/// libFuzzer driver so the binary replays a corpus directory with `-runs=0`,
-/// and LLVM profile instrumentation in place of any sanitizer.
+/// libFuzzer driver so the binary replays corpus files, and LLVM profile
+/// instrumentation in place of any sanitizer.
 const COVERAGE_BUILD_ARGS: [&str; 5] = [
     "-g",
     "-O1",
@@ -2536,6 +2564,124 @@ const COVERAGE_BUILD_ARGS: [&str; 5] = [
     "-fprofile-instr-generate",
     "-fcoverage-mapping",
 ];
+
+/// C source linked into every coverage binary. The LLVM profile runtime
+/// writes its counters when the process exits; a process a signal stops
+/// writes nothing, so one crashing corpus input left an empty profile and a
+/// report of 0% for a target the campaign had crashed inside. The handler
+/// writes the profile first. [`COVERAGE_REPLAY_FLAGS`] keep libFuzzer from
+/// replacing it, and `SIGTERM` is what `timeout` sends a hanging input.
+const COVERAGE_FLUSH_SOURCE: [&str; 8] = [
+    "#include <signal.h>",
+    "#include <unistd.h>",
+    "int __llvm_profile_write_file(void);",
+    "static void oxfuzz_cov_flush(int sig) { (void)sig; __llvm_profile_write_file(); _exit(77); }",
+    "__attribute__((constructor)) static void oxfuzz_cov_install(void) {",
+    "  static const int sigs[] = {SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTERM};",
+    "  for (unsigned i = 0; i < sizeof sigs / sizeof sigs[0]; i++) signal(sigs[i], oxfuzz_cov_flush);",
+    "}",
+];
+
+/// Where a coverage build leaves the compiled [`COVERAGE_FLUSH_SOURCE`].
+const COVERAGE_FLUSH_OBJECT: &str = "/tmp/oxfuzz_cov_flush.o";
+
+/// libFuzzer flags of a coverage replay: the signals the flush handler of
+/// [`COVERAGE_FLUSH_SOURCE`] catches are left to it.
+const COVERAGE_REPLAY_FLAGS: &str = "-handle_segv=0 -handle_bus=0 -handle_abrt=0 -handle_ill=0 \
+                                     -handle_fpe=0 -handle_term=0";
+
+/// Corpus files one replay process executes. A process that ends early is
+/// followed by one process per file of its group, so a crashing or hanging
+/// input costs its group a second pass and nothing else.
+const COVERAGE_REPLAY_GROUP: usize = 64;
+
+/// Seconds a group of [`COVERAGE_REPLAY_GROUP`] files may run.
+const COVERAGE_GROUP_TIMEOUT_SECS: u64 = 30;
+
+/// Seconds one file may run when its group is replayed file by file.
+const COVERAGE_FILE_TIMEOUT_SECS: u64 = 5;
+
+/// Profiles after which the replay starts no further group. Every process
+/// leaves one, and a corpus of crashing inputs runs one process per input:
+/// without a limit a large binary's profiles could fill the disk within the
+/// replay's time budget. What ran until then is what gets measured.
+const COVERAGE_MAX_PROFILES: usize = 1024;
+
+/// The script prefix that compiles [`COVERAGE_FLUSH_SOURCE`] to
+/// [`COVERAGE_FLUSH_OBJECT`], ending in `&&`. It is C whatever the harness
+/// language, compiled apart from the project so that no project flag applies
+/// to it.
+fn coverage_flush_object_script() -> String {
+    let lines = COVERAGE_FLUSH_SOURCE
+        .iter()
+        .map(|line| sh_quote(line))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "printf '%s\\n' {lines} > /tmp/oxfuzz_cov_flush.c \
+         && clang -O1 -c /tmp/oxfuzz_cov_flush.c -o {COVERAGE_FLUSH_OBJECT} && "
+    )
+}
+
+/// The coverage build of a workspace with no recorded harness revision: every
+/// C file of the current directory, as `output_name` there.
+#[must_use]
+pub fn standalone_coverage_build_script(output_name: &str) -> String {
+    format!(
+        "{flush}clang {args} *.c {COVERAGE_FLUSH_OBJECT} -o {output}",
+        flush = coverage_flush_object_script(),
+        args = COVERAGE_BUILD_ARGS.join(" "),
+        output = sh_quote(output_name),
+    )
+}
+
+/// The `sh` lines that run every file below `corpus` through the coverage
+/// binary `binary` and leave one raw profile per process in `profile_dir`
+/// (`<pid>.profraw`). Their exit status says nothing: the profiles are the
+/// result, and the caller checks that one holds data.
+///
+/// Files run in groups of `COVERAGE_REPLAY_GROUP`; a group whose process
+/// ends early (an input crashed it or it ran out of time) runs again one
+/// file per process. No group starts once `COVERAGE_MAX_PROFILES` profiles
+/// exist. An empty corpus still runs the binary's start-up once, so a harness
+/// nobody has fuzzed yet measures as reached-nothing rather than as
+/// unmeasurable.
+#[must_use]
+pub fn coverage_replay_script(binary: &str, corpus: &str, profile_dir: &str) -> String {
+    coverage_replay_script_within(binary, corpus, profile_dir, COVERAGE_MAX_PROFILES)
+}
+
+/// [`coverage_replay_script`] that starts no group once `max_profiles`
+/// profiles exist.
+fn coverage_replay_script_within(
+    binary: &str,
+    corpus: &str,
+    profile_dir: &str,
+    max_profiles: usize,
+) -> String {
+    // Status 255 is the one that makes xargs stop instead of going on to the
+    // next group.
+    let each_group = format!(
+        "[ \"$(ls {quoted_dir} | wc -l)\" -lt {max_profiles} ] || exit 255; \
+         timeout {COVERAGE_GROUP_TIMEOUT_SECS} \"$0\" {COVERAGE_REPLAY_FLAGS} \"$@\" \
+         >/dev/null 2>&1 || for f in \"$@\"; do timeout {COVERAGE_FILE_TIMEOUT_SECS} \"$0\" \
+         {COVERAGE_REPLAY_FLAGS} \"$f\" >/dev/null 2>&1; done; true",
+        quoted_dir = sh_quote(profile_dir),
+    );
+    let profile = sh_quote(&format!("{profile_dir}/%p.profraw"));
+    let binary = sh_quote(binary);
+    format!(
+        "find {corpus} -type f -print0 2>/dev/null | sort -z \
+         | LLVM_PROFILE_FILE={profile} xargs -0 -r -n {COVERAGE_REPLAY_GROUP} sh -c {each_group} \
+         {binary} 2>/dev/null; \
+         ls {profile_dir}/*.profraw >/dev/null 2>&1 \
+         || LLVM_PROFILE_FILE={profile} timeout {COVERAGE_GROUP_TIMEOUT_SECS} {binary} -runs=0 \
+         {COVERAGE_REPLAY_FLAGS} >/dev/null 2>&1; true",
+        corpus = sh_quote(corpus),
+        each_group = sh_quote(&each_group),
+        profile_dir = sh_quote(profile_dir),
+    )
+}
 
 /// The `bash -c` script that builds a source-coverage binary of a C or C++
 /// harness revision as `/work/{output_name}`.
@@ -2567,7 +2713,7 @@ pub fn coverage_build_script(
     }
     let source_name = source_filename(harness.language);
     let args: Vec<String> = COVERAGE_BUILD_ARGS.iter().map(|&a| a.to_owned()).collect();
-    Some(compile_script(
+    let build = compile_script_linking(
         compiler,
         &args,
         &harness.build_cmd.extra_flags,
@@ -2575,7 +2721,9 @@ pub fn coverage_build_script(
         source_name,
         output_name,
         &ProjectLinkInputs::collect(workspace, &[source_name]),
-    ))
+        Some(COVERAGE_FLUSH_OBJECT),
+    );
+    Some(format!("{}{build}", coverage_flush_object_script()))
 }
 
 /// The `bash -c` script that builds a C or C++ harness revision again, in
@@ -4100,6 +4248,180 @@ mod tests {
             !script.contains("*.c"),
             "no glob over the workspace: {script}"
         );
+    }
+
+    #[test]
+    fn a_coverage_build_links_the_profile_flush_object_built_without_project_flags() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("harness.c"), "int x;").unwrap();
+        let mut harness = sample_harness();
+        harness.build_cmd.extra_flags = vec!["-DHAVE_CONFIG_H".to_owned(), "-Werror".to_owned()];
+
+        let script = coverage_build_script(&harness, workspace.path(), "fuzz_cov").unwrap();
+
+        let (flush, build) = script
+            .split_once(" -o /tmp/oxfuzz_cov_flush.o && ")
+            .expect("the flush object is compiled first");
+        assert!(flush.contains("__llvm_profile_write_file"), "{flush}");
+        assert!(
+            !flush.contains("-Werror") && !flush.contains("HAVE_CONFIG_H"),
+            "no project flag reaches the flush source: {flush}"
+        );
+        assert!(
+            build.contains(" /tmp/oxfuzz_cov_flush.o -o /tmp/'fuzz_cov'"),
+            "the object is on the link line: {build}"
+        );
+    }
+
+    #[test]
+    fn a_standalone_coverage_build_uses_the_same_flags_and_flush_object() {
+        let script = standalone_coverage_build_script("fuzz_cov");
+        assert!(
+            script.ends_with(
+                "clang -g -O1 -fsanitize=fuzzer -fprofile-instr-generate -fcoverage-mapping *.c \
+                 /tmp/oxfuzz_cov_flush.o -o 'fuzz_cov'"
+            ),
+            "{script}"
+        );
+    }
+
+    /// Replays of a stand-in coverage binary: it starts its profile empty, as
+    /// the LLVM runtime does, and writes the names of the inputs it ran when
+    /// it exits or when the flush handler would run (`crash`). An input
+    /// holding `die` ends it with nothing written, as a kill does.
+    #[cfg(unix)]
+    mod coverage_replay {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+
+        use super::super::{coverage_replay_script, coverage_replay_script_within};
+
+        const STAND_IN: &str = r#"#!/bin/sh
+out=$(printf '%s' "$LLVM_PROFILE_FILE" | sed "s/%p/$$/")
+: > "$out"
+seen=""
+for a in "$@"; do
+  case "$a" in -*) continue ;; esac
+  seen="$seen$(basename "$a")
+"
+  case "$(cat "$a")" in
+    crash) printf '%s' "$seen" > "$out"; exit 77 ;;
+    die) exit 9 ;;
+  esac
+done
+printf '%s' "$seen" > "$out"
+"#;
+
+        fn executable(path: &Path, body: &str) {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        /// Replay `inputs` (name, content) and return the lines of every
+        /// profile, sorted and deduplicated, with the number of profiles.
+        fn replay(inputs: &[(&str, &str)]) -> (Vec<String>, usize) {
+            replay_with(inputs, None)
+        }
+
+        /// [`replay`] with at most `max_profiles` profiles, or the limit the
+        /// service uses.
+        fn replay_with(
+            inputs: &[(&str, &str)],
+            max_profiles: Option<usize>,
+        ) -> (Vec<String>, usize) {
+            let dir = tempfile::tempdir().unwrap();
+            let tools = dir.path().join("tools");
+            std::fs::create_dir_all(&tools).unwrap();
+            // macOS has no `timeout`; the sandbox image does.
+            executable(&tools.join("timeout"), "#!/bin/sh\nshift\nexec \"$@\"\n");
+            executable(&dir.path().join("fuzz_cov"), STAND_IN);
+            std::fs::create_dir_all(dir.path().join("corpus")).unwrap();
+            std::fs::create_dir_all(dir.path().join("prof")).unwrap();
+            for (name, content) in inputs {
+                std::fs::write(dir.path().join("corpus").join(name), content).unwrap();
+            }
+            let path = format!(
+                "{}:{}",
+                tools.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(match max_profiles {
+                    Some(max) => coverage_replay_script_within("./fuzz_cov", "corpus", "prof", max),
+                    None => coverage_replay_script("./fuzz_cov", "corpus", "prof"),
+                })
+                .current_dir(dir.path())
+                .env("PATH", path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "the replay itself never fails");
+            let mut lines = Vec::new();
+            let mut profiles = 0;
+            for entry in std::fs::read_dir(dir.path().join("prof")).unwrap() {
+                let path = entry.unwrap().path();
+                assert_eq!(path.extension().and_then(|e| e.to_str()), Some("profraw"));
+                profiles += 1;
+                lines.extend(
+                    std::fs::read_to_string(path)
+                        .unwrap()
+                        .lines()
+                        .map(str::to_owned),
+                );
+            }
+            lines.sort();
+            lines.dedup();
+            (lines, profiles)
+        }
+
+        #[test]
+        fn inputs_around_a_crashing_one_are_still_counted_and_so_is_the_crash() {
+            let (ran, _) = replay(&[
+                ("a_ok", "x"),
+                ("b_crash", "crash"),
+                ("c_ok", "y"),
+                ("d name with space", "z"),
+            ]);
+            assert_eq!(ran, ["a_ok", "b_crash", "c_ok", "d name with space"]);
+        }
+
+        #[test]
+        fn an_input_that_kills_the_process_costs_only_itself() {
+            let (ran, _) = replay(&[("a_ok", "x"), ("b_die", "die"), ("c_ok", "y")]);
+            assert_eq!(ran, ["a_ok", "c_ok"]);
+        }
+
+        #[test]
+        fn a_clean_corpus_is_one_process() {
+            let (ran, profiles) = replay(&[("a", "x"), ("b", "y"), ("c", "z")]);
+            assert_eq!(ran, ["a", "b", "c"]);
+            assert_eq!(profiles, 1);
+        }
+
+        /// Every process leaves a profile, and a corpus of crashing inputs
+        /// runs one process per input: the replay stops starting groups once
+        /// the profiles reach the limit, so they cannot fill the disk.
+        #[test]
+        fn the_replay_stops_once_the_profiles_reach_the_limit() {
+            let names: Vec<String> = (0..130).map(|n| format!("in{n:03}")).collect();
+            let inputs: Vec<(&str, &str)> =
+                names.iter().map(|name| (name.as_str(), "crash")).collect();
+            let (ran, profiles) = replay_with(&inputs, Some(3));
+            // The first group of 64 crashed and ran again file by file; no
+            // other group started.
+            assert_eq!(profiles, 65);
+            assert_eq!(ran.len(), 64);
+            let (ran, profiles) = replay_with(&inputs, None);
+            assert_eq!(ran.len(), 130);
+            assert_eq!(profiles, 133);
+        }
+
+        #[test]
+        fn an_empty_corpus_still_runs_the_start_up_once() {
+            let (ran, profiles) = replay(&[]);
+            assert!(ran.is_empty());
+            assert_eq!(profiles, 1);
+        }
     }
 
     #[test]

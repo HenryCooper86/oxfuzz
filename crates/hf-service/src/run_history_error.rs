@@ -22,3 +22,31 @@ impl RunHistoryError {
         Self::Classified(ClassifiedError::Internal(format!("clear runs: {error}")))
     }
 }
+
+/// Why a run survived a clear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeptRunReason {
+    /// The run is pending or running, or still registered as active.
+    Active,
+    /// A harness's smoke run points at it as qualification evidence.
+    QualificationEvidence,
+}
+
+/// One run a clear left in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct KeptRun {
+    /// The run that was kept.
+    pub run_id: uuid::Uuid,
+    /// Why it was kept.
+    pub reason: KeptRunReason,
+}
+
+/// What a clear of run history deleted and what it had to leave.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize)]
+pub struct RunClearOutcome {
+    /// Runs deleted.
+    pub cleared: usize,
+    /// Runs left in place, with the reason for each.
+    pub kept: Vec<KeptRun>,
+}

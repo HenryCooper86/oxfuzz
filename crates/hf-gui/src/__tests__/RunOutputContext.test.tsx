@@ -1154,7 +1154,7 @@ describe("completion race and retention evidence", () => {
 });
 
 describe("remaining foreign-data and unavailable-state cases", () => {
-  it("renders Unknown rates with a recovered retained artifact count when other history metrics are absent", async () => {
+  it("renders Unknown rates and a raw crash tile no lower than the recovered retained count when other history metrics are absent", async () => {
     invoke.mockImplementation((command: string, args?: Record<string, unknown>) => {
       if (command === "run_history")
         return Promise.resolve([{ id: A, edges: null, crashes: 1, execs: null }]);
@@ -1167,7 +1167,7 @@ describe("remaining foreign-data and unavailable-state cases", () => {
     expect(text).toContain("run.currentExecsrun.unknown");
     expect(text).toContain("run.meanExecsrun.unknown");
     expect(text).toContain("run.retainedCrashes1");
-    expect(text).toContain("run.rawCrashSignalsrun.unknown");
+    expect(text).toContain("run.rawCrashSignals1");
   });
   it("rejects changed immutable ownership from a live health delivery", async () => {
     invoke.mockImplementation(standard);

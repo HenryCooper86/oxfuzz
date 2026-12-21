@@ -161,3 +161,29 @@ it("runs a Python target under Atheris even when the stored engine is libFuzzer"
   await flush();
   expect(runCall()?.[1]).toMatchObject({ project: "/project", target: "loads", engine: "atheris" });
 });
+
+it("refuses a kernel VM count that is not a whole number of at least 1", async () => {
+  localStorage.setItem("hf_target_selection_v1", JSON.stringify({ "/project": { target: "", engine: "syzkaller", lang: "c", compiled: false } }));
+  const base = invoke.getMockImplementation()!;
+  invoke.mockImplementation(async (command: string, args?: unknown) => {
+    if (command === "get_fuzzing_settings") return { ...SETTINGS, enabled_engines: ["afl++", "syzkaller"] };
+    if (command === "run_syzkaller") return { run_id: RUN_ID, edges: 1, execs: 2, crashes: 0 };
+    return base(command, args);
+  });
+  const host = await mount();
+  const launch = () => [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("Launch")) as HTMLButtonElement;
+  for (const bad of ["-3", "2.5", "0", ""]) {
+    await type(field(host, "VM count"), bad);
+    expect(launch().disabled, bad).toBe(true);
+    expect(host.querySelector("#run-vmcount-error"), bad).not.toBeNull();
+    // The message is a sentence: it must not sit in the box that keeps the number field narrow.
+    expect(host.querySelector<HTMLElement>("#run-vmcount-error")!.parentElement!.style.maxWidth, bad).toBe("");
+  }
+  await type(field(host, "VM count"), "3");
+  expect(launch().disabled).toBe(false);
+  expect(host.querySelector("#run-vmcount-error")).toBeNull();
+  await act(async () => launch().click());
+  await flush();
+  const call = invoke.mock.calls.find((c) => c[0] === "run_syzkaller");
+  expect(JSON.stringify(call?.[1])).toContain('"vm_count":3');
+});

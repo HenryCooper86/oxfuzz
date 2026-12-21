@@ -556,8 +556,17 @@ pub fn read_fuzzer_stats(run_output: &Path) -> Result<Option<AflFuzzerStats>, Af
             });
         }
 
+        // The fuzzer is running and owns this directory: the file checked
+        // above can be a link by now, so it is opened without following one
+        // and what was opened is checked again.
+        let Some(snapshot) = open_snapshot(&instance, &path)? else {
+            continue;
+        };
+        if !snapshot.metadata()?.is_file() {
+            return Err(AflStatsError::UnsafePath(path));
+        }
         let mut contents = Vec::with_capacity(metadata.len() as usize);
-        std::fs::File::open(&path)?
+        snapshot
             .take((MAX_FUZZER_STATS_BYTES + 1) as u64)
             .read_to_end(&mut contents)?;
         let stats = parse_fuzzer_stats(&contents)?;
@@ -696,6 +705,45 @@ fn sum_optional_count(
     }
 }
 
+/// Open the snapshot of one instance directory without following a link at
+/// either step. `None` when the snapshot is not there.
+#[cfg(unix)]
+fn open_snapshot(instance: &Path, path: &Path) -> Result<Option<std::fs::File>, AflStatsError> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    use rustix::io::Errno;
+    let opened = open(
+        instance,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .and_then(|directory| {
+        openat(
+            directory,
+            AFL_FUZZER_STATS_FILE,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    });
+    match opened {
+        Ok(file) => Ok(Some(file.into())),
+        Err(Errno::NOENT) => Ok(None),
+        // What a link in place of the directory or the file gives.
+        Err(Errno::LOOP | Errno::NOTDIR | Errno::MLINK) => {
+            Err(AflStatsError::UnsafePath(path.to_path_buf()))
+        }
+        Err(error) => Err(std::io::Error::from(error).into()),
+    }
+}
+
+#[cfg(not(unix))]
+fn open_snapshot(_instance: &Path, path: &Path) -> Result<Option<std::fs::File>, AflStatsError> {
+    match std::fs::File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn require_real_directory(path: &Path) -> Result<(), AflStatsError> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_dir() => Ok(()),
@@ -730,3 +778,37 @@ fn invalid_value(key: &'static str, value: &str) -> AflStatsError {
 /// The AFL++ engine adapter. See [`build_run_args`] and the
 /// [`EngineAdapter`](crate::registry::EngineAdapter) impl in `registry`.
 pub struct AflPlusPlus;
+
+#[cfg(all(test, unix))]
+mod snapshot_tests {
+    use super::*;
+
+    /// The checks before the open can pass for a file the fuzzer then
+    /// replaces: the open itself must not follow a link.
+    #[test]
+    fn the_snapshot_is_opened_without_following_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        let instance = root.path().join("default");
+        std::fs::create_dir(&instance).unwrap();
+        let outside = root.path().join("outside");
+        std::fs::write(&outside, "execs_done : 7\n").unwrap();
+        let path = instance.join(AFL_FUZZER_STATS_FILE);
+        assert!(open_snapshot(&instance, &path).unwrap().is_none());
+
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        assert!(matches!(
+            open_snapshot(&instance, &path),
+            Err(AflStatsError::UnsafePath(_))
+        ));
+
+        let linked = root.path().join("linked");
+        std::os::unix::fs::symlink(&instance, &linked).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "execs_done : 7\n").unwrap();
+        assert!(matches!(
+            open_snapshot(&linked, &linked.join(AFL_FUZZER_STATS_FILE)),
+            Err(AflStatsError::UnsafePath(_))
+        ));
+        assert!(open_snapshot(&instance, &path).unwrap().is_some());
+    }
+}

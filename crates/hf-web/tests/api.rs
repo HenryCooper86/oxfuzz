@@ -750,6 +750,32 @@ async fn automotive_capture_route_rejects_files_outside_the_approved_project() {
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
+/// `/automotive/analyze` was a second spelling of `/automotive/analyze-capture`
+/// that no client, test or document used; one path names the operation.
+#[cfg(feature = "automotive-scapy")]
+#[tokio::test]
+async fn automotive_analyze_has_one_route_path() {
+    let security = hf_web::WebSecurityConfig::new(None, true, Vec::new(), Vec::new()).unwrap();
+    let app = hf_web::router::build_with_state_and_security(
+        hf_web::router::AppState::new(hf_service::ServiceContainer::stubbed()),
+        security,
+    );
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/automotive/analyze")
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
 #[cfg(feature = "automotive-scapy")]
 #[tokio::test]
 async fn automotive_import_route_analyzes_an_in_project_capture() {

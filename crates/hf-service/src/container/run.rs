@@ -96,6 +96,48 @@ pub(crate) struct CampaignRunLimits {
     pub(crate) time: Option<std::time::Duration>,
 }
 
+/// A campaign that stopped on an error, with the fuzzing it had already done.
+///
+/// The scheduler charges that work to the schedule's budget; an error alone
+/// would let a campaign that fuzzed for hours before its triage failed cost
+/// nothing.
+#[derive(Debug)]
+pub(crate) struct CampaignFailure {
+    pub(crate) error: ClassifiedError,
+    /// Iterations whose fuzzing step finished before the error.
+    pub(crate) iterations_run: usize,
+}
+
+impl CampaignFailure {
+    /// The error alone, for callers with no budget to charge. The work the
+    /// campaign had done is logged so it is not lost.
+    fn into_error(self) -> ClassifiedError {
+        if self.iterations_run > 0 {
+            tracing::warn!(
+                iterations_run = self.iterations_run,
+                "campaign stopped on an error after fuzzing"
+            );
+        }
+        self.error
+    }
+}
+
+impl std::fmt::Display for CampaignFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl From<ClassifiedError> for CampaignFailure {
+    /// An error raised before any iteration fuzzed.
+    fn from(error: ClassifiedError) -> Self {
+        Self {
+            error,
+            iterations_run: 0,
+        }
+    }
+}
+
 fn notify_run_subscriber(callback: impl FnOnce()) {
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)).is_err() {
         tracing::warn!("fuzz run subscriber panicked");
@@ -310,6 +352,22 @@ fn userspace_harness_binary(workspace: &Path, target: &str) -> Result<PathBuf, C
     Ok(binary)
 }
 
+/// The more severe of two iteration endings: a cancellation outranks a
+/// wall-clock expiry, which outranks a normal exit. A campaign reports the
+/// worst ending any of its iterations had, so a timed-out first iteration is
+/// not hidden by a clean last one.
+fn worse_termination(
+    earlier: hf_core::runtime::CommandTermination,
+    later: hf_core::runtime::CommandTermination,
+) -> hf_core::runtime::CommandTermination {
+    use hf_core::runtime::CommandTermination::{Cancelled, Completed, TimedOut};
+    match (earlier, later) {
+        (Cancelled, _) | (_, Cancelled) => Cancelled,
+        (TimedOut, _) | (_, TimedOut) => TimedOut,
+        (Completed, Completed) => Completed,
+    }
+}
+
 fn verify_current_run_harness(
     target: &str,
     resolved: &crate::config::ResolvedFuzzingRun,
@@ -324,19 +382,35 @@ fn verify_current_run_harness(
     // workspace is not the build the operator asked for.
     if let Some(requested) = resolved.sanitizer {
         if requested != qualified.sanitizer {
-            return Err(ClassifiedError::Validation(format!(
-                "the promoted harness for '{target}' was built with sanitizer '{}' but this \
-                 run requested '{}'; rebuild and re-promote it with `oxfuzz harness --target \
-                 {target} --engine {} --sanitizer {}`, or drop --sanitizer to run the \
-                 existing harness",
-                qualified.sanitizer.as_str(),
-                requested.as_str(),
-                resolved.engine.as_str(),
-                requested.as_str(),
-            )));
+            return Err(sanitizer_mismatch(
+                target,
+                qualified,
+                resolved.engine,
+                requested,
+            ));
         }
     }
     Ok(())
+}
+
+/// The harness binary carries one sanitizer; a run that asked for another is
+/// refused with the reason first and the command-line remedy after the mark.
+fn sanitizer_mismatch(
+    target: &str,
+    qualified: &Harness,
+    engine: EngineKind,
+    requested: hf_core::target::Sanitizer,
+) -> ClassifiedError {
+    ClassifiedError::Validation(format!(
+        "the promoted harness for '{target}' was built with sanitizer '{}' but this run \
+         requested '{}'{}rebuild and re-promote it with `oxfuzz harness --target {target} \
+         --engine {} --sanitizer {}`, or drop --sanitizer to run the existing harness",
+        qualified.sanitizer.as_str(),
+        requested.as_str(),
+        super::fuzz::REMEDIATION_MARK,
+        engine.as_str(),
+        requested.as_str(),
+    ))
 }
 
 /// Resolve the AFL++ `CmpLog` companion for a run that opted in, failing loud
@@ -348,33 +422,35 @@ fn require_cmplog_companion(
     harness: &Harness,
     workspace: &Path,
 ) -> Result<PathBuf, ClassifiedError> {
-    let rebuild =
-        format!("rebuild it with `oxfuzz harness --target {target} --engine afl++ --cmplog`");
+    let rebuild = format!(
+        "{}rebuild it with `oxfuzz harness --target {target} --engine afl++ --cmplog`",
+        super::fuzz::REMEDIATION_MARK
+    );
     let companion = harness.cmplog.as_ref().ok_or_else(|| {
         ClassifiedError::Validation(format!(
-            "--cmplog requires a CmpLog companion binary, but the promoted harness for \
-             '{target}' was built without one; {rebuild}"
+            "CmpLog needs a companion binary, but the promoted harness for \
+             '{target}' was built without one{rebuild}"
         ))
     })?;
     let recorded = companion.binary_sha256.as_deref().ok_or_else(|| {
         ClassifiedError::Validation(format!(
-            "--cmplog requires a completed CmpLog companion build, but the harness revision \
-             for '{target}' records none; {rebuild}"
+            "CmpLog needs a completed companion build, but the harness revision \
+             for '{target}' records none{rebuild}"
         ))
     })?;
     let path = workspace.join(harness_cmplog_binary_name(target));
     if !is_regular_file(&path) {
         return Err(ClassifiedError::Validation(format!(
-            "--cmplog requires the CmpLog companion binary {} built alongside the harness, \
-             but it is missing; {rebuild}",
+            "CmpLog needs the companion binary {} built alongside the harness, \
+             but it is missing{rebuild}",
             path.display()
         )));
     }
     let actual = super::staging::sha256_file(&path)?;
     if actual != recorded {
         return Err(ClassifiedError::Validation(format!(
-            "--cmplog requires the recorded CmpLog companion build, but {} no longer matches \
-             the digest recorded at build time (stale or tampered); {rebuild}",
+            "CmpLog needs the recorded companion build, but {} no longer matches \
+             the digest recorded at build time (stale or tampered){rebuild}",
             path.display()
         )));
     }
@@ -2045,6 +2121,7 @@ impl ServiceContainer {
             &sink,
         )
         .await
+        .map_err(CampaignFailure::into_error)
     }
 
     /// Like [`Self::run_campaign`], but reports campaign-level progress:
@@ -2092,6 +2169,7 @@ impl ServiceContainer {
             on_progress,
         )
         .await
+        .map_err(CampaignFailure::into_error)
     }
 
     pub(crate) async fn run_campaign_with_limits(
@@ -2108,7 +2186,7 @@ impl ServiceContainer {
         seed: Option<u64>,
         limits: CampaignRunLimits,
         on_progress: &(dyn Fn(FuzzProgress) + Send + Sync),
-    ) -> Result<CampaignOutcome, ClassifiedError> {
+    ) -> Result<CampaignOutcome, CampaignFailure> {
         // A language without a harness build path can never have the promoted
         // harness a campaign requires; refuse before target selection so the
         // failure names the capability gap rather than "compile the harness
@@ -2119,7 +2197,8 @@ impl ServiceContainer {
                 "harness generation is not yet available for {} targets; harnessable languages: {}",
                 lang.as_str(),
                 TargetLanguage::harnessable_ids()
-            )));
+            ))
+            .into());
         }
         // Likewise for an engine that does not run the language: no harness
         // of that language can exist under it, so name the engine that does.
@@ -2135,7 +2214,8 @@ impl ServiceContainer {
                 "engine '{}' cannot drive {} targets{driver}",
                 engine.as_str(),
                 lang.as_str()
-            )));
+            ))
+            .into());
         }
         let started = tokio::time::Instant::now();
         let project_root = canonical_project_root(project)?;
@@ -2201,7 +2281,8 @@ impl ServiceContainer {
         if harness.language != lang || harness.status != HarnessStatus::Promoted {
             return Err(ClassifiedError::Validation(format!(
                 "campaign target '{target}' needs a smoke-qualified, explicitly promoted {lang:?} harness"
-            )));
+            ))
+            .into());
         }
         self.verify_harness_build_inputs(project, &harness, true)
             .await?;
@@ -2256,8 +2337,12 @@ impl ServiceContainer {
                     None,
                     AiPolicy::Auto,
                 )
-                .await?;
-            termination = summary.termination;
+                .await
+                .map_err(|error| CampaignFailure {
+                    error,
+                    iterations_run: iterations - 1,
+                })?;
+            termination = worse_termination(termination, summary.termination);
             edges = edges.max(summary.edges);
             // Hang findings are per run; the campaign total sums its
             // iterations. Engines that never report a hang count keep `None`.
@@ -2273,13 +2358,17 @@ impl ServiceContainer {
                 auto_reverts += 1;
             }
 
-            if termination == hf_core::runtime::CommandTermination::Cancelled {
+            if summary.termination == hf_core::runtime::CommandTermination::Cancelled {
                 break;
             }
 
             let triaged = self
                 .triage_run(project, &target, summary.run_id, AiPolicy::Auto)
-                .await?;
+                .await
+                .map_err(|error| CampaignFailure {
+                    error,
+                    iterations_run: iterations,
+                })?;
             crashes = triaged.len();
             // Swallowed: feeding this iteration's crash reproducers back
             // into the corpus is enrichment, not the campaign's result --
@@ -4308,11 +4397,22 @@ mod cmplog_companion_tests {
         let error =
             require_cmplog_companion("parse", &harness(None), workspace.path()).unwrap_err();
         let message = error.to_string();
-        assert!(message.contains("--cmplog"), "{message}");
+        assert!(message.contains("CmpLog"), "{message}");
+        assert_flags_only_in_remediation(&message);
         assert!(
             message.contains("oxfuzz harness --target parse --engine afl++ --cmplog"),
             "{message}"
         );
+    }
+
+    /// The desktop app shows only what precedes the remediation mark, so a
+    /// command-line flag may appear only after it.
+    fn assert_flags_only_in_remediation(message: &str) {
+        let (reason, remediation) = message
+            .split_once(super::super::fuzz::REMEDIATION_MARK)
+            .unwrap_or_else(|| panic!("no remediation mark in: {message}"));
+        assert!(!reason.contains("--") && !reason.contains('`'), "{reason}");
+        assert!(remediation.contains("oxfuzz harness"), "{remediation}");
     }
 
     #[test]
@@ -4321,7 +4421,7 @@ mod cmplog_companion_tests {
         let harness = harness(Some(companion_record(Some("ab".repeat(32)))));
         let error = require_cmplog_companion("parse", &harness, workspace.path()).unwrap_err();
         assert!(error.to_string().contains("missing"), "{error}");
-        assert!(error.to_string().contains("--cmplog"), "{error}");
+        assert_flags_only_in_remediation(&error.to_string());
     }
 
     #[test]
@@ -4332,6 +4432,18 @@ mod cmplog_companion_tests {
         let harness = harness(Some(companion_record(Some("ab".repeat(32)))));
         let error = require_cmplog_companion("parse", &harness, workspace.path()).unwrap_err();
         assert!(error.to_string().contains("stale or tampered"), "{error}");
+        assert_flags_only_in_remediation(&error.to_string());
+    }
+
+    #[test]
+    fn a_sanitizer_mismatch_keeps_its_flags_in_the_remediation() {
+        let error = super::sanitizer_mismatch(
+            "parse",
+            &harness(None),
+            EngineKind::AflPlusPlus,
+            Sanitizer::Undefined,
+        );
+        assert_flags_only_in_remediation(&error.to_string());
     }
 
     #[test]
@@ -5017,5 +5129,49 @@ mod cumulative_rate_tests {
             Some(100.0)
         );
         assert_eq!(rate.peak, Some(200.0));
+    }
+}
+
+#[cfg(test)]
+mod campaign_termination_tests {
+    use super::worse_termination;
+    use hf_core::runtime::CommandTermination::{Cancelled, Completed, TimedOut};
+
+    #[test]
+    fn a_timed_out_iteration_is_not_hidden_by_a_later_clean_one() {
+        assert_eq!(worse_termination(TimedOut, Completed), TimedOut);
+        assert_eq!(worse_termination(Completed, TimedOut), TimedOut);
+        assert_eq!(worse_termination(Completed, Completed), Completed);
+    }
+
+    #[test]
+    fn a_cancellation_outranks_every_other_ending() {
+        assert_eq!(worse_termination(TimedOut, Cancelled), Cancelled);
+        assert_eq!(worse_termination(Cancelled, Completed), Cancelled);
+    }
+}
+
+#[cfg(test)]
+mod campaign_failure_tests {
+    use super::CampaignFailure;
+    use hf_core::error::ClassifiedError;
+
+    #[test]
+    fn an_error_before_any_iteration_carries_no_work() {
+        let failure = CampaignFailure::from(ClassifiedError::Validation("no target".to_owned()));
+        assert_eq!(failure.iterations_run, 0);
+    }
+
+    #[test]
+    fn a_failure_prints_as_its_error_so_callers_keep_their_message() {
+        let failure = CampaignFailure {
+            error: ClassifiedError::Validation("triage failed".to_owned()),
+            iterations_run: 2,
+        };
+        assert_eq!(failure.to_string(), failure.error.to_string());
+        assert_eq!(
+            failure.into_error().to_string(),
+            "validation error: triage failed"
+        );
     }
 }

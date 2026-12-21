@@ -208,7 +208,10 @@ The configured lookback produces run-ID sets for:
 
 - `failed`: campaign runs durably `Failed` in the window;
 - `stalled`: campaigns with retained plateau, stale-stats, or explicit
-  managed-invocation evidence;
+  managed-invocation evidence. A campaign that ended `Done` is listed only
+  when it ended on its plateau (its final edge count did not exceed the
+  plateau's); one that outgrew the plateau, or whose stale-stats or
+  managed-invocation events were retained earlier, finished normally;
 - `interrupted`: campaign IDs recovered by the run journal; and
 - `unprocessed`: terminal harness-backed campaigns whose strict closeout view
   has pending or failed work. A kernel campaign retains no harness, closeout

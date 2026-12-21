@@ -240,8 +240,11 @@ impl ServiceContainer {
         }
 
         let signatures = |crashes: Vec<hf_core::crash::Crash>| {
+            // The rule SARIF and `DefectDojo` apply: a fault of the generated
+            // harness or a held crash is not a finding of the project.
             let mut list: Vec<String> = crashes
                 .into_iter()
+                .filter(crate::advisory::is_reportable)
                 .map(|crash| crash.stack_signature)
                 .collect();
             list.sort();
@@ -339,8 +342,13 @@ impl ServiceContainer {
                     .await?
             }
             PublishDestination::DefectDojo => {
-                self.publish_to_defectdojo(store, &comparison, &signatures)
-                    .await?
+                self.publish_to_defectdojo(
+                    store,
+                    std::path::Path::new(&head.project_root),
+                    &comparison,
+                    &signatures,
+                )
+                .await?
             }
         };
         Ok(PublishedComparison {
@@ -391,6 +399,7 @@ impl ServiceContainer {
     async fn publish_to_defectdojo(
         &self,
         store: &Store,
+        project: &std::path::Path,
         comparison: &RevisionComparisonView,
         signatures: &[&str],
     ) -> Result<Option<String>, ClassifiedError> {
@@ -409,20 +418,12 @@ impl ServiceContainer {
             ));
         }
         crate::defectdojo::findings_held(&crashes)?;
-        let findings = change_comparison_defectdojo_document(comparison, &crashes);
+        let findings = change_comparison_defectdojo_document(comparison, &crashes, Some(project));
         let client = crate::defectdojo::DefectDojoClient::from_config(&cfg, &token)?;
         let import = crate::defectdojo::ImportTarget {
-            product_name: cfg
-                .product_name
-                .clone()
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| "oxfuzz".to_owned()),
+            product_name: cfg.resolved_product_name(project),
             product_type_name: cfg.resolved_product_type(),
-            engagement_name: cfg
-                .engagement_name
-                .clone()
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| "Fuzzing".to_owned()),
+            engagement_name: cfg.resolved_engagement_name(),
             test_title: Some(format!(
                 "oxfuzz: findings observed only in head run {} compared with base {}",
                 comparison.head_run_id, comparison.base_run_id
@@ -659,10 +660,11 @@ fn comparison_issue_body(comparison: &RevisionComparisonView, signatures: &[&str
 pub fn change_comparison_defectdojo_document(
     comparison: &RevisionComparisonView,
     crashes: &[hf_core::crash::Crash],
+    project_root: Option<&std::path::Path>,
 ) -> serde_json::Value {
     use std::fmt::Write as _;
 
-    let mut document = crate::defectdojo::crashes_to_generic(crashes);
+    let mut document = crate::defectdojo::crashes_to_generic(crashes, project_root);
     let coverage = coverage_publication_text(comparison.coverage);
     if let Some(findings) = document["findings"].as_array_mut() {
         for finding in findings {

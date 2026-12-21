@@ -52,7 +52,6 @@ fn input(valid: bool, name: &ToolName) -> ToolInput {
         session_id: SessionId::new(),
         working_dir: None,
         additional_read_dirs: Vec::new(),
-        command_runner: None,
     }
 }
 

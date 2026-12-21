@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use hf_core::crash::{Crash, CrashKind, CrashOrigin, CrashSeverity};
+use hf_core::crash::{Crash, CrashKind, CrashSeverity};
 use hf_core::engine::{EngineKind, FuzzProgress};
 use hf_core::error::ClassifiedError;
 use hf_guardrails::Guardrails;
@@ -292,10 +292,7 @@ pub fn crashes_to_sarif(
         .count();
     let crashes: Vec<&Crash> = crashes
         .iter()
-        .filter(|crash| {
-            crash.origin != CrashOrigin::Harness
-                && !crate::finding_proof::held_for_usage_review(crash)
-        })
+        .filter(|crash| crate::advisory::is_reportable(crash))
         .collect();
 
     // Rule-level `security-severity` must reflect the MOST severe finding for a

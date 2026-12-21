@@ -22,6 +22,39 @@ pub(crate) struct InputFingerprint {
     pub request_sha256: String,
 }
 
+/// Manifests that make a sibling `target` directory a build-output directory.
+const TARGET_DIR_MANIFESTS: [&str; 4] =
+    ["Cargo.toml", "pom.xml", "build.gradle", "build.gradle.kts"];
+
+/// Whether the snapshot leaves out `entry`. `target` is build output only at
+/// the project top level or beside a manifest; deeper in a C tree it is an
+/// ordinary source directory.
+fn is_skipped_entry(entry: &ignore::DirEntry) -> bool {
+    let name = entry.file_name();
+    if [
+        ".git",
+        "node_modules",
+        "fuzz_workspace",
+        ".superpowers",
+        ".claude",
+        ".codex",
+    ]
+    .iter()
+    .any(|skipped| name == *skipped)
+    {
+        return true;
+    }
+    if name != "target" {
+        return false;
+    }
+    entry.depth() == 1
+        || entry.path().parent().is_some_and(|parent| {
+            TARGET_DIR_MANIFESTS
+                .iter()
+                .any(|manifest| parent.join(manifest).is_file())
+        })
+}
+
 pub(crate) fn capture(
     project: &Path,
     destination: Option<&Path>,
@@ -35,20 +68,7 @@ pub(crate) fn capture(
         .git_ignore(false)
         .git_global(false)
         .git_exclude(false)
-        .filter_entry(|entry| {
-            entry.depth() == 0
-                || ![
-                    ".git",
-                    "target",
-                    "node_modules",
-                    "fuzz_workspace",
-                    ".superpowers",
-                    ".claude",
-                    ".codex",
-                ]
-                .iter()
-                .any(|name| entry.file_name() == *name)
-        })
+        .filter_entry(|entry| entry.depth() == 0 || !is_skipped_entry(entry))
         .build();
     for entry in walk {
         let entry = entry.map_err(|e| invalid(e.to_string()))?;
@@ -120,6 +140,40 @@ mod tests {
         std::fs::write(root.path().join("build/config.h"), "#define FEATURE 0\n").unwrap();
         assert_ne!(capture(&project, None, 1024).unwrap(), first);
         assert!(capture(&project, None, 1).is_err());
+    }
+}
+
+#[cfg(test)]
+mod target_dir_tests {
+    use super::*;
+
+    #[test]
+    fn a_target_directory_is_skipped_only_as_build_output() {
+        let root = tempfile::tempdir().unwrap();
+        for (dir, file) in [
+            ("src/target", "keep.c"),
+            ("target", "top_level_output.o"),
+            ("crate/target", "cargo_output.o"),
+            ("src/node_modules", "package.js"),
+        ] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+            std::fs::write(root.path().join(dir).join(file), "x").unwrap();
+        }
+        std::fs::write(root.path().join("crate/Cargo.toml"), "[package]\n").unwrap();
+        let project = std::fs::canonicalize(root.path()).unwrap();
+
+        let files: Vec<String> = capture(&project, None, 4096).unwrap().into_keys().collect();
+
+        assert!(files.contains(&"src/target/keep.c".to_owned()), "{files:?}");
+        assert!(!files.iter().any(|f| f.starts_with("target/")), "{files:?}");
+        assert!(
+            !files.iter().any(|f| f.starts_with("crate/target/")),
+            "{files:?}"
+        );
+        assert!(
+            !files.iter().any(|f| f.contains("node_modules")),
+            "{files:?}"
+        );
     }
 }
 

@@ -208,12 +208,40 @@ impl CampaignStateStore {
     ///
     /// One campaign fire advances the target cursor once, while `iterations`
     /// charges every completed fuzz iteration and `elapsed` charges measured
-    /// wall-clock work. Failed campaign attempts never call this method. The
-    /// result of a forgotten campaign is returned but not kept.
+    /// wall-clock work. The result of a forgotten campaign is returned but
+    /// not kept.
     ///
     /// # Errors
     /// Returns an error without changing in-memory state if persistence fails.
     pub fn record_success(
+        &self,
+        id: &str,
+        iterations: usize,
+        elapsed: Duration,
+    ) -> Result<CampaignRuntimeState, StateFileError> {
+        self.charge(id, iterations, elapsed)
+    }
+
+    /// Record a campaign fire that fuzzed and then failed, atomically.
+    ///
+    /// The fuzzing was real work: its `iterations` and `elapsed` time are
+    /// charged to the budget as for a success, and the target cursor advances
+    /// once. A fire that failed before any fuzzing calls
+    /// [`Self::advance_cursor`] instead.
+    ///
+    /// # Errors
+    /// Returns an error without changing in-memory state if persistence fails.
+    pub fn record_failure_after_fuzzing(
+        &self,
+        id: &str,
+        iterations: usize,
+        elapsed: Duration,
+    ) -> Result<CampaignRuntimeState, StateFileError> {
+        self.charge(id, iterations, elapsed)
+    }
+
+    /// Advance the cursor once and charge one fire's fuzzing to the budget.
+    fn charge(
         &self,
         id: &str,
         iterations: usize,
@@ -252,8 +280,8 @@ impl CampaignStateStore {
 
     /// Advance the target-rotation cursor by one without charging fuzz progress.
     ///
-    /// Used on a failed or unrunnable fire (build failure, unparseable engine)
-    /// so a target that cannot run yields to the next target on the following
+    /// Used on a fire that failed before it fuzzed (build failure, unparseable
+    /// engine) so a target that cannot run yields to the next target on the following
     /// fire instead of pinning the cursor forever and starving the rotation.
     /// Unlike [`Self::record_success`], it leaves `runs_done`/`secs_done` intact
     /// so the budget only ever counts real work.
@@ -265,19 +293,28 @@ impl CampaignStateStore {
     }
 
     /// Drop a campaign's state transactionally. Results its in-flight runs
-    /// report afterwards are not recorded.
+    /// report afterwards are not recorded, even when this returns an error.
     ///
     /// # Errors
-    /// Returns an error without changing in-memory state if persistence fails.
+    /// Returns an error if persistence fails; the campaign's entry then stays
+    /// but is still marked forgotten.
     pub fn try_forget(&self, id: &str) -> Result<(), StateFileError> {
         let mut guard = self.lock();
+        // Marked before the write so that a failed write still stops late
+        // results from extending the entry that could not be removed.
+        guard.forgotten.insert(id.to_owned());
         let mut candidate = guard.clone();
         if candidate.states.remove(id).is_some() {
             atomic_write_json(&self.path, &candidate)?;
         }
-        candidate.forgotten.insert(id.to_owned());
         *guard = candidate;
         Ok(())
+    }
+
+    /// Whether this campaign was forgotten in this process.
+    #[must_use]
+    pub fn is_forgotten(&self, id: &str) -> bool {
+        self.lock().forgotten.contains(id)
     }
 
     /// The configured concurrency cap (never below 1).
@@ -448,6 +485,27 @@ mod tests {
             .unwrap();
         store.try_forget("s").unwrap();
         assert_eq!(store.snapshot("s"), CampaignRuntimeState::default());
+    }
+
+    #[test]
+    fn a_failed_forget_still_stops_late_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let store = CampaignStateStore::try_load(path.clone()).unwrap();
+        store
+            .record_success("s", 1, Duration::from_secs(30))
+            .unwrap();
+        // A directory in place of the file makes every write fail.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        store.try_forget("s").unwrap_err();
+        store
+            .record_success("s", 5, Duration::from_secs(30))
+            .expect("a late result of a forgotten campaign is dropped, not written");
+
+        assert_eq!(store.snapshot("s").runs_done, 1);
+        assert!(store.is_forgotten("s"));
     }
 
     #[test]

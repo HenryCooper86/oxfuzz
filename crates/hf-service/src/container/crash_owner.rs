@@ -76,6 +76,38 @@ impl ServiceContainer {
             .map(|_| ())
     }
 
+    /// The command that exports this crash's reproduction bundle, for a
+    /// tracker issue. `None` when the command cannot select it: `oxfuzz repro`
+    /// reads only the target's latest run, and a kernel run has no bundle.
+    ///
+    /// # Errors
+    /// Returns an error when the crash is unknown or owned by another project.
+    pub(crate) async fn issue_repro_command(
+        &self,
+        project: &Path,
+        crash_id: Uuid,
+    ) -> Result<Option<String>, ClassifiedError> {
+        let (crash, run, target) = self
+            .resolve_crash_owner_for_project(project, crash_id)
+            .await?;
+        if run.engine == hf_core::engine::EngineKind::Syzkaller {
+            return Ok(None);
+        }
+        let latest = self
+            .latest_run_record_for_target_id(project, target.id)
+            .await?;
+        if latest.map(|latest| latest.id) != Some(run.id) {
+            return Ok(None);
+        }
+        Ok(Some(crate::report::repro_command(
+            "<project>",
+            &target.symbol,
+            run.engine,
+            target.language,
+            crash.id,
+        )))
+    }
+
     #[cfg(any(feature = "triage-disposition", feature = "patch-to-proof"))]
     pub(crate) async fn crash_owner_for_project(
         &self,

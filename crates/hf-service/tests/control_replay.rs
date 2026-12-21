@@ -618,7 +618,7 @@ async fn an_input_independent_fault_sorts_after_findings_and_before_unattributed
 
 fn exported_counts(crash: &Crash, project: &Path) -> (usize, usize) {
     let sarif = hf_service::sarif::crashes_to_sarif(std::slice::from_ref(crash), "test", project);
-    let generic = hf_service::defectdojo::crashes_to_generic(std::slice::from_ref(crash));
+    let generic = hf_service::defectdojo::crashes_to_generic(std::slice::from_ref(crash), None);
     (
         sarif["runs"][0]["results"].as_array().unwrap().len(),
         generic["findings"].as_array().unwrap().len(),

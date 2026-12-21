@@ -289,6 +289,10 @@ struct Fixture {
 }
 
 async fn fixture(name: &str) -> Fixture {
+    fixture_for(name, EngineKind::LibFuzzer).await
+}
+
+async fn fixture_for(name: &str, engine: EngineKind) -> Fixture {
     let root = tempfile::tempdir().unwrap();
     common::install_managed_workspace("oxfuzz_crash_minimization_tests");
     let project = root.path().join(format!("{name}-{}", uuid::Uuid::new_v4()));
@@ -318,7 +322,7 @@ async fn fixture(name: &str) -> Fixture {
     let harness = hf_core::harness::Harness {
         id: uuid::Uuid::new_v4(),
         target_id: target.id,
-        engine: EngineKind::LibFuzzer,
+        engine,
         source: "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return n && d[0]; }".to_owned(),
         language: TargetLanguage::C,
         build_cmd: hf_core::harness::BuildCommand {
@@ -335,10 +339,10 @@ async fn fixture(name: &str) -> Fixture {
     };
     let mut run = hf_storage::RunRecord::new(
         project.to_string_lossy(),
-        EngineKind::LibFuzzer,
+        engine,
         Some(FuzzRunConfig {
             harness_id: harness.id,
-            engine: EngineKind::LibFuzzer,
+            engine,
             duration: Some(std::time::Duration::from_secs(1)),
             max_mem_mb: 512,
             max_cpus: 1,
@@ -376,7 +380,11 @@ async fn fixture(name: &str) -> Fixture {
         "docker-image-id-sha256:{}",
         hf_test_utils::immutable_test_image().unwrap().sha256()
     ));
-    let original = output_dir.join("crash-original");
+    let original = output_dir.join(if engine == EngineKind::Honggfuzz {
+        "SIGSEGV.PC.4f2a80.STACK.1a2b3c.CODE.1.ADDR.0.INSTR.mov"
+    } else {
+        "crash-original"
+    });
     std::fs::write(&original, b"crashing input that should become smaller").unwrap();
     let original = std::fs::canonicalize(original).unwrap();
 
@@ -400,6 +408,42 @@ async fn fixture(name: &str) -> Fixture {
         original,
         store,
     }
+}
+
+/// An engine with no minimizer still has its crash replayed, so the finding
+/// records how often it reproduces.
+#[tokio::test]
+async fn an_engine_without_a_minimizer_still_records_its_replays() {
+    let fixture = fixture_for("minimize-honggfuzz", EngineKind::Honggfuzz).await;
+    let runtime = Arc::new(MinimizeRuntime::new(MinimizeOutcome::Success));
+    let service =
+        ServiceContainer::new(runtime.clone(), None).with_store(Arc::clone(&fixture.store));
+
+    service
+        .triage_run(
+            &fixture.project,
+            &fixture.target.symbol,
+            fixture.run.id,
+            hf_service::AiPolicy::Off,
+        )
+        .await
+        .unwrap();
+
+    let persisted = fixture
+        .store
+        .list_crashes_by_run(fixture.run.id)
+        .await
+        .unwrap();
+    assert_eq!(persisted.len(), 1);
+    assert!(!persisted[0].minimized);
+    assert_eq!(persisted[0].input_path, fixture.original);
+    let evidence = persisted[0]
+        .reproduction
+        .as_ref()
+        .expect("replays recorded");
+    assert_eq!(evidence.original.len(), 3);
+    assert_eq!(evidence.candidate_input, evidence.original_input);
+    assert!(runtime.minimize_options.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

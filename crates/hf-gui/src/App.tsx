@@ -368,9 +368,9 @@ function AppInner() {
 
               {/* Observation panels -- hidden while DefectDojo is embedded so it
                   gets the full content width. */}
-              {!defectDojoActive && showDiag && <PanelShell title="Diagnostics"><DiagnosticsPanel /></PanelShell>}
-              {!defectDojoActive && showObs && <PanelShell title="Observability"><ObservabilityPanel /></PanelShell>}
-              {!defectDojoActive && showInfo && <PanelShell title="Info"><InfoPanel /></PanelShell>}
+              {!defectDojoActive && showDiag && <PanelShell><DiagnosticsPanel /></PanelShell>}
+              {!defectDojoActive && showObs && <PanelShell><ObservabilityPanel /></PanelShell>}
+              {!defectDojoActive && showInfo && <PanelShell><InfoPanel /></PanelShell>}
 
               {/* Progress sidebar (rightmost) */}
               {!defectDojoActive && showProgress && <ProgressPanel />}
@@ -462,9 +462,9 @@ export default function App() {
   );
 }
 
-function PanelShell({ children }: { title: string; children: React.ReactNode }) {
+function PanelShell({ children }: { children: React.ReactNode }) {
   return (
-    <div className="hf-side-panel" style={{ width: "320px", animation: "fadeIn 0.15s ease" }}>
+    <div className="hf-side-panel" style={{ width: "clamp(220px, 30vw, 320px)", animation: "fadeIn 0.15s ease" }}>
       {children}
     </div>
   );

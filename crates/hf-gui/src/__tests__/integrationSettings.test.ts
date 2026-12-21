@@ -112,6 +112,18 @@ describe("typed integration settings", () => {
     });
   });
 
+  it("never sends compose files from the browser, where the server refuses them", () => {
+    const dojo = defectDojoDraftFromPublic(dojoPublic);
+    dojo.lifecycle.compose_files = {
+      ...dojo.lifecycle.compose_files,
+      change: "replace",
+      replacement: "/safe/compose.yml",
+    };
+
+    expect(defectDojoPatchFromDraft(dojo, { composeFiles: false }).lifecycle).not.toHaveProperty("compose_files");
+    expect(defectDojoPatchFromDraft(dojo, { composeFiles: true }).lifecycle).toHaveProperty("compose_files");
+  });
+
   it("keeps hidden legacy paths opaque and never sends a redaction marker", () => {
     const dojo = defectDojoDraftFromPublic({
       ...dojoPublic,

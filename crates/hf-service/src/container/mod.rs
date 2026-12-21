@@ -873,11 +873,11 @@ pub struct ServiceContainer {
     run_journal: Arc<crate::recovery::RunJournal>,
     #[cfg(feature = "semgrep-enrichment")]
     pub(crate) semgrep: Arc<crate::semgrep::SemgrepCoordinator>,
+    #[cfg(feature = "clang-analysis")]
+    pub(crate) clang: Arc<clang_analysis::ClangCoordinator>,
     /// Cancellation tokens for in-flight fuzz runs, keyed by run id. A run
     /// registers its token on start and removes it on completion;
     /// [`Self::request_run_cancel`] fires the token to stop the run cooperatively.
-    #[cfg(feature = "clang-analysis")]
-    pub(crate) clang: Arc<clang_analysis::ClangCoordinator>,
     active_runs: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, CancellationToken>>>,
     #[cfg(feature = "campaign-health")]
     campaign_telemetry: Arc<health_monitor::RunTelemetryRegistry>,
@@ -2081,7 +2081,8 @@ pub struct CampaignOutcome {
     /// `None` when no iteration's engine reported a hang count.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hangs: Option<u64>,
-    /// Why the final campaign iteration stopped.
+    /// The most severe way any iteration stopped: cancelled, then timed out,
+    /// then completed.
     pub termination: hf_core::runtime::CommandTermination,
     /// When the campaign plateaued on coverage without finding a crash, the
     /// result of the automatic targeted-refinement *proposal*. The refined
@@ -2122,6 +2123,8 @@ pub struct RegressionResult {
     /// True if the input still triggers a crash (a regression / unfixed bug).
     pub still_crashes: bool,
     /// Whether the sandbox replay completed; this does not verify a patch.
+    /// `false` also for a crash whose input could not be checked at all, which
+    /// the summary says.
     pub verified: bool,
     /// A short trace/summary line from the replay.
     pub summary: String,

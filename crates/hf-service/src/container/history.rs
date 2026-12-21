@@ -102,20 +102,27 @@ impl ServiceContainer {
             .ok_or_else(|| ClassifiedError::Validation(format!("run '{run_id}' not found")))
     }
 
-    async fn ensure_run_is_not_qualification(
+    async fn run_is_qualification_evidence(
         &self,
         store: &Store,
         run_id: Uuid,
-    ) -> Result<(), ClassifiedError> {
-        let referenced = store
+    ) -> Result<bool, ClassifiedError> {
+        Ok(store
             .list_all_harnesses()
             .await
             .map_err(|error| ClassifiedError::Storage(error.to_string()))?
             .into_iter()
             .any(|harness| {
                 harness.smoke_run.as_ref().and_then(|smoke| smoke.run_id) == Some(run_id)
-            });
-        if referenced {
+            }))
+    }
+
+    async fn ensure_run_is_not_qualification(
+        &self,
+        store: &Store,
+        run_id: Uuid,
+    ) -> Result<(), ClassifiedError> {
+        if self.run_is_qualification_evidence(store, run_id).await? {
             return Err(ClassifiedError::Validation(format!(
                 "run {run_id} is retained harness qualification evidence"
             )));
@@ -528,18 +535,25 @@ impl ServiceContainer {
 
     /// Clear every persisted run and the crashes it produced (Run History).
     ///
+    /// A run that is active or is a harness's qualification evidence is kept,
+    /// and the outcome names it and says why.
+    ///
     /// # Errors
     /// Returns a typed retention refusal or the existing classified failure.
-    pub async fn clear_all_runs(&self) -> Result<(), crate::RunHistoryError> {
+    pub async fn clear_all_runs(&self) -> Result<crate::RunClearOutcome, crate::RunHistoryError> {
         let _workspace_operation = self.acquire_workspace_operation().await?;
         self.clear_all_runs_locked().await
     }
 
-    /// Clear terminal runs and their retained evidence for one project.
+    /// Clear the runs of one project, keeping what [`Self::clear_all_runs`]
+    /// keeps.
     ///
     /// # Errors
     /// Returns a typed retention refusal or the existing classified failure.
-    pub async fn clear_project_runs(&self, project: &Path) -> Result<(), crate::RunHistoryError> {
+    pub async fn clear_project_runs(
+        &self,
+        project: &Path,
+    ) -> Result<crate::RunClearOutcome, crate::RunHistoryError> {
         let _workspace_operation = self.acquire_workspace_operation().await?;
         let store = self
             .store
@@ -553,17 +567,12 @@ impl ServiceContainer {
             .into_iter()
             .filter(|run| stored_project_matches(Path::new(&run.project_root), &identity))
             .collect();
-        let evidence_roots = self.run_clear_evidence_roots(store, &runs).await?;
-        let run_ids: Vec<_> = runs.iter().map(|run| run.id).collect();
-        remove_run_evidence_roots(evidence_roots)?;
-        store
-            .clear_runs_by_id(&run_ids)
-            .await
-            .map_err(|error| crate::RunHistoryError::clearing(&error))?;
-        Ok(())
+        self.clear_runs_locked(store, runs, false).await
     }
 
-    async fn clear_all_runs_locked(&self) -> Result<(), crate::RunHistoryError> {
+    async fn clear_all_runs_locked(
+        &self,
+    ) -> Result<crate::RunClearOutcome, crate::RunHistoryError> {
         let store = self
             .store
             .as_ref()
@@ -572,13 +581,59 @@ impl ServiceContainer {
             .list_runs(None)
             .await
             .map_err(|error| ClassifiedError::Storage(error.to_string()))?;
-        let evidence_roots = self.run_clear_evidence_roots(store, &runs).await?;
+        self.clear_runs_locked(store, runs, true).await
+    }
+
+    async fn clear_runs_locked(
+        &self,
+        store: &Store,
+        runs: Vec<RunRecord>,
+        every_project: bool,
+    ) -> Result<crate::RunClearOutcome, crate::RunHistoryError> {
+        let (deletable, kept) = self.split_kept_runs(store, runs).await?;
+        let evidence_roots = self.run_clear_evidence_roots(store, &deletable).await?;
+        let run_ids: Vec<_> = deletable.iter().map(|run| run.id).collect();
         remove_run_evidence_roots(evidence_roots)?;
-        store
-            .clear_all_runs()
-            .await
-            .map_err(|error| crate::RunHistoryError::clearing(&error))?;
-        Ok(())
+        // The whole-table clear also drops crash rows no run owns, so it
+        // stays the path whenever nothing has to be kept.
+        let cleared = if every_project && kept.is_empty() {
+            store.clear_all_runs().await
+        } else {
+            store.clear_runs_by_id(&run_ids).await
+        };
+        cleared.map_err(|error| crate::RunHistoryError::clearing(&error))?;
+        Ok(crate::RunClearOutcome {
+            cleared: run_ids.len(),
+            kept,
+        })
+    }
+
+    /// Separate the runs a clear may delete from those it must leave.
+    async fn split_kept_runs(
+        &self,
+        store: &Store,
+        runs: Vec<RunRecord>,
+    ) -> Result<(Vec<RunRecord>, Vec<crate::KeptRun>), crate::RunHistoryError> {
+        let active = self.active_run_ids();
+        let mut deletable = Vec::with_capacity(runs.len());
+        let mut kept = Vec::new();
+        for run in runs {
+            let reason = if !run_has_crash_evidence(run.status) || active.contains(&run.id) {
+                Some(crate::KeptRunReason::Active)
+            } else if self.run_is_qualification_evidence(store, run.id).await? {
+                Some(crate::KeptRunReason::QualificationEvidence)
+            } else {
+                None
+            };
+            match reason {
+                Some(reason) => kept.push(crate::KeptRun {
+                    run_id: run.id,
+                    reason,
+                }),
+                None => deletable.push(run),
+            }
+        }
+        Ok((deletable, kept))
     }
 
     async fn run_clear_evidence_roots(
@@ -586,17 +641,8 @@ impl ServiceContainer {
         store: &Store,
         runs: &[RunRecord],
     ) -> Result<Vec<PathBuf>, crate::RunHistoryError> {
-        if runs.iter().any(|run| {
-            !run_has_crash_evidence(run.status) || self.active_run_ids().contains(&run.id)
-        }) {
-            return Err(ClassifiedError::Validation(
-                "run history contains an active run and cannot be cleared".to_owned(),
-            )
-            .into());
-        }
         let mut evidence_roots = Vec::new();
         for run in runs {
-            self.ensure_run_is_not_qualification(store, run.id).await?;
             if let Some(root) = self.run_evidence_root_locked(store, run).await? {
                 evidence_roots.push(root);
             }

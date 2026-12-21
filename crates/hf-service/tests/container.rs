@@ -173,6 +173,11 @@ fn stored_harness(target_id: uuid::Uuid, symbol: &str) -> hf_core::harness::Harn
     }
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    format!("{:x}", sha2::Sha256::digest(bytes))
+}
+
 fn stored_run(
     project: &std::path::Path,
     harness_id: uuid::Uuid,
@@ -2029,6 +2034,41 @@ async fn run_deletion_rejects_live_and_qualification_records() {
 }
 
 #[tokio::test]
+async fn clearing_runs_keeps_qualification_evidence_and_deletes_the_rest() {
+    isolate_workspace();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("partial-clear-project");
+    std::fs::create_dir_all(&project).unwrap();
+    let store = Arc::new(
+        hf_storage::Store::connect(dir.path().join("partial.db"))
+            .await
+            .unwrap(),
+    );
+    let target = stored_target(&project, "parse_partial");
+    let mut harness = stored_harness(target.id, &target.symbol);
+    store
+        .upsert_target(&target, chrono::Utc::now())
+        .await
+        .unwrap();
+    let qualification = stored_run(&project, harness.id, chrono::Utc::now());
+    let ordinary = stored_run(&project, harness.id, chrono::Utc::now());
+    harness.smoke_run.as_mut().unwrap().run_id = Some(qualification.id);
+    store.upsert_harness(&harness).await.unwrap();
+    store.insert_run(&qualification).await.unwrap();
+    store.insert_run(&ordinary).await.unwrap();
+    let container = ServiceContainer::new(Arc::new(hf_runtime::StubRuntime), None)
+        .with_store(Arc::clone(&store));
+
+    let outcome = container.clear_all_runs().await.unwrap();
+
+    assert_eq!(outcome.cleared, 1);
+    assert_eq!(outcome.kept.len(), 1);
+    assert_eq!(outcome.kept[0].run_id, qualification.id);
+    assert!(store.get_run(ordinary.id).await.unwrap().is_none());
+    assert!(store.get_run(qualification.id).await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn verify_regressions_replays_stored_crash_inputs() {
     use std::fs;
     isolate_workspace();
@@ -2795,8 +2835,26 @@ async fn target_scoped_exports_include_cancelled_run_and_ignore_newer_other_targ
 
     let target_a = stored_target(&project, "parse_a");
     let target_b = stored_target(&project, "parse_b");
-    let harness_a = stored_harness(target_a.id, &target_a.symbol);
+    let mut harness_a = stored_harness(target_a.id, &target_a.symbol);
     let harness_b = stored_harness(target_b.id, &target_b.symbol);
+    // The regression replay below runs only a smoke-qualified build: target
+    // A's workspace holds the build its smoke run recorded.
+    let mut smoke_a = stored_run(
+        &project,
+        harness_a.id,
+        chrono::Utc::now() - chrono::Duration::minutes(5),
+    );
+    smoke_a.harness_rev = Some(sha256_hex(harness_a.source.as_bytes()));
+    smoke_a.binary_rev = Some(sha256_hex(b"binary"));
+    harness_a.smoke_run = Some(hf_core::harness::SmokeRunSummary {
+        duration_secs: 60,
+        execs_per_sec: 10.0,
+        crashes: 0,
+        passed: true,
+        source_sha256: smoke_a.harness_rev.clone(),
+        binary_sha256: smoke_a.binary_rev.clone(),
+        run_id: Some(smoke_a.id),
+    });
     let mut run_a = stored_run(
         &project,
         harness_a.id,
@@ -2816,6 +2874,8 @@ async fn target_scoped_exports_include_cancelled_run_and_ignore_newer_other_targ
     std::fs::create_dir_all(workspace_a.join("out")).unwrap();
     std::fs::create_dir_all(workspace_b.join("out")).unwrap();
     std::fs::write(workspace_a.join("fuzz_parse_a"), b"binary").unwrap();
+    std::fs::write(workspace_a.join("harness.source"), &harness_a.source).unwrap();
+    std::fs::write(workspace_a.join("harness.active"), harness_a.id.to_string()).unwrap();
     let input_a = workspace_a.join("out").join("crash-TARGET_A");
     let input_b = workspace_b.join("out").join("crash-TARGET_B");
     std::fs::write(&input_a, b"target-a-input").unwrap();
@@ -2835,6 +2895,11 @@ async fn target_scoped_exports_include_cancelled_run_and_ignore_newer_other_targ
         .unwrap();
     store.upsert_harness(&harness_a).await.unwrap();
     store.upsert_harness(&harness_b).await.unwrap();
+    store.insert_run(&smoke_a).await.unwrap();
+    store
+        .set_run_harness_source(smoke_a.id, &harness_a.source)
+        .await
+        .unwrap();
     store.insert_run(&run_a).await.unwrap();
     store.insert_run(&run_b).await.unwrap();
     store.insert_run(&run_a_inflight).await.unwrap();
@@ -3417,6 +3482,44 @@ async fn exports_of_an_untriaged_crashing_run_refuse_and_name_triage() {
     store.insert_run(&clean).await.unwrap();
     let sarif = container.export_sarif(&project, "parse").await.unwrap();
     assert!(sarif.contains("\"results\": []"), "{sarif}");
+}
+
+/// A latest run whose only crash is a defect of the generated harness has no
+/// finding to alert on: the webhook is neither configured nor called.
+#[cfg(feature = "crash-alerts")]
+#[tokio::test]
+async fn a_crash_alert_does_not_count_a_harness_defect() {
+    isolate_workspace();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("alert_project");
+    std::fs::create_dir_all(&project).unwrap();
+    let store = Arc::new(
+        hf_storage::Store::connect(dir.path().join("runs.db"))
+            .await
+            .unwrap(),
+    );
+    let container = ServiceContainer::new(Arc::new(hf_runtime::StubRuntime), None)
+        .with_store(Arc::clone(&store));
+    let target = stored_target(&project, "parse");
+    let harness = stored_harness(target.id, &target.symbol);
+    let mut run = stored_run(&project, harness.id, chrono::Utc::now());
+    run.crash_count = Some(1);
+    let mut crash = stored_crash(run.id, target.id, "harness");
+    crash.origin = hf_core::crash::CrashOrigin::Harness;
+    store
+        .upsert_target(&target, chrono::Utc::now())
+        .await
+        .unwrap();
+    store.upsert_harness(&harness).await.unwrap();
+    store.insert_run(&run).await.unwrap();
+    store.upsert_crash(&crash).await.unwrap();
+
+    // No webhook is configured here: an attempt to send would fail instead.
+    let reported = container
+        .notify_latest_run(&project, "parse")
+        .await
+        .expect("nothing reportable, so nothing is sent");
+    assert_eq!(reported, 0);
 }
 
 /// Reading cached coverage never creates a target workspace. The Discover

@@ -1,7 +1,9 @@
 //! Crash classification: parse sanitizer/engine logs into kind + signature.
 
 use hf_core::crash::CrashKind;
+use regex::Regex;
 use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
 
 /// The line a sandbox replay appends when the target was killed at the
 /// sandbox memory limit (exit 137) without printing a sanitizer report. A
@@ -91,6 +93,11 @@ const LEAK_FRAMES: usize = 4;
 fn own_signature(log: &str, kind: CrashKind) -> Option<String> {
     if kind == CrashKind::Leak {
         return leak_signature(log);
+    }
+    if kind == CrashKind::Other {
+        if let Some(failure) = go_test_failure(log) {
+            return Some(sign_frames(kind, &failure.identity()));
+        }
     }
     abort_frames(log, SIGNATURE_FRAMES).map(|frames| sign_frames(kind, &frames))
 }
@@ -264,6 +271,7 @@ pub fn looks_like_crash(log: &str) -> bool {
         || l.contains("uncaught python exception")
         || l.contains("== java exception:")
         || log.lines().any(|line| jazzer_js_report(line).is_some())
+        || go_test_failure(log).is_some()
 }
 
 /// Jazzer's startup note for each bug-detector class it loads. The classes
@@ -298,6 +306,11 @@ fn detect_kind(log: &str) -> CrashKind {
     // not a native SEGV.
     if !sanitizer_headline && reports_panic(&lower) {
         return CrashKind::Panic;
+    }
+    // A Go fuzz test that failed without panicking reported in its own words;
+    // a message that happens to say "abort" or "segv" names no signal.
+    if !sanitizer_headline && go_test_failure(log).is_some() {
+        return CrashKind::Other;
     }
     // Each sanitizer is keyed on the name it writes about itself, never on a
     // token that can appear anywhere in the log. `-fsanitize=address,undefined`
@@ -366,16 +379,30 @@ fn reports_undefined_behavior(lower: &str) -> bool {
 /// `panicked at`, or a Python/Atheris uncaught exception. Distinct from a native
 /// abort so a Go/Python crash is not misfiled as `Abort`/`Segv`/`Other`.
 fn reports_panic(lower: &str) -> bool {
-    lower.lines().any(|raw| {
-        let line = raw.trim_start();
-        line.starts_with("panic:")
-            || is_go_test_panic_line(line)
-            || line.contains("panicked at")
-            || line.contains("uncaught python exception")
-            || line.starts_with("traceback (most recent call last)")
-            || line.starts_with(&JAVA_EXCEPTION_MARK.to_ascii_lowercase())
-            || jazzer_js_report(line).is_some()
-    })
+    go_fatal_error(lower).is_some()
+        || lower.lines().any(|raw| {
+            let line = raw.trim_start();
+            line.starts_with("panic:")
+                || is_go_test_panic_line(line)
+                || line.contains("panicked at")
+                || line.contains("uncaught python exception")
+                || line.starts_with("traceback (most recent call last)")
+                || line.starts_with(&JAVA_EXCEPTION_MARK.to_ascii_lowercase())
+                || jazzer_js_report(line).is_some()
+        })
+}
+
+/// The line with which the Go runtime ends a process it cannot recover
+/// (`fatal error: concurrent map writes`, a deadlock, a stack overflow),
+/// which it follows with the goroutine stacks. Nothing panics, so the log has
+/// no `panic:` line; a compiler's `fatal error:` comes with no goroutines.
+fn go_fatal_error(log: &str) -> Option<&str> {
+    if !log.contains("goroutine ") {
+        return None;
+    }
+    log.lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("fatal error: "))
 }
 
 /// What Jazzer.js prints after its process mark when a fuzz callback ended
@@ -419,13 +446,83 @@ fn is_go_test_panic_line(line: &str) -> bool {
     })
 }
 
+/// A Go fuzz test that `go test` reports as failed: its name, and what each
+/// `t.Error` or `t.Fatal` call reported (`file.go:<line>`, message).
+///
+/// A test fails this way when the property it checks does not hold for an
+/// input. Nothing panics, so the log has no `panic:` line and no stack, and
+/// the finding was dropped as "the replay did not crash".
+struct GoTestFailure<'a> {
+    test: &'a str,
+    reports: Vec<(&'a str, &'a str)>,
+}
+
+impl GoTestFailure<'_> {
+    /// What identifies the failure across runs: the test and where it
+    /// reported. The messages are left out, since they print the input.
+    fn identity(&self) -> Vec<String> {
+        std::iter::once(self.test)
+            .chain(self.reports.iter().map(|(position, _)| *position))
+            .take(SIGNATURE_FRAMES + 1)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn summary(&self) -> String {
+        match self.reports.first() {
+            Some((position, message)) => {
+                format!("Go fuzz test {} failed: {position}: {message}", self.test)
+            }
+            None => format!("Go fuzz test {} failed", self.test),
+        }
+    }
+}
+
+/// The failed Go fuzz test `log` reports, if it reports one. Only a test
+/// `go test` runs as a fuzz test counts: a failing `Test...` function says
+/// nothing about an input.
+fn go_test_failure(log: &str) -> Option<GoTestFailure<'_>> {
+    let mut failure: Option<GoTestFailure<'_>> = None;
+    for line in log.lines() {
+        let line = line.trim();
+        if let Some(failed) = line.strip_prefix("--- FAIL: ") {
+            let test = failed.split([' ', '/']).next().unwrap_or(failed);
+            if failure.is_none() && hf_core::go_fuzz_test::is_fuzz_test_name(test) {
+                failure = Some(GoTestFailure {
+                    test,
+                    reports: Vec::new(),
+                });
+            }
+            continue;
+        }
+        if let (Some(failure), Some(report)) = (failure.as_mut(), go_test_report(line)) {
+            failure.reports.push(report);
+        }
+    }
+    failure
+}
+
+/// A line a Go test wrote through `t.Log`, `t.Error` or `t.Fatal`:
+/// `<file>.go:<line>: <message>`.
+fn go_test_report(line: &str) -> Option<(&str, &str)> {
+    let (position, message) = line.split_once(": ")?;
+    let (file, number) = position.rsplit_once(".go:")?;
+    (!file.is_empty()
+        && !file.contains(' ')
+        && !number.is_empty()
+        && number.bytes().all(|byte| byte.is_ascii_digit()))
+    .then_some((position, message.trim()))
+}
+
 /// Pick the frame extractor matching the log's runtime: Go stack traces and
 /// Python tracebacks use their own frame formats (not sanitizer `#N` frames), so
 /// without language-aware extraction they would yield an empty signature and
 /// every distinct Go/Python crash would route through dedup's "keep all" path.
 fn extract_frames(log: &str, n: usize) -> Vec<String> {
     let lower = log.to_ascii_lowercase();
-    if lower.contains("goroutine ") && lower.contains("panic:") {
+    if lower.contains("goroutine ")
+        && (lower.contains("panic:") || go_fatal_error(&lower).is_some())
+    {
         return extract_go_frames(log, n);
     }
     if lower.contains("traceback (most recent call last)") {
@@ -758,6 +855,48 @@ const ATHERIS_EXCEPTION_MARK: &str = "=== Uncaught Python exception: ===";
 const HONGGFUZZ_DESCRIPTION_FIELD: &str = "DESCRIPTION:";
 
 fn extract_summary(log: &str, kind: CrashKind) -> String {
+    clean_summary(&summary_line(log, kind))
+}
+
+/// Characters of a stored summary: it is a finding's title in reports.
+const MAX_SUMMARY_CHARS: usize = 200;
+
+/// A summary as a finding stores and titles it: the program wrote it, so
+/// control characters are blanked, a sandbox path is named below the project
+/// as a frame is (the run's id would make one bug read differently on every
+/// run), and its length is capped on a character boundary.
+fn clean_summary(summary: &str) -> String {
+    static RETAINED: OnceLock<Regex> = OnceLock::new();
+    static MOUNT: OnceLock<Regex> = OnceLock::new();
+    let retained = RETAINED.get_or_init(|| {
+        Regex::new(&format!(
+            "{}runs/[^/\\s]+/input{}",
+            regex::escape(WORKSPACE_MOUNT),
+            regex::escape(RETAINED_SOURCES_MARK)
+        ))
+        .expect("pattern is a compile-time constant")
+    });
+    let mount = MOUNT.get_or_init(|| {
+        Regex::new(&format!(
+            "(^|[^A-Za-z0-9_.]){}",
+            regex::escape(WORKSPACE_MOUNT)
+        ))
+        .expect("pattern is a compile-time constant")
+    });
+    let blanked: String = summary
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let relative = retained.replace_all(&blanked, "");
+    let relative = mount.replace_all(&relative, "$1");
+    let trimmed = relative.trim();
+    match trimmed.char_indices().nth(MAX_SUMMARY_CHARS) {
+        Some((end, _)) => trimmed[..end].trim_end().to_owned(),
+        None => trimmed.to_owned(),
+    }
+}
+
+fn summary_line(log: &str, kind: CrashKind) -> String {
     // libFuzzer's resource limits are reported as its own error, not a
     // sanitizer's; name them instead of falling through to "Other".
     if let Some(detail) = log.lines().find_map(|line| {
@@ -776,6 +915,11 @@ fn extract_summary(log: &str, kind: CrashKind) -> String {
             format!("out of memory: {detail}")
         };
     }
+    if kind == CrashKind::Other {
+        if let Some(failure) = go_test_failure(log) {
+            return failure.summary();
+        }
+    }
     if kind == CrashKind::Panic {
         // A Go panic leads with `panic: <message>`; a Python traceback ends with
         // the exception line (`ExcType: <message>`), which is the last non-empty
@@ -790,6 +934,9 @@ fn extract_summary(log: &str, kind: CrashKind) -> String {
                     return trimmed[at..].to_owned();
                 }
             }
+        }
+        if let Some(fatal) = go_fatal_error(log) {
+            return fatal.to_owned();
         }
         // Jazzer names the exception on its marker line.
         if let Some(exception) = log
@@ -834,6 +981,9 @@ fn extract_summary(log: &str, kind: CrashKind) -> String {
     {
         return description.to_owned();
     }
+    if let Some(line) = sanitizer_headline(log) {
+        return asan_headline(line.trim()).to_owned();
+    }
     for line in log.lines() {
         let lower = line.to_ascii_lowercase();
         if lower.contains("error")
@@ -846,6 +996,15 @@ fn extract_summary(log: &str, kind: CrashKind) -> String {
         }
     }
     format!("{kind:?} crash detected")
+}
+
+/// The line of a sanitizer's own report that names the fault, which a log of
+/// the target's other output may print after an unrelated `error` line.
+fn sanitizer_headline(log: &str) -> Option<&str> {
+    log.lines().find(|line| {
+        let lower = line.to_ascii_lowercase();
+        has_sanitizer_headline(&lower) || lower.contains("runtime error:")
+    })
 }
 
 /// An `ASan` headline without the process id and the registers of the one
@@ -1141,6 +1300,70 @@ FAIL
         assert!(super::is_go_test_panic_line("testing.go:1927: panic: boom"));
     }
 
+    /// What `go test` prints when a fuzz test fails through `t.Errorf`: no
+    /// panic and no stack, only the position of the call that reported.
+    const GO_FUZZ_ASSERTION: &str = "\
+fuzz: elapsed: 0s, gathering baseline coverage: 0/3 completed
+fuzz: minimizing 38-byte failing input file
+--- FAIL: FuzzReverse (0.02s)
+    --- FAIL: FuzzReverse (0.00s)
+        reverse_test.go:33: Reverse produced invalid UTF-8 string \"\\x9c\\xdd\"
+
+    Failing input written to testdata/fuzz/FuzzReverse/af69258a12129d6c
+    To re-run:
+    go test -run=FuzzReverse/af69258a12129d6c
+FAIL
+exit status 1
+";
+
+    #[test]
+    fn a_go_fuzz_test_failed_by_an_assertion_is_a_finding_signed_by_where_it_reported() {
+        assert!(super::looks_like_crash(GO_FUZZ_ASSERTION));
+        let (kind, signature, summary) = super::classify(GO_FUZZ_ASSERTION);
+        assert_eq!(kind, CrashKind::Other, "nothing panicked or faulted");
+        assert_eq!(
+            summary,
+            "Go fuzz test FuzzReverse failed: reverse_test.go:33: Reverse produced invalid \
+             UTF-8 string \"\\x9c\\xdd\""
+        );
+        assert!(!signature.is_empty());
+        // A replay names the input in the subtest and prints other bytes.
+        let replay = "--- FAIL: FuzzReverse (0.00s)\n    \
+                      --- FAIL: FuzzReverse/af69258a12129d6c (0.00s)\n        \
+                      reverse_test.go:33: Reverse produced invalid UTF-8 string \"\\xff\"\n\
+                      FAIL\n";
+        assert_eq!(super::classify(replay).1, signature);
+        // The same test failing at another check is another finding.
+        let elsewhere = GO_FUZZ_ASSERTION.replace("reverse_test.go:33", "reverse_test.go:41");
+        assert_ne!(super::classify(&elsewhere).1, signature);
+    }
+
+    #[test]
+    fn a_go_fuzz_test_failure_is_read_from_the_test_not_from_words_in_its_message() {
+        let aborted = GO_FUZZ_ASSERTION.replace(
+            "Reverse produced invalid UTF-8 string",
+            "decoder aborted after SEGV-like sanitizer state",
+        );
+        assert_eq!(super::classify(&aborted).0, CrashKind::Other);
+        // A test that failed with no message is still a failure.
+        let silent =
+            "--- FAIL: FuzzReverse (0.00s)\n    --- FAIL: FuzzReverse/seed#0 (0.00s)\nFAIL\n";
+        assert!(super::looks_like_crash(silent));
+        let (kind, signature, summary) = super::classify(silent);
+        assert_eq!(kind, CrashKind::Other);
+        assert_eq!(summary, "Go fuzz test FuzzReverse failed");
+        assert!(!signature.is_empty());
+        // A passing run and a failing ordinary test are not fuzz findings.
+        assert!(!super::looks_like_crash(
+            "PASS\nok  \texample.com/x\t0.012s\n"
+        ));
+        assert!(!super::looks_like_crash(
+            "--- FAIL: TestSetup (0.00s)\n    setup_test.go:9: no fixture\nFAIL\n"
+        ));
+        // A panic inside a fuzz test stays a panic.
+        assert_eq!(super::classify(GO_FUZZ_FAILURE).0, CrashKind::Panic);
+    }
+
     #[test]
     fn frameless_classified_crashes_are_not_deduped() {
         use crate::dedup::dedup;
@@ -1218,6 +1441,41 @@ FAIL
             summary.starts_with("panic:"),
             "summary is the panic line: {summary}"
         );
+    }
+
+    /// The Go runtime ends a process it cannot recover (`concurrent map
+    /// writes`, a deadlock, a stack overflow) with `fatal error:` and the
+    /// goroutine stacks, and `go test` then reports the fuzz test as failed.
+    /// The stack tells two such faults in one test apart; the test's name
+    /// does not.
+    #[test]
+    fn a_go_fatal_error_is_signed_by_its_stack_not_by_the_fuzz_test_alone() {
+        let log = |function: &str| {
+            format!(
+                "fatal error: concurrent map writes\n\n\
+                 goroutine 21 [running]:\n\
+                 example.com/kv.{function}(0xc0000b4000)\n\t/src/kv.go:42 +0x1d\n\
+                 example.com/kv.FuzzStore.func1(0xc0000a2000)\n\t/src/kv_test.go:10 +0x40\n\
+                 --- FAIL: FuzzStore (0.31s)\n\
+                 \x20   fuzzing process hung or terminated unexpectedly: exit status 2\n"
+            )
+        };
+        let (kind, put, summary) = classify(&log("put"));
+        let (_, drop, _) = classify(&log("drop"));
+        assert_eq!(kind, CrashKind::Panic, "a runtime fault, as a panic is");
+        assert!(!put.is_empty());
+        assert_ne!(put, drop, "two faults in one fuzz test are two findings");
+        assert!(summary.contains("concurrent map writes"), "{summary}");
+    }
+
+    #[test]
+    fn a_go_test_that_only_begins_with_fuzz_is_not_a_fuzz_test() {
+        let log = "--- FAIL: Fuzzy (0.00s)\n    fuzzy_test.go:9: boom\n";
+        let (_, _, summary) = classify(log);
+        assert!(!summary.contains("Go fuzz test"), "{summary}");
+        let named_fuzz = "--- FAIL: Fuzz (0.00s)\n    fuzz_test.go:9: boom\n";
+        let (_, _, summary) = classify(named_fuzz);
+        assert!(summary.contains("Go fuzz test Fuzz failed"), "{summary}");
     }
 
     #[test]
@@ -1310,11 +1568,17 @@ FAIL
         // The generated harness stays out, wherever the script is installed.
         for harness in [
             "/src/harness.py",
+            "/work/harness.py",
             "/work/runs/7d0c/input/harness",
+            "/work/runs/7d0c/input/harness.py",
             "/work/fuzz_parse",
         ] {
             assert!(super::extract_python_frames(&traceback(harness, 12), 3).is_empty());
         }
+        // A `harness.py` the project ships is the code under test.
+        assert!(
+            !super::extract_python_frames(&traceback("/work/pkg/harness.py", 12), 3).is_empty()
+        );
     }
 
     /// Captured from Jazzer 0.30.0 in sandbox image 0.2.3.
@@ -1643,6 +1907,38 @@ SUMMARY: MemorySanitizer: use-of-uninitialized-value /work/msan.c:9:7 in parse
             summary,
             "==14==WARNING: MemorySanitizer: use-of-uninitialized-value"
         );
+    }
+
+    #[test]
+    fn an_error_line_before_the_sanitizer_report_is_not_the_summary() {
+        let log = "error: invalid header\n\
+==7==ERROR: AddressSanitizer: heap-use-after-free on address 0x1 at pc 0x2 bp 0x3 sp 0x4\n\
+    #0 0x2 in parse /work/a.c:9:7\n\
+    #1 0x3 in LLVMFuzzerTestOneInput /work/a.c:13:5\n";
+        let (kind, _, summary) = classify(log);
+        assert_eq!(kind, CrashKind::Asan);
+        assert!(
+            summary.starts_with("AddressSanitizer: heap-use-after-free"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn a_managed_summary_is_cleaned_of_control_bytes_run_paths_and_length() {
+        let log = "Traceback (most recent call last):\n  File \"/work/a.py\", line 3, in f\n\
+ValueError: bad entry \u{1b}[31mx\u{0}\r in /work/runs/1234-abcd/input/source-context/pkg/x.js and /work/y.js\n";
+        let (_, _, summary) = classify(log);
+        assert_eq!(
+            summary,
+            "ValueError: bad entry  [31mx   in pkg/x.js and y.js"
+        );
+        let lengthy = format!(
+            "{}\nValueError: {}\n",
+            "Traceback (most recent call last):\n  File \"/work/a.py\", line 3, in f",
+            "\u{e9}".repeat(500)
+        );
+        let (_, _, summary) = classify(&lengthy);
+        assert_eq!(summary.chars().count(), 200);
     }
 
     #[test]

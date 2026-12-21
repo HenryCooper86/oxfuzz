@@ -17,7 +17,10 @@ use async_trait::async_trait;
 use hf_core::engine::EngineKind;
 use hf_core::error::ClassifiedError;
 use hf_core::harness::{BuildCommand, Harness, HarnessStatus};
-use hf_core::runtime::{CommandResult, CommandTermination, ResourceLimits, RuntimeAdapter};
+use hf_core::runtime::{
+    CommandResult, CommandTermination, ImmutableImageReference, ResourceLimits, RuntimeAdapter,
+    SandboxOptions,
+};
 use hf_core::target::{
     InputSurface, Sanitizer, SourceLocation, TargetCandidate, TargetKind, TargetLanguage,
 };
@@ -231,6 +234,15 @@ struct ScriptedRuntime {
     /// Every command the runtime was handed, in order.
     commands: Mutex<Vec<Vec<String>>>,
     explores: Mutex<usize>,
+    /// The first exploration also leaves, beside its solutions, a link to a
+    /// host file and a file larger than the driver can read.
+    hostile_output: bool,
+    /// The time limit of every exploration, in order.
+    explore_limits: Mutex<Vec<u64>>,
+    /// The sandbox options of every exploration, in order.
+    explore_options: Mutex<Vec<SandboxOptions>>,
+    /// The sandbox options of the instrumented build.
+    build_options: Mutex<Option<SandboxOptions>>,
 }
 
 impl ScriptedRuntime {
@@ -242,7 +254,24 @@ impl ScriptedRuntime {
             cwds: Mutex::new(Vec::new()),
             commands: Mutex::new(Vec::new()),
             explores: Mutex::new(0),
+            hostile_output: false,
+            explore_limits: Mutex::new(Vec::new()),
+            explore_options: Mutex::new(Vec::new()),
+            build_options: Mutex::new(None),
         }
+    }
+
+    fn with_hostile_output(mut self) -> Self {
+        self.hostile_output = true;
+        self
+    }
+
+    fn explore_limits(&self) -> Vec<u64> {
+        self.explore_limits.lock().unwrap().clone()
+    }
+
+    fn explore_options(&self) -> Vec<SandboxOptions> {
+        self.explore_options.lock().unwrap().clone()
     }
 
     fn solving(mut self, solved: Vec<Vec<u8>>) -> Self {
@@ -309,6 +338,10 @@ impl RuntimeAdapter for ScriptedRuntime {
             tokio::time::sleep(self.build_delay).await;
             return Ok(completed(cwd));
         }
+        self.explore_limits
+            .lock()
+            .unwrap()
+            .push(limits.max_duration_secs);
         let first = {
             let mut explores = self.explores.lock().unwrap();
             *explores += 1;
@@ -326,9 +359,42 @@ impl RuntimeAdapter for ScriptedRuntime {
             for (index, bytes) in self.solved_on_first_explore.iter().enumerate() {
                 std::fs::write(out.join(format!("solved{index}")), bytes).unwrap();
             }
+            if self.hostile_output {
+                let host_file =
+                    std::env::temp_dir().join(format!("oxfuzz-concolic-host-{}", Uuid::new_v4()));
+                std::fs::write(&host_file, b"a host secret").unwrap();
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&host_file, out.join("linked")).unwrap();
+                std::fs::write(out.join("oversized"), vec![b'x'; (1 << 20) + 1]).unwrap();
+            }
         }
         tokio::time::sleep(self.explore_delay).await;
         Ok(completed(cwd))
+    }
+
+    async fn resolve_image_reference(
+        &self,
+        _image: &str,
+    ) -> Result<Option<ImmutableImageReference>, ClassifiedError> {
+        Ok(Some(hf_test_utils::immutable_test_image()?))
+    }
+
+    async fn run_command_opts(
+        &self,
+        cmd: &[String],
+        cwd: &Path,
+        limits: &ResourceLimits,
+        opts: &SandboxOptions,
+    ) -> Result<CommandResult, ClassifiedError> {
+        if cmd.iter().any(|arg| arg.contains("symcc ")) {
+            *self.build_options.lock().unwrap() = Some(opts.clone());
+        } else if cmd
+            .first()
+            .is_some_and(|program| program == "./concolic_target")
+        {
+            self.explore_options.lock().unwrap().push(opts.clone());
+        }
+        self.run_command(cmd, cwd, limits).await
     }
 
     async fn write_file(&self, _path: &Path, _content: &str) -> Result<(), ClassifiedError> {
@@ -722,4 +788,109 @@ async fn a_malicious_staged_filename_is_quoted_not_executed() {
         !fixture.workspace.join("pwned.c").exists(),
         "the payload must never execute"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 9. The exploration runs the promoted build, not a writable workspace
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn exploration_sees_the_workspace_read_only_and_writes_only_its_output() {
+    // Exploration executes the instrumented harness and project code. Like
+    // every other execution, it sees the workspace read-only, may write only
+    // the solver's output directory, and runs the image the runtime resolved.
+    let fixture = Fixture::new("read_only_explore", &[b"AAAA"])
+        .await
+        .with_promoted_harness()
+        .await;
+    let runtime = Arc::new(ScriptedRuntime::new());
+    let container = fixture.container(Arc::clone(&runtime) as Arc<dyn RuntimeAdapter>);
+
+    container
+        .corpus_concolic(&fixture.project, "parse_packet")
+        .await
+        .expect("the pass ran");
+
+    let pinned = Some(
+        hf_test_utils::immutable_test_image()
+            .unwrap()
+            .reference()
+            .to_owned(),
+    );
+    let build = runtime.build_options.lock().unwrap().clone().unwrap();
+    assert_eq!(build.image, pinned, "the build runs the resolved image");
+    let calls = runtime.explore_options();
+    assert_eq!(calls.len(), 1);
+    let options = &calls[0];
+    assert!(options.workspace_read_only);
+    assert_eq!(options.image, pinned);
+    let writable: Vec<_> = options
+        .extra_mounts
+        .iter()
+        .filter(|mount| !mount.read_only)
+        .map(|mount| (mount.host_path.clone(), mount.container_path.clone()))
+        .collect();
+    assert_eq!(
+        writable,
+        [(
+            fixture.workspace.join("concolic-out"),
+            "/work/concolic-out".to_owned()
+        )]
+    );
+}
+
+#[tokio::test]
+async fn the_last_input_does_not_run_past_the_pass_deadline() {
+    // The per-input timeout (5 s) is longer than the whole pass (1 s): an
+    // input started inside the pass gets only the time the pass has left.
+    let fixture = Fixture::new("per_input_budget", &[b"AAAA"])
+        .await
+        .with_promoted_harness()
+        .await;
+    let runtime = Arc::new(ScriptedRuntime::new());
+    let container = fixture.container(Arc::clone(&runtime) as Arc<dyn RuntimeAdapter>);
+
+    container
+        .corpus_concolic(&fixture.project, "parse_packet")
+        .await
+        .expect("the pass ran");
+
+    let limits = runtime.explore_limits();
+    assert_eq!(limits.len(), 1);
+    assert!(
+        limits[0] <= 1,
+        "an input may not outlast the pass: {}",
+        limits[0]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn solved_inputs_are_regular_files_of_bounded_size_never_links() {
+    // The output directory is written by the program under exploration. A
+    // link it leaves there is not followed to a host file, and a file larger
+    // than the driver reads is not loaded.
+    let fixture = Fixture::new("hostile_output", &[b"AAAA"])
+        .await
+        .with_promoted_harness()
+        .await;
+    let runtime = Arc::new(
+        ScriptedRuntime::new()
+            .solving(vec![b"solved".to_vec()])
+            .with_hostile_output(),
+    );
+    let container = fixture.container(Arc::clone(&runtime) as Arc<dyn RuntimeAdapter>);
+
+    let outcome = container
+        .corpus_concolic(&fixture.project, "parse_packet")
+        .await
+        .expect("the pass ran");
+
+    assert_eq!(outcome.inputs_solved, 1, "only the regular, bounded file");
+    let corpus: Vec<Vec<u8>> = std::fs::read_dir(fixture.corpus_dir())
+        .unwrap()
+        .map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
+        .collect();
+    assert!(!corpus.iter().any(|bytes| bytes == b"a host secret"));
+    assert!(!corpus.iter().any(|bytes| bytes.len() > 1 << 20));
 }

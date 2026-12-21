@@ -14,7 +14,7 @@
 
 use std::fmt::Write as _;
 
-use hf_core::crash::{Crash, CrashOrigin};
+use hf_core::crash::Crash;
 use hf_core::error::ClassifiedError;
 use serde::{Deserialize, Serialize};
 
@@ -110,6 +110,34 @@ impl DefectDojoConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_PRODUCT_TYPE)
+            .to_owned()
+    }
+
+    /// The configured product name, or the project's directory name (the full
+    /// path when it has none) so projects stay in separate products.
+    #[must_use]
+    pub fn resolved_product_name(&self, project: &std::path::Path) -> String {
+        if let Some(name) = self
+            .product_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+        {
+            return name.to_owned();
+        }
+        project
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| project.to_string_lossy().into_owned())
+    }
+
+    /// The configured engagement name, or `Fuzzing` when unset or blank.
+    #[must_use]
+    pub fn resolved_engagement_name(&self) -> String {
+        self.engagement_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or("Fuzzing")
             .to_owned()
     }
 }
@@ -269,37 +297,43 @@ fn cwe_int(crash: &Crash) -> Option<u32> {
         .ok()
 }
 
-fn finding_title(crash: &Crash) -> String {
+fn finding_title(crash: &Crash, project_root: Option<&std::path::Path>) -> String {
+    let public = |text: &str| crate::advisory::public_text_in(text, crash, project_root);
     if let Some(br) = &crash.bug_report {
         if !br.title.trim().is_empty() {
-            return br.title.clone();
+            return public(&br.title);
         }
     }
     if !crash.summary.trim().is_empty() {
-        return crash.summary.clone();
+        return public(&crash.summary);
     }
     format!("{:?} crash", crash.kind)
 }
 
-fn finding_description(crash: &Crash) -> String {
+fn finding_description(crash: &Crash, project_root: Option<&std::path::Path>) -> String {
+    let public = |text: &str| crate::advisory::public_text_in(text, crash, project_root);
     let mut d = String::new();
     if let Some(br) = &crash.bug_report {
         if !br.summary.trim().is_empty() {
-            d.push_str(br.summary.trim());
+            d.push_str(&public(br.summary.trim()));
             d.push_str("\n\n");
         }
         if !br.repro_steps.trim().is_empty() {
-            let _ = write!(d, "## Reproduction\n{}\n\n", br.repro_steps.trim());
+            let _ = write!(d, "## Reproduction\n{}\n\n", public(br.repro_steps.trim()));
         }
         if !br.stack.trim().is_empty() {
-            let _ = write!(d, "## Stack\n```\n{}\n```\n", br.stack.trim());
+            let _ = write!(d, "## Stack\n```\n{}\n```\n", public(br.stack.trim()));
         }
     } else if !crash.summary.trim().is_empty() {
-        d.push_str(crash.summary.trim());
+        d.push_str(&public(crash.summary.trim()));
     }
     if let Some(casr) = &crash.casr {
         if !casr.stack.is_empty() {
-            let _ = write!(d, "\n## CASR stack\n```\n{}\n```", casr.stack.join("\n"));
+            let _ = write!(
+                d,
+                "\n## CASR stack\n```\n{}\n```",
+                public(&casr.stack.join("\n"))
+            );
         }
     }
     if d.trim().is_empty() {
@@ -310,7 +344,7 @@ fn finding_description(crash: &Crash) -> String {
 
 /// Map one triaged crash to a `DefectDojo` Generic Findings Import finding.
 #[must_use]
-pub fn finding_for(crash: &Crash) -> serde_json::Value {
+pub fn finding_for(crash: &Crash, project_root: Option<&std::path::Path>) -> serde_json::Value {
     use serde_json::json;
 
     let score = security_severity(crash);
@@ -321,8 +355,8 @@ pub fn finding_for(crash: &Crash) -> serde_json::Value {
         .or_else(|| stack_location(crash));
 
     let mut f = json!({
-        "title": finding_title(crash),
-        "description": finding_description(crash),
+        "title": finding_title(crash, project_root),
+        "description": finding_description(crash, project_root),
         "severity": severity_bucket(score),
         "cvssv3_score": score,
         // The stack signature is the dedup key: reimport-scan collapses re-found
@@ -350,10 +384,10 @@ pub fn finding_for(crash: &Crash) -> serde_json::Value {
     }
     if let Some(br) = &crash.bug_report {
         if let Some(fix) = br.suggested_fix.as_ref().filter(|s| !s.trim().is_empty()) {
-            f["mitigation"] = json!(fix);
+            f["mitigation"] = json!(crate::advisory::public_text_in(fix, crash, project_root));
         }
         if let Some(rc) = br.root_cause.as_ref().filter(|s| !s.trim().is_empty()) {
-            f["impact"] = json!(rc);
+            f["impact"] = json!(crate::advisory::public_text_in(rc, crash, project_root));
         }
     }
     f
@@ -361,7 +395,10 @@ pub fn finding_for(crash: &Crash) -> serde_json::Value {
 
 /// Render triaged crashes as a `DefectDojo` Generic Findings Import document.
 #[must_use]
-pub fn crashes_to_generic(crashes: &[Crash]) -> serde_json::Value {
+pub fn crashes_to_generic(
+    crashes: &[Crash],
+    project_root: Option<&std::path::Path>,
+) -> serde_json::Value {
     // A `DefectDojo` finding asserts a defect in the product under test. A fault
     // whose root frame is the generated harness is a harness bug to fix, not a
     // finding to file against the project, so it is dropped here rather than at
@@ -371,11 +408,8 @@ pub fn crashes_to_generic(crashes: &[Crash]) -> serde_json::Value {
     serde_json::json!({
         "findings": crashes
             .iter()
-            .filter(|crash| {
-                crash.origin != CrashOrigin::Harness
-                    && !crate::finding_proof::held_for_usage_review(crash)
-            })
-            .map(finding_for)
+            .filter(|crash| crate::advisory::is_reportable(crash))
+            .map(|crash| finding_for(crash, project_root))
             .collect::<Vec<_>>(),
     })
 }
@@ -392,12 +426,7 @@ pub fn findings_held(crashes: &[Crash]) -> Result<usize, ClassifiedError> {
         .iter()
         .filter(|crash| crate::finding_proof::held_for_usage_review(crash))
         .count();
-    if !crashes.is_empty()
-        && crashes.iter().all(|crash| {
-            crash.origin == CrashOrigin::Harness
-                || crate::finding_proof::held_for_usage_review(crash)
-        })
-    {
+    if !crashes.is_empty() && !crashes.iter().any(crate::advisory::is_reportable) {
         return Err(ClassifiedError::Validation(if held > 0 {
             format!(
                 "{held} finding(s) are held for a harness usage review; repair the harness or \
@@ -623,7 +652,7 @@ impl DefectDojoClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hf_core::crash::{BugReport, CasrReport, CrashKind, CrashSeverity};
+    use hf_core::crash::{BugReport, CasrReport, CrashKind, CrashOrigin, CrashSeverity};
     use std::path::PathBuf;
     use uuid::Uuid;
 
@@ -660,6 +689,23 @@ mod tests {
             reimport: true,
             lifecycle: LifecycleConfig::default(),
         }
+    }
+
+    #[test]
+    fn product_name_falls_back_to_the_project_and_engagement_to_fuzzing() {
+        let mut cfg = cfg_with_product_type(None);
+        cfg.product_name = None;
+        cfg.engagement_name = Some("  ".to_owned());
+        assert_eq!(
+            cfg.resolved_product_name(std::path::Path::new("/work/libpng")),
+            "libpng"
+        );
+        assert_eq!(cfg.resolved_engagement_name(), "Fuzzing");
+        cfg.product_name = Some("Shared".to_owned());
+        assert_eq!(
+            cfg.resolved_product_name(std::path::Path::new("/work/libpng")),
+            "Shared"
+        );
     }
 
     #[test]
@@ -709,7 +755,7 @@ mod tests {
         // fault inside the generated harness is not one.
         let mut harness_crash = base_crash();
         harness_crash.origin = CrashOrigin::Harness;
-        let document = crashes_to_generic(&[base_crash(), harness_crash]);
+        let document = crashes_to_generic(&[base_crash(), harness_crash], None);
         let findings = document["findings"].as_array().expect("findings array");
         assert_eq!(findings.len(), 1, "harness defect leaked: {document}");
     }
@@ -734,7 +780,7 @@ mod tests {
                 stack: vec![],
                 cluster: None,
             });
-            finding_for(&crash)
+            finding_for(&crash, None)
         };
         let sandbox = located("/work/src/parse.c:42:7");
         assert_eq!(sandbox["file_path"], "src/parse.c");
@@ -753,7 +799,7 @@ mod tests {
         let mut crash = base_crash();
         crash.casr = None;
         crash.fault = hf_crash::fault_facts(log);
-        let finding = finding_for(&crash);
+        let finding = finding_for(&crash, None);
         assert_eq!(finding["file_path"], "example_library.py");
         assert_eq!(finding["line"], 19);
     }
@@ -779,7 +825,7 @@ mod tests {
             stack: vec!["#0 parse".to_owned(), "#1 main".to_owned()],
             cluster: Some(3),
         });
-        let f = finding_for(&crash);
+        let f = finding_for(&crash, None);
         assert_eq!(f["severity"], "Critical");
         // heap-buffer-overflow(write) -> CWE-787 -> 787.
         assert_eq!(f["cwe"], 787);
@@ -804,7 +850,7 @@ mod tests {
             root_cause: Some("Missing bounds check on len".to_owned()),
             suggested_fix: Some("--- a/parse.c\n+++ b/parse.c".to_owned()),
         });
-        let f = finding_for(&crash);
+        let f = finding_for(&crash, None);
         assert_eq!(f["title"], "OOB write in parse_value");
         assert_eq!(f["mitigation"], "--- a/parse.c\n+++ b/parse.c");
         assert_eq!(f["impact"], "Missing bounds check on len");
@@ -815,12 +861,41 @@ mod tests {
     }
 
     #[test]
+    fn outbound_text_does_not_name_the_project_root() {
+        let root = std::path::Path::new("/Users/someone/projects/libwidget");
+        let mut crash = base_crash();
+        crash.summary = "overflow at /Users/someone/projects/libwidget/src/a.c:3".to_owned();
+        crash.bug_report = Some(BugReport {
+            title: "overflow at /Users/someone/projects/libwidget/src/a.c".to_owned(),
+            summary: "see /Users/someone/projects/libwidget/src/a.c".to_owned(),
+            repro_steps: "run on /Users/someone/projects/libwidget/in".to_owned(),
+            stack: "#0 f /Users/someone/projects/libwidget/src/a.c:3".to_owned(),
+            severity_guess: "high".to_owned(),
+            root_cause: Some("bad bound in /Users/someone/projects/libwidget/src/a.c".to_owned()),
+            suggested_fix: Some("--- /Users/someone/projects/libwidget/src/a.c".to_owned()),
+        });
+        crash.casr = Some(CasrReport {
+            severity: CrashSeverity::Exploitable,
+            severity_short: "heap-buffer-overflow(write)".to_owned(),
+            crashline: "src/a.c:3:1".to_owned(),
+            stack: vec!["#0 f /Users/someone/projects/libwidget/src/a.c:3".to_owned()],
+            cluster: None,
+        });
+
+        let finding = finding_for(&crash, Some(root));
+
+        let text = finding.to_string();
+        assert!(!text.contains("/Users/someone"), "{text}");
+        assert!(text.contains("src/a.c"), "the file is still named: {text}");
+    }
+
+    #[test]
     fn title_falls_back_to_summary_then_kind() {
-        let f = finding_for(&base_crash());
+        let f = finding_for(&base_crash(), None);
         assert_eq!(f["title"], "heap overflow in parse");
         let mut bare = base_crash();
         bare.summary = String::new();
-        assert_eq!(finding_for(&bare)["title"], "Asan crash");
+        assert_eq!(finding_for(&bare, None)["title"], "Asan crash");
     }
 
     #[test]
@@ -829,13 +904,13 @@ mod tests {
         crash.kind = CrashKind::Other;
         crash.summary = "weird".to_owned();
         // CrashKind::Other with no CASR -> CWE-noinfo -> no integer cwe.
-        let f = finding_for(&crash);
+        let f = finding_for(&crash, None);
         assert!(f.get("cwe").is_none());
     }
 
     #[test]
     fn crashes_to_generic_wraps_findings_array() {
-        let doc = crashes_to_generic(&[base_crash(), base_crash()]);
+        let doc = crashes_to_generic(&[base_crash(), base_crash()], None);
         assert_eq!(doc["findings"].as_array().unwrap().len(), 2);
     }
 

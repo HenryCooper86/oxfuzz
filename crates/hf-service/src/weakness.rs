@@ -243,7 +243,8 @@ pub fn classify(crash: &Crash) -> WeaknessClass {
         })
 }
 
-/// The weakness behind a signal `AddressSanitizer` handled and reported as
+/// The weakness behind the error class an `AddressSanitizer` finding without a
+/// CASR report names, or behind a signal it handled and reported as
 /// `<SIGNAL> on unknown address`. The sanitizer measured no memory error in
 /// that case, so the kind's default (an out-of-bounds write) does not apply:
 /// an `abort()` is a reachable assertion, not memory corruption.
@@ -252,7 +253,8 @@ fn from_handled_signal(crash: &Crash) -> Option<WeaknessClass> {
         return None;
     }
     let fault: &FaultFacts = crash.fault.as_ref()?;
-    match fault.class.to_ascii_lowercase().as_str() {
+    let class = fault.class.to_ascii_lowercase();
+    match class.as_str() {
         "abrt" => Some(WeaknessClass::ReachableAssertion),
         "fpe" => Some(WeaknessClass::DivideByZero),
         "segv" | "bus" if fault.near_null => Some(WeaknessClass::NullDereference),
@@ -260,7 +262,17 @@ fn from_handled_signal(crash: &Crash) -> Option<WeaknessClass> {
             FaultAccess::Read => WeaknessClass::OutOfBoundsRead,
             FaultAccess::Write => WeaknessClass::OutOfBoundsWrite,
         }),
-        _ => None,
+        // A finding without a CASR report still names its error class
+        // (`heap-use-after-free`, `double-free`); CASR writes the direction
+        // of an overflow as a suffix, which the sanitizer gives separately.
+        _ => {
+            let direction = match fault.access {
+                Some(FaultAccess::Read) => "(read)",
+                Some(FaultAccess::Write) => "(write)",
+                None => "",
+            };
+            from_short_description(&format!("{class}{direction}"))
+        }
     }
 }
 
@@ -393,6 +405,7 @@ fn from_short_description(short: &str) -> Option<WeaknessClass> {
     } else if has("stack-use-after-return") || has("stack-use-after-scope") {
         W::StackAddressEscape
     } else if has("buffer-overflow")
+        || has("buffer-underflow")
         || has("container-overflow")
         || has("out-of-bounds")
         || has("index-out-of-bounds")
@@ -616,8 +629,8 @@ const fn english(class: WeaknessClass) -> Guidance {
         W::UncaughtException => (
             "A runtime panic or uncaught exception terminates the process: a denial of service.",
             &[
-                "Handle the error the panic reports (index, unwrap, type assertion) and return it to the caller.",
-                "Validate input before operations that panic on invalid values.",
+                "Handle the failure the panic or exception reports (an out-of-range index, a missing key, a failed conversion) and return an error to the caller.",
+                "Validate input before operations that panic or throw on invalid values.",
             ],
         ),
         W::PathTraversal => (
@@ -865,8 +878,8 @@ const fn chinese(class: WeaknessClass) -> Guidance {
         W::UncaughtException => (
             "运行时 panic 或未捕获的异常使进程终止：拒绝服务。",
             &[
-                "处理 panic 报告的错误（索引、unwrap、类型断言），并将其返回给调用方。",
-                "在会因非法值而 panic 的操作之前校验输入。",
+                "处理 panic 或异常报告的失败（索引越界、键不存在、转换失败），并向调用方返回错误。",
+                "在会因非法值而 panic 或抛出异常的操作之前校验输入。",
             ],
         ),
         W::PathTraversal => (

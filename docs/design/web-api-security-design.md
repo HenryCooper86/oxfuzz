@@ -186,7 +186,11 @@ with configured-state booleans. An omitted protected patch field means preserve;
 replacement and clearing are explicit operations. The service performs the
 merge, semantic validation, and atomic private-file write. Generic raw browser
 writes are rejected for these sections, preventing a redacted read from becoming
-a destructive write.
+a destructive write. The REST PATCH refuses any replacement or clearing
+of `lifecycle.compose_files`: `POST /defectdojo/start` hands those paths to
+`docker compose up` on the host, and a compose file can bind-mount the host or
+run privileged containers, so only the desktop app or the config file sets
+them. The browser GUI shows them read-only and never sends them.
 
 Potentially path-shaped Compose project and repository values use a public
 `configured`/optional-`value` state. Absolute legacy values produce no value and
@@ -219,13 +223,28 @@ blanket `cancel_all_runs` operation, preventing one client from stopping an
 unrelated operator's campaign.
 
 SSE uses a bounded broadcast channel. Oversized events are rejected before
-enqueueing. A slow subscriber receives a `stream:lagged` event with the number
+enqueueing. Events are not passed through the section 4 response redaction:
+`GET /events` sends each event's JSON as its producer built it, to
+authenticated subscribers only. Run events carry the run's absolute
+`project_root`, which the browser keys run output by, so redacting them by
+key would break that. Free text also reaches the stream unredacted: build and
+repair output lines (`fuzz:log`), chat turn steps including tool results
+(`chat:event`), approval prompt reasons, and campaign progress. Provider
+credentials travel in request headers and are not part of any event payload. A slow subscriber receives a `stream:lagged` event with the number
 of dropped messages, then continues from the channel's current position. The
 web transport exposes only channels with production producers: run progress,
-run lifecycle, stream lag, and (token mode only) chat approval prompts. Run progress and lifecycle events always carry
+run lifecycle, stream lag, scheduled-campaign crash notices (`campaign:crash`,
+only for projects under an approved root), and (token mode only) chat approval prompts. Run progress and lifecycle events always carry
 the service-owned run id. The service emits `running` before execution and
 exactly one terminal lifecycle event (`done`, `failed`, or `cancelled`) after
 the background task returns.
+
+Some routes have no desktop command because the desktop shell reads the same
+data another way; they stay as scripting interfaces: `POST /agents/read` (one
+agent definition, as `POST /skills/read` does for skills), `GET /config/sections`
+(the names `POST /config/read` accepts), `GET /providers/status` (pool health
+and freeze state), and `POST /automotive/diff-captures` (the desktop-only capture
+diff). `POST /issues/export` is also served at the legacy `POST /gitlab/issue`.
 
 Every `ClassifiedError` crosses the HTTP boundary through one mapping:
 validation is `400`, harness/engine execution rejection is `422`, provider

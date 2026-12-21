@@ -63,6 +63,10 @@ fn semantic_class(kind: CrashKind, log: &str) -> Option<String> {
                 "new-delete-type-mismatch",
                 "use-after-poison",
                 "container-overflow",
+                "heap-buffer-underflow",
+                "stack-buffer-underflow",
+                "global-buffer-underflow",
+                "allocation-size-too-big",
                 "stack-overflow",
                 "segv",
                 "abrt",
@@ -195,7 +199,7 @@ fn describes_casr_classification(
 ) -> bool {
     let access = hf_crash::access_violation(&casr.severity_short);
     let class = match casr.severity_short.as_str() {
-        _ if access.is_some() => "segv",
+        _ if access.is_some() || hf_crash::control_flow_violation(&casr.severity_short) => "segv",
         "AbortSignal" => "sigabrt",
         "memory-leaks" => "memory-leak",
         short => short.split('(').next().unwrap_or(short),
@@ -233,10 +237,15 @@ fn reference_identity(crash: &Crash, evidence: &CrashReproduction) -> Option<Ref
         .casr
         .as_ref()
         .and_then(|casr| hf_crash::access_violation(&casr.severity_short));
-    // The stored kind of an access violation only restates CASR's class, which
-    // was compared above: `Segv`, or `Other` in a row an earlier release wrote,
+    // The stored kind of an access violation or a control-flow fault only
+    // restates CASR's class, which was compared above: `Segv`, or `Other` in a row an earlier release wrote,
     // where the kind of the log is the sanitizer that caught the signal.
-    let same_kind = access.is_some() || identity.kind == crash.kind;
+    let signal = access.is_some()
+        || crash
+            .casr
+            .as_ref()
+            .is_some_and(|casr| hf_crash::control_flow_violation(&casr.severity_short));
+    let same_kind = signal || identity.kind == crash.kind;
     if !classified_alike || !same_kind || !origin_agrees(crash.origin, identity.origin) {
         return None;
     }
@@ -1125,9 +1134,50 @@ mod tests {
             assert_eq!(assessment.original_matches, 0, "{log}");
             assert_eq!(measured_reproduction(&crash), Some(false), "{log}");
         }
-        // A violation that names no direction has none to compare.
-        let other = address_fault("CallAv", WILD_WRITE_LOG, WILD_WRITE_LOG);
+        // A control-flow fault names no direction, so another class of fault
+        // at the same line does not confirm it.
+        let other = address_fault("CallAv", overflow.as_str(), overflow.as_str());
         assert!(!assessed(&other).confirmed);
+    }
+
+    /// CASR's control-flow classes are signals, like the pair above, with no
+    /// direction: the sanitizer reports them as `SEGV` and the replays agree.
+    #[test]
+    fn a_control_flow_fault_is_confirmed_by_the_signal_of_its_log() {
+        let log = WILD_WRITE_LOG
+            .replace(
+                "==398==The signal is caused by a WRITE memory access.\n",
+                "",
+            )
+            .replace("0xaae69b668311dd60", "0x4141414141414141");
+        for short in [
+            "CallAv",
+            "CallAvNearNull",
+            "ReturnAv",
+            "BranchAv",
+            "SegFaultOnPc",
+        ] {
+            let crash = address_fault(short, &log, &log);
+            assert_eq!(crash.kind, CrashKind::Segv, "{short}");
+            let assessment = assessed(&crash);
+            assert!(assessment.confirmed, "{short}: {}", assessment.reason);
+            assert_eq!(measured_reproduction(&crash), Some(true), "{short}");
+        }
+    }
+
+    /// `ASan` names a read before the start of a buffer an underflow, and
+    /// `kind_from_short` files CASR's name for it under `Asan`.
+    #[test]
+    fn a_buffer_underflow_is_confirmed_by_replays_that_report_it() {
+        let log = CASR_LOG.replace("heap-buffer-overflow", "stack-buffer-underflow");
+        let mut crash = casr_finding(Some(&log), &log);
+        "stack-buffer-underflow(read)".clone_into(&mut crash.casr.as_mut().unwrap().severity_short);
+        assert_eq!(
+            crash.kind,
+            hf_crash::kind_from_short("stack-buffer-underflow(read)")
+        );
+        let assessment = assessed(&crash);
+        assert!(assessment.confirmed, "{}", assessment.reason);
     }
 
     /// An abort as libFuzzer reports it: its own handler comes first, so the

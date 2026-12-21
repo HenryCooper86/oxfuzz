@@ -327,6 +327,36 @@ async fn a_regression_threshold_that_is_not_a_percentage_is_refused() {
 }
 
 #[tokio::test]
+async fn a_harness_defect_seen_only_in_the_head_run_is_not_a_finding() {
+    let fixture = fixture().await;
+    let store = fixture.container.store().expect("fixture store");
+    let mut head_crashes = store.list_crashes_by_run(fixture.head_run).await.unwrap();
+    let mut harness_fault = head_crashes.remove(0);
+    harness_fault.id = Uuid::new_v4();
+    harness_fault.stack_signature = "harness-only".to_owned();
+    harness_fault.origin = CrashOrigin::Harness;
+    store.upsert_crash(&harness_fault).await.unwrap();
+
+    let view = fixture
+        .container
+        .compare_revisions(RevisionComparisonRequest {
+            base_run_id: fixture.base_run,
+            head_run_id: fixture.head_run,
+            regression_threshold_pct: 5.0,
+        })
+        .await
+        .expect("the pair is comparable");
+
+    assert!(
+        view.findings
+            .iter()
+            .all(|entry| entry.stack_signature != "harness-only"),
+        "a fault of the generated harness is not a finding of the project: {:?}",
+        view.findings
+    );
+}
+
+#[tokio::test]
 async fn comparable_runs_classify_findings_and_report_the_coverage_drop() {
     let fixture = fixture().await;
     let view = fixture
@@ -409,7 +439,7 @@ fn defectdojo_document_qualifies_head_only_observations_with_comparison_evidence
         origin: CrashOrigin::Target,
     };
 
-    let document = change_comparison_defectdojo_document(&comparison, &[crash]);
+    let document = change_comparison_defectdojo_document(&comparison, &[crash], None);
     let finding = &document["findings"][0];
     assert_eq!(finding["unique_id_from_tool"], "head-only");
     assert_eq!(finding["vuln_id_from_tool"], crash_id.to_string());

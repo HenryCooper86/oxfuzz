@@ -1,3 +1,4 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import type { ViewType } from "../types";
 import { useProject } from "../providers/project";
 import { useTarget } from "../providers/target";
@@ -104,13 +105,14 @@ function NavButton({
 
 /** Library row that opens the embedded in-app DefectDojo view. */
 function DefectDojoButton({ active, onOpen }: { active: boolean; onOpen: () => void }) {
+  const { t } = useI18n();
   return (
     <NavRow
       icon={<ShieldCheck size={16} />}
       label="DefectDojo"
       active={active}
       onClick={onOpen}
-      title="Open DefectDojo in the app"
+      title={t("sidebar.openDefectDojo")}
     />
   );
 }
@@ -148,11 +150,15 @@ function TargetRow({
   const { t } = useI18n();
   // The folder name leads; a disambiguating parent follows, dimmed, so a
   // truncated row loses the parent before the name.
+  const target = active && activeTarget ? activeTarget : "";
+  // Separate spans truncate on their own: the dimmed parent gives way first,
+  // then the target symbol, and the folder name always keeps a minimum share.
   const label = (
-    <>
-      {active && activeTarget ? `${name.name} / ${activeTarget}` : name.name}
-      {name.parent && <span style={{ color: "var(--text-muted)", marginLeft: 6 }}>{name.parent}</span>}
-    </>
+    <span className="flex min-w-0 items-baseline" style={{ gap: 6 }}>
+      <span className="truncate" style={{ flex: "0 1 auto", minWidth: "7ch" }} data-target-part="name">{name.name}</span>
+      {target && <span className="truncate" style={{ flex: "0 2 auto", minWidth: 0 }} data-target-part="symbol">{`/ ${target}`}</span>}
+      {name.parent && <span className="truncate" style={{ flex: "0 4 auto", minWidth: 0, color: "var(--text-muted)" }} data-target-part="parent">{name.parent}</span>}
+    </span>
   );
   return (
     <div className="group flex items-center gap-0.5">
@@ -163,7 +169,7 @@ function TargetRow({
           active={active}
           current="true"
           onClick={() => onSelect(path)}
-          title={path}
+          title={target ? `${path} / ${target}` : path}
         />
       </div>
       <IconButton
@@ -179,12 +185,65 @@ function TargetRow({
   );
 }
 
+// Row height of a target (.hf-nav-row padding and line plus its 1px margin).
+const TARGET_ROW_PX = 32;
+const TARGETS_VISIBLE_ROWS = 4;
+
+// How much of the bottom edge fades. The recent targets end on a row, so a
+// short fade is enough; the navigation can end between two rows, where only a
+// fade tall enough to reach the last row shows.
+const TARGETS_FADE_PX = 20;
+const NAV_FADE_PX = 40;
+
+/**
+ * Tracks whether rows of a scroll area wait below its visible part, and gives
+ * the style that fades its bottom edge while they do. The sidebar shows no
+ * scrollbar, so the fade is the only sign that the list goes on.
+ */
+function useFadeBelow(rows: number, fadePx: number) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [moreBelow, setMoreBelow] = useState(false);
+  const measure = useCallback(() => {
+    const el = ref.current;
+    if (el) setMoreBelow(el.scrollHeight - el.scrollTop - el.clientHeight > 1);
+  }, []);
+  // The number of rows and the height of the window decide what fits.
+  useLayoutEffect(measure, [measure, rows]);
+  useEffect(() => {
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [measure]);
+  const mask = `linear-gradient(to bottom, #000 calc(100% - ${fadePx}px), transparent)`;
+  const fade: CSSProperties = moreBelow ? { WebkitMaskImage: mask, maskImage: mask } : {};
+  return { ref, onScroll: measure, fade, moreBelow };
+}
+
+/**
+ * The recent targets scroll inside their own bounded area, so many of them
+ * never push the Workspace and Pipeline rows out of the window.
+ */
+function RecentTargets({ count, children }: { count: number; children: React.ReactNode }) {
+  const { ref, onScroll, fade, moreBelow } = useFadeBelow(count, TARGETS_FADE_PX);
+  return (
+    <div
+      ref={ref}
+      data-sidebar-targets
+      data-more-below={moreBelow}
+      onScroll={onScroll}
+      style={{ maxHeight: TARGETS_VISIBLE_ROWS * TARGET_ROW_PX, overflowY: "auto", ...fade }}
+    >
+      {children}
+    </div>
+  );
+}
+
 export function Sidebar({ activeView, onNavigate, onNewTarget, onSelectTarget }: SidebarProps) {
   const { activeProject, recentProjects, removeRecent } = useProject();
   const { target } = useTarget();
   const { t } = useI18n();
   const { configured: defectDojoOn } = useDefectDojo();
   const labels = recentLabels(recentProjects);
+  const { ref: navRef, onScroll: onNavScroll, fade: navFade, moreBelow: navMoreBelow } = useFadeBelow(recentProjects.length, NAV_FADE_PX);
 
   return (
     <nav
@@ -218,7 +277,14 @@ export function Sidebar({ activeView, onNavigate, onNewTarget, onSelectTarget }:
       </div>
 
       {/* Working area: new target + the targets you are fuzzing + the pipeline. */}
-      <div className="flex-1 overflow-y-auto" style={{ padding: "6px 8px 0 8px" }}>
+      <div
+        ref={navRef}
+        data-sidebar-nav
+        data-more-below={navMoreBelow}
+        onScroll={onNavScroll}
+        className="flex-1 overflow-y-auto"
+        style={{ padding: "6px 8px 0 8px", ...navFade }}
+      >
         <NewTargetButton onNewTarget={onNewTarget} />
 
         <SectionLabel>{t("sidebar.targets")}</SectionLabel>
@@ -230,17 +296,19 @@ export function Sidebar({ activeView, onNavigate, onNewTarget, onSelectTarget }:
             {t("sidebar.noTargets")}
           </div>
         ) : (
-          recentProjects.map((path) => (
-            <TargetRow
-              key={path}
-              path={path}
-              name={labels.get(path) ?? { name: basename(path) }}
-              active={path === activeProject}
-              activeTarget={target}
-              onSelect={onSelectTarget}
-              onRemove={removeRecent}
-            />
-          ))
+          <RecentTargets count={recentProjects.length}>
+            {recentProjects.map((path) => (
+              <TargetRow
+                key={path}
+                path={path}
+                name={labels.get(path) ?? { name: basename(path) }}
+                active={path === activeProject}
+                activeTarget={target}
+                onSelect={onSelectTarget}
+                onRemove={removeRecent}
+              />
+            ))}
+          </RecentTargets>
         )}
 
         <SectionLabel>{t("sidebar.workspace")}</SectionLabel>

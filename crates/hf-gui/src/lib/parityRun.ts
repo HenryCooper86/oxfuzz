@@ -66,6 +66,14 @@ export function runOptionsError(
   return null;
 }
 
+/** The kernel campaign VM count: a whole number of at least 1, or null. */
+export function parseVmCount(raw: string): number | null {
+  const text = raw.trim();
+  if (!/^\d+$/.test(text)) return null;
+  const count = Number(text);
+  return Number.isSafeInteger(count) && count >= 1 && count <= 0xffff_ffff ? count : null;
+}
+
 /**
  * Convert form state into the wire arguments. Untouched fields are omitted so
  * a plain run sends exactly what it sent before these options existed.

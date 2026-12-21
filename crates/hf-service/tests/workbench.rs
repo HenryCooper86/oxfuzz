@@ -1034,6 +1034,124 @@ async fn issue_export_returns_reviewable_payload() {
     );
 }
 
+async fn stored_crash_with_origin(
+    container: &ServiceContainer,
+    origin: hf_core::crash::CrashOrigin,
+) -> Crash {
+    let store = container.store().unwrap();
+    let target = sample_target("/proj");
+    let run = RunRecord::new("/proj", EngineKind::LibFuzzer, None, Utc::now());
+    let crash = Crash {
+        control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
+        reproduction: None,
+        id: Uuid::new_v4(),
+        run_id: run.id,
+        target_id: target.id,
+        input_path: PathBuf::from("out/crash-3"),
+        stack_signature: "stack".to_owned(),
+        kind: CrashKind::Segv,
+        summary: "segmentation fault".to_owned(),
+        minimized: false,
+        bug_report: None,
+        casr: None,
+        origin,
+    };
+    store.upsert_target(&target, Utc::now()).await.unwrap();
+    store.insert_run(&run).await.unwrap();
+    store.upsert_crash(&crash).await.unwrap();
+    crash
+}
+
+#[tokio::test]
+async fn issue_filing_and_drafting_refuse_a_defect_of_the_generated_harness() {
+    let (container, _dir) = test_container().await;
+    let crash = stored_crash_with_origin(&container, hf_core::crash::CrashOrigin::Harness).await;
+    let id = crash.id.to_string();
+
+    // No tracker is configured here, so a Validation error naming the crash
+    // can only come from the refusal, before any configuration or HTTP use.
+    for error in [
+        container
+            .file_issue(Path::new("/proj"), &id)
+            .await
+            .unwrap_err(),
+        container
+            .issue_export(Path::new("/proj"), &id)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(&error, hf_core::error::ClassifiedError::Validation(m) if m.contains("generated harness")),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn issue_reproduce_line_names_the_engine_and_only_selects_the_latest_run() {
+    let (container, _dir) = test_container().await;
+    let store = container.store().unwrap();
+    let target = sample_target("/proj");
+    let harness = sample_harness(target.id);
+    store.upsert_target(&target, Utc::now()).await.unwrap();
+    store.upsert_harness(&harness).await.unwrap();
+
+    let mut ids = Vec::new();
+    for age_minutes in [10, 0] {
+        let mut run = sample_run("/proj", harness.id);
+        run.started_at = Utc::now() - chrono::Duration::minutes(age_minutes);
+        run.status = RunStatus::Done;
+        store.insert_run(&run).await.unwrap();
+        let mut crash = stored_crash_shell(&target, run.id);
+        crash.origin = CrashOrigin::Target;
+        store.upsert_crash(&crash).await.unwrap();
+        ids.push(crash.id);
+    }
+    let [older, latest] = [ids[0], ids[1]];
+
+    let draft = |id: Uuid| {
+        let container = &container;
+        async move {
+            container
+                .issue_export(Path::new("/proj"), &id.to_string())
+                .await
+                .unwrap()
+                .description
+        }
+    };
+    let body = draft(latest).await;
+    assert!(
+        body.contains(&format!(
+            "`oxfuzz repro <project> --target parse_packet --engine libfuzzer --lang c --crash {latest}`"
+        )),
+        "{body}"
+    );
+    // The command reads only the latest run, so it would fail for this one.
+    assert!(!draft(older).await.contains("oxfuzz repro"));
+}
+
+fn stored_crash_shell(target: &TargetCandidate, run_id: Uuid) -> Crash {
+    Crash {
+        control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
+        reproduction: None,
+        id: Uuid::new_v4(),
+        run_id,
+        target_id: target.id,
+        input_path: PathBuf::from("out/crash-4"),
+        stack_signature: Uuid::new_v4().to_string(),
+        kind: CrashKind::Segv,
+        summary: "segmentation fault".to_owned(),
+        minimized: false,
+        bug_report: None,
+        casr: None,
+        origin: CrashOrigin::Unknown,
+    }
+}
+
 fn isolate_workspace() {
     common::install_managed_workspace("oxfuzz_workbench_it");
 }

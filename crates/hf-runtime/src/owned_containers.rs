@@ -276,17 +276,6 @@ impl OwnedContainerRegistry {
         self.finish_active(&mut active, docker).await
     }
 
-    /// Clear an invocation whose Docker client exited by itself after the
-    /// daemon answered its create with an error, once the container is absent.
-    pub async fn finish_refused(
-        &self,
-        mut active: ActiveContainer,
-        docker: &impl ContainerControl,
-    ) -> Result<(), ClassifiedError> {
-        self.finish_completed(&mut active, docker, Creation::Refused)
-            .await
-    }
-
     pub(crate) async fn finish_active(
         &self,
         active: &mut ActiveContainer,
@@ -548,4 +537,87 @@ fn sync_directory(directory: &Path) -> Result<(), ClassifiedError> {
     File::open(directory)
         .and_then(|file| file.sync_all())
         .map_err(|error| sandbox_error(format!("sync runtime inventory: {error}")))
+}
+
+#[cfg(test)]
+mod refused_create_tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use hf_core::error::ClassifiedError;
+
+    use super::{ContainerControl, Creation, OwnedContainerRegistry};
+
+    const OWNED: &str = "hf-run-11111111-1111-4111-8111-111111111111";
+
+    /// Answers inspection from a label map; removal drops the label.
+    #[derive(Default)]
+    struct FakeDocker {
+        labels: Mutex<HashMap<String, String>>,
+        removed: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl ContainerControl for FakeDocker {
+        async fn inspect_workspace_label(
+            &self,
+            name: &str,
+        ) -> Result<Option<String>, ClassifiedError> {
+            Ok(self.labels.lock().unwrap().get(name).cloned())
+        }
+
+        async fn remove(&self, name: &str) -> Result<(), ClassifiedError> {
+            self.removed.lock().unwrap().push(name.to_owned());
+            self.labels.lock().unwrap().remove(name);
+            Ok(())
+        }
+    }
+
+    fn cleanup(root: &std::path::Path, registry: &OwnedContainerRegistry) {
+        assert!(registry.pending_names().unwrap().is_empty());
+        let directory = root
+            .parent()
+            .unwrap()
+            .join(format!(".oxfuzz-runtime-{}", registry.workspace_digest()));
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_create_docker_refused_clears_ownership_once_the_container_is_absent() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = OwnedContainerRegistry::new(root.path()).unwrap();
+        let mut active = registry.register(OWNED).unwrap();
+
+        registry
+            .finish_completed(&mut active, &FakeDocker::default(), Creation::Refused)
+            .await
+            .unwrap();
+        drop(active);
+        // Removing the inventory directory also proves no checkpoint was left.
+        cleanup(root.path(), &registry);
+    }
+
+    #[tokio::test]
+    async fn a_refused_create_with_a_present_container_keeps_ownership() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = OwnedContainerRegistry::new(root.path()).unwrap();
+        let mut active = registry.register(OWNED).unwrap();
+        let docker = FakeDocker::default();
+        docker
+            .labels
+            .lock()
+            .unwrap()
+            .insert(OWNED.to_owned(), registry.workspace_digest().to_owned());
+
+        assert!(registry
+            .finish_completed(&mut active, &docker, Creation::Refused)
+            .await
+            .is_err());
+        drop(active);
+        assert_eq!(registry.pending_names().unwrap(), vec![OWNED]);
+        registry.reconcile(&docker).await.unwrap();
+        assert_eq!(docker.removed.lock().unwrap().as_slice(), [OWNED]);
+        cleanup(root.path(), &registry);
+    }
 }

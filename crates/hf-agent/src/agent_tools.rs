@@ -39,6 +39,14 @@ pub(crate) fn error_json(message: impl std::fmt::Display) -> String {
     serde_json::json!({ "error": message.to_string() }).to_string()
 }
 
+/// Whether a tool result is the `{"error": "..."}` object [`error_json`]
+/// builds. A result that carries `"error": null` beside its data succeeded.
+#[must_use]
+pub(crate) fn is_error_result(result: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(result)
+        .is_ok_and(|value| value.get("error").is_some_and(|error| !error.is_null()))
+}
+
 /// A one-line catalog entry per inspection tool, appended to the system prompt.
 pub const INSPECTION_CATALOG: &str = "\
 - FileRead: read a source file. args: {\"path\":\"...\"}\n\
@@ -241,12 +249,14 @@ impl Tool for ProjectStatusTool {
 /// Execute an inspection tool through the registry executor, returning the
 /// tool output (or error) rendered as a JSON string for the agent transcript.
 /// The caller owns `executor` so its compiled-schema cache survives across calls.
+/// `additional_read_dirs` are read roots beyond the workspace.
 pub async fn dispatch_inspection(
     registry: &ToolRegistryImpl,
     executor: &mut ToolExecutor,
     name: &str,
     args: &serde_json::Value,
     working_dir: Option<&str>,
+    additional_read_dirs: &[String],
 ) -> String {
     let tool_name = ToolName::from_string(name);
     let input = ToolInput {
@@ -255,8 +265,7 @@ pub async fn dispatch_inspection(
         arguments: args.clone(),
         session_id: SessionId::new(),
         working_dir: working_dir.map(str::to_owned),
-        additional_read_dirs: Vec::new(),
-        command_runner: None,
+        additional_read_dirs: additional_read_dirs.to_vec(),
     };
     match executor.execute(registry, &tool_name, input).await {
         Ok(out) => out.content.to_string(),
@@ -344,6 +353,14 @@ mod tests {
     }
 
     #[test]
+    fn only_a_result_that_reports_an_error_counts_as_failed() {
+        assert!(is_error_result(&error_json("no such file")));
+        assert!(!is_error_result(r#"{"matches":[],"error":null}"#));
+        assert!(!is_error_result(r#"{"matches":["a.c:3"]}"#));
+        assert!(!is_error_result("plain text that mentions an error"));
+    }
+
+    #[test]
     fn error_json_escapes_special_characters() {
         // A realistic compiler diagnostic: quotes, a backslash path, a newline.
         let msg = "expected ';', found \"}\"\n  at C:\\src\\a.c";
@@ -375,6 +392,7 @@ mod tests {
                 "FileRead",
                 &args,
                 dir.path().to_str(),
+                &[],
             )
             .await;
         }
@@ -401,6 +419,7 @@ mod tests {
             "FileRead",
             &args,
             dir.path().to_str(),
+            &[],
         )
         .await;
 
@@ -480,6 +499,7 @@ mod tests {
             "KnowledgeSearch",
             &args,
             dir.path().to_str(),
+            &[],
         )
         .await;
 
@@ -507,6 +527,7 @@ mod tests {
             "ProjectStatus",
             &serde_json::json!({}),
             dir.path().to_str(),
+            &[],
         )
         .await;
 

@@ -161,11 +161,17 @@ export function defectDojoDraftFromPublic(config: DefectDojoPublicConfig): Defec
   };
 }
 
-export function defectDojoPatchFromDraft(draft: DefectDojoDraft): DefectDojoConfigPatch {
+// Compose files name host files that starting DefectDojo runs through
+// `docker compose`, so the REST server refuses a change to them: only the
+// desktop app sends them.
+export function defectDojoPatchFromDraft(
+  draft: DefectDojoDraft,
+  { composeFiles: sendComposeFiles = true }: { composeFiles?: boolean } = {},
+): DefectDojoConfigPatch {
   const apiToken = protectedStringPatch(draft.api_token);
   const apiTokenEnv = protectedStringPatch(draft.api_token_env);
   const composeProject = protectedStringPatch(draft.lifecycle.compose_project);
-  const composeFiles = protectedListPatch(draft.lifecycle.compose_files);
+  const composeFiles = sendComposeFiles ? protectedListPatch(draft.lifecycle.compose_files) : undefined;
   return {
     url: draft.url.trim(),
     ...(apiToken ? { api_token: apiToken } : {}),

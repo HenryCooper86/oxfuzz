@@ -21,20 +21,17 @@ pub struct KnowledgeConfig {
     #[serde(default = "default_l2_max_tokens")]
     pub l2_max_tokens: u32,
 
-    /// Default collection name for entries without explicit collection.
-    #[serde(default = "default_collection")]
-    pub default_collection: String,
-
     /// Minimum similarity threshold for retrieval results (0.0-1.0).
     /// Results below this score are discarded. Inspired by `MaxKB` default.
+    ///
+    /// The score the threshold applies to depends on the strategy. With
+    /// "keyword" it is the BM25 score divided by the best BM25 score of the
+    /// same query, so the threshold is a cut relative to the top hit (the top
+    /// hit always scores 1.0 and passes), not an absolute match quality.
+    /// "semantic" applies it to the cosine similarity mapped to 0..=1; "hybrid"
+    /// applies it to a blend of that and the same relative BM25 score.
     #[serde(default = "default_min_similarity_threshold")]
     pub min_similarity_threshold: f64,
-
-    /// Maximum number of chunks per entry. If chunking produces more than
-    /// this limit, adjacent chunks are merged to stay within budget.
-    /// Prevents excessive chunk counts from large documents (e.g. novels).
-    #[serde(default = "default_max_chunks_per_entry")]
-    pub max_chunks_per_entry: usize,
 
     // -- Embedding configuration --
     /// Whether embedding-based semantic search is enabled.
@@ -90,9 +87,7 @@ impl Default for KnowledgeConfig {
             l0_max_tokens: 200,
             l1_max_tokens: 500,
             l2_max_tokens: default_l2_max_tokens(),
-            default_collection: default_collection(),
             min_similarity_threshold: default_min_similarity_threshold(),
-            max_chunks_per_entry: default_max_chunks_per_entry(),
             embedding_enabled: false,
             embedding_response_body_limits: hf_core::provider::ResponseBodyLimitsConfig::default(),
             embedding_model: default_embedding_model(),
@@ -132,14 +127,8 @@ const fn default_l1_max_tokens() -> u32 {
 const fn default_l2_max_tokens() -> u32 {
     450
 }
-fn default_collection() -> String {
-    "default".to_string()
-}
 const fn default_min_similarity_threshold() -> f64 {
     0.65
-}
-const fn default_max_chunks_per_entry() -> usize {
-    5000
 }
 fn default_embedding_model() -> String {
     "text-embedding-3-small".to_string()

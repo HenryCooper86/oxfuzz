@@ -107,34 +107,31 @@ export function ReportPreview({
                 <ChevronDown size={13} style={{ opacity: 0.7 }} />
               </Button>
               {exportOpen && (
-                <>
-                  <div className="fixed inset-0" style={{ zIndex: 40 }} onClick={() => setExportOpen(false)} />
-                  <div
-                    ref={menuRef}
-                    role="listbox"
-                    onKeyDown={onMenuKey}
-                    className="absolute right-0 mt-1 min-w-[170px] rounded-lg overflow-hidden"
-                    style={{ background: "var(--surface-primary)", border: "1px solid var(--border)", boxShadow: "var(--shadow-md)", zIndex: 50 }}
-                  >
-                    {formats.map((f) => (
-                      <button
-                        key={f}
-                        role="option"
-                        aria-selected={false}
-                        onClick={() => {
-                          setExportOpen(false);
-                          onExport(f);
-                        }}
-                        className="flex items-center w-full text-left transition-colors duration-150"
-                        style={{ padding: "8px 12px", fontSize: "13px", background: "transparent", color: "var(--text-secondary)", border: "none", cursor: "pointer" }}
-                        onMouseEnter={(e) => (e.currentTarget.style.background = "var(--surface-hover)")}
-                        onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
-                      >
-                        {FORMAT_LABELS[f] ?? f.toUpperCase()}
-                      </button>
-                    ))}
-                  </div>
-                </>
+                <div
+                  ref={menuRef}
+                  role="listbox"
+                  onKeyDown={onMenuKey}
+                  className="absolute right-0 mt-1 min-w-[170px] rounded-lg overflow-hidden"
+                  style={{ background: "var(--surface-primary)", border: "1px solid var(--border)", boxShadow: "var(--shadow-md)", zIndex: 50 }}
+                >
+                  {formats.map((f) => (
+                    <button
+                      key={f}
+                      role="option"
+                      aria-selected={false}
+                      onClick={() => {
+                        setExportOpen(false);
+                        onExport(f);
+                      }}
+                      className="flex items-center w-full text-left transition-colors duration-150"
+                      style={{ padding: "8px 12px", fontSize: "13px", background: "transparent", color: "var(--text-secondary)", border: "none", cursor: "pointer" }}
+                      onMouseEnter={(e) => (e.currentTarget.style.background = "var(--surface-hover)")}
+                      onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+                    >
+                      {FORMAT_LABELS[f] ?? f.toUpperCase()}
+                    </button>
+                  ))}
+                </div>
               )}
             </div>
             <button onClick={onClose} className="hf-action-btn" title={t("common.close")} aria-label={t("common.close")}>

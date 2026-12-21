@@ -16,12 +16,7 @@ use serde::Deserialize;
 pub fn bug_report_from_response(crash: &Crash, response: &str) -> BugReport {
     let Some(report) = parse_report_json(response) else {
         return BugReport {
-            // The crash's own summary names the class and the location.
-            title: if crash.summary.trim().is_empty() {
-                legacy_fallback_title(crash)
-            } else {
-                crash.summary.clone()
-            },
+            title: title_from_crash(crash),
             summary: crash.summary.clone(),
             // The report is meant for an issue tracker: name the input, never
             // its host path.
@@ -43,8 +38,19 @@ pub fn bug_report_from_response(crash: &Crash, response: &str) -> BugReport {
             suggested_fix: None,
         };
     };
+    // The title heads a tracker issue: one line, and the crash's own when the
+    // model gave none (`null`, an empty list or blank text all parse).
+    let title = report
+        .title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     BugReport {
-        title: report.title,
+        title: if title.is_empty() {
+            title_from_crash(crash)
+        } else {
+            title
+        },
         summary: report.summary,
         repro_steps: report.repro_steps,
         stack: report.stack,
@@ -60,6 +66,16 @@ pub fn bug_report_from_response(crash: &Crash, response: &str) -> BugReport {
 #[must_use]
 pub fn is_fallback_title(crash: &Crash, title: &str) -> bool {
     title == legacy_fallback_title(crash)
+}
+
+/// The title of a report the model did not title: the crash's own summary,
+/// which names the class and the location.
+fn title_from_crash(crash: &Crash) -> String {
+    if crash.summary.trim().is_empty() {
+        legacy_fallback_title(crash)
+    } else {
+        crash.summary.clone()
+    }
 }
 
 fn legacy_fallback_title(crash: &Crash) -> String {
@@ -91,6 +107,7 @@ fn non_empty(s: &str) -> Option<String> {
 
 #[derive(Debug, Deserialize)]
 struct BugReportUpdate {
+    #[serde(deserialize_with = "text_or_lines")]
     title: String,
     #[serde(deserialize_with = "text_or_lines")]
     summary: String,
@@ -98,6 +115,7 @@ struct BugReportUpdate {
     repro_steps: String,
     #[serde(deserialize_with = "text_or_lines")]
     stack: String,
+    #[serde(deserialize_with = "text_or_lines")]
     severity_guess: String,
     #[serde(default, deserialize_with = "text_or_lines")]
     root_cause: String,
@@ -108,12 +126,15 @@ struct BugReportUpdate {
 /// A text field as models write it: one string, or a JSON array with one
 /// string per step, frame or line. The prompt asks for a string, but a list
 /// is the natural JSON form of steps and of a stack, and rejecting it loses
-/// the whole answer.
+/// the whole answer. A `null` (a model with nothing to say) is empty text and
+/// a number (`"severity_guess": 7`) is its decimal text.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum TextOrLines {
     Text(String),
     Lines(Vec<String>),
+    Number(serde_json::Number),
+    Null(()),
 }
 
 fn text_or_lines<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -123,6 +144,8 @@ where
     Ok(match TextOrLines::deserialize(deserializer)? {
         TextOrLines::Text(text) => text,
         TextOrLines::Lines(lines) => lines.join("\n"),
+        TextOrLines::Number(number) => number.to_string(),
+        TextOrLines::Null(()) => String::new(),
     })
 }
 
@@ -179,6 +202,44 @@ mod tests {
         );
         assert!(is_fallback_title(&crash, "Asan in target"));
         assert!(!is_fallback_title(&crash, "Heap overflow in decode_utf8"));
+    }
+
+    /// A model with nothing to say for the title writes `null` or an empty
+    /// list, and one that splits it writes a list. The title is posted as an
+    /// issue title, so it is one line and never empty.
+    #[test]
+    fn an_answer_without_a_title_is_titled_by_the_crash_and_a_title_is_one_line() {
+        let crash = Crash {
+            control_replay: None,
+            fault: None,
+            source_excerpts: Vec::new(),
+            reproduction: None,
+            id: uuid::Uuid::nil(),
+            run_id: uuid::Uuid::nil(),
+            target_id: uuid::Uuid::nil(),
+            input_path: std::path::PathBuf::from("/work/out/crash-1"),
+            stack_signature: "/work/utf8.c:31:27".to_owned(),
+            kind: hf_core::crash::CrashKind::Asan,
+            summary: "heap-buffer-overflow(read) at /work/utf8.c:31:27".to_owned(),
+            minimized: false,
+            bug_report: None,
+            casr: None,
+            origin: hf_core::crash::CrashOrigin::Target,
+        };
+        let rest = r#""summary":"s","repro_steps":"r","stack":"st","severity_guess":"low""#;
+        for title in ["null", "\"  \"", "[]"] {
+            let report = bug_report_from_response(&crash, &format!("{{\"title\":{title},{rest}}}"));
+            assert_eq!(
+                report.title, "heap-buffer-overflow(read) at /work/utf8.c:31:27",
+                "title {title}"
+            );
+            assert_eq!(report.summary, "s", "the rest of the answer is kept");
+        }
+        let report = bug_report_from_response(
+            &crash,
+            &format!("{{\"title\":[\"Heap overflow\",\" in decode_utf8 \"],{rest}}}"),
+        );
+        assert_eq!(report.title, "Heap overflow in decode_utf8");
     }
 
     #[test]
@@ -242,6 +303,18 @@ mod tests {
             "#0 Foo harness.cc:13\n#1 LLVMFuzzerTestOneInput harness.cc:20"
         );
         assert_eq!(r.root_cause, "p is null\nFoo writes through it");
+    }
+
+    #[test]
+    fn null_and_numeric_fields_do_not_fail_the_parse() {
+        let json = r#"{"title":["Null write","in Foo"],"summary":null,"repro_steps":"r",
+            "stack":"st","severity_guess":7,"root_cause":null,"suggested_fix":null}"#;
+        let r = parse_report_json(json).expect("null and numbers are tolerated");
+        assert_eq!(r.title, "Null write\nin Foo");
+        assert_eq!(r.summary, "");
+        assert_eq!(r.severity_guess, "7");
+        assert_eq!(non_empty(&r.root_cause), None);
+        assert_eq!(non_empty(&r.suggested_fix), None);
     }
 
     #[test]

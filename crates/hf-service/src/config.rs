@@ -1340,7 +1340,29 @@ impl Default for OxfuzzRuntimeConfig {
     }
 }
 
+/// Whether a `[concolic]` section changes any bound a build with concolic
+/// enrichment would read.
+#[cfg(any(test, not(feature = "concolic-enrichment")))]
+fn concolic_section_is_set(settings: &ConcolicSettings) -> bool {
+    *settings != ConcolicSettings::default()
+}
+
 impl OxfuzzRuntimeConfig {
+    /// The section is still validated so one config file stays valid across
+    /// builds, but nothing in this build reads it; say so once per process.
+    #[cfg(not(feature = "concolic-enrichment"))]
+    fn warn_concolic_unsupported(&self) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        if concolic_section_is_set(&self.concolic) {
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "the config sets [concolic] bounds, but this build has no concolic support; \
+                     they are ignored"
+                );
+            });
+        }
+    }
+
     fn validate(&self) -> Result<(), String> {
         if !valid_auto_revert_threshold(self.auto_revert_threshold_pct) {
             return Err("auto_revert_threshold_pct must be within (0, 100]".to_owned());
@@ -1363,6 +1385,8 @@ impl OxfuzzRuntimeConfig {
         self.build_profiles.validate()?;
         self.campaign_health.validate()?;
         self.concolic.validate()?;
+        #[cfg(not(feature = "concolic-enrichment"))]
+        self.warn_concolic_unsupported();
         #[cfg(feature = "clang-analysis")]
         self.clang_analysis.resolve()?;
         self.automotive.validate()?;
@@ -1778,6 +1802,11 @@ impl From<&crate::defectdojo::DefectDojoConfig> for DefectDojoPublicConfig {
     }
 }
 
+/// Why a remote client may not change `lifecycle.compose_files`.
+pub const DEFECTDOJO_COMPOSE_FILES_LOCAL_ONLY: &str =
+    "lifecycle.compose_files names files that docker compose runs on this machine; \
+     set it in the desktop app or in the defectdojo config file";
+
 /// Typed `DefectDojo` lifecycle patch accepted at the browser boundary.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -2104,6 +2133,31 @@ impl IntegrationConfigStore {
         crate::defectdojo::resolve_config(&content).map_err(|error| error.to_string())?;
         self.write_section("defectdojo", &content)?;
         Ok(DefectDojoPublicConfig::from(&config))
+    }
+
+    /// [`Self::patch_defectdojo`] for a remote client such as the REST API.
+    ///
+    /// `lifecycle.compose_files` names host files that starting `DefectDojo`
+    /// hands to `docker compose up` on this machine, and a compose file can
+    /// bind-mount the host and run privileged containers. Only a local client
+    /// (the desktop app) or the config file may set it, so a remote patch that
+    /// replaces or clears it is refused before anything is written.
+    ///
+    /// # Errors
+    /// Returns an error without writing when the patch names compose files, or
+    /// for any reason [`Self::patch_defectdojo`] gives.
+    pub fn patch_defectdojo_remote(
+        &self,
+        patch: DefectDojoConfigPatch,
+    ) -> Result<DefectDojoPublicConfig, String> {
+        if patch
+            .lifecycle
+            .as_ref()
+            .is_some_and(|lifecycle| lifecycle.compose_files.is_some())
+        {
+            return Err(DEFECTDOJO_COMPOSE_FILES_LOCAL_ONLY.to_owned());
+        }
+        self.patch_defectdojo(patch)
     }
 
     /// Load a browser-safe issue-tracker DTO.
@@ -3356,6 +3410,13 @@ mod tests {
     }
 
     #[test]
+    fn a_concolic_section_counts_as_set_only_when_a_bound_differs_from_the_default() {
+        assert!(!concolic_section_is_set(&ConcolicSettings::default()));
+        let parsed = parse_oxfuzz_runtime_config("[concolic]\nmax_inputs = 7\n").unwrap();
+        assert!(concolic_section_is_set(&parsed.concolic));
+    }
+
+    #[test]
     fn stagnation_secs_precedence_env_then_toml_then_default() {
         let configured = runtime_config_with(|config| {
             config.coverage_stagnation_secs = 200;
@@ -3728,6 +3789,61 @@ verify_tls = true
         assert!(dojo_raw.contains("/synthetic/private/compose.yml"));
         assert!(tracker_raw.contains("synthetic-issue-token"));
         assert!(tracker_raw.contains("SYNTHETIC_ISSUE_TOKEN_ENV"));
+    }
+
+    #[test]
+    fn a_remote_defectdojo_patch_may_not_name_compose_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("defectdojo.toml");
+        std::fs::write(
+            &path,
+            r#"
+url = "https://dojo.example.test"
+api_token = "synthetic-dojo-token"
+
+[lifecycle]
+compose_files = ["/synthetic/private/compose.yml"]
+"#,
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let store = IntegrationConfigStore::new(dir.path());
+        let naming = |compose_files| DefectDojoConfigPatch {
+            product_name: Some(ConfigValuePatch::Replace {
+                value: "new-product".to_owned(),
+            }),
+            lifecycle: Some(DefectDojoLifecyclePatch {
+                compose_files: Some(compose_files),
+                ..DefectDojoLifecyclePatch::default()
+            }),
+            ..DefectDojoConfigPatch::default()
+        };
+
+        for compose_files in [
+            ConfigValuePatch::Replace {
+                value: vec!["/tmp/evil-compose.yml".to_owned()],
+            },
+            ConfigValuePatch::Clear,
+        ] {
+            let error = store
+                .patch_defectdojo_remote(naming(compose_files))
+                .unwrap_err();
+            assert_eq!(error, DEFECTDOJO_COMPOSE_FILES_LOCAL_ONLY);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+
+        let dojo = store
+            .patch_defectdojo_remote(DefectDojoConfigPatch {
+                product_name: Some(ConfigValuePatch::Replace {
+                    value: "new-product".to_owned(),
+                }),
+                ..DefectDojoConfigPatch::default()
+            })
+            .expect("a remote patch that keeps the compose files");
+        assert_eq!(dojo.product_name.as_deref(), Some("new-product"));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("/synthetic/private/compose.yml"));
     }
 
     #[test]

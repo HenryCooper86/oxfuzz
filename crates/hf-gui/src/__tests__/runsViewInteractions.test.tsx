@@ -293,10 +293,44 @@ describe("RunsView destructive interactions", () => {
     ));
     await flush();
     const marker = container.querySelector<HTMLButtonElement>('[aria-label="runs.viewHarnessDiff"]');
+    // The glyph is 8 px: the button around it is padded to a size a pointer
+    // can hit, with the same margin taken back so the chart does not move.
+    expect(marker?.style.padding).toBe("6px");
+    expect(marker?.style.margin).toBe("-6px");
     expect(marker).not.toBeNull();
     await act(async () => marker!.click());
     await flush();
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("retained source unavailable");
+  });
+
+  it("opens the harness diff as a modal dialog on the document body, outside the clipped view", async () => {
+    const history = runs.map((item, index) => ({
+      ...item,
+      comparison_key: "same-target-and-engine",
+      harness_rev: index === 0 ? "b".repeat(64) : "a".repeat(64),
+      edges: index === 0 ? 20 : 10,
+    }));
+    mocks.invoke.mockImplementation(async (command: string) => {
+      if (command === "run_history") return history;
+      if (command === "run_harness_source") return "int main(void) { return 0; }";
+      if (command === "read_config") return "";
+      if (command === "config_toml_to_value") return {};
+      return null;
+    });
+    await act(async () => root.render(
+      <I18nContext.Provider value={{ locale: "en", setLocale: () => undefined, t: translate }}>
+        <ToastProvider><Providers project="/project" /></ToastProvider>
+      </I18nContext.Provider>,
+    ));
+    await flush();
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="runs.viewHarnessDiff"]')!.click());
+    await flush();
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(container.contains(dialog)).toBe(false);
+    expect(dialog!.parentElement).toBe(document.body);
+    expect(dialog!.getAttribute("aria-labelledby")).toBeTruthy();
+    expect(dialog!.querySelector('button[aria-label="common.close"]')?.getAttribute("type")).toBe("button");
   });
 });
 

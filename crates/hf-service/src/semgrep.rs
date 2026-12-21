@@ -1317,7 +1317,6 @@ impl crate::ServiceContainer {
             platform: None,
             network_mode: SandboxNetworkMode::None,
             workdir: None,
-            relax_hardening: false,
             capabilities: Vec::new(),
             stdin: None,
             devices: Vec::new(),
@@ -6106,7 +6105,6 @@ mod lifecycle_tests {
             call.options.network_mode,
             hf_core::runtime::SandboxNetworkMode::None
         );
-        assert!(!call.options.relax_hardening);
         assert!(call.options.capabilities.is_empty());
         assert!(call.options.devices.is_empty());
         assert!(call.options.stdin.is_none());

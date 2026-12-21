@@ -2402,7 +2402,6 @@ fn sandbox_options(
         image: Some(sidecar_image.reference().to_owned()),
         network_mode,
         workdir: Some(SIDECAR_WORKSPACE.to_owned()),
-        relax_hardening: false,
         capabilities,
         stdin: Some(stdin),
         workspace_read_only: true,
@@ -2840,6 +2839,26 @@ fn validate_physical_scope_policy(
         return Err(ClassifiedError::Validation(
             "replay contains a non-allowlisted arbitration id".to_owned(),
         ));
+    }
+    // The sidecar applies the arbitration allowlist to every step, so an
+    // expected reply on another id would be refused after the one-use
+    // approval is spent.
+    for step in plan
+        .steps
+        .iter()
+        .filter(|step| step.action == hf_automotive::ReplayAction::ExpectResponse)
+    {
+        let id = step
+            .message
+            .fields
+            .get("arbitration_id")
+            .and_then(|value| parse_integer(value))
+            .filter(|id| policy.arbitration_ids.contains(id));
+        if id.is_none() {
+            return Err(ClassifiedError::Validation(
+                "replay expects a response on a non-allowlisted arbitration id".to_owned(),
+            ));
+        }
     }
     if !services
         .iter()
@@ -5472,6 +5491,29 @@ mod tests {
         assert!(wire_uds_services("10142ef190574241").contains(&0x2e));
         assert!(wire_uds_services("1000000010003601").contains(&0x36));
         assert!(wire_uds_services("000927010000000000000000").contains(&0x27));
+    }
+
+    #[test]
+    fn a_physical_replay_expecting_a_reply_id_outside_the_policy_is_refused_before_any_approval() {
+        let mut settings = enabled_settings();
+        enable_physical_bench(&mut settings);
+        let mut plan = request_and_reply_plan();
+        plan.mode = AutomotiveMode::PhysicalBench;
+        // The policy admits only 0x7e0, the id the plan sends on; the reply
+        // is expected on 0x7e8, which the sidecar would refuse.
+        let error = super::validate_physical_scope_policy("can0", &plan, &settings.physical_bench)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("arbitration id"), "{error}");
+
+        settings.physical_bench.arbitration_ids = vec![0x7e0, 0x7e8];
+        super::validate_physical_scope_policy("can0", &plan, &settings.physical_bench).unwrap();
+
+        // An expected reply without a readable id is refused by the sidecar too.
+        plan.steps[1].message.fields.clear();
+        assert!(
+            super::validate_physical_scope_policy("can0", &plan, &settings.physical_bench).is_err()
+        );
     }
 
     #[test]

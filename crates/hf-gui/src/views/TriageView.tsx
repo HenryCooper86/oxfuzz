@@ -1,3 +1,4 @@
+import { scanRun } from "../lib/scanRun";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fileRowName, isRedactedPath } from "../lib/publicPaths";
 import { groupFindings } from "../lib/findingGroups";
@@ -40,6 +41,9 @@ const DISPOSITIONS: TriageDisposition["disposition"][] = [
 function shortId(id: string): string {
   return id.length > 12 ? id.slice(0, 8) : id;
 }
+
+// Same box as the filter inputs beside them, filling its grid cell.
+const FILTER_SELECT_CLASS = "w-full min-w-0 px-3 py-1.5 text-12px border border-solid border-[var(--border-strong)] rounded-[var(--radius-md)] bg-[var(--surface-primary)] text-text-primary font-sans";
 
 export function TriageView({ embedded = false, initialRunId, onNavigate }: { embedded?: boolean; initialRunId?: string; onNavigate?: (view: ViewType) => void }) {
   const { activeProject } = useProject();
@@ -94,9 +98,10 @@ function ScopedTriageView({ embedded, initialRunId, onNavigate }: { embedded: bo
   const isKernelRun = lastEngine === "syzkaller";
 
   const [hasRuns, setHasRuns] = useState<boolean | null>(null);
-  // Crash artifacts the project's runs retained. They become findings only
-  // after a scan, so an empty queue beside a nonzero count needs a scan, not
-  // a different filter.
+  // Crashes the engine reported for the run a scan will read. They become
+  // findings only after a scan, so an empty queue beside a nonzero count needs
+  // a scan, not a different filter. Other runs are not counted: the scan does
+  // not read them.
   const [retainedCrashes, setRetainedCrashes] = useState(0);
   useEffect(() => {
     let active = true;
@@ -104,13 +109,14 @@ function ScopedTriageView({ embedded, initialRunId, onNavigate }: { embedded: bo
     void getTransport().invoke<RunHistoryItem[]>("run_history", { project: activeProject }).then(runs => {
       if (!active || !Array.isArray(runs)) return;
       setHasRuns(runs.length > 0);
-      setRetainedCrashes(runs.reduce((total, run) => total + (Number.isFinite(run.crashes) ? run.crashes : 0), 0));
+      const scanned = scanRun(runs, scanTarget);
+      setRetainedCrashes(scanned && Number.isFinite(scanned.crashes) ? scanned.crashes : 0);
     }).catch(() => {
       // Findings remain usable if the optional empty-state history check fails.
       if (active) { setHasRuns(null); setRetainedCrashes(0); }
     });
     return () => { active = false; };
-  }, [activeProject, reloadVersion, summary]);
+  }, [activeProject, reloadVersion, summary, scanTarget]);
 
   // Whether the project has any finding at all, asked only when the filtered
   // queue is empty beside retained crashes: resolved findings also empty the
@@ -312,7 +318,8 @@ function ScopedTriageView({ embedded, initialRunId, onNavigate }: { embedded: bo
     const selectedGeneration = selectionGeneration.current;
     setScanning(true);
     setStoppingScan(false);
-    setScanProgress({ scan_id: scanId, run_id: null, phase: "queued", total_inputs: null, input_limit_reached: false, processed_inputs: null, findings: 0, elapsed_secs: 0 });
+    // The limits arrive with the first progress event; the notice that names them waits for a reached limit.
+    setScanProgress({ scan_id: scanId, run_id: null, phase: "queued", total_inputs: null, input_limit_reached: false, collection_limit: 0, replay_limit: 0, processed_inputs: null, findings: 0, elapsed_secs: 0 });
     setMessage(null);
     try {
       unlisten = await getTransport().listen<ScanProgress>("triage:progress", ({ payload }) => {
@@ -536,7 +543,7 @@ function ScopedTriageView({ embedded, initialRunId, onNavigate }: { embedded: bo
       {message && <div className="text-xs text-text-muted">{message}</div>}
       {disabledReason && <div role="status" className="surface-card text-xs text-text-muted" style={{ padding: "var(--space-sm) var(--space-md)" }}>{disabledReason}</div>}
       <p className="text-xs text-text-secondary">{t("triage.scanScope")}</p>
-      {scanProgress?.input_limit_reached && <p className="text-sm text-warning">{t("triage.scanLimitNotice")}</p>}
+      {scanProgress?.input_limit_reached && <p className="text-sm text-warning">{t("triage.scanLimitNotice", { collect: scanProgress.collection_limit, replay: scanProgress.replay_limit })}</p>}
       {scanProgress && <div role="status" aria-live="polite" className="flex flex-wrap items-center gap-3 text-sm text-text-secondary">
         <span>{t(scanProgress.phase === "completed" && scanProgress.input_limit_reached ? "triage.scanLimitedComplete" : `triage.scanPhase.${scanProgress.phase}`)}</span>
         <span>{t("triage.scanElapsed", { seconds: scanProgress.elapsed_secs })}</span>
@@ -546,15 +553,15 @@ function ScopedTriageView({ embedded, initialRunId, onNavigate }: { embedded: bo
         <span>{t("triage.scanFindings", { count: scanProgress.findings })}</span>
       </div>}
       <div className="surface-card grid gap-2" style={{ padding: "var(--space-sm)", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))" }}>
-        <Input aria-label={t("triage.searchFindings")} value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t("triage.searchFindings")} />
-        <select className="bg-surface-secondary text-text-primary border border-border rounded-md px-2 py-1 min-w-0" aria-label={t("triage.filterDisposition")} value={dispositionFilter} onChange={(event) => setDispositionFilter(event.target.value)}>
+        <Input style={{ gridColumn: "span 2" }} aria-label={t("triage.searchFindings")} value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t("triage.searchFindings")} />
+        <select className={FILTER_SELECT_CLASS} aria-label={t("triage.filterDisposition")} value={dispositionFilter} onChange={(event) => setDispositionFilter(event.target.value)}>
           <option value="open">{t("triage.filterOpen")}</option><option value="all">{t("triage.filterAll")}</option>
           {DISPOSITIONS.map((disposition) => <option key={disposition} value={`only:${disposition}`}>{t(`triage.disposition.${disposition}`)}</option>)}
         </select>
-        <select className="bg-surface-secondary text-text-primary border border-border rounded-md px-2 py-1 min-w-0" aria-label={t("triage.filterOrigin")} value={originFilter} onChange={(event) => setOriginFilter(event.target.value)}>
+        <select className={FILTER_SELECT_CLASS} aria-label={t("triage.filterOrigin")} value={originFilter} onChange={(event) => setOriginFilter(event.target.value)}>
           <option value="">{t("triage.filterAnyOrigin")}</option><option value="target">target</option><option value="unknown">unknown</option><option value="runtime">runtime</option><option value="harness">harness</option>
         </select>
-        <select className="bg-surface-secondary text-text-primary border border-border rounded-md px-2 py-1 min-w-0" aria-label={t("triage.filterSeverity")} value={severityFilter} onChange={(event) => setSeverityFilter(event.target.value)}>
+        <select className={FILTER_SELECT_CLASS} aria-label={t("triage.filterSeverity")} value={severityFilter} onChange={(event) => setSeverityFilter(event.target.value)}>
           <option value="">{t("triage.filterAnySeverity")}</option><option value="exploitable">exploitable</option><option value="probably_exploitable">probably exploitable</option><option value="not_exploitable">not exploitable</option><option value="undefined">undefined</option><option value="unavailable">unclassified</option>
         </select>
         <Input aria-label={t("triage.filterRun")} value={runFilter} onChange={(event) => setRunFilter(event.target.value)} placeholder={t("triage.filterRun")} mono />

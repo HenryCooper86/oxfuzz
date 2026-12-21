@@ -422,12 +422,17 @@ pub(super) fn bucket_by_cluster(crashes: Vec<hf_core::crash::Crash>) -> Vec<hf_c
     let mut kept = Vec::with_capacity(crashes.len());
     for crash in crashes {
         // CASR clusters by how alike two stacks are, and separate leaks share the
-        // project's allocator.
+        // project's allocator, separate aborts libc's `abort`.
         let cluster = crash
             .casr
             .as_ref()
             .and_then(|casr| casr.cluster)
-            .filter(|_| crash.kind != hf_core::crash::CrashKind::Leak);
+            .filter(|_| {
+                !matches!(
+                    crash.kind,
+                    hf_core::crash::CrashKind::Leak | hf_core::crash::CrashKind::Abort
+                )
+            });
         let first_of_its_kind = if let Some(cluster) = cluster {
             seen_clusters.insert(cluster)
         } else {
@@ -509,6 +514,17 @@ mod cluster_bucketing_tests {
 
         let signatures: Vec<&str> = kept.iter().map(|c| c.stack_signature.as_str()).collect();
         assert_eq!(signatures, ["utf8.c:31:27", "harness+0x111dfc"]);
+    }
+
+    #[test]
+    fn aborts_in_one_cluster_with_different_signatures_stay_separate() {
+        let abort = |signature: &str| {
+            let mut crash = crash(signature, Some(1));
+            crash.kind = CrashKind::Abort;
+            crash
+        };
+        let kept = bucket_by_cluster(vec![abort("a.c:1:1"), abort("b.c:2:2"), abort("a.c:1:1")]);
+        assert_eq!(kept.len(), 2);
     }
 
     #[test]

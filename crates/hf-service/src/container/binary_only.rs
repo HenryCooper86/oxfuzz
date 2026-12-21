@@ -1531,6 +1531,22 @@ fn admit(request: &BinaryFuzzRequest) -> Result<AdmittedBinary, ClassifiedError>
     })
 }
 
+/// The statistics AFL++ left in a finished session's output.
+///
+/// The fuzzer wrote that directory, so it is read the way every AFL++ run
+/// output is: real directories and a regular file of bounded size, never a
+/// link. Statistics that cannot be read that way are no statistics, which the
+/// caller reports as a session that never started fuzzing.
+fn final_session_stats(root: &Path) -> Option<hf_engine::afl::AflFuzzerStats> {
+    match hf_engine::afl::read_fuzzer_stats(&root.join(OUTPUT_DIR)) {
+        Ok(stats) => stats,
+        Err(error) => {
+            tracing::warn!(%error, "binary-only session statistics are unreadable");
+            None
+        }
+    }
+}
+
 /// Stage, fuzz, collect, replay, and report one session in `root`.
 async fn run_session(
     runtime: &dyn RuntimeAdapter,
@@ -1582,10 +1598,7 @@ async fn run_session(
         )
         .await?;
     let stopped = result.termination == CommandTermination::Cancelled;
-    let stats = std::fs::read(root.join(OUTPUT_DIR).join("default").join("fuzzer_stats"))
-        .ok()
-        .and_then(|contents| hf_engine::afl::parse_fuzzer_stats(&contents).ok());
-    let Some(stats) = stats else {
+    let Some(stats) = final_session_stats(root) else {
         if stopped {
             return Err(invalid(
                 "the session was stopped before AFL++ started fuzzing; nothing was found",
@@ -2590,6 +2603,28 @@ mod tests {
         ] {
             assert!(DESOCK_SOURCE.contains(symbol), "{symbol}");
         }
+    }
+
+    /// The output directory is written by the fuzzer in the sandbox, so its
+    /// statistics file is read without following a link it left there.
+    #[cfg(unix)]
+    #[test]
+    fn final_statistics_are_not_read_through_a_link_the_fuzzer_left() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let elsewhere = outside.path().join("fuzzer_stats");
+        std::fs::write(&elsewhere, "execs_done : 42\nsaved_crashes : 1\n").unwrap();
+        let instance = root.path().join(OUTPUT_DIR).join("default");
+        std::fs::create_dir_all(&instance).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, instance.join("fuzzer_stats")).unwrap();
+        assert!(final_session_stats(root.path()).is_none());
+
+        std::fs::remove_file(instance.join("fuzzer_stats")).unwrap();
+        std::fs::write(instance.join("fuzzer_stats"), "execs_done : 42\n").unwrap();
+        assert_eq!(
+            final_session_stats(root.path()).and_then(|stats| stats.execs_done),
+            Some(42)
+        );
     }
 
     // AFL++ names its crash files with colons, which a Windows file system

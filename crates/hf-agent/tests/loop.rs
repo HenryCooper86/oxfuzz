@@ -1065,6 +1065,110 @@ async fn an_oversized_tool_result_is_spilled_and_replaced_by_a_locator() {
     );
 }
 
+#[tokio::test]
+async fn a_spilled_result_is_readable_by_its_own_agent_but_nothing_else_in_the_store() {
+    let pool = Arc::new(ScriptedPool::new(vec![
+        r#"{"tool":"discover","args":{}}"#,
+        r#"{"final":"done"}"#,
+    ]));
+    let captured = Arc::clone(&pool);
+    let provider: Arc<dyn ProviderPool> = pool;
+    let dir = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let spill_root = dir.path().join("spill");
+    let full_result = format!("SPILL_HEAD\n{}SPILL_TAIL", "row of output\n".repeat(20_000));
+    let backend = TestBackend::spilling(provider, full_result, spill_root.clone());
+    let agent = Agent::new(backend, Some(project.path().to_path_buf()));
+    let sink = CollectingSink::new();
+    agent.run_turn(Vec::new(), "go", &sink).await.unwrap();
+    let spilled = walk_files(&spill_root).remove(0);
+    // A neighbouring session's artifact in the same store.
+    let other_dir = spill_root.join("session-other");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let other = other_dir.join("secret");
+    std::fs::write(&other, "OTHER_SESSION_SECRET").unwrap();
+
+    {
+        let mut replies = captured.replies.lock().await;
+        replies.push_back(
+            serde_json::json!({"tool":"FileRead","args":{"path": spilled, "limit": 5}}).to_string(),
+        );
+        replies
+            .push_back(serde_json::json!({"tool":"FileRead","args":{"path": other}}).to_string());
+        replies.push_back(r#"{"final":"read both"}"#.to_owned());
+    }
+    agent.run_turn(Vec::new(), "read it", &sink).await.unwrap();
+
+    let requests = captured.requests.lock().await;
+    let last = requests.last().expect("a request");
+    let transcript: Vec<&str> = last.messages.iter().map(|m| m.content.as_str()).collect();
+    assert!(
+        transcript
+            .iter()
+            .any(|c| c.contains("result of FileRead") && c.contains("SPILL_HEAD")),
+        "the spill the notice points at must be readable: {transcript:?}"
+    );
+    assert!(
+        !transcript
+            .iter()
+            .any(|c| c.contains("OTHER_SESSION_SECRET")),
+        "a file beside it in the store must stay unreadable"
+    );
+}
+
+/// The same agent definition serves every project. What it spilled while
+/// working on one project holds that project's sources and logs, so an agent
+/// working on another project must not be able to read it.
+#[tokio::test]
+async fn a_spilled_result_is_not_readable_by_the_same_agent_on_another_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let spill_root = dir.path().join("spill");
+    let full_result = format!("SPILL_HEAD\n{}SPILL_TAIL", "row of output\n".repeat(20_000));
+
+    let first_pool = Arc::new(ScriptedPool::new(vec![
+        r#"{"tool":"discover","args":{}}"#,
+        r#"{"final":"done"}"#,
+    ]));
+    let first_project = tempfile::tempdir().unwrap();
+    let first = Agent::new(
+        TestBackend::spilling(first_pool, full_result.clone(), spill_root.clone()),
+        Some(first_project.path().to_path_buf()),
+    );
+    let sink = CollectingSink::new();
+    first.run_turn(Vec::new(), "go", &sink).await.unwrap();
+    let spilled = walk_files(&spill_root).remove(0);
+
+    let second_pool = Arc::new(ScriptedPool::new(vec![
+        r#"{"tool":"discover","args":{}}"#,
+        r#"{"final":"done"}"#,
+    ]));
+    let captured = Arc::clone(&second_pool);
+    let second_project = tempfile::tempdir().unwrap();
+    let second = Agent::new(
+        TestBackend::spilling(second_pool, "short".to_owned(), spill_root.clone()),
+        Some(second_project.path().to_path_buf()),
+    );
+    {
+        let mut replies = captured.replies.lock().await;
+        replies.clear();
+        replies.push_back(
+            serde_json::json!({"tool":"FileRead","args":{"path": spilled, "limit": 5}}).to_string(),
+        );
+        replies.push_back(r#"{"final":"tried"}"#.to_owned());
+    }
+    second.run_turn(Vec::new(), "read it", &sink).await.unwrap();
+
+    let requests = captured.requests.lock().await;
+    let last = requests.last().expect("a request");
+    assert!(
+        !last
+            .messages
+            .iter()
+            .any(|m| m.content.contains("SPILL_HEAD")),
+        "another project's spill was read"
+    );
+}
+
 fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -1570,6 +1674,40 @@ async fn a_declined_required_tool_does_not_satisfy_the_completion_requirement() 
     let sink = CollectingSink::new();
     let out = agent.run_turn(vec![], "go", &sink).await.unwrap();
     assert_eq!(out, "real answer");
+}
+
+#[tokio::test]
+async fn an_inspection_tool_can_satisfy_the_completion_requirement() {
+    // A user-authored definition may require an inspection tool; it runs through
+    // the inspection registry, not the backend dispatcher.
+    let pool = Arc::new(ScriptedPool::new(vec![
+        r#"{"tool":"Glob","args":{"pattern":"*.c"}}"#,
+        r#"{"final":"after glob"}"#,
+    ]));
+    let captured = Arc::clone(&pool);
+    let dyn_pool: Arc<dyn ProviderPool> = pool;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.c"), "int main(void){return 0;}").unwrap();
+    let backend = TestBackend::with_tool_result(dyn_pool, String::new());
+    let mut def = hf_agent::AgentRegistry::builtin().default_agent();
+    def.completion_requirement = Some(hf_agent::CompletionRequirement {
+        tool: "Glob".to_owned(),
+        reminder: "REMINDER: call Glob before finishing".to_owned(),
+    });
+    let agent = Agent::with_definition(backend, Some(dir.path().to_path_buf()), def);
+    let sink = CollectingSink::new();
+
+    let out = agent.run_turn(vec![], "go", &sink).await.unwrap();
+
+    assert_eq!(out, "after glob");
+    let requests = captured.requests.lock().await;
+    assert!(
+        !requests.iter().any(|request| request
+            .messages
+            .iter()
+            .any(|m| m.content.contains("REMINDER: call Glob"))),
+        "a Glob that ran must not be answered with the completion reminder"
+    );
 }
 
 #[tokio::test]

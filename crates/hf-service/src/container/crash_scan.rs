@@ -35,6 +35,11 @@ pub struct ScanProgress {
     pub phase: ScanPhase,
     pub total_inputs: Option<usize>,
     pub input_limit_reached: bool,
+    /// The most crash inputs one scan collects from a run's output.
+    pub collection_limit: usize,
+    /// The most collected inputs the replay pass of this scan covers: the
+    /// CASR pass's limit, or the plain replay's when that one ran.
+    pub replay_limit: usize,
     pub processed_inputs: Option<usize>,
     pub findings: usize,
     pub elapsed_secs: u64,
@@ -122,6 +127,8 @@ impl ServiceContainer {
                 phase: ScanPhase::Queued,
                 total_inputs: None,
                 input_limit_reached: false,
+                collection_limit: hf_crash::MAX_CRASH_ARTIFACTS,
+                replay_limit: super::crash_inputs::CASR_REPLAY_LIMIT,
                 processed_inputs: None,
                 findings: 0,
                 elapsed_secs: 0,

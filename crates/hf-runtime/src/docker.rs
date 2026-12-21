@@ -565,13 +565,11 @@ fn build_exec_args_for_workspace(
     // Hardening: drop all Linux capabilities by default (re-added per-run only
     // when needed), forbid privilege escalation, and cap process count to blunt
     // fork bombs from a malicious harness. The container is also network-
-    // isolated, resource-limited, and ephemeral. Any relaxation remains an
-    // explicit exceptional option; the qemu-based syzkaller profile keeps it.
-    if !opts.relax_hardening {
-        args.push("--cap-drop=ALL".to_owned());
-        args.push("--security-opt".to_owned());
-        args.push("no-new-privileges".to_owned());
-    }
+    // isolated, resource-limited, and ephemeral. No option removes this
+    // baseline; a profile that needs a capability names it in `capabilities`.
+    args.push("--cap-drop=ALL".to_owned());
+    args.push("--security-opt".to_owned());
+    args.push("no-new-privileges".to_owned());
     let capabilities = opts
         .capabilities
         .iter()
@@ -585,9 +583,15 @@ fn build_exec_args_for_workspace(
         opts.max_pids.unwrap_or(cfg.max_pids)
     ));
 
-    // CASR's crash analysis uses ptrace, which needs SYS_PTRACE and an
-    // unconfined seccomp profile. Granted per-call (triage only); even then the
-    // baseline cap-drop=ALL means only SYS_PTRACE is added back.
+    // CASR's crash analysis needs SYS_PTRACE, and before it runs an input it
+    // calls personality(ADDR_NO_RANDOMIZE), which Docker's default seccomp
+    // profile refuses: it admits only a few personality values, and this is
+    // not one. Under the default profile casr-libfuzzer logs "Cannot set
+    // personality" for every input and writes no report (measured 2026-12-21,
+    // Docker 29.8.2, fuzz-sandbox 0.2.4), so the profile is unconfined.
+    // Granted per call (triage only); the baseline cap-drop=ALL still means
+    // only SYS_PTRACE is added back. The narrower grant would be a profile
+    // that is Docker's default plus that one personality value.
     if limits.ptrace {
         args.push("--cap-add=SYS_PTRACE".to_owned());
         args.push("--security-opt".to_owned());

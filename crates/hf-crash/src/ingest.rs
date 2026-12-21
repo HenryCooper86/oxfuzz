@@ -390,18 +390,12 @@ fn collect_go_artifacts(
             .map_err(|error| ClassifiedError::Internal(error.to_string()))?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !file_type.is_dir() || !is_go_fuzz_test_name(&name) {
+        if !file_type.is_dir() || !hf_core::go_fuzz_test::is_fuzz_test_name(&name) {
             continue;
         }
         collect_files(&entry.path(), artifacts, is_go_failing_input)?;
     }
     Ok(())
-}
-
-fn is_go_fuzz_test_name(name: &str) -> bool {
-    name.strip_prefix("Fuzz").is_some_and(|rest| {
-        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    })
 }
 
 /// Go names a failing input by a hex digest of its contents.
@@ -1080,5 +1074,38 @@ mod tests {
         .unwrap();
         assert_eq!(libfuzzer.crashes.len(), 1);
         assert!(libfuzzer.crashes[0].input_path.ends_with("crash-0123"));
+    }
+
+    /// Go runs a test named exactly `Fuzz`, and one whose name goes on with a
+    /// lowercase letter (`Fuzzy`) is not a fuzz test to it.
+    #[test]
+    fn go_failing_inputs_are_read_from_the_directories_go_names_after_a_fuzz_test() {
+        let dir = tempfile::tempdir().unwrap();
+        for test in ["Fuzz", "Fuzzy"] {
+            let failing = dir.path().join("testdata/fuzz").join(test);
+            std::fs::create_dir_all(&failing).unwrap();
+            std::fs::write(
+                failing.join("4f85edf10c3c3e2c"),
+                "go test fuzz v1\n[]byte(\"x\")\n",
+            )
+            .unwrap();
+        }
+
+        let result = ingest_for_engine(
+            dir.path(),
+            EngineKind::GoNative,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        )
+        .unwrap();
+        let inputs: Vec<_> = result
+            .crashes
+            .iter()
+            .map(|crash| crash.input_path.clone())
+            .collect();
+        assert_eq!(
+            inputs,
+            vec![dir.path().join("testdata/fuzz/Fuzz/4f85edf10c3c3e2c")]
+        );
     }
 }

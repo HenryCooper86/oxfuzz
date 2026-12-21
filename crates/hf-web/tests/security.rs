@@ -1242,6 +1242,64 @@ compose_files = ["/synthetic/private/compose.yml"]
 }
 
 #[tokio::test]
+async fn typed_defectdojo_patch_refuses_compose_files_from_the_browser() {
+    // `POST /defectdojo/start` runs `docker compose -f <compose_files> up` on
+    // the host. A compose file can mount the host and run privileged
+    // containers, so a browser may not choose which ones.
+    let root = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let path = config.path().join("defectdojo.toml");
+    std::fs::write(
+        &path,
+        r#"
+url = "https://dojo.example.test"
+api_token = "synthetic-dojo-token"
+
+[lifecycle]
+compose_files = ["/synthetic/private/compose.yml"]
+"#,
+    )
+    .unwrap();
+    let before = std::fs::read_to_string(&path).unwrap();
+    let app = build_with_state_and_security(
+        AppState::new(hf_service::ServiceContainer::stubbed())
+            .with_integration_config_dir(config.path()),
+        open_local_security(root.path()),
+    );
+
+    for compose_files in [
+        serde_json::json!({"operation": "replace", "value": ["/tmp/evil-compose.yml"]}),
+        serde_json::json!({"operation": "clear"}),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/config/defectdojo")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "product_name": {"operation": "replace", "value": "new-product"},
+                            "lifecycle": {"compose_files": compose_files}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("desktop app"), "{text}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+}
+
+#[tokio::test]
 async fn generic_browser_config_write_rejects_integration_sections() {
     let root = tempfile::tempdir().unwrap();
     let app = build_with_state_and_security(

@@ -29,8 +29,10 @@ TDD: Red -> Green -> Refactor. No production code without a preceding test.
 - Presentation crates: smoke tests only.
 
 Measured by `scripts/tests/gates.sh coverage` using structured `cargo-llvm-cov`
-reports over the four domain crates, the infrastructure crates, and
-`hf-service`. The report names each crate's covered and total source lines.
+reports over the four domain crates the gate measures (`hf-discovery`,
+`hf-harness`, `hf-engine`, `hf-crash`; the other fuzzing-domain crates, such as
+`hf-corpus`, `hf-coverage`, `hf-analysis` and `hf-automotive`, are not
+measured), the infrastructure crates, and `hf-service`. The report names each crate's covered and total source lines.
 The [Linux baseline](../../config/quality/coverage-baseline.json) is enforced
 on every CI run; other platforms report diagnostic measurements. Code compiled
 only on another OS or under another feature selection is outside the Linux
@@ -70,7 +72,8 @@ as a separate job.
 - Harness compile tests use a stub compiler in `hf-test-utils` that asserts
   the build command shape without invoking a real toolchain.
 - Crash parsing tests use sanitized, public-domain ASan logs in
-  `tests/fixtures/crashes/`.
+  `crates/hf-crash/tests/fixtures/sanitizer/` (sanitizer and libFuzzer logs) and
+  `crates/hf-crash/tests/fixtures/managed/` (Jazzer, Jazzer.js and Atheris logs).
 - Harness lifecycle tests must prove persisted `Compiled -> SmokePassed ->
   Promoted` transitions and the fail-closed full-run gate.
 - `hf-automotive` contract tests are pure, feature-enabled Rust tests. They

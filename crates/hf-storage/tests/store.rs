@@ -8085,3 +8085,39 @@ async fn crashes_by_target_span_runs_newest_run_first() {
         .collect();
     assert_eq!(listed, ["new", "old"]);
 }
+
+#[tokio::test]
+async fn targets_with_equal_fit_scores_list_in_file_then_symbol_order() {
+    let (store, _dir) = temp_store().await;
+    let project = "/proj";
+    // Inserted in the reverse of the expected order so a scan-order tie fails.
+    for (file, symbol) in [
+        ("src/z.c", "zeta"),
+        ("src/a.c", "beta"),
+        ("src/a.c", "alpha"),
+    ] {
+        let mut target = sample_target(project);
+        target.location.file = PathBuf::from(file);
+        target.symbol = symbol.to_owned();
+        target.fit_score = 0.5;
+        store.upsert_target(&target, Utc::now()).await.unwrap();
+    }
+
+    let in_project: Vec<String> = store
+        .list_targets(project)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.symbol)
+        .collect();
+    let everywhere: Vec<String> = store
+        .list_all_targets()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.symbol)
+        .collect();
+
+    assert_eq!(in_project, ["alpha", "beta", "zeta"]);
+    assert_eq!(everywhere, ["alpha", "beta", "zeta"]);
+}

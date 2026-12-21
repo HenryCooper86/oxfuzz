@@ -15,7 +15,9 @@ pub fn total_tokens(messages: &[Message]) -> usize {
 }
 
 /// Trim `messages` to fit within `max_tokens`, preserving original order.
-/// System messages are always retained; the remaining non-system messages are
+/// System messages are always retained, and so is the newest user message
+/// (head and tail kept, marked as truncated, when it alone exceeds the budget);
+/// the remaining non-system messages are
 /// kept as a contiguous newest window.
 ///
 /// Once a non-system message does not fit, no older non-system message is
@@ -49,6 +51,27 @@ pub fn assemble(messages: &[Message], max_tokens: usize) -> Vec<Message> {
             window_closed = true;
         }
     }
+    // The newest user message is the live turn: when it alone exceeds what is
+    // left, it is sent truncated rather than dropped, because a request with no
+    // user turn is rejected by providers or answers nothing.
+    let mut truncated_newest: Option<(usize, String)> = None;
+    if let Some(newest_user) = messages.iter().rposition(|m| matches!(m.role, Role::User)) {
+        if !keep[newest_user] {
+            let later_tokens: usize = messages
+                .iter()
+                .enumerate()
+                .skip(newest_user + 1)
+                .filter(|&(i, m)| keep[i] && !matches!(m.role, Role::System))
+                .map(|(_, m)| estimate_tokens(&m.content))
+                .sum();
+            let room = max_tokens.saturating_sub(system_tokens + later_tokens);
+            keep[newest_user] = true;
+            truncated_newest = Some((
+                newest_user,
+                truncate_head_tail(&messages[newest_user].content, room * 4),
+            ));
+        }
+    }
     // The newest-window cut above is role-blind, so the first kept non-system
     // message can be an `assistant` or `tool` turn -- which providers reject
     // (Anthropic: "first message must use the user role") and which orphans a
@@ -67,8 +90,39 @@ pub fn assemble(messages: &[Message], max_tokens: usize) -> Vec<Message> {
         .iter()
         .enumerate()
         .filter(|&(i, _)| keep[i])
-        .map(|(_, m)| m.clone())
+        .map(|(i, m)| match &truncated_newest {
+            Some((cut, content)) if *cut == i => {
+                let mut cut_message = m.clone();
+                cut_message.content.clone_from(content);
+                cut_message
+            }
+            _ => m.clone(),
+        })
         .collect()
+}
+
+const TRUNCATED_USER_MARKER: &str = "\n[... message truncated to fit the context budget ...]\n";
+
+/// Keep the head and the tail of `content` so the result is at most `max_bytes`
+/// long (marker included); the cut never splits a character.
+fn truncate_head_tail(content: &str, max_bytes: usize) -> String {
+    let keep_bytes = max_bytes.saturating_sub(TRUNCATED_USER_MARKER.len()) / 2;
+    let mut head_end = keep_bytes.min(content.len());
+    while !content.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = content.len().saturating_sub(keep_bytes);
+    while !content.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start <= head_end {
+        return content.to_owned();
+    }
+    format!(
+        "{}{TRUNCATED_USER_MARKER}{}",
+        &content[..head_end],
+        &content[tail_start..]
+    )
 }
 
 /// Tool results within this many of the newest are kept in full.
