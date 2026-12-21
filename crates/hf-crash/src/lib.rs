@@ -17,8 +17,8 @@ pub mod remediation;
 pub mod report;
 
 pub use casr::{
-    access_violation, casr_command, casrep_sanitizer_log, cluster_from_path, kind_from_short,
-    parse_casrep, severity_from_str,
+    access_violation, casr_command, casrep_sanitizer_log, cluster_from_path,
+    control_flow_violation, kind_from_short, parse_casrep, severity_from_str,
 };
 pub use classify::{
     classify, earlier_signature, leak_signature, looks_like_crash, replay_reports_fault,

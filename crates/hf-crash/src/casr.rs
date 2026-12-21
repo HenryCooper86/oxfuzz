@@ -92,6 +92,17 @@ pub fn access_violation(short: &str) -> Option<FaultAccess> {
     }
 }
 
+/// Whether CASR names a fault at the program counter or an illegal instruction:
+/// a signal like the `SourceAv` pair, with no direction. The sanitizer reports
+/// it as `SEGV`.
+#[must_use]
+pub fn control_flow_violation(short: &str) -> bool {
+    let short = short.to_ascii_lowercase();
+    ["callav", "returnav", "branchav", "segfaultonpc"]
+        .iter()
+        .any(|class| short.contains(class))
+}
+
 /// Infer oxfuzz's [`CrashKind`] from a CASR short description.
 #[must_use]
 pub fn kind_from_short(short: &str) -> CrashKind {
@@ -133,11 +144,7 @@ pub fn kind_from_short(short: &str) -> CrashKind {
     } else if s.contains("segv")
         || s.contains("segmentation")
         || s.contains("access-violation")
-        // CASR's names for a fault at the program counter or an illegal
-        // instruction: a signal like the `SourceAv` pair, with no direction.
-        || ["callav", "returnav", "branchav", "segfaultonpc"]
-            .iter()
-            .any(|class| s.contains(class))
+        || control_flow_violation(short)
     {
         CrashKind::Segv
     } else if s.contains("abort") || s.contains("assert") {
