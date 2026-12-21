@@ -150,11 +150,15 @@ function TargetRow({
   const { t } = useI18n();
   // The folder name leads; a disambiguating parent follows, dimmed, so a
   // truncated row loses the parent before the name.
+  const target = active && activeTarget ? activeTarget : "";
+  // Separate spans truncate on their own: the dimmed parent gives way first,
+  // then the target symbol, and the folder name always keeps a minimum share.
   const label = (
-    <>
-      {active && activeTarget ? `${name.name} / ${activeTarget}` : name.name}
-      {name.parent && <span style={{ color: "var(--text-muted)", marginLeft: 6 }}>{name.parent}</span>}
-    </>
+    <span className="flex min-w-0 items-baseline" style={{ gap: 6 }}>
+      <span className="truncate" style={{ flex: "0 1 auto", minWidth: "7ch" }} data-target-part="name">{name.name}</span>
+      {target && <span className="truncate" style={{ flex: "0 2 auto", minWidth: 0 }} data-target-part="symbol">{`/ ${target}`}</span>}
+      {name.parent && <span className="truncate" style={{ flex: "0 4 auto", minWidth: 0, color: "var(--text-muted)" }} data-target-part="parent">{name.parent}</span>}
+    </span>
   );
   return (
     <div className="group flex items-center gap-0.5">
@@ -165,7 +169,7 @@ function TargetRow({
           active={active}
           current="true"
           onClick={() => onSelect(path)}
-          title={path}
+          title={target ? `${path} / ${target}` : path}
         />
       </div>
       <IconButton

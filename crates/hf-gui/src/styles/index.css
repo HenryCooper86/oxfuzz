@@ -709,6 +709,7 @@ svg.lucide {
 }
 .hf-nav-row > .hf-nav-icon {
   display: flex;
+  flex-shrink: 0;
   color: var(--text-muted);
   transition: color 120ms ease;
 }

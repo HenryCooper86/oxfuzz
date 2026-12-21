@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
@@ -41,4 +43,24 @@ it("bounds the recent targets in their own scroll area so the Pipeline rows stay
     expect(block.contains(discover)).toBe(false);
     expect(block.querySelectorAll(".group")).toHaveLength(8);
   } finally { await done(); }
+});
+
+it("renders the target name, symbol and parent as separate truncating spans and puts the symbol in the title", async () => {
+  project.recentProjects = ["/a/same", "/b/same"];
+  project.activeProject = "/a/same";
+  target.value = "a_very_long_target_symbol_name_that_cannot_fit";
+  const { host, done } = await mount();
+  try {
+    const row = host.querySelector<HTMLElement>('[aria-current="true"]')!;
+    const part = (name: string) => row.querySelector<HTMLElement>(`[data-target-part="${name}"]`);
+    expect(part("name")?.textContent).toBe("same");
+    expect(part("symbol")?.textContent).toBe("/ a_very_long_target_symbol_name_that_cannot_fit");
+    expect(part("name")?.style.minWidth).toBe("7ch");
+    expect(row.title).toBe("/a/same / a_very_long_target_symbol_name_that_cannot_fit");
+  } finally { await done(); }
+});
+
+it("keeps the nav icon from shrinking", () => {
+  const css = readFileSync(resolve(__dirname, "../styles/index.css"), "utf8");
+  expect(css).toMatch(/\.hf-nav-row > \.hf-nav-icon \{\s*display: flex;\s*flex-shrink: 0;/);
 });
