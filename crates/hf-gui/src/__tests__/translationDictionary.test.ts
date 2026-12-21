@@ -12,8 +12,8 @@ function dictionaryDigest(dictionary: Record<string, string>) {
 it("preserves every shipped English and Chinese key and value", () => {
   expect(Object.keys(enExtra)).toHaveLength(2032);
   expect(Object.keys(zhExtra)).toHaveLength(2030);
-  expect(dictionaryDigest(enExtra)).toBe("ea7e60167f178dfc7274c5e440e0e9854e6773891c58e6c36b74878ac30f85f2");
-  expect(dictionaryDigest(zhExtra)).toBe("b0500a2291d76de291e8c45b5ab0dada21fb263df58a1e947917a4d374286631");
+  expect(dictionaryDigest(enExtra)).toBe("1cbae5c804590590837029a9b58f4c95facd58b01248a96eb39fbd7125495354");
+  expect(dictionaryDigest(zhExtra)).toBe("1878622736393bde91bf17b0fe635cad09e74b1be54203d8c1028e410abe8866");
 });
 it("preserves deliberate missing Chinese entries and existing locale fallback", () => {
   expect(Object.keys(enExtra).filter(key => !(key in zhExtra)).sort()).toEqual(["triage.downloadRepro", "triage.reproSaved"]);

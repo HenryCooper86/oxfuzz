@@ -31,7 +31,7 @@ export const [enExtra, zhExtra] = dictionaries({
   "sidebar.openDefectDojo": ["Open DefectDojo in the app","在应用内打开 DefectDojo"],
   "ui.viewError": ["Something went wrong in this view","此视图出错了"],
   "ui.reloadView": ["Reload view","重新加载视图"],
-  "approval.expired": ["That approval request had already expired and was denied.","该授权请求已过期，已被拒绝。"],
+  "approval.expired": ["That approval request was no longer waiting, so this answer was not used.","该授权请求已不在等待中，本次回答未被采用。"],
   "runs.curveMin": ["Lowest {edges} edges","最低 {edges} 条边"],
   "runs.curveMax": ["Highest {edges} edges","最高 {edges} 条边"],
   "sidebar.workspace": ["Workspace","工作区"],

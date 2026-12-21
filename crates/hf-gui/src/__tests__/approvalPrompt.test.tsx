@@ -188,7 +188,7 @@ it("tells the user when an answer reaches a request that is no longer pending", 
   await act(async () => transport.emit!(request("a")));
   await act(async () => button("Approve").click());
   expect(dialog()).toBeNull();
-  expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "That approval request had already expired and was denied." }));
+  expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "That approval request was no longer waiting, so this answer was not used." }));
 });
 
 it("keeps only the most recent few hundred settled ids", () => {
