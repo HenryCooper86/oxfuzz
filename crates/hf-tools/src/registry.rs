@@ -47,15 +47,6 @@ impl ToolRegistryImpl {
         }
     }
 
-    /// Hot-reload the tool registry configuration.
-    pub fn reload_config(&self, new_config: ToolRegistryConfig) {
-        *self
-            .config
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = new_config;
-        tracing::info!("Tool registry config hot-reloaded");
-    }
-
     /// Get a read-only snapshot of the current configuration.
     pub fn config(&self) -> ToolRegistryConfig {
         self.config
