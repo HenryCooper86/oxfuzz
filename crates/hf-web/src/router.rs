@@ -238,6 +238,9 @@ pub enum SseEvent {
     /// `campaign:progress` -- one progress event of a campaign or CI gate,
     /// the `{type, data}` payload the desktop shell emits under this name.
     CampaignProgress(serde_json::Value),
+    /// `campaign:crash` -- a scheduled campaign found crashes, the notice the
+    /// desktop shell emits under this name.
+    CampaignCrash(hf_service::scheduler::CampaignNotice),
 }
 
 impl SseEvent {
@@ -255,6 +258,7 @@ impl SseEvent {
             SseEvent::PermissionClosed(_) => hf_service::approval::PERMISSION_CLOSED_EVENT,
             SseEvent::ChatEvent(_) => "chat:event",
             SseEvent::CampaignProgress(_) => "campaign:progress",
+            SseEvent::CampaignCrash(_) => "campaign:crash",
         }
     }
 }
@@ -441,6 +445,27 @@ pub async fn build_bootstrapped_with_security(
     ))
 }
 
+/// The notifier that forwards a scheduled campaign's crash notice to event
+/// clients. A notice for a project outside the approved roots is dropped, as
+/// campaign health events are, so a client never learns of a project it cannot
+/// address.
+fn campaign_crash_notifier(
+    event_tx: broadcast::Sender<SseEvent>,
+    security: WebSecurityConfig,
+) -> hf_service::scheduler::CampaignNotifier {
+    std::sync::Arc::new(move |notice| {
+        if security
+            .approve_project(std::path::Path::new(&notice.project))
+            .is_err()
+        {
+            return;
+        }
+        // No subscribed browser means nobody to inform; the report and the
+        // DefectDojo push the notice mentions are already persisted.
+        let _no_subscribers = event_tx.send(SseEvent::CampaignCrash(notice));
+    })
+}
+
 /// Build the router with a given `AppState` (for testing or custom containers).
 pub fn build_with_state(state: AppState) -> Router {
     let security = WebSecurityConfig::from_env();
@@ -471,6 +496,12 @@ pub fn build_with_state_and_security(mut state: AppState, security: WebSecurityC
                     event: Box::new(event),
                 });
             }));
+    }
+    if let Some(scheduler) = &state.scheduler {
+        scheduler.set_notifier(campaign_crash_notifier(
+            state.event_tx.clone(),
+            state.security.clone(),
+        ));
     }
     match (
         state.security.token_configured(),
@@ -4367,6 +4398,65 @@ mod chat_sink_tests {
         SseChatSink { state }
             .emit(hf_service::AgentEvent::Started)
             .await;
+    }
+}
+
+#[cfg(test)]
+mod campaign_crash_notice_tests {
+    use super::{campaign_crash_notifier, SseEvent, WebSecurityConfig};
+    use hf_service::scheduler::CampaignNotice;
+
+    fn notice(project: &std::path::Path) -> CampaignNotice {
+        CampaignNotice {
+            schedule_id: "nightly".to_owned(),
+            campaign: "nightly".to_owned(),
+            project: project.display().to_string(),
+            target: "parse_header".to_owned(),
+            crashes: 3,
+            report_saved: true,
+            defectdojo_pushed: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_campaign_crash_notice_reaches_event_clients() {
+        let project = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        let security = WebSecurityConfig::new(None, true, Vec::new(), vec![root.clone()]).unwrap();
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+
+        campaign_crash_notifier(tx, security)(notice(&root));
+
+        let event = rx.recv().await.expect("the notice reaches the client");
+        assert_eq!(event.event_name(), "campaign:crash");
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "CampaignCrash");
+        assert_eq!(json["data"]["target"], "parse_header");
+        assert_eq!(json["data"]["crashes"], 3);
+        assert!(matches!(event, SseEvent::CampaignCrash(_)));
+    }
+
+    #[tokio::test]
+    async fn a_notice_for_a_project_outside_the_approved_roots_is_dropped() {
+        let approved = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let security = WebSecurityConfig::new(
+            None,
+            true,
+            Vec::new(),
+            vec![std::fs::canonicalize(approved.path()).unwrap()],
+        )
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+
+        campaign_crash_notifier(tx, security)(notice(
+            &std::fs::canonicalize(other.path()).unwrap(),
+        ));
+
+        assert!(
+            rx.try_recv().is_err(),
+            "an unapproved project must stay silent"
+        );
     }
 }
 

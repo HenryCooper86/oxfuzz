@@ -233,7 +233,8 @@ repair output lines (`fuzz:log`), chat turn steps including tool results
 credentials travel in request headers and are not part of any event payload. A slow subscriber receives a `stream:lagged` event with the number
 of dropped messages, then continues from the channel's current position. The
 web transport exposes only channels with production producers: run progress,
-run lifecycle, stream lag, and (token mode only) chat approval prompts. Run progress and lifecycle events always carry
+run lifecycle, stream lag, scheduled-campaign crash notices (`campaign:crash`,
+only for projects under an approved root), and (token mode only) chat approval prompts. Run progress and lifecycle events always carry
 the service-owned run id. The service emits `running` before execution and
 exactly one terminal lifecycle event (`done`, `failed`, or `cancelled`) after
 the background task returns.
