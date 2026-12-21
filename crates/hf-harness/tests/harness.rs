@@ -478,7 +478,9 @@ async fn smoke_fuzz_uses_one_resolved_config_for_command_runtime_and_summary() {
         limits.max_duration_secs,
         17 + hf_engine::runner::SANDBOX_TIMEOUT_HEADROOM_SECS
     );
-    assert_eq!(smoked.smoke_run.unwrap().duration_secs, 17);
+    // The mock returns at once: the summary records the measured wall time,
+    // not the 17s budget it was given.
+    assert!(smoked.smoke_run.unwrap().duration_secs < 17);
 }
 
 #[tokio::test]

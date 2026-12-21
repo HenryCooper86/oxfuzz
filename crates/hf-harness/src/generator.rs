@@ -1575,9 +1575,11 @@ pub async fn smoke_fuzz_in_paths_with_config_and_sandbox_image(
         sandbox.image.as_deref(),
     )?;
     hf_engine::managed_mutator::validate(harness.engine, config, workspace, &sandbox)?;
+    let started = std::time::Instant::now();
     let result = rt
         .run_command_opts(&cmd, workspace, &limits, &sandbox)
         .await?;
+    let ran_secs = started.elapsed().as_secs();
     match result.termination {
         hf_core::runtime::CommandTermination::Completed => {}
         hf_core::runtime::CommandTermination::TimedOut => {
@@ -1689,7 +1691,7 @@ pub async fn smoke_fuzz_in_paths_with_config_and_sandbox_image(
     }
     let passed = crashes == 0 && ran && mutator_exercised;
     let summary = SmokeRunSummary {
-        duration_secs,
+        duration_secs: ran_secs,
         execs_per_sec: execs,
         crashes,
         passed,
