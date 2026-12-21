@@ -99,7 +99,9 @@ fn restore_confirmed_minimization(
     let Some(evidence) = &crash.reproduction else {
         return;
     };
-    if crash.minimized || !evidence.confirmed {
+    // Evidence of the original input has no minimized file to go back to.
+    if crash.minimized || !evidence.confirmed || evidence.candidate_input == evidence.original_input
+    {
         return;
     }
     let candidate = evidence.candidate_input.clone();
@@ -734,7 +736,8 @@ impl ServiceContainer {
                 }
             };
             let minimized = match prepared {
-                PreparedMinimization::Unsupported => break,
+                // No minimizer: the finding is still replayed on its own input.
+                PreparedMinimization::Unsupported => None,
                 PreparedMinimization::Complete(path) => Some(path),
                 PreparedMinimization::Run(mut run) => {
                     run.sandbox.image = Some(image.reference().to_owned());
@@ -778,41 +781,53 @@ impl ServiceContainer {
                     }
                 }
             };
-            if let Some(path) = minimized {
-                let evidence = self
-                    .confirm_minimized_crash(
-                        workspace,
-                        run,
-                        binary,
-                        (&original, &path),
-                        &image,
-                        &policy,
-                        crash,
-                        logs.get(&original).map(String::as_str),
-                    )
-                    .await?;
-                if !evidence.any_replay_ran() && crash.reproduction.is_some() {
-                    tracing::warn!(
-                        crash_id = %crash.id,
-                        "no confirmation replay could run; keeping the earlier confirmation"
-                    );
-                    continue;
+            // Without a minimized input the finding's own input is replayed, so
+            // its reproduction is recorded for every engine that can replay it.
+            // Confirmed evidence of an earlier pass stays: it names a minimized
+            // input this pass could not rebuild.
+            if minimized.is_none()
+                && crash
+                    .reproduction
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.confirmed)
+            {
+                continue;
+            }
+            let shrunk = minimized.is_some();
+            let path = minimized.unwrap_or_else(|| original.clone());
+            let evidence = self
+                .confirm_minimized_crash(
+                    workspace,
+                    run,
+                    binary,
+                    (&original, &path),
+                    &image,
+                    &policy,
+                    crash,
+                    logs.get(&original).map(String::as_str),
+                )
+                .await?;
+            if !evidence.any_replay_ran() && crash.reproduction.is_some() {
+                tracing::warn!(
+                    crash_id = %crash.id,
+                    "no confirmation replay could run; keeping the earlier confirmation"
+                );
+                continue;
+            }
+            if evidence.confirmed && shrunk {
+                if let Some(observation) = evidence.candidate.first() {
+                    logs.insert(path.clone(), observation.log.clone());
                 }
-                if evidence.confirmed {
-                    if let Some(observation) = evidence.candidate.first() {
-                        logs.insert(path.clone(), observation.log.clone());
-                    }
-                    crash.input_path = path;
-                    crash.minimized = true;
-                }
+                crash.input_path = path;
+                crash.minimized = true;
+            }
 
-                crash.reproduction = Some(evidence);
-                if let Some(store) = &self.store {
-                    store
-                        .upsert_crash(crash)
-                        .await
-                        .map_err(|e| ClassifiedError::Storage(e.to_string()))?;
-                }
+            crash.reproduction = Some(evidence);
+            if let Some(store) = &self.store {
+                store
+                    .upsert_crash(crash)
+                    .await
+                    .map_err(|e| ClassifiedError::Storage(e.to_string()))?;
             }
         }
         // Controls are judged against the input the finding ends up naming.
