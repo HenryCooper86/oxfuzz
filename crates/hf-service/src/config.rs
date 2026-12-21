@@ -1340,7 +1340,29 @@ impl Default for OxfuzzRuntimeConfig {
     }
 }
 
+/// Whether a `[concolic]` section changes any bound a build with concolic
+/// enrichment would read.
+#[cfg(any(test, not(feature = "concolic-enrichment")))]
+fn concolic_section_is_set(settings: &ConcolicSettings) -> bool {
+    *settings != ConcolicSettings::default()
+}
+
 impl OxfuzzRuntimeConfig {
+    /// The section is still validated so one config file stays valid across
+    /// builds, but nothing in this build reads it; say so once per process.
+    #[cfg(not(feature = "concolic-enrichment"))]
+    fn warn_concolic_unsupported(&self) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        if concolic_section_is_set(&self.concolic) {
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "the config sets [concolic] bounds, but this build has no concolic support; \
+                     they are ignored"
+                );
+            });
+        }
+    }
+
     fn validate(&self) -> Result<(), String> {
         if !valid_auto_revert_threshold(self.auto_revert_threshold_pct) {
             return Err("auto_revert_threshold_pct must be within (0, 100]".to_owned());
@@ -1363,6 +1385,8 @@ impl OxfuzzRuntimeConfig {
         self.build_profiles.validate()?;
         self.campaign_health.validate()?;
         self.concolic.validate()?;
+        #[cfg(not(feature = "concolic-enrichment"))]
+        self.warn_concolic_unsupported();
         #[cfg(feature = "clang-analysis")]
         self.clang_analysis.resolve()?;
         self.automotive.validate()?;
@@ -3383,6 +3407,13 @@ mod tests {
         let mut config = OxfuzzRuntimeConfig::default();
         patch(&mut config);
         config
+    }
+
+    #[test]
+    fn a_concolic_section_counts_as_set_only_when_a_bound_differs_from_the_default() {
+        assert!(!concolic_section_is_set(&ConcolicSettings::default()));
+        let parsed = parse_oxfuzz_runtime_config("[concolic]\nmax_inputs = 7\n").unwrap();
+        assert!(concolic_section_is_set(&parsed.concolic));
     }
 
     #[test]
