@@ -247,6 +247,11 @@ struct PendingOneTimeAdmission {
 
 type SerialLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
 type DispatchTasks = Arc<StdMutex<Vec<TrackedDispatch>>>;
+
+/// Schedules whose time trigger is queued or being handled. The evaluation loop
+/// skips them, so a slow executor sees one trigger per due occurrence instead
+/// of one per tick.
+type PendingTimeTriggers = Arc<StdMutex<HashSet<String>>>;
 type OneTimeAdmissions = Arc<StdMutex<HashMap<String, PendingOneTimeAdmission>>>;
 type RecoveryFailures = Arc<HashMap<String, Arc<AtomicBool>>>;
 type SerialRequest =
@@ -959,6 +964,8 @@ impl SchedulerManager {
                 .collect::<HashMap<_, _>>(),
         );
         let exec_recovery_failures = recovery_failures.clone();
+        let pending_time_triggers: PendingTimeTriggers = Arc::new(StdMutex::new(HashSet::new()));
+        let exec_pending_time_triggers = Arc::clone(&pending_time_triggers);
         let exec_handle = tokio::spawn(async move {
             Self::executor_loop(
                 rx,
@@ -978,6 +985,7 @@ impl SchedulerManager {
                 exec_owner_id,
                 max_event_cascade_depth,
                 exec_recovery_failures,
+                exec_pending_time_triggers,
                 exec_shutdown,
             )
             .await;
@@ -1070,6 +1078,17 @@ impl SchedulerManager {
                         let fired = evaluate_all(&schedules, now);
 
                         for trigger in fired {
+                            let newly_pending = pending_time_triggers
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(trigger.schedule_id.clone());
+                            if !newly_pending {
+                                debug!(
+                                    schedule_id = %trigger.schedule_id,
+                                    "Trigger already queued for this schedule, skipping"
+                                );
+                                continue;
+                            }
                             debug!(schedule_id = %trigger.schedule_id, "Trigger fired");
                             if tx.send(trigger).await.is_err() {
                                 warn!("Trigger queue closed, stopping evaluation");
@@ -1374,6 +1393,7 @@ impl SchedulerManager {
         owner_id: String,
         max_event_cascade_depth: u32,
         recovery_failures: RecoveryFailures,
+        pending_time_triggers: PendingTimeTriggers,
         shutdown: Arc<Notify>,
     ) {
         loop {
@@ -1385,6 +1405,7 @@ impl SchedulerManager {
                 trigger = rx.recv() => trigger,
             };
             if let Some(mut fired) = trigger {
+                let handled_schedule = fired.schedule_id.clone();
                 fired.is_recovery = false;
                 let recovery_failed = recovery_failures
                     .get(&fired.schedule_id)
@@ -1415,6 +1436,10 @@ impl SchedulerManager {
                     None,
                 )
                 .await;
+                pending_time_triggers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&handled_schedule);
             } else {
                 info!("Trigger queue closed, executor stopping");
                 break;
@@ -7705,6 +7730,50 @@ mod tests {
         mgr.cancel_removed_dispatches("two-step").await;
         assert!(dropped.load(Ordering::SeqCst));
         mgr.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_executor_sees_one_trigger_per_due_occurrence() {
+        let mgr = SchedulerManager::with_defaults();
+        let dispatcher = attached_counting_dispatcher(&mgr).await;
+        let mut schedule = Schedule::new(
+            "stalled",
+            "stalled",
+            TriggerConfig::Interval {
+                interval_secs: 3600,
+            },
+            "stalled",
+        );
+        schedule.last_fire = Some(Utc::now() - chrono::Duration::hours(2));
+        // The executor waits on this schedule's admission lock before it
+        // advances the cursor, which is what a contended lease looks like.
+        let lock = mgr
+            .admission_locks
+            .lock()
+            .await
+            .entry("stalled".to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        let held = lock.lock().await;
+        mgr.arm();
+        mgr.start(Duration::from_millis(10)).await;
+        // Registered after startup so recovery does not consume the due
+        // occurrence before the evaluation loop sees it.
+        mgr.register(schedule).await;
+
+        // Many evaluation ticks pass while the first trigger is stuck.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(held);
+        wait_for_dispatches(&dispatcher, 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        mgr.stop().await;
+
+        assert_eq!(dispatcher.total_calls().await, 1);
+        assert_eq!(
+            mgr.execution_history("stalled").await.len(),
+            1,
+            "the same occurrence was enqueued more than once"
+        );
     }
 
     #[tokio::test]
