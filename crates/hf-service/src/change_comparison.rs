@@ -342,8 +342,13 @@ impl ServiceContainer {
                     .await?
             }
             PublishDestination::DefectDojo => {
-                self.publish_to_defectdojo(store, &comparison, &signatures)
-                    .await?
+                self.publish_to_defectdojo(
+                    store,
+                    std::path::Path::new(&head.project_root),
+                    &comparison,
+                    &signatures,
+                )
+                .await?
             }
         };
         Ok(PublishedComparison {
@@ -394,6 +399,7 @@ impl ServiceContainer {
     async fn publish_to_defectdojo(
         &self,
         store: &Store,
+        project: &std::path::Path,
         comparison: &RevisionComparisonView,
         signatures: &[&str],
     ) -> Result<Option<String>, ClassifiedError> {
@@ -415,17 +421,9 @@ impl ServiceContainer {
         let findings = change_comparison_defectdojo_document(comparison, &crashes);
         let client = crate::defectdojo::DefectDojoClient::from_config(&cfg, &token)?;
         let import = crate::defectdojo::ImportTarget {
-            product_name: cfg
-                .product_name
-                .clone()
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| "oxfuzz".to_owned()),
+            product_name: cfg.resolved_product_name(project),
             product_type_name: cfg.resolved_product_type(),
-            engagement_name: cfg
-                .engagement_name
-                .clone()
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| "Fuzzing".to_owned()),
+            engagement_name: cfg.resolved_engagement_name(),
             test_title: Some(format!(
                 "oxfuzz: findings observed only in head run {} compared with base {}",
                 comparison.head_run_id, comparison.base_run_id

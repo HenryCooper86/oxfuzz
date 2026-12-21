@@ -112,6 +112,34 @@ impl DefectDojoConfig {
             .unwrap_or(DEFAULT_PRODUCT_TYPE)
             .to_owned()
     }
+
+    /// The configured product name, or the project's directory name (the full
+    /// path when it has none) so projects stay in separate products.
+    #[must_use]
+    pub fn resolved_product_name(&self, project: &std::path::Path) -> String {
+        if let Some(name) = self
+            .product_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+        {
+            return name.to_owned();
+        }
+        project
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| project.to_string_lossy().into_owned())
+    }
+
+    /// The configured engagement name, or `Fuzzing` when unset or blank.
+    #[must_use]
+    pub fn resolved_engagement_name(&self) -> String {
+        self.engagement_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or("Fuzzing")
+            .to_owned()
+    }
 }
 
 impl LifecycleConfig {
@@ -660,6 +688,23 @@ mod tests {
             reimport: true,
             lifecycle: LifecycleConfig::default(),
         }
+    }
+
+    #[test]
+    fn product_name_falls_back_to_the_project_and_engagement_to_fuzzing() {
+        let mut cfg = cfg_with_product_type(None);
+        cfg.product_name = None;
+        cfg.engagement_name = Some("  ".to_owned());
+        assert_eq!(
+            cfg.resolved_product_name(std::path::Path::new("/work/libpng")),
+            "libpng"
+        );
+        assert_eq!(cfg.resolved_engagement_name(), "Fuzzing");
+        cfg.product_name = Some("Shared".to_owned());
+        assert_eq!(
+            cfg.resolved_product_name(std::path::Path::new("/work/libpng")),
+            "Shared"
+        );
     }
 
     #[test]

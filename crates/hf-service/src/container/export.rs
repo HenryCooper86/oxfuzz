@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use super::crash_inputs::is_regular_file;
 use super::harness_workspace::read_current_harness_source;
+use super::project_identity::canonical_project_root;
 use super::project_identity::retained_run_target_selector;
-use super::project_identity::{canonical_project_root, defectdojo_project_name};
 use super::workspace::workspace_dir;
 use super::AiPolicy;
 /// How many project files (translation units and headers) one reproduction
@@ -1124,16 +1124,8 @@ impl ServiceContainer {
         let findings_held = crate::defectdojo::findings_held(&crashes)?;
         let findings = crate::defectdojo::crashes_to_generic(&crashes);
         let client = crate::defectdojo::DefectDojoClient::from_config(&cfg, &token)?;
-        let product_name = cfg
-            .product_name
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| defectdojo_project_name(project));
-        let engagement_name = cfg
-            .engagement_name
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Fuzzing".to_owned());
+        let product_name = cfg.resolved_product_name(project);
+        let engagement_name = cfg.resolved_engagement_name();
         let test_title =
             Some(target.map_or_else(|| "oxfuzz".to_owned(), |t| format!("oxfuzz: {t}")));
         let import = crate::defectdojo::ImportTarget {
