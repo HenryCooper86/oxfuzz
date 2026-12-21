@@ -29,9 +29,12 @@ Requirement 3 above, and the process and network half of requirement 2, are
 checked before the harness reaches the sandbox by
 `hf_harness::lint_harness_source`. The check is lexical, deterministic, and
 free: no model call and no container. Rules are scoped per language: C, C++,
-Rust (cargo-fuzz/libFuzzer targets), and Python (Atheris) have rule sets; a
-language without one (Go) returns no findings, which means unchecked rather
-than clean.
+Rust (cargo-fuzz/libFuzzer targets), Python (Atheris), Go, Java (Jazzer), and
+JavaScript (Jazzer.js) have rule sets. A language without one returns no
+findings, which means unchecked rather than clean. Go, Python, Java, and
+JavaScript harnesses are fixed templates, so besides the shared rules below
+each has its own rules, named with the language prefix `go-`, `python-`,
+`java-`, or `js-`; they are listed after the table.
 
 An `Error` finding blocks the build and is handed to the repair loop in section
 5 as if it were compiler output. That is strictly cheaper than building first,
@@ -40,15 +43,16 @@ recorded on the compile outcome and surfaced to the operator without blocking.
 
 | Rule | Severity | Languages | Why |
 | --- | --- | --- | --- |
-| `no-process-exit` | Error | C, C++, Rust, Python | `exit`/`_exit`/`abort`/`sys.exit` on malformed input makes every such input look like a crash and ends the fuzz process. |
+| `no-process-exit` | Error | C, C++, Rust, Python, Go | `exit`/`_exit`/`abort`/`sys.exit` on malformed input makes every such input look like a crash and ends the fuzz process. |
 | `no-shell` | Error | C, C++, Python | `system`/`popen`/`exec*` (and Python's `os.system`) move execution outside the sandbox that is measuring the target. |
-| `no-sleep` | Error | C, C++, Rust, Python | Sleeping in the fuzz loop destroys throughput, and a slow input is reported as a hang. |
+| `no-sleep` | Error | C, C++, Rust, Python, Go | Sleeping in the fuzz loop destroys throughput, and a slow input is reported as a hang. |
 | `no-network` | Error | C, C++, Rust, Python | A socket reaches outside the sandbox and makes the result depend on a service the run does not control. |
 | `no-signal-handler` | Warning | C, C++ | A handler can swallow the fault the sanitizer exists to report. |
 | `no-nondeterminism` | Warning | C, C++, Rust | A clock or RNG branch makes a crash irreproducible and breaks corpus minimization. |
 | `no-catch-all` | Warning | C++ | `catch (...)` hides target failures the fuzzer exists to observe. |
 | `no-strlen-on-fuzz-data` | Warning | C, C++ | Fuzz input is not NUL-terminated, so treating it as a C string reads out of bounds inside the harness itself. |
 | `no-unterminated-fuzz-string` | Error, or Warning after a minimum-size check | C, C++ | A one-argument call that receives the fuzz buffer as a `char` pointer reads for a NUL the fuzzer does not provide, so the harness's own over-read is reported as a target crash. |
+| `no-environment-input` | Error | Go | A call to `os.Getenv` branches on something other than the fuzz input. |
 | `no-process-spawn` | Error | Rust | `Command::new` moves execution outside the sandbox that is measuring the target. |
 | `no-catch-unwind` | Warning | Rust | `catch_unwind` hides the panic the fuzzing runtime treats as a finding. |
 | `no-subprocess` | Error | Python | The `subprocess` module moves execution outside the sandbox that is measuring the target. |
@@ -57,6 +61,31 @@ recorded on the compile outcome and surfaced to the operator without blocking.
 | `persistent-loop-without-shm-init` | Warning | C, C++ | A `__AFL_LOOP` loop reads input through `__AFL_FUZZ_TESTCASE_BUF/LEN`, which only `__AFL_FUZZ_INIT()` backs; without it the harness runs empty iterations. |
 | `persistent-shm-init-without-loop` | Warning | C, C++ | `__AFL_FUZZ_INIT()` without `__AFL_LOOP(N)` serves one input per forked child; the persistent-mode reuse never happens. |
 | `persistent-mutable-global` | Warning | C, C++ | A persistent harness reuses one process for many inputs: mutable file-scope state that the per-iteration reset does not re-initialize leaks between inputs, and findings stop reproducing. |
+
+Go reuses `no-process-exit` (`os.Exit`, `log.Fatal`) and `no-sleep`
+(`time.Sleep`) for its own calls, and adds `no-environment-input`. The
+language-prefixed rules are all `Error`:
+
+| Rule | Languages | Why |
+| --- | --- | --- |
+| `go-fuzz-test-directive` | Go | The `// oxfuzz:go-fuzz-test` line that marks a harness for a fuzz test the project ships is malformed. |
+| `go-fuzz-test-name` | Go | The harness has no usable fuzz test, or its `Fuzz<Name>` test is not the selected function (or, for a shipped-test marker, not the selected target). |
+| `go-fixed-template` | Go | A shipped-test marker harness differs from the text its own record renders; the marker must be the generated text unchanged. |
+| `go-package-dir` | Go | The harness does not record its package directory with the `// oxfuzz:package-dir` line, or records one that is not a plain relative directory. |
+| `go-forbidden-import` | Go | The harness imports `os/exec`, `net`, `net/http`, `syscall`, `unsafe`, `C` (cgo), or `plugin`, each of which reaches outside the fuzz input or the sandbox's intent. |
+| `go-package-side-effect` | Go | The harness defines `init` or `TestMain`, which run outside the fuzz callback. |
+| `go-inline-seed` | Go | The harness seeds the fuzz test with `f.Add`; Go reports a failing seed without saving the failing input, so seeds belong in the corpus directory. |
+| `go-extra-test` | Go | The harness defines an ordinary test; it must define only the fuzz test. |
+| `go-target-not-called` | Go | The fuzz callback never calls the selected function. |
+| `python-target-directive` | Python | The harness has no well-formed `# oxfuzz:python-target` line. |
+| `python-target-mismatch` | Python | The harness fuzzes a different function from the selected one. |
+| `python-fixed-template` | Python | A line differs from the generated harness; a Python harness must be the generated template unchanged. |
+| `java-target-directive` | Java | The harness has no well-formed `// oxfuzz:java-target` line. |
+| `java-target-mismatch` | Java | The harness fuzzes a different method from the selected one. |
+| `java-fixed-template` | Java | A line differs from the generated harness; a Java harness must be the generated template unchanged. |
+| `js-target-directive` | JavaScript | The harness has no well-formed `// oxfuzz:js-target` line. |
+| `js-target-mismatch` | JavaScript | The harness fuzzes a different function from the selected one. |
+| `js-fixed-template` | JavaScript | A line differs from the generated harness; a JavaScript harness must be the generated template unchanged. |
 
 Each call rule requires a non-identifier character before the name and an
 opening parenthesis after it, so `exit_code` and `parse_time` are not calls;
