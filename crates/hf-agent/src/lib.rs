@@ -1006,23 +1006,27 @@ fn parse_step(content: &str) -> Option<Step> {
     if let Some(step) = parse_dsml_step(content) {
         return Some(step);
     }
-    // Find the first `{` and parse the first complete JSON value from there.
-    // The streaming deserializer stops at the end of the first value, so it
-    // ignores any trailing characters (closing fences, extra braces, prose).
-    let start = content.find('{')?;
-    let mut values = serde_json::Deserializer::from_str(&content[start..]).into_iter::<Step>();
-    if let Ok(mut step) = values.next()? {
-        if !step.is_protocol_step() {
-            return None;
+    // Try each `{` in turn: prose before the step may itself contain braces or
+    // other JSON objects. The streaming deserializer stops at the end of the
+    // first value, so it ignores any trailing characters (closing fences, extra
+    // braces, prose).
+    let starts: Vec<usize> = content.match_indices('{').map(|(index, _)| index).collect();
+    for &start in &starts {
+        let mut values = serde_json::Deserializer::from_str(&content[start..]).into_iter::<Step>();
+        if let Some(Ok(mut step)) = values.next() {
+            if !step.is_protocol_step() {
+                continue;
+            }
+            if step.tool.is_some() {
+                let end = start + values.byte_offset();
+                step.unexecuted = later_tool_names(&content[end..]);
+            }
+            return Some(step);
         }
-        if step.tool.is_some() {
-            let end = start + values.byte_offset();
-            step.unexecuted = later_tool_names(&content[end..]);
-        }
-        return Some(step);
     }
-
-    parse_relaxed_final_step(&content[start..])
+    starts
+        .into_iter()
+        .find_map(|start| parse_relaxed_final_step(&content[start..]))
 }
 
 /// Tool names of the further step objects that follow the first in a reply.
@@ -1406,5 +1410,34 @@ mod spill_tests {
             bounded,
             hf_context::cap_fresh_tool_result(&oversized()).unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+mod parse_step_tests {
+    use super::parse_step;
+
+    #[test]
+    fn a_brace_in_the_prose_before_the_step_does_not_hide_the_step() {
+        let reply = r#"I will call the map helper `fn main() { ... }` first.
+{"thought": "look around", "tool": "FileRead", "args": {"path": "src/lib.rs"}}"#;
+
+        let step = parse_step(reply).expect("the step after the prose brace is found");
+
+        assert_eq!(step.tool.as_deref(), Some("FileRead"));
+    }
+
+    #[test]
+    fn a_non_step_object_before_the_step_does_not_hide_the_step() {
+        let reply = r#"Config is {"depth": 3}. {"final": "done"}"#;
+
+        let step = parse_step(reply).expect("the final step after the other object is found");
+
+        assert_eq!(step.final_answer.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn a_reply_without_any_step_still_parses_to_none() {
+        assert!(parse_step(r#"just {"depth": 3} and prose"#).is_none());
     }
 }
