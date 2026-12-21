@@ -29,8 +29,10 @@ retain only the current release; older entries remain here as the record.
   files of 1 MiB each, no symlinks followed.
 - `oxfuzz regress` and the app's regression check replay the workspace's
   current build only when it is the smoke-qualified build of the active
-  harness. After a rebuild, smoke the harness again first. A stored crash
-  whose input file is gone is listed as not checked instead of left out.
+  harness, and refuse when the workspace no longer names its active harness
+  although revisions are recorded for the target. After a rebuild, smoke the
+  harness again first. A stored crash whose input file is gone is listed as
+  not checked instead of left out.
 - Clearing run history deletes every run it can and names the ones it kept
   (an active run, or a run a harness's smoke qualification points at). It
   refused the whole clear before. `POST /runs/clear` returns the counts.
@@ -39,15 +41,18 @@ retain only the current release; older entries remain here as the record.
   app or in `defectdojo.toml`; the browser GUI shows them read-only.
 - The duplicate REST route `/automotive/analyze` is gone; use
   `/automotive/analyze-capture`, which it was an alias of.
-- Corpus seed, grow and crash absorb wait while a run or a rebuild holds the
-  same target, as prune and import already did, so a rebuild cannot swap the
-  workspace under them.
+- Corpus seed, grow and crash absorb take the same per-target lock as prune
+  and import, so a rebuild cannot swap the workspace under them: they wait for
+  a run or a rebuild in the same process and are refused while another
+  oxfuzz process holds the target.
 - Discovery leaves `vendor/` trees out of Rust scans and out of the
   main-language count, as it did for Go and Python, and finds a project's own
   fuzz tests under Java and JavaScript test directories.
 - A crash alert, manual or from a scheduled campaign, counts reportable
   findings only: not faults of the generated harness, and not faults held for
   usage review. A run with none sends no alert.
+- The assistant's oversized tool results are kept per agent and project, so
+  an agent working on one project cannot read what was kept for another.
 - A scheduled campaign that fuzzed and then failed charges that fuzzing to
   the schedule's run and time budget.
 - A finished run is listed under the stalled campaigns only when it ended on
@@ -103,7 +108,8 @@ retain only the current release; older entries remain here as the record.
   group now writes its own profile, a crashing input is retried alone, and the
   replay sees the workspace read-only. A harness that owns its input loop
   (AFL++ persistent mode) says why it is not measured, before any approval is
-  asked, and a report says why it has no source coverage.
+  asked, and a report says why it has no source coverage. The replay stops
+  starting input groups once 1,024 profiles exist.
 - A Go fuzz test that fails by `t.Errorf` or `t.Fatalf` is a finding, signed by
   the test and the lines that reported. It was dropped as not a crash.
 - Crash classification: CASR double-free, underflow, mismatch and
@@ -111,12 +117,17 @@ retain only the current release; older entries remain here as the record.
   finding without a CASR report is filed by the class the sanitizer named; a
   crash summary uses the sanitizer headline, without control bytes or sandbox
   run paths, capped in length; separate aborts are no longer merged when their
-  frames are all libc's.
+  frames are all libc's; a buffer underflow is filed as out of bounds in the
+  direction it names, a read no longer as a write; a Go `fatal error:`
+  (concurrent map writes, a deadlock) is a runtime fault signed by its stack,
+  no longer merged with every other failure of the same fuzz test. A model
+  report without a title is titled by the crash, on one line.
 - Triage records a finding's confirmation replays also when its engine has no
   minimizer or minimization failed. A scan says how many of the collected
   inputs it replayed and names both limits, and finishes as limited when it
-  stopped at the replay cap or CASR failed partway. CASR replays a persistent
-  harness with the environment of a plain replay.
+  stopped at the replay cap or CASR failed partway; the notice gives the cap
+  of the pass that ran. CASR replays a persistent harness with the environment
+  of a plain replay.
 - A tracker issue or a DefectDojo push is refused for a harness defect or a
   crash held for usage review, and change comparison leaves both out. Issue
   titles and DefectDojo text no longer carry the project's host path, and an
@@ -128,6 +139,10 @@ retain only the current release; older entries remain here as the record.
   a pause or resume that cannot be saved is undone without replaying an
   occurrence that fired meanwhile; a slow executor no longer gets the same
   occurrence queued on every tick.
+- An approval prompt can be answered while another dialog is open (the
+  command palette, a path picker, the Runs harness diff). It was visible and
+  could not be clicked, and the request was denied at its deadline. An answer
+  that arrives for a request no longer waiting says so.
 - A scheduled campaign's crash notice reaches the browser GUI as it reaches
   the desktop app. `GET /projects/auto-revert/all` lists only the overrides of
   approved projects.
@@ -139,7 +154,7 @@ retain only the current release; older entries remain here as the record.
   directory, stops at the pass deadline, and collects solved inputs only as
   regular files of bounded size.
 - Files the fuzzer writes are read without following links: the honggfuzz
-  replay report and a binary-only session's AFL++ statistics.
+  replay report and AFL++ statistics, which are now also opened that way.
 - A physical-bench replay that expects a reply on an arbitration id outside
   the allowlist is refused before an approval is minted; the sidecar refuses
   `.` and `..` as an interface name.
@@ -167,15 +182,15 @@ retain only the current release; older entries remain here as the record.
   targets.
 - Desktop and browser GUI: the Runs harness diff opens as a dialog over the
   whole window; the sidebar keeps its navigation on screen with many recent
-  projects and fades its bottom edge while rows wait below; side panels
-  shrink with a narrow window; tooltips and chat menus stay inside the
-  window; a flat coverage series is drawn mid-height with its edge counts;
-  the Triage filters line up; the kernel VM count must be a whole number of
-  at least 1; the Raw crash signals tile shows the finished run's count
-  instead of Unknown; the Triage banner counts only the run a scan reads; an
-  approval prompt closes when a reconnect shows it is gone; the campaign
-  summary no longer shows an empty place for a target not chosen; status bar,
-  header and sidebar strings are translated.
+  projects and fades its bottom edge while rows wait below; side panels shrink
+  with a narrow window; tooltips stay inside the window and the chat menus
+  close on a press outside them; a flat coverage series is drawn mid-height
+  with its edge counts; the Triage filters line up; the kernel VM count must
+  be a whole number of at least 1; the Raw crash signals tile shows the
+  finished run's count instead of Unknown; the Triage banner counts only the
+  run a scan reads; an approval prompt closes when a reconnect shows it is
+  gone; the campaign summary no longer shows an empty place for a target not
+  chosen; status bar, header and sidebar strings are translated.
 
 ## 0.9.16 - 2026-12-15
 
