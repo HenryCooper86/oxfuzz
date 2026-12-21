@@ -329,17 +329,19 @@ export function RunView({
             onChange={setSshKey} onPick={() => pickFile(t("run.selectSshKey")).then((p) => p && setSshKey(p))} />
           <FileField label={t("run.managerCfg")} placeholder="/path/to/manager.cfg" value={managerCfg}
             onChange={setManagerCfg} onPick={() => pickFile(t("run.selectManagerCfg")).then((p) => p && setManagerCfg(p))} />
-          <div className="flex flex-col gap-1" style={{ maxWidth: "160px" }}>
+          <div className="flex flex-col gap-1">
             <Label>{t("run.vmCount")}</Label>
-            <Input
-              type="number"
-              min={1}
-              aria-label={t("run.vmCount")}
-              value={vmCount}
-              onChange={(e) => setVmCount(e.target.value)}
-              aria-invalid={vmCountInvalid || undefined}
-              aria-describedby={vmCountInvalid ? "run-vmcount-error" : undefined}
-            />
+            <div style={{ maxWidth: "160px" }}>
+              <Input
+                type="number"
+                min={1}
+                aria-label={t("run.vmCount")}
+                value={vmCount}
+                onChange={(e) => setVmCount(e.target.value)}
+                aria-invalid={vmCountInvalid || undefined}
+                aria-describedby={vmCountInvalid ? "run-vmcount-error" : undefined}
+              />
+            </div>
             {vmCountInvalid && <p id="run-vmcount-error" role="alert" className="text-xs text-error">{t("run.vmCountInvalid")}</p>}
           </div>
           <div className="flex flex-col gap-1" style={{ maxWidth: "260px" }}>

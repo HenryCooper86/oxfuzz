@@ -176,6 +176,8 @@ it("refuses a kernel VM count that is not a whole number of at least 1", async (
     await type(field(host, "VM count"), bad);
     expect(launch().disabled, bad).toBe(true);
     expect(host.querySelector("#run-vmcount-error"), bad).not.toBeNull();
+    // The message is a sentence: it must not sit in the box that keeps the number field narrow.
+    expect(host.querySelector<HTMLElement>("#run-vmcount-error")!.parentElement!.style.maxWidth, bad).toBe("");
   }
   await type(field(host, "VM count"), "3");
   expect(launch().disabled).toBe(false);
