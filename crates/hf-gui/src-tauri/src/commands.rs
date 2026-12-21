@@ -2222,6 +2222,16 @@ pub async fn replay_run(
     Ok(result)
 }
 
+/// A kernel campaign has its own command because it takes kernel, disk image
+/// and manager artifacts instead of a harness; running it here would look for
+/// a harness binary that syzkaller does not have.
+fn reject_kernel_engine(engine: EngineKind) -> Result<(), String> {
+    if engine == EngineKind::Syzkaller {
+        return Err("syzkaller runs through the run_syzkaller command, not run_fuzzer".to_owned());
+    }
+    Ok(())
+}
+
 /// Drive a compiled harness against its target inside the sandbox, streaming
 /// progress to the GUI as `run:progress` events (`{ run_id, type, data }`).
 ///
@@ -2255,54 +2265,7 @@ pub async fn run_fuzzer<R: tauri::Runtime>(
         );
     };
 
-    // syzkaller is a kernel fuzzer: it drives a VM against a coverage-enabled
-    // kernel via `syz-manager`, not a per-target harness binary. Surface what
-    // a campaign needs instead of trying to run a harness.
-    if engine_kind == EngineKind::Syzkaller {
-        for line in [
-            format!("Starting syzkaller (kernel fuzzing) on project: {project}"),
-            "syzkaller fuzzes an OS kernel by mutating sequences of system calls.".to_string(),
-            "It does NOT use a per-function harness binary like libFuzzer/AFL++/honggfuzz."
-                .to_string(),
-            "Requirements:".to_string(),
-            "  - a kernel built with CONFIG_KCOV=y and CONFIG_DEBUG_INFO=y".to_string(),
-            "  - a VM image (qemu or GCE) with the kernel installed".to_string(),
-            "  - a syz-manager config (manager.cfg) pointing at the kernel + image".to_string(),
-            "Launch a campaign with:  syz-manager -config=manager.cfg".to_string(),
-            "Setup guide: https://github.com/google/syzkaller/blob/master/docs/linux/setup.md"
-                .to_string(),
-        ] {
-            emit("LogLine", serde_json::json!(line));
-        }
-        let workspace = hf_service::workspace_dir(std::path::Path::new(&project), &target);
-        let manager = workspace.join("manager.cfg");
-        if manager.exists() {
-            emit(
-                "LogLine",
-                serde_json::json!(format!(
-                    "Found {} -- run syz-manager against it to begin.",
-                    manager.display()
-                )),
-            );
-        } else {
-            emit(
-                "LogLine",
-                serde_json::json!("No manager.cfg in the workspace yet -- create one to start."),
-            );
-        }
-        emit(
-            "LogLine",
-            serde_json::json!("[syzkaller] guidance complete (exit 0)"),
-        );
-        return Ok(serde_json::json!({
-            "run_id": serde_json::Value::Null,
-            "edges": 0,
-            "crashes": 0,
-            "execs": serde_json::Value::Null,
-            "termination": "completed",
-            "exit_code": 0
-        }));
-    }
+    reject_kernel_engine(engine_kind)?;
 
     if !hf_service::docker_daemon_ready() {
         emit(
@@ -5303,5 +5266,21 @@ mod run_option_tests {
         let unknown: HarnessBuildOptions =
             serde_json::from_value(serde_json::json!({ "sanitizer": "nonsense" })).unwrap();
         assert!(unknown.sanitizer().is_err());
+    }
+}
+
+#[cfg(test)]
+mod kernel_engine_tests {
+    use super::{reject_kernel_engine, EngineKind};
+
+    #[test]
+    fn run_fuzzer_refuses_a_kernel_campaign_instead_of_reporting_a_run() {
+        let error = reject_kernel_engine(EngineKind::Syzkaller).unwrap_err();
+        assert!(error.contains("run_syzkaller"), "{error}");
+    }
+
+    #[test]
+    fn run_fuzzer_accepts_a_harness_engine() {
+        assert!(reject_kernel_engine(EngineKind::LibFuzzer).is_ok());
     }
 }
