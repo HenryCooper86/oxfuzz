@@ -91,6 +91,7 @@ fn non_empty(s: &str) -> Option<String> {
 
 #[derive(Debug, Deserialize)]
 struct BugReportUpdate {
+    #[serde(deserialize_with = "text_or_lines")]
     title: String,
     #[serde(deserialize_with = "text_or_lines")]
     summary: String,
@@ -98,6 +99,7 @@ struct BugReportUpdate {
     repro_steps: String,
     #[serde(deserialize_with = "text_or_lines")]
     stack: String,
+    #[serde(deserialize_with = "text_or_lines")]
     severity_guess: String,
     #[serde(default, deserialize_with = "text_or_lines")]
     root_cause: String,
@@ -108,12 +110,15 @@ struct BugReportUpdate {
 /// A text field as models write it: one string, or a JSON array with one
 /// string per step, frame or line. The prompt asks for a string, but a list
 /// is the natural JSON form of steps and of a stack, and rejecting it loses
-/// the whole answer.
+/// the whole answer. A `null` (a model with nothing to say) is empty text and
+/// a number (`"severity_guess": 7`) is its decimal text.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum TextOrLines {
     Text(String),
     Lines(Vec<String>),
+    Number(serde_json::Number),
+    Null(()),
 }
 
 fn text_or_lines<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -123,6 +128,8 @@ where
     Ok(match TextOrLines::deserialize(deserializer)? {
         TextOrLines::Text(text) => text,
         TextOrLines::Lines(lines) => lines.join("\n"),
+        TextOrLines::Number(number) => number.to_string(),
+        TextOrLines::Null(()) => String::new(),
     })
 }
 
@@ -242,6 +249,18 @@ mod tests {
             "#0 Foo harness.cc:13\n#1 LLVMFuzzerTestOneInput harness.cc:20"
         );
         assert_eq!(r.root_cause, "p is null\nFoo writes through it");
+    }
+
+    #[test]
+    fn null_and_numeric_fields_do_not_fail_the_parse() {
+        let json = r#"{"title":["Null write","in Foo"],"summary":null,"repro_steps":"r",
+            "stack":"st","severity_guess":7,"root_cause":null,"suggested_fix":null}"#;
+        let r = parse_report_json(json).expect("null and numbers are tolerated");
+        assert_eq!(r.title, "Null write\nin Foo");
+        assert_eq!(r.summary, "");
+        assert_eq!(r.severity_guess, "7");
+        assert_eq!(non_empty(&r.root_cause), None);
+        assert_eq!(non_empty(&r.suggested_fix), None);
     }
 
     #[test]
