@@ -94,6 +94,11 @@ fn own_signature(log: &str, kind: CrashKind) -> Option<String> {
     if kind == CrashKind::Leak {
         return leak_signature(log);
     }
+    if kind == CrashKind::Other {
+        if let Some(failure) = go_test_failure(log) {
+            return Some(sign_frames(kind, &failure.identity()));
+        }
+    }
     abort_frames(log, SIGNATURE_FRAMES).map(|frames| sign_frames(kind, &frames))
 }
 
@@ -266,6 +271,7 @@ pub fn looks_like_crash(log: &str) -> bool {
         || l.contains("uncaught python exception")
         || l.contains("== java exception:")
         || log.lines().any(|line| jazzer_js_report(line).is_some())
+        || go_test_failure(log).is_some()
 }
 
 /// Jazzer's startup note for each bug-detector class it loads. The classes
@@ -300,6 +306,11 @@ fn detect_kind(log: &str) -> CrashKind {
     // not a native SEGV.
     if !sanitizer_headline && reports_panic(&lower) {
         return CrashKind::Panic;
+    }
+    // A Go fuzz test that failed without panicking reported in its own words;
+    // a message that happens to say "abort" or "segv" names no signal.
+    if !sanitizer_headline && go_test_failure(log).is_some() {
+        return CrashKind::Other;
     }
     // Each sanitizer is keyed on the name it writes about itself, never on a
     // token that can appear anywhere in the log. `-fsanitize=address,undefined`
@@ -419,6 +430,74 @@ fn is_go_test_panic_line(line: &str) -> bool {
                 && number.bytes().all(|byte| byte.is_ascii_digit())
         })
     })
+}
+
+/// A Go fuzz test that `go test` reports as failed: its name, and what each
+/// `t.Error` or `t.Fatal` call reported (`file.go:<line>`, message).
+///
+/// A test fails this way when the property it checks does not hold for an
+/// input. Nothing panics, so the log has no `panic:` line and no stack, and
+/// the finding was dropped as "the replay did not crash".
+struct GoTestFailure<'a> {
+    test: &'a str,
+    reports: Vec<(&'a str, &'a str)>,
+}
+
+impl GoTestFailure<'_> {
+    /// What identifies the failure across runs: the test and where it
+    /// reported. The messages are left out, since they print the input.
+    fn identity(&self) -> Vec<String> {
+        std::iter::once(self.test)
+            .chain(self.reports.iter().map(|(position, _)| *position))
+            .take(SIGNATURE_FRAMES + 1)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn summary(&self) -> String {
+        match self.reports.first() {
+            Some((position, message)) => {
+                format!("Go fuzz test {} failed: {position}: {message}", self.test)
+            }
+            None => format!("Go fuzz test {} failed", self.test),
+        }
+    }
+}
+
+/// The failed Go fuzz test `log` reports, if it reports one. Only a test
+/// named `Fuzz...` counts: a failing `Test...` function says nothing about
+/// an input.
+fn go_test_failure(log: &str) -> Option<GoTestFailure<'_>> {
+    let mut failure: Option<GoTestFailure<'_>> = None;
+    for line in log.lines() {
+        let line = line.trim();
+        if let Some(failed) = line.strip_prefix("--- FAIL: ") {
+            let test = failed.split([' ', '/']).next().unwrap_or(failed);
+            if failure.is_none() && test.starts_with("Fuzz") {
+                failure = Some(GoTestFailure {
+                    test,
+                    reports: Vec::new(),
+                });
+            }
+            continue;
+        }
+        if let (Some(failure), Some(report)) = (failure.as_mut(), go_test_report(line)) {
+            failure.reports.push(report);
+        }
+    }
+    failure
+}
+
+/// A line a Go test wrote through `t.Log`, `t.Error` or `t.Fatal`:
+/// `<file>.go:<line>: <message>`.
+fn go_test_report(line: &str) -> Option<(&str, &str)> {
+    let (position, message) = line.split_once(": ")?;
+    let (file, number) = position.rsplit_once(".go:")?;
+    (!file.is_empty()
+        && !file.contains(' ')
+        && !number.is_empty()
+        && number.bytes().all(|byte| byte.is_ascii_digit()))
+    .then_some((position, message.trim()))
 }
 
 /// Pick the frame extractor matching the log's runtime: Go stack traces and
@@ -820,6 +899,11 @@ fn summary_line(log: &str, kind: CrashKind) -> String {
             format!("out of memory: {detail}")
         };
     }
+    if kind == CrashKind::Other {
+        if let Some(failure) = go_test_failure(log) {
+            return failure.summary();
+        }
+    }
     if kind == CrashKind::Panic {
         // A Go panic leads with `panic: <message>`; a Python traceback ends with
         // the exception line (`ExcType: <message>`), which is the last non-empty
@@ -1195,6 +1279,70 @@ FAIL
         assert_eq!(super::classify(ubsan).0, CrashKind::Ubsan);
         assert!(!super::is_go_test_panic_line("note: panic: not a position"));
         assert!(super::is_go_test_panic_line("testing.go:1927: panic: boom"));
+    }
+
+    /// What `go test` prints when a fuzz test fails through `t.Errorf`: no
+    /// panic and no stack, only the position of the call that reported.
+    const GO_FUZZ_ASSERTION: &str = "\
+fuzz: elapsed: 0s, gathering baseline coverage: 0/3 completed
+fuzz: minimizing 38-byte failing input file
+--- FAIL: FuzzReverse (0.02s)
+    --- FAIL: FuzzReverse (0.00s)
+        reverse_test.go:33: Reverse produced invalid UTF-8 string \"\\x9c\\xdd\"
+
+    Failing input written to testdata/fuzz/FuzzReverse/af69258a12129d6c
+    To re-run:
+    go test -run=FuzzReverse/af69258a12129d6c
+FAIL
+exit status 1
+";
+
+    #[test]
+    fn a_go_fuzz_test_failed_by_an_assertion_is_a_finding_signed_by_where_it_reported() {
+        assert!(super::looks_like_crash(GO_FUZZ_ASSERTION));
+        let (kind, signature, summary) = super::classify(GO_FUZZ_ASSERTION);
+        assert_eq!(kind, CrashKind::Other, "nothing panicked or faulted");
+        assert_eq!(
+            summary,
+            "Go fuzz test FuzzReverse failed: reverse_test.go:33: Reverse produced invalid \
+             UTF-8 string \"\\x9c\\xdd\""
+        );
+        assert!(!signature.is_empty());
+        // A replay names the input in the subtest and prints other bytes.
+        let replay = "--- FAIL: FuzzReverse (0.00s)\n    \
+                      --- FAIL: FuzzReverse/af69258a12129d6c (0.00s)\n        \
+                      reverse_test.go:33: Reverse produced invalid UTF-8 string \"\\xff\"\n\
+                      FAIL\n";
+        assert_eq!(super::classify(replay).1, signature);
+        // The same test failing at another check is another finding.
+        let elsewhere = GO_FUZZ_ASSERTION.replace("reverse_test.go:33", "reverse_test.go:41");
+        assert_ne!(super::classify(&elsewhere).1, signature);
+    }
+
+    #[test]
+    fn a_go_fuzz_test_failure_is_read_from_the_test_not_from_words_in_its_message() {
+        let aborted = GO_FUZZ_ASSERTION.replace(
+            "Reverse produced invalid UTF-8 string",
+            "decoder aborted after SEGV-like sanitizer state",
+        );
+        assert_eq!(super::classify(&aborted).0, CrashKind::Other);
+        // A test that failed with no message is still a failure.
+        let silent =
+            "--- FAIL: FuzzReverse (0.00s)\n    --- FAIL: FuzzReverse/seed#0 (0.00s)\nFAIL\n";
+        assert!(super::looks_like_crash(silent));
+        let (kind, signature, summary) = super::classify(silent);
+        assert_eq!(kind, CrashKind::Other);
+        assert_eq!(summary, "Go fuzz test FuzzReverse failed");
+        assert!(!signature.is_empty());
+        // A passing run and a failing ordinary test are not fuzz findings.
+        assert!(!super::looks_like_crash(
+            "PASS\nok  \texample.com/x\t0.012s\n"
+        ));
+        assert!(!super::looks_like_crash(
+            "--- FAIL: TestSetup (0.00s)\n    setup_test.go:9: no fixture\nFAIL\n"
+        ));
+        // A panic inside a fuzz test stays a panic.
+        assert_eq!(super::classify(GO_FUZZ_FAILURE).0, CrashKind::Panic);
     }
 
     #[test]
