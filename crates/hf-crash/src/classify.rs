@@ -1366,11 +1366,17 @@ FAIL
         // The generated harness stays out, wherever the script is installed.
         for harness in [
             "/src/harness.py",
+            "/work/harness.py",
             "/work/runs/7d0c/input/harness",
+            "/work/runs/7d0c/input/harness.py",
             "/work/fuzz_parse",
         ] {
             assert!(super::extract_python_frames(&traceback(harness, 12), 3).is_empty());
         }
+        // A `harness.py` the project ships is the code under test.
+        assert!(
+            !super::extract_python_frames(&traceback("/work/pkg/harness.py", 12), 3).is_empty()
+        );
     }
 
     /// Captured from Jazzer 0.30.0 in sandbox image 0.2.3.
