@@ -243,7 +243,8 @@ pub fn classify(crash: &Crash) -> WeaknessClass {
         })
 }
 
-/// The weakness behind a signal `AddressSanitizer` handled and reported as
+/// The weakness behind the error class an `AddressSanitizer` finding without a
+/// CASR report names, or behind a signal it handled and reported as
 /// `<SIGNAL> on unknown address`. The sanitizer measured no memory error in
 /// that case, so the kind's default (an out-of-bounds write) does not apply:
 /// an `abort()` is a reachable assertion, not memory corruption.
@@ -252,7 +253,8 @@ fn from_handled_signal(crash: &Crash) -> Option<WeaknessClass> {
         return None;
     }
     let fault: &FaultFacts = crash.fault.as_ref()?;
-    match fault.class.to_ascii_lowercase().as_str() {
+    let class = fault.class.to_ascii_lowercase();
+    match class.as_str() {
         "abrt" => Some(WeaknessClass::ReachableAssertion),
         "fpe" => Some(WeaknessClass::DivideByZero),
         "segv" | "bus" if fault.near_null => Some(WeaknessClass::NullDereference),
@@ -260,7 +262,17 @@ fn from_handled_signal(crash: &Crash) -> Option<WeaknessClass> {
             FaultAccess::Read => WeaknessClass::OutOfBoundsRead,
             FaultAccess::Write => WeaknessClass::OutOfBoundsWrite,
         }),
-        _ => None,
+        // A finding without a CASR report still names its error class
+        // (`heap-use-after-free`, `double-free`); CASR writes the direction
+        // of an overflow as a suffix, which the sanitizer gives separately.
+        _ => {
+            let direction = match fault.access {
+                Some(FaultAccess::Read) => "(read)",
+                Some(FaultAccess::Write) => "(write)",
+                None => "",
+            };
+            from_short_description(&format!("{class}{direction}"))
+        }
     }
 }
 

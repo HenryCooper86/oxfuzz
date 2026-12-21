@@ -169,6 +169,34 @@ fn an_abort_asan_only_handled_is_a_reachable_assertion() {
     assert!(security_severity(&finding) >= 6.0);
 }
 
+/// Without a CASR report the sanitizer's own error class decides the weakness;
+/// it used to be filed as the kind's default, an out-of-bounds write.
+#[test]
+fn an_asan_finding_without_casr_is_filed_by_its_error_class() {
+    let mut finding = without_casr(CrashKind::Asan, "AddressSanitizer: heap-use-after-free");
+    for (class, cwe) in [
+        ("heap-use-after-free", "CWE-416"),
+        ("double-free", "CWE-415"),
+        ("alloc-dealloc-mismatch", "CWE-762"),
+        ("stack-use-after-return", "CWE-562"),
+    ] {
+        finding.fault =
+            Some(serde_json::from_value(serde_json::json!({ "class": class })).unwrap());
+        assert_eq!(cwe_for(&finding).id, cwe, "{class}");
+    }
+    finding.fault = Some(
+        serde_json::from_value(
+            serde_json::json!({ "class": "heap-buffer-overflow", "access": "read" }),
+        )
+        .unwrap(),
+    );
+    assert_eq!(cwe_for(&finding).id, "CWE-125");
+    // A class nothing maps keeps the serious default.
+    finding.fault =
+        Some(serde_json::from_value(serde_json::json!({ "class": "odd-new-class" })).unwrap());
+    assert_eq!(cwe_for(&finding).id, "CWE-787");
+}
+
 /// Jazzer's `ExamplePathTraversalFuzzer` and Jazzer.js's `path-traversal`
 /// example were both reported as "CWE-248 Uncaught Exception", Medium 5.0.
 #[test]
