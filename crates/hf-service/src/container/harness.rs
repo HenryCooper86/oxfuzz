@@ -1219,13 +1219,12 @@ impl ServiceContainer {
             .collect()
     }
 
-    /// Compile `initial_source` in the sandbox, and on a compile failure feed the
-    /// diagnostics back to the LLM for up to `max_repairs` corrective passes.
-    /// Shared by harness generation and coverage-guided refinement.
-    ///
-    /// # Errors
-    /// Returns `ClassifiedError::Harness` if the harness still fails to build
-    /// after `max_repairs` attempts, or an infrastructure error from the sandbox.
+    /// Whether a model repair can run: the AI policy allows model calls and a
+    /// provider is configured. Without both, no "Repairing" step is announced.
+    fn model_repair_possible(&self, policy: AiPolicy) -> bool {
+        policy != AiPolicy::Off && self.provider_pool().is_some()
+    }
+
     /// One LLM repair pass over failing harness source under an explicit
     /// [`AiPolicy`].
     ///
@@ -1236,12 +1235,6 @@ impl ServiceContainer {
     /// turns a missing provider or a failed repair call into an `Err` instead
     /// of the skip. Shared by the lint gate and the compiler-failure path so
     /// both feed the model the same way.
-    /// Whether a model repair can run: the AI policy allows model calls and a
-    /// provider is configured. Without both, no "Repairing" step is announced.
-    fn model_repair_possible(&self, policy: AiPolicy) -> bool {
-        policy != AiPolicy::Off && self.provider_pool().is_some()
-    }
-
     async fn repair_harness_source(
         &self,
         candidate: &TargetCandidate,
@@ -1294,6 +1287,13 @@ impl ServiceContainer {
         }
     }
 
+    /// Compile `initial_source` in the sandbox, and on a compile failure feed the
+    /// diagnostics back to the LLM for up to `max_repairs` corrective passes.
+    /// Shared by harness generation and coverage-guided refinement.
+    ///
+    /// # Errors
+    /// Returns `ClassifiedError::Harness` if the harness still fails to build
+    /// after `max_repairs` attempts, or an infrastructure error from the sandbox.
     #[cfg(any(test, feature = "harness-tournament"))]
     async fn compile_source_with_repair(
         &self,
@@ -2798,10 +2798,10 @@ impl ServiceContainer {
         *smoke_run_id = Some(smoke_record.id);
         // Journal the smoke run like a campaign run. Without this, a process
         // kill/crash during the ~60s smoke window leaves a permanent `Running`
-        // row: clear_all_runs and delete_run both reject a run with no crash
-        // evidence, so that orphan makes clear_all_runs fail forever and cannot
-        // be removed via the service API. Journaling lets bootstrap reconcile it
-        // to Failed on the next launch, exactly like a full run.
+        // row: clear_all_runs keeps a run it takes for active and delete_run
+        // refuses it, so that orphan could never be removed through the
+        // service API. Journaling lets bootstrap reconcile it to Failed on the
+        // next launch, exactly like a full run.
         self.run_journal
             .open_run(smoke_record.id, project, target, engine);
         if let Err(error) = ensure_run_journal_durable(&self.run_journal) {
