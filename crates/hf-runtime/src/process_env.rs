@@ -15,7 +15,7 @@
 //! See `docs/standards/DEFENSIVE_PATTERNS.md` rule 6.
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::process::Command;
 
 /// Name fragments that mark a variable as carrying a credential.
@@ -51,20 +51,28 @@ pub fn is_sensitive_name(name: &str) -> bool {
 /// Ordered so that two calls in one process produce the same environment: an
 /// argument list that varies run to run is one more thing to rule out when a
 /// sandboxed build reproduces on one machine and not another.
+///
+/// Names and values are carried as `OsString`, so a variable that is not
+/// UTF-8 (a Latin-1 path in `HOME`, say) reaches the child unchanged instead
+/// of panicking the process that spawns it.
 #[must_use]
-pub fn scrubbed_parent_env() -> BTreeMap<String, String> {
-    scrub(std::env::vars())
+pub fn scrubbed_parent_env() -> BTreeMap<OsString, OsString> {
+    scrub(std::env::vars_os())
 }
 
 /// [`scrubbed_parent_env`] over an explicit iterator, so the rule is testable
 /// without mutating the test process's own environment.
+///
+/// A name that is not UTF-8 is judged by its lossy form: the bytes the match
+/// looks for are ASCII, which the lossy conversion keeps, so a non-UTF-8
+/// `MY_\xffTOKEN` is still dropped.
 #[must_use]
-pub fn scrub<I>(vars: I) -> BTreeMap<String, String>
+pub fn scrub<I>(vars: I) -> BTreeMap<OsString, OsString>
 where
-    I: IntoIterator<Item = (String, String)>,
+    I: IntoIterator<Item = (OsString, OsString)>,
 {
     vars.into_iter()
-        .filter(|(name, _)| !is_sensitive_name(name))
+        .filter(|(name, _)| !is_sensitive_name(&name.to_string_lossy()))
         .collect()
 }
 
@@ -101,11 +109,17 @@ pub fn scrubbed_tokio_command<S: AsRef<OsStr>>(program: S) -> tokio::process::Co
 mod tests {
     use super::*;
 
-    fn vars(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    fn vars(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
         pairs
             .iter()
-            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)))
             .collect()
+    }
+
+    fn get<'a>(scrubbed: &'a BTreeMap<OsString, OsString>, name: &str) -> Option<&'a str> {
+        scrubbed
+            .get(OsStr::new(name))
+            .and_then(|value| value.to_str())
     }
 
     #[test]
@@ -167,13 +181,10 @@ mod tests {
             ("HOME", "/home/oxfuzz"),
             ("GITHUB_TOKEN", "ghp_should_not_survive"),
         ]));
-        assert_eq!(scrubbed.get("PATH").map(String::as_str), Some("/usr/bin"));
-        assert_eq!(
-            scrubbed.get("HOME").map(String::as_str),
-            Some("/home/oxfuzz")
-        );
-        assert!(!scrubbed.contains_key("HF_PROVIDER_API_KEY"));
-        assert!(!scrubbed.contains_key("GITHUB_TOKEN"));
+        assert_eq!(get(&scrubbed, "PATH"), Some("/usr/bin"));
+        assert_eq!(get(&scrubbed, "HOME"), Some("/home/oxfuzz"));
+        assert!(!scrubbed.contains_key(OsStr::new("HF_PROVIDER_API_KEY")));
+        assert!(!scrubbed.contains_key(OsStr::new("GITHUB_TOKEN")));
         assert_eq!(scrubbed.len(), 2);
     }
 
@@ -188,7 +199,7 @@ mod tests {
         assert!(
             !scrubbed
                 .values()
-                .any(|value| value.contains("sk-live-secret")),
+                .any(|value| value.to_string_lossy().contains("sk-live-secret")),
             "a scrubbed value reappeared under another name"
         );
     }
@@ -216,12 +227,10 @@ mod tests {
     /// to assume it holds a sensitive variable. The tests therefore pin what is
     /// observable -- that both constructors seed the scrubbed parent
     /// environment, and that they cannot drift apart.
-    fn explicit_env(command: &Command) -> BTreeMap<String, String> {
+    fn explicit_env(command: &Command) -> BTreeMap<OsString, OsString> {
         command
             .get_envs()
-            .filter_map(|(name, value)| {
-                Some((name.to_str()?.to_owned(), value?.to_str()?.to_owned()))
-            })
+            .filter_map(|(name, value)| Some((name.to_os_string(), value?.to_os_string())))
             .collect()
     }
 
