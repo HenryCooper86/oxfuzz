@@ -324,19 +324,35 @@ fn verify_current_run_harness(
     // workspace is not the build the operator asked for.
     if let Some(requested) = resolved.sanitizer {
         if requested != qualified.sanitizer {
-            return Err(ClassifiedError::Validation(format!(
-                "the promoted harness for '{target}' was built with sanitizer '{}' but this \
-                 run requested '{}'; rebuild and re-promote it with `oxfuzz harness --target \
-                 {target} --engine {} --sanitizer {}`, or drop --sanitizer to run the \
-                 existing harness",
-                qualified.sanitizer.as_str(),
-                requested.as_str(),
-                resolved.engine.as_str(),
-                requested.as_str(),
-            )));
+            return Err(sanitizer_mismatch(
+                target,
+                qualified,
+                resolved.engine,
+                requested,
+            ));
         }
     }
     Ok(())
+}
+
+/// The harness binary carries one sanitizer; a run that asked for another is
+/// refused with the reason first and the command-line remedy after the mark.
+fn sanitizer_mismatch(
+    target: &str,
+    qualified: &Harness,
+    engine: EngineKind,
+    requested: hf_core::target::Sanitizer,
+) -> ClassifiedError {
+    ClassifiedError::Validation(format!(
+        "the promoted harness for '{target}' was built with sanitizer '{}' but this run \
+         requested '{}'{}rebuild and re-promote it with `oxfuzz harness --target {target} \
+         --engine {} --sanitizer {}`, or drop --sanitizer to run the existing harness",
+        qualified.sanitizer.as_str(),
+        requested.as_str(),
+        super::fuzz::REMEDIATION_MARK,
+        engine.as_str(),
+        requested.as_str(),
+    ))
 }
 
 /// Resolve the AFL++ `CmpLog` companion for a run that opted in, failing loud
@@ -348,33 +364,35 @@ fn require_cmplog_companion(
     harness: &Harness,
     workspace: &Path,
 ) -> Result<PathBuf, ClassifiedError> {
-    let rebuild =
-        format!("rebuild it with `oxfuzz harness --target {target} --engine afl++ --cmplog`");
+    let rebuild = format!(
+        "{}rebuild it with `oxfuzz harness --target {target} --engine afl++ --cmplog`",
+        super::fuzz::REMEDIATION_MARK
+    );
     let companion = harness.cmplog.as_ref().ok_or_else(|| {
         ClassifiedError::Validation(format!(
-            "--cmplog requires a CmpLog companion binary, but the promoted harness for \
-             '{target}' was built without one; {rebuild}"
+            "CmpLog needs a companion binary, but the promoted harness for \
+             '{target}' was built without one{rebuild}"
         ))
     })?;
     let recorded = companion.binary_sha256.as_deref().ok_or_else(|| {
         ClassifiedError::Validation(format!(
-            "--cmplog requires a completed CmpLog companion build, but the harness revision \
-             for '{target}' records none; {rebuild}"
+            "CmpLog needs a completed companion build, but the harness revision \
+             for '{target}' records none{rebuild}"
         ))
     })?;
     let path = workspace.join(harness_cmplog_binary_name(target));
     if !is_regular_file(&path) {
         return Err(ClassifiedError::Validation(format!(
-            "--cmplog requires the CmpLog companion binary {} built alongside the harness, \
-             but it is missing; {rebuild}",
+            "CmpLog needs the companion binary {} built alongside the harness, \
+             but it is missing{rebuild}",
             path.display()
         )));
     }
     let actual = super::staging::sha256_file(&path)?;
     if actual != recorded {
         return Err(ClassifiedError::Validation(format!(
-            "--cmplog requires the recorded CmpLog companion build, but {} no longer matches \
-             the digest recorded at build time (stale or tampered); {rebuild}",
+            "CmpLog needs the recorded companion build, but {} no longer matches \
+             the digest recorded at build time (stale or tampered){rebuild}",
             path.display()
         )));
     }
@@ -4308,11 +4326,22 @@ mod cmplog_companion_tests {
         let error =
             require_cmplog_companion("parse", &harness(None), workspace.path()).unwrap_err();
         let message = error.to_string();
-        assert!(message.contains("--cmplog"), "{message}");
+        assert!(message.contains("CmpLog"), "{message}");
+        assert_flags_only_in_remediation(&message);
         assert!(
             message.contains("oxfuzz harness --target parse --engine afl++ --cmplog"),
             "{message}"
         );
+    }
+
+    /// The desktop app shows only what precedes the remediation mark, so a
+    /// command-line flag may appear only after it.
+    fn assert_flags_only_in_remediation(message: &str) {
+        let (reason, remediation) = message
+            .split_once(super::super::fuzz::REMEDIATION_MARK)
+            .unwrap_or_else(|| panic!("no remediation mark in: {message}"));
+        assert!(!reason.contains("--") && !reason.contains('`'), "{reason}");
+        assert!(remediation.contains("oxfuzz harness"), "{remediation}");
     }
 
     #[test]
@@ -4321,7 +4350,7 @@ mod cmplog_companion_tests {
         let harness = harness(Some(companion_record(Some("ab".repeat(32)))));
         let error = require_cmplog_companion("parse", &harness, workspace.path()).unwrap_err();
         assert!(error.to_string().contains("missing"), "{error}");
-        assert!(error.to_string().contains("--cmplog"), "{error}");
+        assert_flags_only_in_remediation(&error.to_string());
     }
 
     #[test]
@@ -4332,6 +4361,18 @@ mod cmplog_companion_tests {
         let harness = harness(Some(companion_record(Some("ab".repeat(32)))));
         let error = require_cmplog_companion("parse", &harness, workspace.path()).unwrap_err();
         assert!(error.to_string().contains("stale or tampered"), "{error}");
+        assert_flags_only_in_remediation(&error.to_string());
+    }
+
+    #[test]
+    fn a_sanitizer_mismatch_keeps_its_flags_in_the_remediation() {
+        let error = super::sanitizer_mismatch(
+            "parse",
+            &harness(None),
+            EngineKind::AflPlusPlus,
+            Sanitizer::Undefined,
+        );
+        assert_flags_only_in_remediation(&error.to_string());
     }
 
     #[test]
