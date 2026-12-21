@@ -14,7 +14,7 @@
 
 use std::fmt::Write as _;
 
-use hf_core::crash::{Crash, CrashOrigin};
+use hf_core::crash::Crash;
 use hf_core::error::ClassifiedError;
 use serde::{Deserialize, Serialize};
 
@@ -408,10 +408,7 @@ pub fn crashes_to_generic(
     serde_json::json!({
         "findings": crashes
             .iter()
-            .filter(|crash| {
-                crash.origin != CrashOrigin::Harness
-                    && !crate::finding_proof::held_for_usage_review(crash)
-            })
+            .filter(|crash| crate::advisory::is_reportable(crash))
             .map(|crash| finding_for(crash, project_root))
             .collect::<Vec<_>>(),
     })
@@ -429,12 +426,7 @@ pub fn findings_held(crashes: &[Crash]) -> Result<usize, ClassifiedError> {
         .iter()
         .filter(|crash| crate::finding_proof::held_for_usage_review(crash))
         .count();
-    if !crashes.is_empty()
-        && crashes.iter().all(|crash| {
-            crash.origin == CrashOrigin::Harness
-                || crate::finding_proof::held_for_usage_review(crash)
-        })
-    {
+    if !crashes.is_empty() && !crashes.iter().any(crate::advisory::is_reportable) {
         return Err(ClassifiedError::Validation(if held > 0 {
             format!(
                 "{held} finding(s) are held for a harness usage review; repair the harness or \
@@ -660,7 +652,7 @@ impl DefectDojoClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hf_core::crash::{BugReport, CasrReport, CrashKind, CrashSeverity};
+    use hf_core::crash::{BugReport, CasrReport, CrashKind, CrashOrigin, CrashSeverity};
     use std::path::PathBuf;
     use uuid::Uuid;
 

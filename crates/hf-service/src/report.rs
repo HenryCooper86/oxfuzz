@@ -859,10 +859,7 @@ fn partition_harness_defects(data: &ReportData) -> Partition<'_> {
         crashes: data
             .crashes
             .iter()
-            .filter(|crash| {
-                crash.origin != CrashOrigin::Harness
-                    && !crate::finding_proof::held_for_usage_review(crash)
-            })
+            .filter(|crash| crate::advisory::is_reportable(crash))
             .cloned()
             .collect(),
         ..data.clone()
