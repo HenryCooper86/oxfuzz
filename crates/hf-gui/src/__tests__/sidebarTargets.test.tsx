@@ -45,6 +45,27 @@ it("bounds the recent targets in their own scroll area so the Pipeline rows stay
   } finally { await done(); }
 });
 
+it("fades the bottom edge of the navigation while rows wait below it, and not once they are all in view", async () => {
+  // jsdom lays nothing out: give the navigation area a height that does not fit its rows.
+  const heights = { scroll: 900, client: 400 };
+  const scrollHeight = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(() => heights.scroll);
+  const clientHeight = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(() => heights.client);
+  const { host, done } = await mount();
+  try {
+    const nav = host.querySelector<HTMLElement>("[data-sidebar-nav]")!;
+    expect(nav).not.toBeNull();
+    expect(nav.dataset.moreBelow).toBe("true");
+    // A taller window shows every row.
+    heights.client = 900;
+    await act(async () => { window.dispatchEvent(new Event("resize")); });
+    expect(nav.dataset.moreBelow).toBe("false");
+  } finally {
+    await done();
+    scrollHeight.mockRestore();
+    clientHeight.mockRestore();
+  }
+});
+
 it("renders the target name, symbol and parent as separate truncating spans and puts the symbol in the title", async () => {
   project.recentProjects = ["/a/same", "/b/same"];
   project.activeProject = "/a/same";
