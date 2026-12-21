@@ -2008,6 +2008,90 @@ async fn a_scan_whose_casr_run_failed_partway_finishes_as_limited() {
     assert!(last.input_limit_reached);
 }
 
+/// Records the environment each CASR run was given.
+struct CasrEnvRuntime {
+    envs: std::sync::Mutex<Vec<std::collections::HashMap<String, String>>>,
+}
+
+#[async_trait]
+impl RuntimeAdapter for CasrEnvRuntime {
+    async fn resolve_image_reference(
+        &self,
+        _image: &str,
+    ) -> Result<Option<hf_core::runtime::ImmutableImageReference>, ClassifiedError> {
+        Ok(Some(hf_test_utils::immutable_test_image()?))
+    }
+
+    async fn run_command(
+        &self,
+        cmd: &[String],
+        cwd: &Path,
+        limits: &ResourceLimits,
+    ) -> Result<CommandResult, ClassifiedError> {
+        self.run_command_opts(cmd, cwd, limits, &SandboxOptions::default())
+            .await
+    }
+
+    async fn write_file(&self, _path: &Path, _content: &str) -> Result<(), ClassifiedError> {
+        Ok(())
+    }
+
+    async fn read_file(&self, _path: &Path) -> Result<String, ClassifiedError> {
+        Ok(String::new())
+    }
+
+    async fn run_command_opts(
+        &self,
+        cmd: &[String],
+        cwd: &Path,
+        limits: &ResourceLimits,
+        opts: &SandboxOptions,
+    ) -> Result<CommandResult, ClassifiedError> {
+        if is_casr(cmd) {
+            self.envs.lock().unwrap().push(limits.env.clone());
+            let host = &casr_out_mount(opts).host_path;
+            std::fs::write(host.join("crash-a.casrep"), CASREP_CLUSTER1).unwrap();
+        }
+        Ok(completed(0, "", "", cwd))
+    }
+}
+
+#[tokio::test]
+async fn casr_replays_a_persistent_harness_with_the_environment_of_a_plain_replay() {
+    // Without libFuzzer's driver nothing handles SIGABRT, so a CASR run that
+    // lacks the plain replay's environment sees no stack for an abort.
+    const PERSISTENT: &str = "int main(void) { while (__AFL_LOOP(1000)) { } return 0; }";
+    let fixture = triage_fixture_with(
+        "casr-persistent-env",
+        EngineKind::LibFuzzer,
+        &["crash-a".to_owned()],
+        Some((PERSISTENT, PERSISTENT)),
+    )
+    .await;
+    let runtime = Arc::new(CasrEnvRuntime {
+        envs: std::sync::Mutex::new(Vec::new()),
+    });
+    let container =
+        ServiceContainer::new(runtime.clone(), None).with_store(Arc::clone(&fixture.store));
+
+    container
+        .triage_run(
+            &fixture.project,
+            &fixture.symbol,
+            fixture.run_id,
+            hf_service::AiPolicy::Off,
+        )
+        .await
+        .unwrap();
+
+    let envs = runtime.envs.lock().unwrap();
+    assert_eq!(envs.len(), 1);
+    assert_eq!(
+        envs[0].get("ASAN_OPTIONS").map(String::as_str),
+        Some("handle_abort=1")
+    );
+}
+
 /// How a fake honggfuzz replay ends.
 #[derive(Clone, Copy)]
 enum HonggfuzzReplay {

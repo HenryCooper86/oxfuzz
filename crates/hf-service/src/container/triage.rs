@@ -419,7 +419,15 @@ impl ServiceContainer {
             Vec<hf_core::crash::Crash>,
             std::collections::HashMap<PathBuf, String>,
         ) = match self
-            .run_casr_triage_locked(&workspace, &out_dir, &run_binary, engine, run_id, target_id)
+            .run_casr_triage_locked(
+                &workspace,
+                &out_dir,
+                &run_binary,
+                engine,
+                run_id,
+                target_id,
+                run_replay,
+            )
             .await?
         {
             Some((crashes, logs)) if !crashes.is_empty() || self.scan_cancelled() => {
@@ -1221,6 +1229,7 @@ impl ServiceContainer {
         engine: EngineKind,
         run_id: Uuid,
         target_id: Uuid,
+        replay: CrashReplay,
     ) -> Result<
         Option<(
             Vec<hf_core::crash::Crash>,
@@ -1320,7 +1329,9 @@ impl ServiceContainer {
             max_mem_mb: 4096,
             max_cpus: 2,
             max_duration_secs: 240,
-            env: std::collections::HashMap::new(),
+            // The environment a plain replay of this harness gets, so CASR sees
+            // the stack of an abort the harness's own driver does not handle.
+            env: replay.env(),
             ptrace: true,
         };
         let sandbox = hf_core::runtime::SandboxOptions {
