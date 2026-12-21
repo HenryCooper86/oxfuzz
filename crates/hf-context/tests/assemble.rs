@@ -89,3 +89,65 @@ fn newest_user_message_over_budget_keeps_the_tool_turns_after_it() {
         vec![Role::System, Role::User, Role::Assistant, Role::Tool]
     );
 }
+
+/// A cut that lands inside a multi-byte character moves to the nearest
+/// character border instead of splitting it.
+#[test]
+fn a_truncated_message_of_wide_characters_is_cut_between_characters() {
+    let wide = "\u{4e2d}".repeat(20_000);
+    // The cut position follows the budget, so neighbouring budgets place it at
+    // every offset inside a three-byte character.
+    for budget in 500..504 {
+        let messages = vec![msg(Role::System, "system prompt"), msg(Role::User, &wide)];
+
+        let out = assemble(&messages, budget);
+
+        let last = out.last().expect("the request is not empty");
+        assert_eq!(last.role, Role::User);
+        assert!(last.content.starts_with('\u{4e2d}'), "keeps the head");
+        assert!(last.content.ends_with('\u{4e2d}'), "keeps the tail");
+        assert!(last.content.contains("truncated"), "marks the cut");
+        assert!(total_tokens(&out) <= budget, "stays inside the budget");
+    }
+}
+
+/// An answer too large for the budget closes the window before the question
+/// in front of it is reached. The question fits, so it is sent whole.
+#[test]
+fn a_question_behind_an_oversized_answer_is_sent_whole() {
+    let huge = "a".repeat(40_000);
+    let messages = vec![
+        msg(Role::System, "system prompt"),
+        msg(Role::User, "the question"),
+        msg(Role::Assistant, &huge),
+    ];
+
+    let out = assemble(&messages, 500);
+
+    let sent: Vec<(Role, &str)> = out.iter().map(|m| (m.role, m.content.as_str())).collect();
+    assert_eq!(
+        sent,
+        vec![
+            (Role::System, "system prompt"),
+            (Role::User, "the question")
+        ]
+    );
+}
+
+/// A history that starts with an answer (its question was compacted away)
+/// is sent from the first user turn on: providers reject a request whose
+/// first message is not the user's.
+#[test]
+fn an_answer_with_no_question_before_it_is_not_sent_first() {
+    let messages = vec![
+        msg(Role::System, "system prompt"),
+        msg(Role::Assistant, "an answer whose question is gone"),
+        msg(Role::User, "the next question"),
+        msg(Role::Assistant, "its answer"),
+    ];
+
+    let out = assemble(&messages, 500);
+
+    let roles: Vec<Role> = out.iter().map(|m| m.role).collect();
+    assert_eq!(roles, vec![Role::System, Role::User, Role::Assistant]);
+}
