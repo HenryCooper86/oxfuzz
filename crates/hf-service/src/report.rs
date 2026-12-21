@@ -245,6 +245,8 @@ pub struct Labels {
     pub row_budget: &'static str,
     // Coverage table
     pub no_coverage_data: &'static str,
+    /// The same where the run's engine has no source-coverage measurement.
+    pub no_coverage_for_engine: &'static str,
     pub col_metric: &'static str,
     pub col_covered: &'static str,
     pub col_total: &'static str,
@@ -465,8 +467,13 @@ impl Labels {
             row_duration: "Duration",
             row_sanitizer: "Sanitizer",
             row_budget: "Budget",
-            no_coverage_data:
-                "Coverage was not available (no harness built, or coverage tooling absent).",
+            no_coverage_data: "Source coverage was not measured: no C or C++ harness is \
+                               built, the harness owns its input loop and has no coverage \
+                               build, the measurement was not approved, or it did not \
+                               complete.",
+            no_coverage_for_engine: "Source coverage is measured for C and C++ harnesses \
+                                     only. For this engine, the coverage figure is the \
+                                     engine's own counter in the run summary.",
             col_metric: "Metric",
             col_covered: "Covered",
             col_total: "Total",
@@ -738,7 +745,10 @@ impl Labels {
             corpus_input_unit: "个输入",
             line_coverage_unit: "行",
             row_reachable_functions: "可达函数",
-            no_coverage_data: "覆盖率不可用（未构建测试桩，或缺少覆盖率工具）。",
+            no_coverage_data: "未测量源码覆盖率：尚未构建 C 或 C++ 测试桩，测试桩自行管理输入循环\
+                               而没有覆盖率构建，测量未获批准，或测量未能完成。",
+            no_coverage_for_engine: "源码覆盖率仅针对 C 和 C++ 测试桩测量。对于该引擎，\
+                                     覆盖率数值为运行摘要中引擎自身的计数器。",
             functions_exercised: "个项目函数被语料库覆盖。",
             bool_yes: "是",
             bool_no: "否",
@@ -1408,7 +1418,12 @@ fn render_coverage(md: &mut String, data: &ReportData, labels: &Labels) {
     let _ = writeln!(md, "## {}", labels.coverage_section);
     let _ = writeln!(md);
     let Some(c) = data.coverage else {
-        let _ = writeln!(md, "_{}_", labels.no_coverage_data);
+        let reason = if guidance::reports_sanitizer_build(data) {
+            labels.no_coverage_data
+        } else {
+            labels.no_coverage_for_engine
+        };
+        let _ = writeln!(md, "_{reason}_");
         let _ = writeln!(md);
         return;
     };
@@ -2367,6 +2382,36 @@ mod ensure_required_evidence_tests {
                     "{markdown}"
                 );
             }
+        }
+    }
+
+    /// A Python report said coverage was unavailable because "no harness
+    /// built, or coverage tooling absent"; the harness was built and no
+    /// tooling measures source coverage for it.
+    #[test]
+    fn a_report_without_coverage_says_why_for_the_engine_that_ran() {
+        use hf_core::engine::EngineKind;
+        for labels in [Labels::english(), Labels::chinese()] {
+            let mut report = data(Vec::new());
+            report.run = Some(finished_run(EngineKind::Atheris));
+            let markdown = render_markdown(&report, &labels);
+            assert!(
+                markdown.contains(labels.no_coverage_for_engine),
+                "{markdown}"
+            );
+            assert!(!markdown.contains(labels.no_coverage_data), "{markdown}");
+
+            report.run = Some(finished_run(EngineKind::AflPlusPlus));
+            let markdown = render_markdown(&report, &labels);
+            assert!(markdown.contains(labels.no_coverage_data), "{markdown}");
+            assert!(
+                !markdown.contains(labels.no_coverage_for_engine),
+                "{markdown}"
+            );
+        }
+        let native = Labels::english().no_coverage_data;
+        for cause in ["owns its input loop", "not approved"] {
+            assert!(native.contains(cause), "{native}");
         }
     }
 
