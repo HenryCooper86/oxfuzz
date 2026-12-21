@@ -1808,14 +1808,32 @@ fn replay_command(data: &ReportData, crash: &Crash) -> Option<String> {
         return None;
     }
     let candidate = data.candidate.as_ref()?;
-    Some(format!(
-        "oxfuzz repro {} --target {} --engine {} --lang {} --crash {}",
-        shell_word(&data.project),
-        shell_word(&data.target),
-        run.engine.as_str(),
-        candidate.language.as_str(),
-        crash.id
+    Some(repro_command(
+        &shell_word(&data.project),
+        &data.target,
+        run.engine,
+        candidate.language,
+        crash.id,
     ))
+}
+
+/// The `oxfuzz repro` command line that exports one finding's bundle. The
+/// project is passed already written as a shell word so a caller that must not
+/// name a host path can put a placeholder there. The engine and language are
+/// always spelled out: the command's defaults are libFuzzer and C.
+pub(crate) fn repro_command(
+    project_word: &str,
+    target: &str,
+    engine: hf_core::engine::EngineKind,
+    language: hf_core::target::TargetLanguage,
+    crash_id: uuid::Uuid,
+) -> String {
+    format!(
+        "oxfuzz repro {project_word} --target {} --engine {} --lang {} --crash {crash_id}",
+        shell_word(target),
+        engine.as_str(),
+        language.as_str(),
+    )
 }
 
 /// `value` as one POSIX shell word, quoted only when it needs to be.

@@ -928,9 +928,9 @@ impl ServiceContainer {
     ) -> Result<crate::workbench::IssueExport, ClassifiedError> {
         let crash_id_value = Uuid::parse_str(crash_id)
             .map_err(|error| ClassifiedError::Validation(format!("bad crash id: {error}")))?;
-        self.ensure_crash_owned_by_project(project, crash_id_value)
-            .await?;
-        crate::workbench::issue_export(self.store.as_deref(), project, crash_id).await
+        let repro = self.issue_repro_command(project, crash_id_value).await?;
+        crate::workbench::issue_export(self.store.as_deref(), project, crash_id, repro.as_deref())
+            .await
     }
 
     /// Whether a usable issue-tracker integration is configured (provider + repo).
@@ -970,8 +970,8 @@ impl ServiceContainer {
         .await?;
         let id = Uuid::parse_str(crash_id)
             .map_err(|error| ClassifiedError::Validation(format!("bad crash id: {error}")))?;
-        self.ensure_crash_owned_by_project(project, id).await?;
-        crate::workbench::file_issue(self.store.as_deref(), crash_id).await
+        let repro = self.issue_repro_command(project, id).await?;
+        crate::workbench::file_issue(self.store.as_deref(), crash_id, repro.as_deref()).await
     }
 
     /// Whether a usable crash-alert webhook is configured.

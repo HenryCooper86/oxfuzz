@@ -468,6 +468,7 @@ pub(crate) async fn issue_export(
     store: Option<&Store>,
     project: &Path,
     crash_id: &str,
+    repro_command: Option<&str>,
 ) -> Result<IssueExport, ClassifiedError> {
     let store =
         store.ok_or_else(|| ClassifiedError::Storage("no database configured".to_owned()))?;
@@ -486,7 +487,7 @@ pub(crate) async fn issue_export(
     let target = targets.iter().find(|t| t.id == crash.target_id);
     refuse_unreportable(&crash)?;
     let title = issue_title(&crash, target);
-    let description = issue_description(&crash, target);
+    let description = issue_description(&crash, target, repro_command);
     Ok(tracker_export(
         project,
         crash.id.to_string(),
@@ -572,6 +573,7 @@ pub(crate) fn tracker_export(
 pub(crate) async fn file_issue(
     store: Option<&Store>,
     crash_id: &str,
+    repro_command: Option<&str>,
 ) -> Result<crate::issue_tracker::CreatedIssue, ClassifiedError> {
     let store =
         store.ok_or_else(|| ClassifiedError::Storage("no database configured".to_owned()))?;
@@ -595,7 +597,7 @@ pub(crate) async fn file_issue(
         .map_err(ClassifiedError::from)?;
     let target = targets.iter().find(|t| t.id == crash.target_id);
     let title = issue_title(&crash, target);
-    let description = issue_description(&crash, target);
+    let description = issue_description(&crash, target, repro_command);
 
     // Durable dedup keyed by the crash UUID (VULN-001): the atomic claim
     // closes the search->create race, retries return the recorded issue, and
@@ -1406,7 +1408,11 @@ fn issue_filing_key(crash: &Crash) -> String {
     }
 }
 
-fn issue_description(crash: &Crash, target: Option<&TargetCandidate>) -> String {
+fn issue_description(
+    crash: &Crash,
+    target: Option<&TargetCandidate>,
+    repro_command: Option<&str>,
+) -> String {
     let target_name = target.map_or("unknown".to_owned(), |t| t.symbol.clone());
     // The body is posted to a tracker other people read: name the project
     // and the input by their last path component, never by a host path.
@@ -1463,13 +1469,13 @@ fn issue_description(crash: &Crash, target: Option<&TargetCandidate>) -> String 
             body.push_str("\n```\n");
         }
     }
-    if let Some(target) = target {
+    // Left out when the command cannot select this crash, rather than naming
+    // one that fails.
+    if let Some(command) = repro_command {
         let _ = writeln!(
             body,
-            "\n## Reproduce\n\n`oxfuzz repro <project> --target {} --crash {}` exports a \
-             self-contained bundle: the harness, the input, the build, and an advisory that \
-             needs no oxfuzz to follow.",
-            target.symbol, crash.id
+            "\n## Reproduce\n\n`{command}` exports a self-contained bundle: the harness, the \
+             input, the build, and an advisory that needs no oxfuzz to follow."
         );
     }
     if let Some(casr) = &crash.casr {
@@ -1904,11 +1910,15 @@ mod tests {
             origin: hf_core::crash::CrashOrigin::Unknown,
         };
 
-        let body = issue_description(&crash, Some(&target));
+        let body = issue_description(&crash, Some(&target), None);
 
         assert!(body.contains("- Project: `libwidget`"), "{body}");
         assert!(body.contains("- Input: `crash-abc`"), "{body}");
         assert!(!body.contains("/Users/someone"), "{body}");
+        assert!(
+            !body.contains("## Reproduce"),
+            "a crash no command can select gets no command: {body}"
+        );
 
         // libpng: the drafted report's reproduction carried the host path of
         // the input, and its stack was never shown.
@@ -1925,7 +1935,14 @@ mod tests {
             root_cause: None,
             suggested_fix: None,
         });
-        let body = issue_description(&drafted, Some(&target));
+        let command = crate::report::repro_command(
+            "<project>",
+            "parse_widget",
+            hf_core::engine::EngineKind::AflPlusPlus,
+            hf_core::target::TargetLanguage::Rust,
+            crash.id,
+        );
+        let body = issue_description(&drafted, Some(&target), Some(&command));
         assert!(!body.contains("/Users/someone"), "{body}");
         assert!(body.contains("crash-abc"), "{body}");
         assert!(
@@ -1934,7 +1951,8 @@ mod tests {
         );
         assert!(
             body.contains(&format!(
-                "## Reproduce\n\n`oxfuzz repro <project> --target parse_widget --crash {}`",
+                "## Reproduce\n\n`oxfuzz repro <project> --target parse_widget --engine {} --lang rust --crash {}`",
+                hf_core::engine::EngineKind::AflPlusPlus.as_str(),
                 crash.id
             )),
             "{body}"
@@ -1962,7 +1980,7 @@ mod tests {
             casr: None,
             origin: hf_core::crash::CrashOrigin::Unknown,
         };
-        let body = issue_description(&crash, None);
+        let body = issue_description(&crash, None, None);
         let key = crash.id.to_string();
         let marker = crate::issue_tracker::dedup_marker(&format!("crash:{}", crash.id));
         let existing = crate::issue_tracker::CreatedIssue {
