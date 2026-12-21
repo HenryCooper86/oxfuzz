@@ -7,7 +7,7 @@
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -61,12 +61,25 @@ impl Tui {
             .select((!app.inventory.candidates.is_empty()).then_some(0));
 
         let mut terminal = setup_terminal()?;
+        // Discovery runs as a task so the loop keeps drawing and reading keys
+        // while it works: the "Discovering..." line is on screen, and q or
+        // Ctrl-C still leaves the TUI.
+        let mut discovery: Option<tokio::task::JoinHandle<DiscoveryResult>> = None;
         // Run the event loop as an expression that yields its result, then ALWAYS
         // restore the terminal -- even on an I/O error from draw/poll/read -- so a
         // failure never leaves the user's shell stuck in raw/alternate-screen mode.
         let loop_result: std::io::Result<()> = loop {
             if let Err(e) = terminal.draw(|f| app.render(f)) {
                 break Err(e);
+            }
+            if discovery
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+            {
+                if let Some(task) = discovery.take() {
+                    app.finish_discovery(task.await);
+                }
+                continue;
             }
             let ready = match event::poll(std::time::Duration::from_millis(100)) {
                 Ok(ready) => ready,
@@ -81,37 +94,34 @@ impl Tui {
                     if key.kind != KeyEventKind::Press {
                         continue;
                     }
-                    match key.code {
-                        KeyCode::Char('q') => break Ok(()),
-                        KeyCode::Char('d') => {
-                            app.log.push("Discovering...".to_owned());
-                            match app.container.discover(&app.project, app.lang).await {
-                                Ok(inv) => {
-                                    app.inventory = inv;
-                                    app.selected = app
-                                        .selected
-                                        .min(app.inventory.candidates.len().saturating_sub(1));
-                                    app.list_state.select(
-                                        (!app.inventory.candidates.is_empty())
-                                            .then_some(app.selected),
-                                    );
-                                    app.log.push("Discovery complete.".to_owned());
-                                }
-                                Err(e) => app.log.push(format!("Discovery failed: {e}")),
+                    match key_action(key) {
+                        KeyAction::Quit => {
+                            if let Some(task) = discovery.take() {
+                                task.abort();
                             }
+                            break Ok(());
                         }
-                        KeyCode::Char('r') => {
+                        KeyAction::Discover if discovery.is_none() => {
+                            app.log.push("Discovering...".to_owned());
+                            let container = app.container.clone();
+                            let project = app.project.clone();
+                            let lang = app.lang;
+                            discovery = Some(tokio::spawn(async move {
+                                container.discover(&project, lang).await
+                            }));
+                        }
+                        KeyAction::ShowRunCommand => {
                             if let Some(c) = app.inventory.ranked().get(app.selected) {
                                 app.log
                                     .push(run_guidance(&app.project, c.language, &c.symbol));
                             }
                         }
-                        KeyCode::Down if !app.inventory.candidates.is_empty() => {
+                        KeyAction::Down if !app.inventory.candidates.is_empty() => {
                             app.selected =
                                 (app.selected + 1).min(app.inventory.candidates.len() - 1);
                             app.list_state.select(Some(app.selected));
                         }
-                        KeyCode::Up if app.selected > 0 => {
+                        KeyAction::Up if app.selected > 0 => {
                             app.selected -= 1;
                             app.list_state.select(Some(app.selected));
                         }
@@ -125,6 +135,22 @@ impl Tui {
         loop_result?;
         restore_result?;
         Ok(())
+    }
+
+    fn finish_discovery(&mut self, joined: Result<DiscoveryResult, tokio::task::JoinError>) {
+        match joined {
+            Ok(Ok(inventory)) => {
+                self.inventory = inventory;
+                self.selected = self
+                    .selected
+                    .min(self.inventory.candidates.len().saturating_sub(1));
+                self.list_state
+                    .select((!self.inventory.candidates.is_empty()).then_some(self.selected));
+                self.log.push("Discovery complete.".to_owned());
+            }
+            Ok(Err(e)) => self.log.push(format!("Discovery failed: {e}")),
+            Err(e) => self.log.push(format!("Discovery stopped: {e}")),
+        }
     }
 
     fn render(&mut self, f: &mut ratatui::Frame) {
@@ -213,6 +239,33 @@ impl Tui {
     }
 }
 
+type DiscoveryResult = Result<TargetInventory, hf_service::ClassifiedError>;
+
+/// What a key press asks of the browser.
+#[derive(Debug, PartialEq, Eq)]
+enum KeyAction {
+    Quit,
+    Discover,
+    ShowRunCommand,
+    Down,
+    Up,
+    Ignore,
+}
+
+/// Raw mode turns Ctrl-C into an ordinary key press instead of a signal, so it
+/// is mapped here alongside `q`.
+fn key_action(key: KeyEvent) -> KeyAction {
+    match key.code {
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => KeyAction::Quit,
+        KeyCode::Char('q') => KeyAction::Quit,
+        KeyCode::Char('d') => KeyAction::Discover,
+        KeyCode::Char('r') => KeyAction::ShowRunCommand,
+        KeyCode::Down => KeyAction::Down,
+        KeyCode::Up => KeyAction::Up,
+        _ => KeyAction::Ignore,
+    }
+}
+
 /// The next-step line for the selected target. A language without a harness
 /// build path gets the truth instead of a run command: the target is a
 /// discovery finding only, and `oxfuzz run` could never drive it.
@@ -256,7 +309,29 @@ fn restore_terminal(mut terminal: TerminalType) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::run_guidance;
+    use super::{key_action, run_guidance, KeyAction};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn q_and_ctrl_c_both_leave_the_browser() {
+        assert_eq!(
+            key_action(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+            KeyAction::Quit
+        );
+        assert_eq!(
+            key_action(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            KeyAction::Quit
+        );
+    }
+
+    #[test]
+    fn a_plain_c_does_not_leave_the_browser() {
+        assert_eq!(
+            key_action(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)),
+            KeyAction::Ignore
+        );
+    }
+
     use hf_service::TargetLanguage;
     use std::path::Path;
 
