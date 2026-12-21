@@ -114,14 +114,31 @@ pub fn kind_from_short(short: &str) -> CrashKind {
     } else if s.contains("data race") || s.contains("threadsanitizer") {
         CrashKind::Tsan
     } else if s.contains("overflow")
+        || s.contains("underflow")
         || s.contains("use-after")
+        || s.contains("double-free")
+        || s.contains("bad-free")
+        || s.contains("invalid-free")
+        || s.contains("alloc-dealloc-mismatch")
+        || s.contains("new-delete-type-mismatch")
+        || s.contains("negative-size")
+        || s.contains("param-overlap")
+        || s.contains("allocation-size-too-big")
         || s.contains("asan")
         || s.contains("sanitizer")
     {
         CrashKind::Asan
     } else if s.contains("undefined") || s.contains("ubsan") {
         CrashKind::Ubsan
-    } else if s.contains("segv") || s.contains("segmentation") || s.contains("access-violation") {
+    } else if s.contains("segv")
+        || s.contains("segmentation")
+        || s.contains("access-violation")
+        // CASR's names for a fault at the program counter or an illegal
+        // instruction: a signal like the `SourceAv` pair, with no direction.
+        || ["callav", "returnav", "branchav", "segfaultonpc"]
+            .iter()
+            .any(|class| s.contains(class))
+    {
         CrashKind::Segv
     } else if s.contains("abort") || s.contains("assert") {
         CrashKind::Abort
@@ -461,6 +478,23 @@ mod tests {
         assert_eq!(kind_from_short("something else"), CrashKind::Other);
         for short in ["SourceAv", "SourceAvNearNull", "DestAv", "DestAvNearNull"] {
             assert_eq!(kind_from_short(short), CrashKind::Segv, "{short}");
+        }
+        for short in ["CallAv", "ReturnAv", "BranchAv", "SegFaultOnPc"] {
+            assert_eq!(kind_from_short(short), CrashKind::Segv, "{short}");
+        }
+        for short in [
+            "double-free",
+            "bad-free",
+            "invalid-free",
+            "alloc-dealloc-mismatch",
+            "new-delete-type-mismatch",
+            "heap-buffer-underflow(read)",
+            "stack-buffer-underflow",
+            "negative-size-param",
+            "memcpy-param-overlap",
+            "allocation-size-too-big",
+        ] {
+            assert_eq!(kind_from_short(short), CrashKind::Asan, "{short}");
         }
         // Ahead of the `sanitizer` catch-all, which would read this as `ASan`.
         assert_eq!(
