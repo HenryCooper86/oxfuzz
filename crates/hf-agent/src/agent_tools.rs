@@ -265,7 +265,6 @@ pub async fn dispatch_inspection(
         session_id: SessionId::new(),
         working_dir: working_dir.map(str::to_owned),
         additional_read_dirs: additional_read_dirs.to_vec(),
-        command_runner: None,
     };
     match executor.execute(registry, &tool_name, input).await {
         Ok(out) => out.content.to_string(),

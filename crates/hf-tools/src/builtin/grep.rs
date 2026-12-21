@@ -766,7 +766,7 @@ mod cancellation_tests {
             ToolExecutor::new().execute(&registry, &ToolName::from_string("Grep"), ToolInput {
                 call_id:"worker-exit".into(), name:ToolName::from_string("Grep"),
                 arguments:serde_json::json!({"pattern":"needle","path":"source.txt","output_mode":"content"}),
-                session_id:SessionId::new(), working_dir:Some(working_dir), additional_read_dirs:vec![], command_runner:None,
+                session_id:SessionId::new(), working_dir:Some(working_dir), additional_read_dirs:vec![],
             }).await
         });
         tokio::time::timeout(Duration::from_secs(5), started_rx)
@@ -922,7 +922,6 @@ mod tests {
             session_id: SessionId::new(),
             working_dir: None,
             additional_read_dirs: vec![],
-            command_runner: None,
         }
     }
 

@@ -28,7 +28,6 @@ async fn search_result(
                 session_id: SessionId::new(),
                 working_dir: Some(project.display().to_string()),
                 additional_read_dirs: Vec::new(),
-                command_runner: None,
             },
         )
         .await
@@ -149,7 +148,6 @@ async fn numeric_parameters_are_rejected_by_the_actual_tool() {
                     session_id: SessionId::new(),
                     working_dir: Some(project.path().display().to_string()),
                     additional_read_dirs: Vec::new(),
-                    command_runner: None,
                 })
                 .await;
             assert!(result.is_err(), "{key}");

@@ -371,7 +371,6 @@ mod tests {
             session_id: hf_core::types::SessionId::new(),
             working_dir: None,
             additional_read_dirs: Vec::new(),
-            command_runner: None,
         };
         let held = registry.inner.write().await;
         let mut execution = Box::pin(executor.execute(&registry, &name, input));
