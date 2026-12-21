@@ -2168,14 +2168,14 @@ impl RuntimeAdapter for HonggfuzzReplayRuntime {
 }
 
 async fn regress_honggfuzz(replay: HonggfuzzReplay) -> hf_service::RegressionResult {
-    let fixture = triage_fixture_for(
-        &format!("honggfuzz-regress-{}", Uuid::new_v4()),
+    let fixture = regression_fixture_for(
+        "honggfuzz-regress",
         EngineKind::Honggfuzz,
-        &[HONGGFUZZ_CRASH.to_owned()],
+        HONGGFUZZ_CRASH,
+        true,
+        RUN_BINARY,
     )
     .await;
-    let workspace = hf_service::workspace_dir(&fixture.project, &fixture.symbol);
-    std::fs::write(workspace.join(format!("fuzz_{}", fixture.symbol)), b"bin").unwrap();
     let container = ServiceContainer::new(Arc::new(HonggfuzzReplayRuntime(replay)), None)
         .with_store(Arc::clone(&fixture.store));
     let mut results = container
@@ -2471,10 +2471,27 @@ impl RuntimeAdapter for RegressionReplays {
 /// active revision, smoke-qualified by that run when `qualified`, with
 /// `workspace_binary` as the current build.
 async fn regression_fixture(name: &str, qualified: bool, workspace_binary: &[u8]) -> TriageFixture {
+    regression_fixture_for(
+        name,
+        EngineKind::LibFuzzer,
+        "crash-1",
+        qualified,
+        workspace_binary,
+    )
+    .await
+}
+
+async fn regression_fixture_for(
+    name: &str,
+    engine: EngineKind,
+    crash_file: &str,
+    qualified: bool,
+    workspace_binary: &[u8],
+) -> TriageFixture {
     let fixture = triage_fixture_with(
         &format!("{name}-{}", Uuid::new_v4()),
-        EngineKind::LibFuzzer,
-        &["crash-1".to_owned()],
+        engine,
+        &[crash_file.to_owned()],
         Some((FIXTURE_HARNESS_SOURCE, FIXTURE_HARNESS_SOURCE)),
     )
     .await;
@@ -2564,6 +2581,24 @@ async fn a_regression_replay_refuses_an_active_revision_never_smoke_qualified() 
     let error = regress(&fixture, &runtime).await.unwrap_err();
 
     assert!(error.to_string().contains("smoke qualification"), "{error}");
+    assert!(
+        runtime.images.lock().unwrap().is_empty(),
+        "nothing replayed"
+    );
+}
+
+#[tokio::test]
+async fn a_regression_replay_refuses_a_recorded_target_whose_active_marker_is_gone() {
+    // Every build in the sandbox can write the workspace, the marker included:
+    // a build that removed it must not get its binary replayed unchecked.
+    let fixture = regression_fixture("regress-no-marker", true, RUN_BINARY).await;
+    let workspace = hf_service::workspace_dir(&fixture.project, &fixture.symbol);
+    std::fs::remove_file(workspace.join("harness.active")).unwrap();
+    let runtime = Arc::new(RegressionReplays::default());
+
+    let error = regress(&fixture, &runtime).await.unwrap_err();
+
+    assert!(error.to_string().contains("active harness"), "{error}");
     assert!(
         runtime.images.lock().unwrap().is_empty(),
         "nothing replayed"

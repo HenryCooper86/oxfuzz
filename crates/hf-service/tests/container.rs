@@ -173,6 +173,11 @@ fn stored_harness(target_id: uuid::Uuid, symbol: &str) -> hf_core::harness::Harn
     }
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    format!("{:x}", sha2::Sha256::digest(bytes))
+}
+
 fn stored_run(
     project: &std::path::Path,
     harness_id: uuid::Uuid,
@@ -2830,8 +2835,26 @@ async fn target_scoped_exports_include_cancelled_run_and_ignore_newer_other_targ
 
     let target_a = stored_target(&project, "parse_a");
     let target_b = stored_target(&project, "parse_b");
-    let harness_a = stored_harness(target_a.id, &target_a.symbol);
+    let mut harness_a = stored_harness(target_a.id, &target_a.symbol);
     let harness_b = stored_harness(target_b.id, &target_b.symbol);
+    // The regression replay below runs only a smoke-qualified build: target
+    // A's workspace holds the build its smoke run recorded.
+    let mut smoke_a = stored_run(
+        &project,
+        harness_a.id,
+        chrono::Utc::now() - chrono::Duration::minutes(5),
+    );
+    smoke_a.harness_rev = Some(sha256_hex(harness_a.source.as_bytes()));
+    smoke_a.binary_rev = Some(sha256_hex(b"binary"));
+    harness_a.smoke_run = Some(hf_core::harness::SmokeRunSummary {
+        duration_secs: 60,
+        execs_per_sec: 10.0,
+        crashes: 0,
+        passed: true,
+        source_sha256: smoke_a.harness_rev.clone(),
+        binary_sha256: smoke_a.binary_rev.clone(),
+        run_id: Some(smoke_a.id),
+    });
     let mut run_a = stored_run(
         &project,
         harness_a.id,
@@ -2851,6 +2874,8 @@ async fn target_scoped_exports_include_cancelled_run_and_ignore_newer_other_targ
     std::fs::create_dir_all(workspace_a.join("out")).unwrap();
     std::fs::create_dir_all(workspace_b.join("out")).unwrap();
     std::fs::write(workspace_a.join("fuzz_parse_a"), b"binary").unwrap();
+    std::fs::write(workspace_a.join("harness.source"), &harness_a.source).unwrap();
+    std::fs::write(workspace_a.join("harness.active"), harness_a.id.to_string()).unwrap();
     let input_a = workspace_a.join("out").join("crash-TARGET_A");
     let input_b = workspace_b.join("out").join("crash-TARGET_B");
     std::fs::write(&input_a, b"target-a-input").unwrap();
@@ -2870,6 +2895,11 @@ async fn target_scoped_exports_include_cancelled_run_and_ignore_newer_other_targ
         .unwrap();
     store.upsert_harness(&harness_a).await.unwrap();
     store.upsert_harness(&harness_b).await.unwrap();
+    store.insert_run(&smoke_a).await.unwrap();
+    store
+        .set_run_harness_source(smoke_a.id, &harness_a.source)
+        .await
+        .unwrap();
     store.insert_run(&run_a).await.unwrap();
     store.insert_run(&run_b).await.unwrap();
     store.insert_run(&run_a_inflight).await.unwrap();

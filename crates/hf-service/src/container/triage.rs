@@ -2108,23 +2108,33 @@ impl ServiceContainer {
     /// it replays the workspace binary rather than a run's retained one. That
     /// binary runs only when it is the smoke-qualified build of the active
     /// revision, the one a human approved to execute: a later compile, of a
-    /// new draft or of the same source, is a build nobody reviewed. A
-    /// workspace with no recorded revision, from before revisions were
-    /// recorded, has nothing to check against and replays as before.
+    /// new draft or of the same source, is a build nobody reviewed. The
+    /// workspace names the active revision in a file any build can remove, so
+    /// its absence is trusted only for a target with no recorded revision,
+    /// from before revisions were recorded: that one has nothing to check
+    /// against and replays as before.
     async fn verify_regression_build(
         &self,
         project: &Path,
         target: &str,
         workspace: &Path,
     ) -> Result<(), ClassifiedError> {
-        let Some(id) = super::harness_workspace::read_current_harness_id(workspace) else {
-            return Ok(());
-        };
         let refused = |reason: String| {
             ClassifiedError::Validation(format!(
                 "regression replay runs only the smoke-qualified build of the active harness: \
                  {reason}"
             ))
+        };
+        let Some(id) = super::harness_workspace::read_current_harness_id(workspace) else {
+            return if self.target_has_recorded_harness(project, target).await? {
+                Err(refused(
+                    "the workspace no longer names its active harness revision; compile and \
+                     smoke the harness again"
+                        .to_owned(),
+                ))
+            } else {
+                Ok(())
+            };
         };
         let store = self.store.as_ref().ok_or_else(|| {
             refused("the persistent service store is needed to confirm it".to_owned())
@@ -2136,6 +2146,28 @@ impl ServiceContainer {
         self.verify_harness_qualification_files_locked(project, target, &harness)
             .await
             .map_err(|error| refused(error.to_string()))
+    }
+
+    /// Whether the store holds a harness revision of `target`. Reads stored
+    /// discovery only: a target the store does not know has no revision.
+    async fn target_has_recorded_harness(
+        &self,
+        project: &Path,
+        target: &str,
+    ) -> Result<bool, ClassifiedError> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(false);
+        };
+        let project = canonical_project_root(project)?;
+        for candidate in store.list_all_targets().await? {
+            if candidate.symbol == target
+                && stored_project_matches(&candidate.project_root, &project)
+                && !store.list_harnesses(candidate.id).await?.is_empty()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Functions covered by a fuzz run, for the call-tree coverage overlay.
