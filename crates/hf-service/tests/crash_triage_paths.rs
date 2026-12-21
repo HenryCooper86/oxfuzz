@@ -2416,3 +2416,156 @@ async fn program_output_of_a_clean_replay_does_not_title_a_finding() {
     );
     assert!(!crashes[0].summary.contains("TIFFReadDirectory"));
 }
+
+// --- Regression replay runs the reviewed build ------------------------------
+
+/// The harness source every triage fixture records.
+const FIXTURE_HARNESS_SOURCE: &str =
+    "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return n && d[0]; }";
+
+/// Every replay is clean; keeps the image each one ran.
+#[derive(Default)]
+struct RegressionReplays {
+    images: std::sync::Mutex<Vec<Option<String>>>,
+}
+
+#[async_trait]
+impl RuntimeAdapter for RegressionReplays {
+    async fn resolve_image_reference(
+        &self,
+        _image: &str,
+    ) -> Result<Option<hf_core::runtime::ImmutableImageReference>, ClassifiedError> {
+        Ok(Some(hf_test_utils::immutable_test_image()?))
+    }
+
+    async fn run_command(
+        &self,
+        _cmd: &[String],
+        cwd: &Path,
+        _limits: &ResourceLimits,
+    ) -> Result<CommandResult, ClassifiedError> {
+        Ok(completed(0, "", "", cwd))
+    }
+
+    async fn run_command_opts(
+        &self,
+        _cmd: &[String],
+        cwd: &Path,
+        _limits: &ResourceLimits,
+        opts: &SandboxOptions,
+    ) -> Result<CommandResult, ClassifiedError> {
+        self.images.lock().unwrap().push(opts.image.clone());
+        Ok(completed(0, "", "", cwd))
+    }
+
+    async fn write_file(&self, _path: &Path, _content: &str) -> Result<(), ClassifiedError> {
+        Ok(())
+    }
+
+    async fn read_file(&self, _path: &Path) -> Result<String, ClassifiedError> {
+        Ok(String::new())
+    }
+}
+
+/// A finished run with one crash input whose harness is the workspace's
+/// active revision, smoke-qualified by that run when `qualified`, with
+/// `workspace_binary` as the current build.
+async fn regression_fixture(name: &str, qualified: bool, workspace_binary: &[u8]) -> TriageFixture {
+    let fixture = triage_fixture_with(
+        &format!("{name}-{}", Uuid::new_v4()),
+        EngineKind::LibFuzzer,
+        &["crash-1".to_owned()],
+        Some((FIXTURE_HARNESS_SOURCE, FIXTURE_HARNESS_SOURCE)),
+    )
+    .await;
+    let run = fixture
+        .store
+        .get_run(fixture.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let harness_id = run.config.as_ref().unwrap().harness_id;
+    if qualified {
+        let mut harness = fixture
+            .store
+            .get_harness(harness_id)
+            .await
+            .unwrap()
+            .unwrap();
+        harness.smoke_run = Some(hf_core::harness::SmokeRunSummary {
+            duration_secs: 1,
+            execs_per_sec: 1.0,
+            crashes: 0,
+            passed: true,
+            source_sha256: run.harness_rev.clone(),
+            binary_sha256: run.binary_rev.clone(),
+            run_id: Some(run.id),
+        });
+        fixture.store.upsert_harness(&harness).await.unwrap();
+        fixture
+            .store
+            .set_run_harness_source(run.id, FIXTURE_HARNESS_SOURCE)
+            .await
+            .unwrap();
+    }
+    let workspace = hf_service::workspace_dir(&fixture.project, &fixture.symbol);
+    std::fs::write(workspace.join("harness.active"), harness_id.to_string()).unwrap();
+    std::fs::write(workspace.join("fuzz_parse_input"), workspace_binary).unwrap();
+    fixture
+}
+
+async fn regress(
+    fixture: &TriageFixture,
+    runtime: &Arc<RegressionReplays>,
+) -> Result<Vec<hf_service::RegressionResult>, ClassifiedError> {
+    ServiceContainer::new(Arc::clone(runtime) as Arc<dyn RuntimeAdapter>, None)
+        .with_store(Arc::clone(&fixture.store))
+        .verify_regressions(&fixture.project, &fixture.symbol)
+        .await
+}
+
+#[tokio::test]
+async fn a_regression_replay_runs_the_smoke_qualified_build_on_the_resolved_image() {
+    let fixture = regression_fixture("regress-qualified", true, RUN_BINARY).await;
+    let runtime = Arc::new(RegressionReplays::default());
+
+    let results = regress(&fixture, &runtime).await.unwrap();
+
+    assert_eq!(results.len(), 1);
+    assert!(results[0].verified, "{}", results[0].summary);
+    let pinned = hf_test_utils::immutable_test_image().unwrap();
+    assert_eq!(
+        *runtime.images.lock().unwrap(),
+        [Some(pinned.reference().to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn a_regression_replay_refuses_a_build_other_than_the_qualified_one() {
+    // The workspace binary was rebuilt after the human approved the smoke run
+    // of this revision: it is not the build anyone reviewed.
+    let fixture = regression_fixture("regress-rebuilt", true, b"a later, unreviewed build").await;
+    let runtime = Arc::new(RegressionReplays::default());
+
+    let error = regress(&fixture, &runtime).await.unwrap_err();
+
+    assert!(error.to_string().contains("smoke qualification"), "{error}");
+    assert!(
+        runtime.images.lock().unwrap().is_empty(),
+        "nothing replayed"
+    );
+}
+
+#[tokio::test]
+async fn a_regression_replay_refuses_an_active_revision_never_smoke_qualified() {
+    let fixture = regression_fixture("regress-unqualified", false, RUN_BINARY).await;
+    let runtime = Arc::new(RegressionReplays::default());
+
+    let error = regress(&fixture, &runtime).await.unwrap_err();
+
+    assert!(error.to_string().contains("smoke qualification"), "{error}");
+    assert!(
+        runtime.images.lock().unwrap().is_empty(),
+        "nothing replayed"
+    );
+}

@@ -1077,6 +1077,20 @@ impl ServiceContainer {
         input_host_path: &Path,
         replay: CrashReplay,
     ) -> Option<String> {
+        self.reproduce_crash_on_image_locked(workspace, binary_host, input_host_path, replay, None)
+            .await
+    }
+
+    /// [`Self::reproduce_crash_locked`] on `image`, a resolved sandbox image,
+    /// or on the runtime's configured image when `None`.
+    async fn reproduce_crash_on_image_locked(
+        &self,
+        workspace: &Path,
+        binary_host: &Path,
+        input_host_path: &Path,
+        replay: CrashReplay,
+        image: Option<String>,
+    ) -> Option<String> {
         if !binary_host.is_file() {
             return None;
         }
@@ -1102,6 +1116,7 @@ impl ServiceContainer {
             ptrace: false,
         };
         let sandbox = hf_core::runtime::SandboxOptions {
+            image,
             workspace_read_only: true,
             workdir,
             ..hf_core::runtime::SandboxOptions::default()
@@ -1132,10 +1147,11 @@ impl ServiceContainer {
         input: &Path,
         run_id: Uuid,
         input_timeout: Option<std::time::Duration>,
+        image: Option<&str>,
     ) -> Option<String> {
         let root = regress_replay_root(workspace, run_id);
         let trace = self
-            .run_honggfuzz_replay(workspace, binary_host, input, &root, input_timeout)
+            .run_honggfuzz_replay(workspace, binary_host, input, &root, input_timeout, image)
             .await;
         // Best effort: no later replay reads it. One left by an interrupted
         // replay stays in the run's triage directory.
@@ -1156,6 +1172,7 @@ impl ServiceContainer {
         input: &Path,
         root: &Path,
         input_timeout: Option<std::time::Duration>,
+        image: Option<&str>,
     ) -> std::io::Result<Option<String>> {
         let input_dir = root.join("in");
         let out_dir = root.join("out");
@@ -1178,6 +1195,7 @@ impl ServiceContainer {
             ptrace: false,
         };
         let sandbox = hf_core::runtime::SandboxOptions {
+            image: image.map(str::to_owned),
             workspace_read_only: true,
             extra_mounts: vec![hf_core::runtime::SandboxMount::writable(
                 out_dir.clone(),
@@ -1949,10 +1967,13 @@ impl ServiceContainer {
     /// Regression check: replay stored crash inputs against the current harness
     /// and report which ones still crash.
     ///
-    /// The workflow is: fix the bug, recompile the harness, then run this to
-    /// confirm the fix (and catch re-introductions). Prefers the persisted
-    /// crashes for the project's latest run; falls back to crash inputs staged
-    /// under the run output directory. Requires a compiled harness binary.
+    /// The workflow is: fix the bug, recompile the harness, smoke-qualify the
+    /// new build (the approval every build needs before it first executes),
+    /// then run this to confirm the fix (and catch re-introductions). Prefers
+    /// the persisted crashes for the project's latest run; falls back to crash
+    /// inputs staged under the run output directory. Requires a compiled
+    /// harness binary, which must be the smoke-qualified build of the active
+    /// revision when one is recorded.
     ///
     /// # Errors
     /// Returns `ClassifiedError` if the harness is missing or the action is
@@ -1975,6 +1996,15 @@ impl ServiceContainer {
                 "Compiled harness '{binary_name}' not found -- compile the harness first."
             )));
         }
+        self.verify_regression_build(project, target, &workspace)
+            .await?;
+        // Every replay runs the image the runtime resolves now; a runtime with
+        // no image concept (a test double) runs unpinned.
+        let image = self
+            .runtime
+            .resolve_image_reference(hf_runtime::SANDBOX_IMAGE)
+            .await?
+            .map(|image| image.reference().to_owned());
 
         // (crash_id, input_path) pairs: persisted crashes first, else staged.
         let mut inputs: Vec<(String, PathBuf)> = Vec::new();
@@ -2028,15 +2058,17 @@ impl ServiceContainer {
                         &input,
                         run_id,
                         input_timeout,
+                        image.as_deref(),
                     )
                     .await
                 }
                 None => {
-                    self.reproduce_crash_locked(
+                    self.reproduce_crash_on_image_locked(
                         &workspace,
                         &binary,
                         &input,
                         CrashReplay::of_workspace(&workspace),
+                        image.clone(),
                     )
                     .await
                 }
@@ -2059,6 +2091,42 @@ impl ServiceContainer {
             });
         }
         Ok(results)
+    }
+
+    /// Refuse a regression replay of a build no human approved.
+    ///
+    /// A regression check asks whether the current build still crashes, so
+    /// it replays the workspace binary rather than a run's retained one. That
+    /// binary runs only when it is the smoke-qualified build of the active
+    /// revision, the one a human approved to execute: a later compile, of a
+    /// new draft or of the same source, is a build nobody reviewed. A
+    /// workspace with no recorded revision, from before revisions were
+    /// recorded, has nothing to check against and replays as before.
+    async fn verify_regression_build(
+        &self,
+        project: &Path,
+        target: &str,
+        workspace: &Path,
+    ) -> Result<(), ClassifiedError> {
+        let Some(id) = super::harness_workspace::read_current_harness_id(workspace) else {
+            return Ok(());
+        };
+        let refused = |reason: String| {
+            ClassifiedError::Validation(format!(
+                "regression replay runs only the smoke-qualified build of the active harness: \
+                 {reason}"
+            ))
+        };
+        let store = self.store.as_ref().ok_or_else(|| {
+            refused("the persistent service store is needed to confirm it".to_owned())
+        })?;
+        let harness = store
+            .get_harness(id)
+            .await?
+            .ok_or_else(|| refused(format!("active harness revision {id} is not recorded")))?;
+        self.verify_harness_qualification_files_locked(project, target, &harness)
+            .await
+            .map_err(|error| refused(error.to_string()))
     }
 
     /// Functions covered by a fuzz run, for the call-tree coverage overlay.
