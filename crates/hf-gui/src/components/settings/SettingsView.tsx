@@ -9,7 +9,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, Server, Database, Info, SlidersHorizontal, Share2, GitPullRequest, Crosshair, CarFront, Bell } from "lucide-react";
-import { getTransport } from "../../lib";
+import { getTransport, isTauriEnvironment } from "../../lib";
 import { useI18n } from "../../i18nContext";
 import { useToast } from "../ui/toastContext";
 import { useConfirm } from "../../providers/confirm";
@@ -321,7 +321,7 @@ export function SettingsView({ onBack, onRunWizard }: { onBack?: () => void; onR
         await T.invoke("set_providers", { providers: (list as Provider[]) ?? [] });
       } else if (targetSection.id === "integrations") {
         await T.invoke("patch_defectdojo_config", {
-          patch: defectDojoPatchFromDraft(targetValue as DefectDojoDraft),
+          patch: defectDojoPatchFromDraft(targetValue as DefectDojoDraft, { composeFiles: isTauriEnvironment() }),
         });
       } else if (targetSection.id === "issuetracker") {
         await T.invoke("patch_issue_tracker_config", {

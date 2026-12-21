@@ -5797,7 +5797,7 @@ async fn patch_defectdojo_config(
 ) -> ApiResult<hf_service::config::DefectDojoPublicConfig> {
     let config = state
         .integration_configs
-        .patch_defectdojo(patch)
+        .patch_defectdojo_remote(patch)
         .map_err(map_err(StatusCode::BAD_REQUEST))?;
     Ok(Json(config))
 }

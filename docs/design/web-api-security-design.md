@@ -186,7 +186,11 @@ with configured-state booleans. An omitted protected patch field means preserve;
 replacement and clearing are explicit operations. The service performs the
 merge, semantic validation, and atomic private-file write. Generic raw browser
 writes are rejected for these sections, preventing a redacted read from becoming
-a destructive write.
+a destructive write. The REST PATCH refuses any replacement or clearing
+of `lifecycle.compose_files`: `POST /defectdojo/start` hands those paths to
+`docker compose up` on the host, and a compose file can bind-mount the host or
+run privileged containers, so only the desktop app or the config file sets
+them. The browser GUI shows them read-only and never sends them.
 
 Potentially path-shaped Compose project and repository values use a public
 `configured`/optional-`value` state. Absolute legacy values produce no value and
