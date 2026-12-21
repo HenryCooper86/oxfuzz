@@ -27,6 +27,36 @@ retain only the current release; older entries remain here as the record.
   (`corpus`, `seeds`, `seed_corpus`, or the directory a Node.js `fuzz` script
   names) into the target's corpus instead of starting empty: at most 1,000
   files of 1 MiB each, no symlinks followed.
+- `oxfuzz regress` and the app's regression check replay the workspace's
+  current build only when it is the smoke-qualified build of the active
+  harness. After a rebuild, smoke the harness again first. A stored crash
+  whose input file is gone is listed as not checked instead of left out.
+- Clearing run history deletes every run it can and names the ones it kept
+  (an active run, or a run a harness's smoke qualification points at). It
+  refused the whole clear before. `POST /runs/clear` returns the counts.
+- The REST API refuses a change to DefectDojo's compose files, which starting
+  DefectDojo hands to `docker compose` on the host. Set them in the desktop
+  app or in `defectdojo.toml`; the browser GUI shows them read-only.
+- The duplicate REST route `/automotive/analyze` is gone; use
+  `/automotive/analyze-capture`, which it was an alias of.
+- Corpus seed, grow and crash absorb wait while a run or a rebuild holds the
+  same target, as prune and import already did, so a rebuild cannot swap the
+  workspace under them.
+- Discovery leaves `vendor/` trees out of Rust scans and out of the
+  main-language count, as it did for Go and Python, and finds a project's own
+  fuzz tests under Java and JavaScript test directories.
+- A crash alert, manual or from a scheduled campaign, counts reportable
+  findings only: not faults of the generated harness, and not faults held for
+  usage review. A run with none sends no alert.
+- A scheduled campaign that fuzzed and then failed charges that fuzzing to
+  the schedule's run and time budget.
+- A finished run is listed under the stalled campaigns only when it ended on
+  its plateau, not when it plateaued once and then grew again.
+- The Go fuzz test name rule is the one `go test` uses, everywhere: a test
+  named exactly `Fuzz` is accepted, and a name such as `Fuzzy` is not.
+- The desktop `run_fuzzer` command refuses a kernel campaign instead of
+  reporting a completed run it never started. `oxfuzz closeout --help` names
+  the steps a closeout runs today.
 
 ### Fixed
 
@@ -68,6 +98,84 @@ retain only the current release; older entries remain here as the record.
   change.
 - A Go function in package `main` is no longer refused; the layout of the
   go.dev fuzzing tutorial can be fuzzed.
+- Source coverage of a corpus that holds a crashing or hanging input was
+  reported as 0%: the replay died before the profile was written. Each input
+  group now writes its own profile, a crashing input is retried alone, and the
+  replay sees the workspace read-only. A harness that owns its input loop
+  (AFL++ persistent mode) says why it is not measured, before any approval is
+  asked, and a report says why it has no source coverage.
+- A Go fuzz test that fails by `t.Errorf` or `t.Fatalf` is a finding, signed by
+  the test and the lines that reported. It was dropped as not a crash.
+- Crash classification: CASR double-free, underflow, mismatch and
+  control-flow classes get their own kinds instead of **Other**; a sanitizer
+  finding without a CASR report is filed by the class the sanitizer named; a
+  crash summary uses the sanitizer headline, without control bytes or sandbox
+  run paths, capped in length; separate aborts are no longer merged when their
+  frames are all libc's.
+- Triage records a finding's confirmation replays also when its engine has no
+  minimizer or minimization failed. A scan says how many of the collected
+  inputs it replayed and names both limits, and finishes as limited when it
+  stopped at the replay cap or CASR failed partway. CASR replays a persistent
+  harness with the environment of a plain replay.
+- A tracker issue or a DefectDojo push is refused for a harness defect or a
+  crash held for usage review, and change comparison leaves both out. Issue
+  titles and DefectDojo text no longer carry the project's host path, and an
+  issue gets the same repro command as the report.
+- A report for a Python, Java, JavaScript or Go target no longer speaks of
+  sanitizer builds.
+- Scheduler: removing a schedule cancels its in-flight run and skips the crash
+  follow-up; a schedule whose project allocation is revoked or spent pauses;
+  a pause or resume that cannot be saved is undone without replaying an
+  occurrence that fired meanwhile; a slow executor no longer gets the same
+  occurrence queued on every tick.
+- A scheduled campaign's crash notice reaches the browser GUI as it reaches
+  the desktop app. `GET /projects/auto-revert/all` lists only the overrides of
+  approved projects.
+- A campaign reports the most severe ending of any of its iterations, and a
+  smoke run records its measured wall time, not its budget.
+- Reverting to an earlier harness verifies the restored build before the
+  backup is dropped and rolls back when the check fails.
+- Concolic exploration sees the workspace read-only with one writable output
+  directory, stops at the pass deadline, and collects solved inputs only as
+  regular files of bounded size.
+- Files the fuzzer writes are read without following links: the honggfuzz
+  replay report and a binary-only session's AFL++ statistics.
+- A physical-bench replay that expects a reply on an arbitration id outside
+  the allowlist is refused before an approval is minted; the sidecar refuses
+  `.` and `..` as an interface name.
+- A host environment variable that is not UTF-8 no longer stops a sandbox
+  helper with a panic.
+- AI Assistant: the newest message is sent cut to the budget instead of
+  dropped when it alone exceeds it; a step is read from a reply that has other
+  braces before it; an agent can read the oversized tool result it was told
+  to read from its spill file; a completion requirement on a read tool or a
+  delegate call can be met.
+- Harness lint: the exit, sleep and network rules match the free C or C++
+  function, not a member call or another namespace's function; the Go
+  inline-seed rule reads the fuzz test's own parameter; a `yield` in a
+  docstring or a nested function no longer makes a Python target a generator.
+- Discovery reads Java methods with a qualified return type and no longer
+  takes `functional(` for a JavaScript `function`. Targets of equal score keep
+  one order between refreshes. A libFuzzer `slow-unit-` file is an artifact,
+  not a corpus input. Clang analysis keeps a source directory named `target`.
+- Error text: a link failure names Build Doctor and the command; a shipped
+  harness refused by a lint rule says so instead of "The compiler said";
+  "Repairing" is announced only when a model can repair; the sanitizer and
+  CmpLog errors keep their command-line advice after the remediation mark. A
+  build without concolic enrichment warns that it ignores `[concolic]` bounds.
+- `oxfuzz tui` keeps drawing and accepts `q` or Ctrl-C while it discovers
+  targets.
+- Desktop and browser GUI: the Runs harness diff opens as a dialog over the
+  whole window; the sidebar keeps its navigation on screen with many recent
+  projects and fades its bottom edge while rows wait below; side panels
+  shrink with a narrow window; tooltips and chat menus stay inside the
+  window; a flat coverage series is drawn mid-height with its edge counts;
+  the Triage filters line up; the kernel VM count must be a whole number of
+  at least 1; the Raw crash signals tile shows the finished run's count
+  instead of Unknown; the Triage banner counts only the run a scan reads; an
+  approval prompt closes when a reconnect shows it is gone; the campaign
+  summary no longer shows an empty place for a target not chosen; status bar,
+  header and sidebar strings are translated.
 
 ## 0.9.16 - 2026-12-15
 
