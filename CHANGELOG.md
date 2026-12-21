@@ -183,14 +183,17 @@ retain only the current release; older entries remain here as the record.
 - Desktop and browser GUI: the Runs harness diff opens as a dialog over the
   whole window; the sidebar keeps its navigation on screen with many recent
   projects and fades its bottom edge while rows wait below; side panels shrink
-  with a narrow window; tooltips stay inside the window and the chat menus
-  close on a press outside them; a flat coverage series is drawn mid-height
-  with its edge counts; the Triage filters line up; the kernel VM count must
-  be a whole number of at least 1; the Raw crash signals tile shows the
-  finished run's count instead of Unknown; the Triage banner counts only the
-  run a scan reads; an approval prompt closes when a reconnect shows it is
-  gone; the campaign summary no longer shows an empty place for a target not
-  chosen; status bar, header and sidebar strings are translated.
+  with a narrow window; tooltips stay inside the window, also a narrow one,
+  and the chat menus close on a press outside them; the first click in the
+  report preview is no longer lost while its export menu is open; the mark
+  that opens a harness diff in the trend chart is large enough to click; a
+  flat coverage series is drawn mid-height with its edge counts; the Triage
+  filters line up; the kernel VM count must be a whole number of at least 1;
+  the Raw crash signals tile shows the finished run's count instead of
+  Unknown; the Triage banner counts only the run a scan reads; an approval
+  prompt closes when a reconnect shows it is gone; the campaign summary no
+  longer shows an empty place for a target not chosen; status bar, header and
+  sidebar strings are translated.
 
 ## 0.9.16 - 2026-12-15
 
