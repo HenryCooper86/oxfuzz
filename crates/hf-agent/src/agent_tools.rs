@@ -39,6 +39,13 @@ pub(crate) fn error_json(message: impl std::fmt::Display) -> String {
     serde_json::json!({ "error": message.to_string() }).to_string()
 }
 
+/// Whether a tool result is the `{"error": ...}` object [`error_json`] builds.
+#[must_use]
+pub(crate) fn is_error_result(result: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(result)
+        .is_ok_and(|value| value.as_object().is_some_and(|o| o.contains_key("error")))
+}
+
 /// A one-line catalog entry per inspection tool, appended to the system prompt.
 pub const INSPECTION_CATALOG: &str = "\
 - FileRead: read a source file. args: {\"path\":\"...\"}\n\

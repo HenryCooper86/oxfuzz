@@ -664,19 +664,7 @@ impl Agent {
                 match self.project.as_deref() {
                     Some(project) => {
                         match self.backend.dispatch_tool(project, &tool, &args).await {
-                            Ok(response) => {
-                                // A completion-required tool counts only once it
-                                // has actually run (L4), not when merely named.
-                                if self
-                                    .definition
-                                    .completion_requirement
-                                    .as_ref()
-                                    .is_some_and(|req| req.tool == tool)
-                                {
-                                    required_tool_called = true;
-                                }
-                                response
-                            }
+                            Ok(response) => response,
                             Err(error) => agent_tools::error_json(error),
                         }
                     }
@@ -685,6 +673,18 @@ impl Agent {
                     ),
                 }
             };
+            // A completion-required tool counts only once it has actually run (L4),
+            // not when merely named, declined or refused; every dispatch path
+            // reports a refusal or failure as an `{"error": ...}` object.
+            if self
+                .definition
+                .completion_requirement
+                .as_ref()
+                .is_some_and(|req| req.tool == tool)
+                && !agent_tools::is_error_result(&result)
+            {
+                required_tool_called = true;
+            }
             sink.emit(AgentEvent::ToolResult {
                 name: tool.clone(),
                 summary: truncate(&result, 400),

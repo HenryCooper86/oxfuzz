@@ -1573,6 +1573,40 @@ async fn a_declined_required_tool_does_not_satisfy_the_completion_requirement() 
 }
 
 #[tokio::test]
+async fn an_inspection_tool_can_satisfy_the_completion_requirement() {
+    // A user-authored definition may require an inspection tool; it runs through
+    // the inspection registry, not the backend dispatcher.
+    let pool = Arc::new(ScriptedPool::new(vec![
+        r#"{"tool":"Glob","args":{"pattern":"*.c"}}"#,
+        r#"{"final":"after glob"}"#,
+    ]));
+    let captured = Arc::clone(&pool);
+    let dyn_pool: Arc<dyn ProviderPool> = pool;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.c"), "int main(void){return 0;}").unwrap();
+    let backend = TestBackend::with_tool_result(dyn_pool, String::new());
+    let mut def = hf_agent::AgentRegistry::builtin().default_agent();
+    def.completion_requirement = Some(hf_agent::CompletionRequirement {
+        tool: "Glob".to_owned(),
+        reminder: "REMINDER: call Glob before finishing".to_owned(),
+    });
+    let agent = Agent::with_definition(backend, Some(dir.path().to_path_buf()), def);
+    let sink = CollectingSink::new();
+
+    let out = agent.run_turn(vec![], "go", &sink).await.unwrap();
+
+    assert_eq!(out, "after glob");
+    let requests = captured.requests.lock().await;
+    assert!(
+        !requests.iter().any(|request| request
+            .messages
+            .iter()
+            .any(|m| m.content.contains("REMINDER: call Glob"))),
+        "a Glob that ran must not be answered with the completion reminder"
+    );
+}
+
+#[tokio::test]
 async fn a_tool_step_without_args_runs_with_an_empty_object() {
     let pool: Arc<dyn ProviderPool> = Arc::new(ScriptedPool::new(vec![
         r#"{"tool":"discover"}"#,
