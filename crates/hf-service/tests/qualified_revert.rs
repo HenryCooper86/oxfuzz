@@ -164,3 +164,89 @@ async fn revert_from_a_run_restores_the_qualified_targets_workspace() {
 
     assert_eq!(std::fs::read(&binary).unwrap(), b"approved binary");
 }
+
+/// A restore whose qualification evidence fails the final check must leave the
+/// workspace as it was, not with the restored binary active.
+#[tokio::test]
+async fn a_revert_that_fails_its_final_verification_restores_the_active_binary() {
+    common::install_managed_workspace("oxfuzz_qualified_revert_rollback_it");
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("rollback-project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("a.c"),
+        "int parse_one(const unsigned char *data, unsigned long size) { return size && data[0]; }",
+    )
+    .unwrap();
+    let selector = "parse_one";
+    let workspace = hf_service::workspace_dir(&project, selector);
+    std::fs::create_dir_all(workspace.join("corpus")).unwrap();
+    let binary = workspace.join("fuzz_parse_one");
+    std::fs::write(&binary, b"approved binary").unwrap();
+
+    let db_path = dir.path().join("rollback.db");
+    let store = Arc::new(hf_storage::Store::connect(db_path.clone()).await.unwrap());
+    let container = ServiceContainer::new(
+        Arc::new(CleanRuntime),
+        Some(hf_test_utils::approving_harness_review_pool()),
+    )
+    .with_store(Arc::clone(&store));
+    container
+        .harness_compile(
+            "int LLVMFuzzerTestOneInput(const unsigned char *data, unsigned long size) { return size && data[0]; }".to_owned(),
+            &project,
+            EngineKind::LibFuzzer,
+            selector,
+            TargetLanguage::C,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    container
+        .harness_smoke(&project, selector, EngineKind::LibFuzzer, TargetLanguage::C)
+        .await
+        .unwrap();
+    container
+        .harness_promote(&project, selector, EngineKind::LibFuzzer)
+        .await
+        .unwrap();
+    let summary = container
+        .run_fuzzer(
+            &project,
+            selector,
+            EngineKind::LibFuzzer,
+            1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &|_| {},
+            hf_service::AiPolicy::Auto,
+        )
+        .await
+        .unwrap();
+    std::fs::write(&binary, b"a later binary").unwrap();
+    // Damage the smoke run's recorded source: the checks before the restore do
+    // not read it, the verification after the restore does.
+    let url = format!("sqlite://{}", db_path.display());
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    sqlx::query("UPDATE runs SET harness_source = 'tampered' WHERE id <> ?1")
+        .bind(summary.run_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let result = container
+        .revert_harness_from_run(&summary.run_id.to_string())
+        .await;
+
+    assert!(result.is_err(), "the final verification must fail");
+    assert_eq!(
+        std::fs::read(&binary).unwrap(),
+        b"a later binary",
+        "a failed restore must put the active binary back"
+    );
+}

@@ -285,6 +285,15 @@ impl ServiceContainer {
             write_current_harness_id(&workspace, harness.id)?;
             Ok(())
         })();
+        // Verify the restored artifacts before the backup is dropped, so a failed
+        // verification rolls back instead of leaving an unverified binary active.
+        let activate = match activate {
+            Ok(()) => {
+                self.verify_harness_qualification_locked(&project, &selector, &harness)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         if let Err(error) = activate {
             // Swallowed: the activation failure reported below is the
             // primary error; a failed binary restore cannot preempt it, and
@@ -314,8 +323,6 @@ impl ServiceContainer {
         // Swallowed: the backup is single-use; a failed removal leaves one
         // unreferenced file beside the workspace.
         let _ = std::fs::remove_file(&backup);
-        self.verify_harness_qualification_locked(&project, &selector, &harness)
-            .await?;
         Ok(CompileOutcome {
             harness_id: harness.id,
             status: HarnessStatus::Promoted,
