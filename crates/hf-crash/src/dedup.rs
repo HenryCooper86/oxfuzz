@@ -107,7 +107,10 @@ pub fn identity_keys(crash: &Crash) -> Vec<String> {
         ));
     }
     if let Some(casr) = &crash.casr {
-        let compared = if crash.kind == CrashKind::Leak {
+        // The innermost frames of a leak or an abort are the allocator's and
+        // libc's `raise`/`abort`, the same addresses for every one of the
+        // program; the project's frames lie further down.
+        let compared = if matches!(crash.kind, CrashKind::Leak | CrashKind::Abort) {
             casr.stack.len()
         } else {
             2
@@ -233,6 +236,29 @@ mod tests {
 
         assert_eq!(kept.len(), 1, "{kept:#?}");
         assert_eq!(kept[0].stack_signature, "/work/utf8.c:31:27");
+    }
+
+    #[test]
+    fn separate_aborts_with_the_same_libc_frames_stay_separate() {
+        let abort = |signature: &str, caller: &str| {
+            let mut crash = crash(
+                signature,
+                &[
+                    "    #0 0xffffbbf574b8  (/lib/aarch64-linux-gnu/libc.so.6+0x874b8)",
+                    "    #1 0xffffbbf0cb38 in raise (/lib/aarch64-linux-gnu/libc.so.6+0x3cb38)",
+                    "    #2 0xffffbbef7dfc in abort (/lib/aarch64-linux-gnu/libc.so.6+0x27dfc)",
+                    caller,
+                ],
+            );
+            crash.kind = CrashKind::Abort;
+            crash.casr.as_mut().unwrap().severity_short = "AbortSignal".to_owned();
+            crash
+        };
+        let first = abort("/work/a.c:3:1", "    #3 0xaaaab04b0518 in a /work/a.c:3:1");
+        let second = abort("/work/b.c:9:1", "    #3 0xaaaab04b0900 in b /work/b.c:9:1");
+        assert_eq!(dedup(vec![first.clone(), second]).len(), 2);
+        let again = abort("/work/a.c:3:1", "    #3 0xaaaab04b0518 in a /work/a.c:3:1");
+        assert_eq!(dedup(vec![first, again]).len(), 1);
     }
 
     /// A and B share nothing, but C shares a signature with A and the top frame
