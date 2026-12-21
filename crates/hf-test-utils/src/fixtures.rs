@@ -1,10 +1,7 @@
 //! Factory functions for creating test data.
 
-use hf_core::provider::{
-    ChatRequest, ChatResponse, FinishReason, ProviderCapability, ProviderMetadata, ProviderType,
-    ToolCallingMode,
-};
-use hf_core::types::{Message, ProviderId, Role, TokenUsage};
+use hf_core::provider::{ChatResponse, FinishReason};
+use hf_core::types::{Message, Role, TokenUsage};
 
 /// Create a user message with the given content.
 #[must_use]
@@ -34,26 +31,6 @@ pub fn make_assistant_message(content: &str) -> Message {
     }
 }
 
-/// Create a simple chat request with one user message.
-#[must_use]
-pub fn make_chat_request(user_input: &str) -> ChatRequest {
-    ChatRequest {
-        messages: vec![make_user_message(user_input)],
-        model: Some("test-model".into()),
-        request_mode: hf_core::provider::RequestMode::TextChat,
-        max_tokens: Some(1024),
-        temperature: Some(0.7),
-        top_p: None,
-        stop: vec![],
-        tools: vec![],
-        tool_calling_mode: ToolCallingMode::default(),
-        extra: serde_json::Value::Null,
-        thinking: None,
-        response_format: None,
-        image_generation_options: None,
-    }
-}
-
 /// Create a successful chat response.
 #[must_use]
 pub fn make_chat_response(content: &str) -> ChatResponse {
@@ -78,23 +55,6 @@ pub fn make_chat_response(content: &str) -> ChatResponse {
     }
 }
 
-/// Create a provider metadata entry for testing.
-#[must_use]
-pub fn make_provider_metadata(name: &str) -> ProviderMetadata {
-    ProviderMetadata {
-        id: ProviderId::from_string(format!("provider-{name}")),
-        provider_type: ProviderType::Custom,
-        model: "test-model".into(),
-        tags: vec!["test".into()],
-        capabilities: vec![ProviderCapability::Text],
-        max_concurrency: 10,
-        context_window: 4096,
-        cost_per_1k_input: 0.001,
-        cost_per_1k_output: 0.002,
-        tool_calling_mode: ToolCallingMode::default(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,19 +67,9 @@ mod tests {
     }
 
     #[test]
-    fn test_make_chat_request_response() {
-        let req = make_chat_request("test input");
-        assert_eq!(req.messages.len(), 1);
-        assert_eq!(req.model, Some("test-model".into()));
-
+    fn test_make_chat_response() {
         let resp = make_chat_response("output");
         assert_eq!(resp.content.as_deref(), Some("output"));
         assert_eq!(resp.usage.total(), 30);
-    }
-
-    #[test]
-    fn test_make_provider_metadata() {
-        let meta = make_provider_metadata("openai");
-        assert!(meta.id.as_str().contains("openai"));
     }
 }

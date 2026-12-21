@@ -1,135 +1,15 @@
-//! Mock storage implementations for `CheckpointStorage`, `SessionStore`, and
-//! `TranscriptStore`.
+//! Mock storage implementations for `SessionStore`, `TranscriptStore`, and
+//! `DisplayTranscriptStore`.
 
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-use hf_core::checkpoint::{CheckpointError, CheckpointStorage, WorkflowCheckpoint};
 use hf_core::session::{
     CreateSessionOptions, SessionError, SessionFilter, SessionNode, SessionState, SessionStore,
     TranscriptStore,
 };
-use hf_core::types::{Message, SessionId, WorkflowId};
-
-// ---------------------------------------------------------------------------
-// MockCheckpointStorage
-// ---------------------------------------------------------------------------
-
-/// In-memory checkpoint storage for tests.
-#[derive(Debug, Default)]
-pub struct MockCheckpointStorage {
-    data: RwLock<HashMap<String, WorkflowCheckpoint>>,
-}
-
-impl MockCheckpointStorage {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-#[async_trait]
-impl CheckpointStorage for MockCheckpointStorage {
-    async fn write_pending(
-        &self,
-        workflow_id: &WorkflowId,
-        session_id: &SessionId,
-        step_number: u64,
-        state: &serde_json::Value,
-    ) -> Result<(), CheckpointError> {
-        let mut map = self.data.write().unwrap();
-        let key = workflow_id.to_string();
-        let cp = map.entry(key).or_insert_with(|| WorkflowCheckpoint {
-            workflow_id: workflow_id.clone(),
-            session_id: session_id.clone(),
-            step_number: 0,
-            status: hf_core::checkpoint::CheckpointStatus::Running,
-            committed_state: serde_json::Value::Null,
-            pending_state: None,
-            interrupt_data: None,
-            versions_seen: serde_json::Value::Object(serde_json::Map::new()),
-            created_at: hf_core::types::now(),
-            updated_at: hf_core::types::now(),
-        });
-        cp.step_number = step_number;
-        cp.pending_state = Some(state.clone());
-        cp.updated_at = hf_core::types::now();
-        Ok(())
-    }
-
-    async fn commit(
-        &self,
-        workflow_id: &WorkflowId,
-        _step_number: u64,
-    ) -> Result<(), CheckpointError> {
-        let mut map = self.data.write().unwrap();
-        let key = workflow_id.to_string();
-        let cp = map.get_mut(&key).ok_or(CheckpointError::NotFound {
-            workflow_id: key.clone(),
-        })?;
-        if let Some(pending) = cp.pending_state.take() {
-            cp.committed_state = pending;
-        }
-        cp.updated_at = hf_core::types::now();
-        Ok(())
-    }
-
-    async fn read_committed(
-        &self,
-        workflow_id: &WorkflowId,
-    ) -> Result<Option<WorkflowCheckpoint>, CheckpointError> {
-        let map = self.data.read().unwrap();
-        Ok(map.get(&workflow_id.to_string()).cloned())
-    }
-
-    async fn set_interrupted(
-        &self,
-        workflow_id: &WorkflowId,
-        interrupt_data: serde_json::Value,
-    ) -> Result<(), CheckpointError> {
-        let mut map = self.data.write().unwrap();
-        let key = workflow_id.to_string();
-        let cp = map.get_mut(&key).ok_or(CheckpointError::NotFound {
-            workflow_id: key.clone(),
-        })?;
-        cp.status = hf_core::checkpoint::CheckpointStatus::Interrupted;
-        cp.interrupt_data = Some(interrupt_data);
-        Ok(())
-    }
-
-    async fn set_completed(&self, workflow_id: &WorkflowId) -> Result<(), CheckpointError> {
-        let mut map = self.data.write().unwrap();
-        let key = workflow_id.to_string();
-        let cp = map.get_mut(&key).ok_or(CheckpointError::NotFound {
-            workflow_id: key.clone(),
-        })?;
-        cp.status = hf_core::checkpoint::CheckpointStatus::Completed;
-        Ok(())
-    }
-
-    async fn set_failed(
-        &self,
-        workflow_id: &WorkflowId,
-        _error: &str,
-    ) -> Result<(), CheckpointError> {
-        let mut map = self.data.write().unwrap();
-        let key = workflow_id.to_string();
-        let cp = map.get_mut(&key).ok_or(CheckpointError::NotFound {
-            workflow_id: key.clone(),
-        })?;
-        cp.status = hf_core::checkpoint::CheckpointStatus::Failed;
-        Ok(())
-    }
-
-    async fn prune(
-        &self,
-        _workflow_id: &WorkflowId,
-        _keep_after_step: u64,
-    ) -> Result<u64, CheckpointError> {
-        Ok(0) // no-op for mock
-    }
-}
+use hf_core::types::{Message, SessionId};
 
 // ---------------------------------------------------------------------------
 // MockSessionStore
@@ -521,20 +401,6 @@ impl hf_core::session::DisplayTranscriptStore for MockDisplayTranscriptStore {
 mod tests {
     use super::*;
     use hf_core::session::SessionType;
-
-    #[tokio::test]
-    async fn test_checkpoint_write_commit_read() {
-        let store = MockCheckpointStorage::new();
-        let wid = WorkflowId::new();
-        let sid = SessionId::new();
-        let state = serde_json::json!({"step": 1});
-
-        store.write_pending(&wid, &sid, 1, &state).await.unwrap();
-        store.commit(&wid, 1).await.unwrap();
-
-        let cp = store.read_committed(&wid).await.unwrap().unwrap();
-        assert_eq!(cp.committed_state, state);
-    }
 
     #[tokio::test]
     async fn test_session_create_and_get() {
