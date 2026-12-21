@@ -234,6 +234,8 @@ struct ScriptedRuntime {
     /// Every command the runtime was handed, in order.
     commands: Mutex<Vec<Vec<String>>>,
     explores: Mutex<usize>,
+    /// The time limit of every exploration, in order.
+    explore_limits: Mutex<Vec<u64>>,
     /// The sandbox options of every exploration, in order.
     explore_options: Mutex<Vec<SandboxOptions>>,
     /// The sandbox options of the instrumented build.
@@ -249,9 +251,14 @@ impl ScriptedRuntime {
             cwds: Mutex::new(Vec::new()),
             commands: Mutex::new(Vec::new()),
             explores: Mutex::new(0),
+            explore_limits: Mutex::new(Vec::new()),
             explore_options: Mutex::new(Vec::new()),
             build_options: Mutex::new(None),
         }
+    }
+
+    fn explore_limits(&self) -> Vec<u64> {
+        self.explore_limits.lock().unwrap().clone()
     }
 
     fn explore_options(&self) -> Vec<SandboxOptions> {
@@ -322,6 +329,10 @@ impl RuntimeAdapter for ScriptedRuntime {
             tokio::time::sleep(self.build_delay).await;
             return Ok(completed(cwd));
         }
+        self.explore_limits
+            .lock()
+            .unwrap()
+            .push(limits.max_duration_secs);
         let first = {
             let mut explores = self.explores.lock().unwrap();
             *explores += 1;
@@ -808,5 +819,30 @@ async fn exploration_sees_the_workspace_read_only_and_writes_only_its_output() {
             fixture.workspace.join("concolic-out"),
             "/work/concolic-out".to_owned()
         )]
+    );
+}
+
+#[tokio::test]
+async fn the_last_input_does_not_run_past_the_pass_deadline() {
+    // The per-input timeout (5 s) is longer than the whole pass (1 s): an
+    // input started inside the pass gets only the time the pass has left.
+    let fixture = Fixture::new("per_input_budget", &[b"AAAA"])
+        .await
+        .with_promoted_harness()
+        .await;
+    let runtime = Arc::new(ScriptedRuntime::new());
+    let container = fixture.container(Arc::clone(&runtime) as Arc<dyn RuntimeAdapter>);
+
+    container
+        .corpus_concolic(&fixture.project, "parse_packet")
+        .await
+        .expect("the pass ran");
+
+    let limits = runtime.explore_limits();
+    assert_eq!(limits.len(), 1);
+    assert!(
+        limits[0] <= 1,
+        "an input may not outlast the pass: {}",
+        limits[0]
     );
 }

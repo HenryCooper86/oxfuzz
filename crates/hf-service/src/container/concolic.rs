@@ -427,7 +427,7 @@ impl ServiceContainer {
             let limits = hf_core::runtime::ResourceLimits {
                 max_mem_mb: 4096,
                 max_cpus: 1,
-                max_duration_secs: settings.per_input_timeout_secs,
+                max_duration_secs: input_budget_secs(settings.per_input_timeout_secs, deadline),
                 env,
                 ptrace: false,
             };
@@ -449,6 +449,16 @@ impl ServiceContainer {
             stop,
         })
     }
+}
+
+/// The time one input may run: its own timeout, but never past the pass
+/// deadline. The runtime counts whole seconds, so the time left is rounded up;
+/// rounding down would give an input started in the last second a budget of
+/// zero.
+fn input_budget_secs(per_input_timeout_secs: u64, deadline: std::time::Instant) -> u64 {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    let left_secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+    per_input_timeout_secs.min(left_secs)
 }
 
 /// Empty the solver's output directory so one pass reads only its own results.
