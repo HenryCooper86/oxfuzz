@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import * as Dialog from "@radix-ui/react-dialog";
 import { ApprovalPrompt } from "../components/ApprovalPrompt";
 import { I18nProvider } from "../i18n";
 
@@ -41,8 +42,10 @@ vi.mock("../components/ui/toastContext", () => ({ useToast: () => ({ toast }) })
 
 let host: HTMLDivElement; let root: Root;
 const request = (id: string, action = "shell: make fuzz") => ({ id, action, reason: "agent wants to build", risk: "critical", timeout_secs: 300 });
-const dialog = () => host.querySelector('[role="alertdialog"]');
-const button = (label: string) => [...host.querySelectorAll("button")].find(b => b.textContent === label)!;
+// The prompt is drawn in a portal on the document, not inside `host`.
+const dialog = () => document.body.querySelector('[role="alertdialog"]');
+const button = (label: string) => [...document.body.querySelectorAll("button")].find(b => b.textContent === label)!;
+const shown = () => dialog()?.textContent ?? "";
 
 beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -60,11 +63,37 @@ it("shows the action, reason, risk tier, and deadline, with Deny focused", async
   expect(dialog()).toBeNull();
   await act(async () => transport.emit!(request("a")));
   expect(dialog()).not.toBeNull();
-  expect(host.textContent).toContain("shell: make fuzz");
-  expect(host.textContent).toContain("agent wants to build");
-  expect(host.textContent).toContain("Critical");
-  expect(host.textContent).toContain("5:00");
+  expect(shown()).toContain("shell: make fuzz");
+  expect(shown()).toContain("agent wants to build");
+  expect(shown()).toContain("Critical");
+  expect(shown()).toContain("5:00");
   expect(document.activeElement?.textContent).toBe("Deny");
+});
+
+// A modal dialog (the command palette, a path picker, the Runs harness diff)
+// turns pointer events off for the page and hides the rest of it from
+// assistive technology. A prompt drawn in the app under it could be seen and
+// not clicked, and the request was denied at its deadline.
+it("can be answered while another modal dialog is open", async () => {
+  const other = document.createElement("div"); document.body.append(other);
+  const otherRoot = createRoot(other);
+  await act(async () => otherRoot.render(
+    <Dialog.Root open><Dialog.Portal><Dialog.Content aria-describedby={undefined}><Dialog.Title>Palette</Dialog.Title></Dialog.Content></Dialog.Portal></Dialog.Root>,
+  ));
+  expect(document.body.style.pointerEvents).toBe("none");
+  await act(async () => transport.emit!(request("a")));
+  const deny = button("Deny");
+  let accepts = false;
+  for (let el: HTMLElement | null = deny; el && el !== document.body; el = el.parentElement) {
+    expect(el.getAttribute("aria-hidden"), el.outerHTML.slice(0, 80)).not.toBe("true");
+    if (!accepts && el.style.pointerEvents === "auto") accepts = true;
+    else if (!accepts && el.style.pointerEvents === "none") break;
+  }
+  expect(accepts, "the prompt takes pointer events back from the page").toBe(true);
+  expect(document.activeElement?.textContent).toBe("Deny");
+  await act(async () => deny.click());
+  expect(transport.invoke).toHaveBeenCalledWith("chat_answer_permission", { id: "a", approved: false });
+  await act(async () => otherRoot.unmount()); other.remove();
 });
 
 it("sends the decision and closes", async () => {
@@ -77,11 +106,11 @@ it("sends the decision and closes", async () => {
 it("queues concurrent requests instead of replacing the first", async () => {
   await act(async () => transport.emit!(request("a", "run libfuzzer for 60s")));
   await act(async () => transport.emit!(request("b", "write host file: /tmp/x")));
-  expect(host.textContent).toContain("run libfuzzer for 60s");
-  expect(host.textContent).toContain("1 more waiting");
+  expect(shown()).toContain("run libfuzzer for 60s");
+  expect(shown()).toContain("1 more waiting");
   await act(async () => button("Deny").click());
   expect(transport.invoke).toHaveBeenCalledWith("chat_answer_permission", { id: "a", approved: false });
-  expect(host.textContent).toContain("write host file: /tmp/x");
+  expect(shown()).toContain("write host file: /tmp/x");
 });
 
 it("denies on Escape", async () => {
@@ -93,7 +122,7 @@ it("denies on Escape", async () => {
 it("counts down and drops the prompt once the backend has denied it", async () => {
   await act(async () => transport.emit!(request("a")));
   await act(async () => { vi.advanceTimersByTime(61_000); });
-  expect(host.textContent).toContain("3:59");
+  expect(shown()).toContain("3:59");
   await act(async () => { vi.advanceTimersByTime(240_000); });
   expect(dialog()).toBeNull();
   // The backend already denied it on its own timeout; nothing is sent.
@@ -104,8 +133,8 @@ it("withdraws a prompt the backend closed, such as one of a stopped chat turn", 
   await act(async () => transport.emit!(request("a", "run libfuzzer for 60s")));
   await act(async () => transport.emit!(request("b", "write host file: /tmp/x")));
   await act(async () => transport.close!({ id: "a" }));
-  expect(host.textContent).not.toContain("run libfuzzer for 60s");
-  expect(host.textContent).toContain("write host file: /tmp/x");
+  expect(shown()).not.toContain("run libfuzzer for 60s");
+  expect(shown()).toContain("write host file: /tmp/x");
   await act(async () => transport.close!({ id: "b" }));
   expect(dialog()).toBeNull();
   expect(transport.invoke).not.toHaveBeenCalled();
@@ -119,7 +148,7 @@ it("shows a prompt missed while the event stream was down once it reconnects, wi
   transport.pending = [request("a", "run libfuzzer for 60s")];
   await act(async () => transport.streams["stream:connected"]());
   expect(transport.invoke).toHaveBeenCalledWith("chat_pending_permissions");
-  expect(host.textContent).toContain("run libfuzzer for 60s");
+  expect(shown()).toContain("run libfuzzer for 60s");
   expect(transport.invoke.mock.calls.map(([command]) => command)).toEqual(["chat_pending_permissions"]);
 });
 
@@ -128,10 +157,10 @@ it("adds only the prompts not already shown when the stream lags", async () => {
   transport.pending = [request("a", "run libfuzzer for 60s"), request("b", "write host file: /tmp/x")];
   await act(async () => transport.streams["stream:lagged"]());
   await act(async () => transport.streams["stream:lagged"]());
-  expect(host.textContent).toContain("1 more waiting");
+  expect(shown()).toContain("1 more waiting");
   await act(async () => button("Deny").click());
-  expect(host.textContent).toContain("write host file: /tmp/x");
-  expect(host.textContent).not.toContain("more waiting");
+  expect(shown()).toContain("write host file: /tmp/x");
+  expect(shown()).not.toContain("more waiting");
   await act(async () => button("Deny").click());
   expect(dialog()).toBeNull();
 });

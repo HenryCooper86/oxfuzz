@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
 import { ShieldAlert } from "lucide-react";
 import { getTransport } from "../lib";
 import { useI18n } from "../i18nContext";
@@ -179,50 +180,63 @@ export function ApprovalPrompt() {
   if (!head) return null;
   const tier = ["low", "medium", "high", "critical"].includes(head.risk) ? head.risk : "high";
 
+  // A dialog of the same kind as the app's other modal dialogs, opened last,
+  // so it is the layer that takes clicks, focus and the screen reader while
+  // one of them is open. Drawn in the app under such a dialog it could be
+  // seen and not answered.
   return (
-    <div
-      className="fixed inset-0 flex items-center justify-center"
-      // Above every other overlay (palette, confirm, toast all sit at 9999):
-      // an approval must never be hidden behind another dialog.
-      style={{ zIndex: 10000, background: "var(--overlay)", backdropFilter: "blur(2px)" }}
-    >
-      <div
-        role="alertdialog"
-        aria-modal="true"
-        aria-labelledby="approval-prompt-title"
-        aria-describedby="approval-prompt-detail"
-        className="surface-card flex flex-col gap-3"
-        style={{ width: "min(480px, 92vw)", padding: "var(--space-lg)", boxShadow: "var(--shadow-lg)", animation: "dialogContentIn 0.15s ease" }}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") void answer(false);
-        }}
-      >
-        <div className="flex items-center gap-2">
-          <ShieldAlert size={18} style={{ color: RISK_COLOR[tier] }} />
-          <span id="approval-prompt-title" className="text-sm font-semibold">{t("approval.title")}</span>
-          <span className="ml-auto text-xs font-medium" style={{ color: RISK_COLOR[tier] }}>
-            {t("approval.risk", { tier: t(`approval.risk.${tier}`) })}
-          </span>
-        </div>
-        <div id="approval-prompt-detail" className="flex flex-col gap-2">
-          <code className="text-xs rounded-sm px-2 py-1" style={{ background: "var(--surface-secondary)", overflowWrap: "anywhere" }}>
-            {head.action}
-          </code>
-          <p className="text-xs text-text-secondary m-0" style={{ overflowWrap: "anywhere" }}>{head.reason}</p>
-          <p className="text-xs text-text-muted m-0">
-            {t("approval.autoDeny", { time: formatRemaining(head.deadline - now) })}
-            {queue.length > 1 && <> · {t("approval.queued", { n: queue.length - 1 })}</>}
-          </p>
-        </div>
-        <div className="flex items-center justify-end gap-2 mt-1">
-          <Button ref={denyRef} variant="outline" size="sm" onClick={() => void answer(false)}>
-            {t("chat.deny")}
-          </Button>
-          <Button variant="primary" size="sm" onClick={() => void answer(true)}>
-            {t("common.approve")}
-          </Button>
-        </div>
-      </div>
-    </div>
+    <Dialog.Root open>
+      <Dialog.Portal>
+        <Dialog.Overlay
+          className="fixed inset-0"
+          // Above every other overlay (palette, confirm, toast all sit at 9999):
+          // an approval must never be hidden behind another dialog.
+          style={{ zIndex: 10000, background: "var(--overlay)", backdropFilter: "blur(2px)" }}
+        />
+        <Dialog.Content
+          role="alertdialog"
+          className="surface-card fixed flex flex-col gap-3"
+          style={{ zIndex: 10000, left: "50%", top: "50%", transform: "translate(-50%, -50%)", width: "min(480px, 92vw)", padding: "var(--space-lg)", boxShadow: "var(--shadow-lg)", animation: "dialogContentIn 0.15s ease" }}
+          onOpenAutoFocus={(e) => {
+            e.preventDefault();
+            denyRef.current?.focus();
+          }}
+          // Only an answer closes it: Escape denies, a click beside it does nothing.
+          onEscapeKeyDown={(e) => {
+            e.preventDefault();
+            void answer(false);
+          }}
+          onInteractOutside={(e) => e.preventDefault()}
+        >
+          <div className="flex items-center gap-2">
+            <ShieldAlert size={18} style={{ color: RISK_COLOR[tier] }} />
+            <Dialog.Title asChild><span className="text-sm font-semibold">{t("approval.title")}</span></Dialog.Title>
+            <span className="ml-auto text-xs font-medium" style={{ color: RISK_COLOR[tier] }}>
+              {t("approval.risk", { tier: t(`approval.risk.${tier}`) })}
+            </span>
+          </div>
+          <Dialog.Description asChild>
+            <div className="flex flex-col gap-2">
+              <code className="text-xs rounded-sm px-2 py-1" style={{ background: "var(--surface-secondary)", overflowWrap: "anywhere" }}>
+                {head.action}
+              </code>
+              <p className="text-xs text-text-secondary m-0" style={{ overflowWrap: "anywhere" }}>{head.reason}</p>
+              <p className="text-xs text-text-muted m-0">
+                {t("approval.autoDeny", { time: formatRemaining(head.deadline - now) })}
+                {queue.length > 1 && <> · {t("approval.queued", { n: queue.length - 1 })}</>}
+              </p>
+            </div>
+          </Dialog.Description>
+          <div className="flex items-center justify-end gap-2 mt-1">
+            <Button ref={denyRef} variant="outline" size="sm" onClick={() => void answer(false)}>
+              {t("chat.deny")}
+            </Button>
+            <Button variant="primary" size="sm" onClick={() => void answer(true)}>
+              {t("common.approve")}
+            </Button>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }
