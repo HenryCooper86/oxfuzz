@@ -2634,7 +2634,7 @@ pub fn standalone_coverage_build_script(output_name: &str) -> String {
 /// (`<pid>.profraw`). Their exit status says nothing: the profiles are the
 /// result, and the caller checks that one holds data.
 ///
-/// Files run in groups of [`COVERAGE_REPLAY_GROUP`]; a group whose process
+/// Files run in groups of `COVERAGE_REPLAY_GROUP`; a group whose process
 /// ends early (an input crashed it or it ran out of time) runs again one
 /// file per process. An empty corpus still runs the binary's start-up once,
 /// so a harness nobody has fuzzed yet measures as reached-nothing rather

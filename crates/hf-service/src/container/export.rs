@@ -1027,7 +1027,7 @@ impl ServiceContainer {
     /// nothing was sent.
     ///
     /// # Errors
-    /// As [`Self::notify_crashes`], plus a storage failure reading the run.
+    /// As `notify_crashes`, plus a storage failure reading the run.
     #[cfg(feature = "crash-alerts")]
     pub async fn notify_latest_run(
         &self,
