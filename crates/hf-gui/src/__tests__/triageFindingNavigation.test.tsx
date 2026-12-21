@@ -744,10 +744,11 @@ describe("retained finding navigation", () => {
     const args = invoke.mock.calls.find(([cmd]) => cmd === "scan_crashes")?.[1];
     expect(args?.scanId).toEqual(expect.any(String));
     expect(args).not.toHaveProperty("ai");
-    const event = { scan_id: args?.scanId, run_id: "run", phase: "casr", total_inputs: 100, input_limit_reached: true, processed_inputs: 12, findings: 0, elapsed_secs: 4 };
+    const event = { scan_id: args?.scanId, run_id: "run", phase: "casr", total_inputs: 100, input_limit_reached: true, collection_limit: 1024, replay_limit: 128, processed_inputs: 12, findings: 0, elapsed_secs: 4 };
     await act(async () => { for (const listener of scanListeners) listener({ payload: event }); });
     expect(container.textContent).toContain("triage.scanPhase.casr");
     expect(container.textContent).toContain("triage.scanLimitNotice");
+    expect(container.textContent).toContain("triage.scanProcessed");
     await act(async () => { for (const listener of scanListeners) listener({ payload: { ...event, scan_id: "another-scan", phase: "failed" } }); });
     expect(container.textContent).not.toContain("triage.scanPhase.failed");
     const stop = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("triage.stopScan"));

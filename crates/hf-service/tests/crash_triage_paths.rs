@@ -1898,6 +1898,67 @@ async fn scan_reports_when_artifact_collection_is_limited() {
     assert_eq!(last.total_inputs, Some(hf_crash::MAX_CRASH_ARTIFACTS));
 }
 
+/// An interactive scan's CASR run: it writes one report and exits with `0`.
+struct ScanCasrRuntime(i32);
+
+#[async_trait]
+impl RuntimeAdapter for ScanCasrRuntime {
+    async fn run_command(
+        &self,
+        cmd: &[String],
+        cwd: &Path,
+        _limits: &ResourceLimits,
+    ) -> Result<CommandResult, ClassifiedError> {
+        assert!(!is_casr(cmd), "a scan streams its CASR run");
+        Ok(completed(0, "", "", cwd))
+    }
+    async fn write_file(&self, _path: &Path, _content: &str) -> Result<(), ClassifiedError> {
+        Ok(())
+    }
+    async fn read_file(&self, _path: &Path) -> Result<String, ClassifiedError> {
+        Ok(String::new())
+    }
+    async fn run_command_streaming_opts(
+        &self,
+        _cmd: &[String],
+        cwd: &Path,
+        _limits: &ResourceLimits,
+        opts: &SandboxOptions,
+        _cancel: &tokio_util::sync::CancellationToken,
+        _on_line: &hf_core::runtime::LineSink<'_>,
+    ) -> Result<CommandResult, ClassifiedError> {
+        let host = &casr_out_mount(opts).host_path;
+        std::fs::write(host.join("crash-one.casrep"), CASREP_CLUSTER1).unwrap();
+        Ok(completed(self.0, "", "", cwd))
+    }
+}
+
+#[tokio::test]
+async fn scan_progress_states_what_was_collected_and_what_was_replayed() {
+    let files: Vec<_> = (0..130).map(|i| format!("crash-{i:04}")).collect();
+    let fixture = triage_fixture("scan-replay-limit", &files).await;
+    let service =
+        ServiceContainer::new(Arc::new(ScanCasrRuntime(0)), None).with_store(fixture.store.clone());
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = events.clone();
+    service
+        .scan_crashes(
+            &fixture.project,
+            &fixture.symbol,
+            Uuid::new_v4(),
+            Arc::new(move |event| captured.lock().unwrap().push(event)),
+        )
+        .await
+        .unwrap();
+    let events = events.lock().unwrap();
+    let last = events.last().unwrap();
+    assert_eq!(last.total_inputs, Some(130));
+    assert_eq!(last.processed_inputs, Some(last.replay_limit));
+    assert_eq!(last.replay_limit, 128);
+    assert_eq!(last.collection_limit, hf_crash::MAX_CRASH_ARTIFACTS);
+    assert!(last.input_limit_reached);
+}
+
 /// How a fake honggfuzz replay ends.
 #[derive(Clone, Copy)]
 enum HonggfuzzReplay {

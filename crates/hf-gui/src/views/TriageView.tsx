@@ -318,7 +318,8 @@ function ScopedTriageView({ embedded, initialRunId, onNavigate }: { embedded: bo
     const selectedGeneration = selectionGeneration.current;
     setScanning(true);
     setStoppingScan(false);
-    setScanProgress({ scan_id: scanId, run_id: null, phase: "queued", total_inputs: null, input_limit_reached: false, processed_inputs: null, findings: 0, elapsed_secs: 0 });
+    // The limits arrive with the first progress event; the notice that names them waits for a reached limit.
+    setScanProgress({ scan_id: scanId, run_id: null, phase: "queued", total_inputs: null, input_limit_reached: false, collection_limit: 0, replay_limit: 0, processed_inputs: null, findings: 0, elapsed_secs: 0 });
     setMessage(null);
     try {
       unlisten = await getTransport().listen<ScanProgress>("triage:progress", ({ payload }) => {
@@ -542,7 +543,7 @@ function ScopedTriageView({ embedded, initialRunId, onNavigate }: { embedded: bo
       {message && <div className="text-xs text-text-muted">{message}</div>}
       {disabledReason && <div role="status" className="surface-card text-xs text-text-muted" style={{ padding: "var(--space-sm) var(--space-md)" }}>{disabledReason}</div>}
       <p className="text-xs text-text-secondary">{t("triage.scanScope")}</p>
-      {scanProgress?.input_limit_reached && <p className="text-sm text-warning">{t("triage.scanLimitNotice")}</p>}
+      {scanProgress?.input_limit_reached && <p className="text-sm text-warning">{t("triage.scanLimitNotice", { collect: scanProgress.collection_limit, replay: scanProgress.replay_limit })}</p>}
       {scanProgress && <div role="status" aria-live="polite" className="flex flex-wrap items-center gap-3 text-sm text-text-secondary">
         <span>{t(scanProgress.phase === "completed" && scanProgress.input_limit_reached ? "triage.scanLimitedComplete" : `triage.scanPhase.${scanProgress.phase}`)}</span>
         <span>{t("triage.scanElapsed", { seconds: scanProgress.elapsed_secs })}</span>
