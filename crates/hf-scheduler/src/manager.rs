@@ -671,28 +671,26 @@ impl SchedulerManager {
 
     /// Pause a schedule (set enabled = false).
     pub async fn pause(&self, id: &str) -> bool {
-        let mut store = self.store.lock().await;
-        let changed = store.set_enabled(id, false);
-        let schedule = changed.then(|| store.get(id).cloned()).flatten();
-        drop(store);
-        if let Some(schedule) = &schedule {
-            let persistence = self.persistence.lock().await.clone();
-            Self::persist_schedule_definition(persistence.as_ref(), schedule).await;
-        }
-        changed
+        self.set_enabled(id, false).await.is_some()
     }
 
     /// Resume a schedule (set enabled = true).
     pub async fn resume(&self, id: &str) -> bool {
+        self.set_enabled(id, true).await.is_some()
+    }
+
+    /// Pause or resume a schedule and return it as the change left it, read
+    /// under the same lock as the change. `None` when no schedule has `id`.
+    pub async fn set_enabled(&self, id: &str, enabled: bool) -> Option<Schedule> {
         let mut store = self.store.lock().await;
-        let changed = store.set_enabled(id, true);
+        let changed = store.set_enabled(id, enabled);
         let schedule = changed.then(|| store.get(id).cloned()).flatten();
         drop(store);
         if let Some(schedule) = &schedule {
             let persistence = self.persistence.lock().await.clone();
             Self::persist_schedule_definition(persistence.as_ref(), schedule).await;
         }
-        changed
+        schedule
     }
 
     /// Undo a [`Self::pause`] or [`Self::resume`] that could not be saved.
@@ -4057,9 +4055,13 @@ mod tests {
         schedule.last_fire = Some(earlier);
         schedule.enabled = false;
         mgr.register(schedule.clone()).await;
-        assert!(mgr.resume("s1").await);
-        let after_resume = mgr.get_schedule("s1").await.unwrap().last_fire;
+        // The cursor the change left comes back with the change itself: read
+        // in a second step, it could already be the cursor of a fire.
+        let resumed = mgr.set_enabled("s1", true).await.expect("known schedule");
+        assert!(resumed.enabled);
+        let after_resume = resumed.last_fire;
         assert_ne!(after_resume, Some(earlier), "enabling moved the cursor");
+        assert!(mgr.set_enabled("unknown", true).await.is_none());
 
         assert!(mgr.undo_enabled_change(&schedule, after_resume).await);
 

@@ -3834,18 +3834,10 @@ impl CampaignScheduler {
             .await;
         let previous = self.manager.get_schedule(id).await;
         authorize_schedule_project(previous.as_ref(), roots)?;
-        let ok = if enabled {
-            self.manager.resume(id).await
-        } else {
-            self.manager.pause(id).await
-        };
-        if ok {
+        let changed = self.manager.set_enabled(id, enabled).await;
+        if let Some(changed) = &changed {
             // Where the change itself left the cursor: enabling moves it.
-            let cursor_after_change = self
-                .manager
-                .get_schedule(id)
-                .await
-                .and_then(|schedule| schedule.last_fire);
+            let cursor_after_change = changed.last_fire;
             if let Err(error) = self.persist().await {
                 if let Some(previous) = previous {
                     // The flag goes back, and the cursor with it unless a fire
@@ -3858,7 +3850,7 @@ impl CampaignScheduler {
                 return Err(error.into());
             }
         }
-        Ok(ok)
+        Ok(changed.is_some())
     }
 
     async fn admit_schedule_mutation(
