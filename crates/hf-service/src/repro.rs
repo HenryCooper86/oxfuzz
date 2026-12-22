@@ -64,10 +64,28 @@ pub enum ReproReplay {
     /// the file as both the argument and standard input, under
     /// `STDIN_REPLAY_ENV`.
     Stdin,
+    /// The program owns its honggfuzz loop (`HF_ITER`) and takes its input
+    /// from honggfuzz alone: run by itself it stops before it reads anything.
+    /// The steps replay the input under honggfuzz with the flags of the
+    /// service's own replay (`hf_engine::honggfuzz::build_replay_args`).
+    Honggfuzz {
+        /// The size of the bundled crash input in bytes, which sets how many
+        /// dry-run steps reach the whole of it.
+        input_len: u64,
+        /// The per-input timeout the run was fuzzed under, when it recorded
+        /// one.
+        input_timeout: Option<std::time::Duration>,
+    },
     /// The exact text of the Reproduce block, for a language whose program is
     /// not started as `./binary input` (see `repro_recipe`).
     Steps(String),
 }
+
+/// Where the honggfuzz steps of a bundle stage the input and collect the
+/// report, relative to the bundle.
+const HONGGFUZZ_REPLAY_DIR: &str = "replay";
+const HONGGFUZZ_REPLAY_INPUT_DIR: &str = "replay/in";
+const HONGGFUZZ_REPLAY_OUTPUT_DIR: &str = "replay/out";
 
 impl ReproManifest {
     /// The command that re-triggers the crash.
@@ -75,7 +93,8 @@ impl ReproManifest {
     /// A libFuzzer-style binary replays a single input passed as its first
     /// argument. A harness that owns its input loop is given the input on
     /// standard input as well, with the environment the service replays it
-    /// under. A managed language prints its own steps.
+    /// under. A harness that owns its honggfuzz loop is replayed under
+    /// honggfuzz. A managed language prints its own steps.
     #[must_use]
     pub fn run_command(&self) -> String {
         let plain = format!("./{} {}", self.binary_name, self.input_filename);
@@ -90,6 +109,27 @@ impl ReproManifest {
                     "{} {plain} < {}",
                     environment.join(" "),
                     self.input_filename
+                )
+            }
+            ReproReplay::Honggfuzz {
+                input_len,
+                input_timeout,
+            } => {
+                let honggfuzz = hf_engine::honggfuzz::build_replay_args(
+                    &format!("./{}", self.binary_name),
+                    HONGGFUZZ_REPLAY_INPUT_DIR,
+                    HONGGFUZZ_REPLAY_OUTPUT_DIR,
+                    *input_timeout,
+                    *input_len,
+                )
+                .join(" ");
+                format!(
+                    "rm -rf {HONGGFUZZ_REPLAY_DIR}\n\
+                     mkdir -p {HONGGFUZZ_REPLAY_INPUT_DIR} {HONGGFUZZ_REPLAY_OUTPUT_DIR}\n\
+                     cp {input} {HONGGFUZZ_REPLAY_INPUT_DIR}/input\n\
+                     {honggfuzz}\n\
+                     cat {HONGGFUZZ_REPLAY_OUTPUT_DIR}/HONGGFUZZ.REPORT.TXT",
+                    input = self.input_filename,
                 )
             }
             ReproReplay::Steps(steps) => steps.trim_end().to_owned(),
@@ -134,6 +174,24 @@ pub fn render_repro_manifest(manifest: &ReproManifest) -> String {
                 "The steps above use `{harness}` and `{input}` from this \
                  bundle; running them re-triggers the crash.\n",
                 harness = manifest.harness_filename,
+                input = manifest.input_filename,
+            ),
+        ),
+        ReproReplay::Honggfuzz { .. } => (
+            "Self-contained reproducer for a crash found by oxfuzz. It needs only \
+             the target's toolchain and honggfuzz -- no oxfuzz install.",
+            format!(
+                "The build compiles `{harness}` together with the project sources \
+                 included above into `{binary}`. The harness owns its honggfuzz loop \
+                 (`HF_ITER`) and takes its input from honggfuzz alone, so `{binary}` is \
+                 not run by itself: the steps replay `{input}` under honggfuzz (Linux) \
+                 without mutating it, in a fresh `{replay}` directory, and print the \
+                 report honggfuzz writes for the crash. honggfuzz writes no report for \
+                 an input that does not crash, and the last step then fails. The \
+                 sanitizer's full report is kept as `/dev/shm/HF.sanitizer.log.<pid>`.\n",
+                replay = HONGGFUZZ_REPLAY_DIR,
+                harness = manifest.harness_filename,
+                binary = manifest.binary_name,
                 input = manifest.input_filename,
             ),
         ),
@@ -431,6 +489,55 @@ mod tests {
              MSAN_OPTIONS=handle_abort=1 ./fuzz_bin crash_input < crash_input"
         );
         assert!(render_repro_manifest(&manifest).contains(&manifest.run_command()));
+    }
+
+    /// A harness that owns its honggfuzz loop takes no input by itself (it
+    /// stops in `HonggfuzzFetchData`), so the steps replay the input under
+    /// honggfuzz with the flags the service's own replay uses.
+    #[test]
+    fn a_harness_that_owns_its_honggfuzz_loop_is_replayed_under_honggfuzz() {
+        let mut manifest = sample();
+        manifest.engine = "honggfuzz".to_owned();
+        manifest.replay = ReproReplay::Honggfuzz {
+            input_len: 71,
+            input_timeout: Some(std::time::Duration::from_secs(9)),
+        };
+        let service = hf_engine::honggfuzz::build_replay_args(
+            "./fuzz_bin",
+            "replay/in",
+            "replay/out",
+            Some(std::time::Duration::from_secs(9)),
+            71,
+        )
+        .join(" ");
+        assert_eq!(
+            manifest.run_command(),
+            format!(
+                "rm -rf replay\n\
+                 mkdir -p replay/in replay/out\n\
+                 cp crash_input replay/in/input\n\
+                 {service}\n\
+                 cat replay/out/HONGGFUZZ.REPORT.TXT"
+            )
+        );
+        assert!(service.contains("--iterations 6 "), "{service}");
+        assert!(service.contains("--timeout 9 "), "{service}");
+        let md = render_repro_manifest(&manifest);
+        assert!(md.contains(&manifest.run_command()), "{md}");
+        assert!(!md.contains("./fuzz_bin crash_input"), "{md}");
+        assert!(
+            md.contains("takes its input from honggfuzz alone"),
+            "the closing says why the binary is not run by itself: {md}"
+        );
+        // A second run after a fix must not print the first run's report.
+        assert!(
+            manifest.run_command().starts_with("rm -rf replay\n"),
+            "{md}"
+        );
+        assert!(
+            md.contains("writes no report for an input that does not crash"),
+            "{md}"
+        );
     }
 
     #[test]

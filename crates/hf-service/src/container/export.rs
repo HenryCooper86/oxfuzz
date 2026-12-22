@@ -393,12 +393,17 @@ impl ServiceContainer {
                 "fuzz_bin",
             )
             .unwrap_or_default();
-            let replay = if super::triage::CrashReplay::of_source(Some(&harness_source))
-                .reads_standard_input()
-            {
+            let service_replay =
+                super::triage::CrashReplay::of_source(Some(&harness_source)).built_under(engine);
+            let replay = if service_replay.reads_standard_input() {
                 crate::repro::ReproReplay::Stdin
-            } else {
+            } else if service_replay.runs_by_itself() {
                 crate::repro::ReproReplay::Argument
+            } else {
+                crate::repro::ReproReplay::Honggfuzz {
+                    input_len: input.len() as u64,
+                    input_timeout: run_config.as_ref().and_then(|config| config.input_timeout),
+                }
             };
             (command, replay)
         };
