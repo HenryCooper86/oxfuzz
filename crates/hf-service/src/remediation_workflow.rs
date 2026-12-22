@@ -816,6 +816,33 @@ fn replay_outcome(
     }
 }
 
+/// The command that replays `input` (the file `input_host` as the sandbox
+/// sees it) on `binary`, a build of `harness`.
+///
+/// A binary is started with the input as its argument. A harness that owns
+/// its honggfuzz loop (`HF_ITER`) takes no input that way, so it is replayed
+/// through honggfuzz: exit 1 with the fault printed for a crash, 0 for none,
+/// and 125, which [`SANDBOX_FAILURE_EXIT_CODES`] holds, when the replay did
+/// not run.
+fn replay_command(
+    harness: &Harness,
+    binary: String,
+    input: String,
+    input_host: &Path,
+) -> Vec<String> {
+    let replay =
+        crate::container::CrashReplay::of_source(Some(&harness.source)).built_under(harness.engine);
+    if replay.runs_by_itself() {
+        vec![binary, input]
+    } else {
+        replay.command(
+            &binary,
+            &input,
+            crate::container::replay_input_len(input_host),
+        )
+    }
+}
+
 /// Whether an execution's output reports a fault. The input's file name is
 /// left out: honggfuzz names a saved input after the signal that ended its
 /// run (`SIGSEGV.PC...`), and a replay driver echoes the path it was given.
@@ -1136,7 +1163,12 @@ async fn stage_original_replay(
     match runtime
         .as_ref()
         .run_command_opts(
-            &[original_binary, reproducer],
+            &replay_command(
+                &context.harness,
+                original_binary,
+                reproducer,
+                &context.reproducer,
+            ),
             &context.run_root,
             &resource_limits(spec, spec.replay_timeout_secs),
             opts,
@@ -1309,7 +1341,12 @@ async fn stage_patched_replay(
     match runtime
         .as_ref()
         .run_command_opts(
-            &[context.patched_binary_in(SANDBOX_WORK), reproducer],
+            &replay_command(
+                &context.harness,
+                context.patched_binary_in(SANDBOX_WORK),
+                reproducer,
+                &context.reproducer,
+            ),
             &context.build_dir,
             &resource_limits(spec, spec.replay_timeout_secs),
             &with_read_only_mounts(opts, &[(&context.run_root, SANDBOX_EVIDENCE)]),
@@ -1362,7 +1399,7 @@ async fn stage_regression(
         match runtime
             .as_ref()
             .run_command_opts(
-                &[patched_binary.clone(), input],
+                &replay_command(&context.harness, patched_binary.clone(), input, entry),
                 &context.build_dir,
                 &resource_limits(spec, spec.replay_timeout_secs),
                 &opts,
@@ -1815,6 +1852,55 @@ mod follow_up_tests {
             max_cpus: 1,
             seed: 7,
         }
+    }
+
+    /// A harness that owns its honggfuzz loop reads nothing when it is started
+    /// by itself, so `[binary, input]` could only end inconclusive. Its
+    /// replays go through honggfuzz; every other binary is started as before.
+    #[test]
+    fn a_honggfuzz_loop_harness_is_verified_through_honggfuzz() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("reproducer");
+        std::fs::write(&input, [0_u8; 71]).unwrap();
+        let owns_loop = harness(
+            EngineKind::Honggfuzz,
+            "int main(void) { for (;;) { const unsigned char *b; unsigned long n; HF_ITER(&b, &n); } }",
+        );
+        assert_eq!(
+            replay_command(
+                &owns_loop,
+                "/work/fuzz".to_owned(),
+                "/work/in".to_owned(),
+                &input
+            ),
+            hf_engine::honggfuzz::build_loop_replay_command("/work/fuzz", "/work/in", None, 71)
+        );
+        for (engine, source) in [
+            (
+                EngineKind::Honggfuzz,
+                "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }",
+            ),
+            (
+                EngineKind::AflPlusPlus,
+                "int main(void) { while (__AFL_LOOP(1000)) {} return 0; }",
+            ),
+        ] {
+            assert_eq!(
+                replay_command(
+                    &harness(engine, source),
+                    "/work/fuzz".to_owned(),
+                    "/work/in".to_owned(),
+                    &input
+                ),
+                ["/work/fuzz", "/work/in"],
+                "{engine:?}"
+            );
+        }
+        // The status of a replay that did not run is one the outcome already
+        // reads as the sandbox failing, never as a clean replay.
+        assert!(
+            SANDBOX_FAILURE_EXIT_CODES.contains(&hf_engine::honggfuzz::LOOP_REPLAY_NOT_RUN_EXIT)
+        );
     }
 
     fn harness(engine: EngineKind, source: &str) -> Harness {
