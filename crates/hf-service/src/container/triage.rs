@@ -1257,7 +1257,9 @@ impl ServiceContainer {
             &mut std::io::Read::take(report, hf_crash::MAX_SANITIZER_REPORT_BYTES as u64),
             &mut text,
         )?;
-        Ok(Some(String::from_utf8_lossy(&text).into_owned()))
+        Ok(Some(honggfuzz_report_trace(
+            String::from_utf8_lossy(&text).into_owned(),
+        )))
     }
 
     /// Run CASR over the crash dir in the sandbox, returning one `Crash` per
@@ -2961,6 +2963,25 @@ fn regression_summary(trace: &str) -> String {
         .collect()
 }
 
+/// The trace of a replay through honggfuzz, from the report it wrote.
+///
+/// honggfuzz writes the report only for a crash. For a plain signal its one
+/// sign of the fault is the `SIGNAL:` line, and the fault check knows only
+/// `SIGSEGV` and `SIGABRT` by name: a `SIGFPE`, `SIGILL`, `SIGBUS` or
+/// `SIGTRAP` report read as an input that no longer crashes. Such a report
+/// gets the line the loop replay prints for the same case
+/// (`hf_engine::honggfuzz::LOOP_REPLAY_SIGNAL_NOTE`). A report the fault check
+/// reads, and the absence of one, are passed on unchanged.
+fn honggfuzz_report_trace(report: String) -> String {
+    if report.trim().is_empty() || hf_crash::looks_like_crash(&report) {
+        return report;
+    }
+    format!(
+        "{}\n{report}",
+        hf_engine::honggfuzz::LOOP_REPLAY_SIGNAL_NOTE
+    )
+}
+
 fn replay_reports_a_fault(log: &str, input: &Path) -> bool {
     hf_crash::replay_reports_fault(log, input.file_name().and_then(|name| name.to_str()))
 }
@@ -3800,6 +3821,48 @@ mod regression_summary_tests {
             " !ERROR: If 32bit fuzz target in aarch64 system, try ARM 32bit build",
         );
         assert_eq!(super::regression_summary(&report), "SIGNAL: SIGSEGV (11)");
+    }
+
+    /// honggfuzz writes its report only for a crash, and for a plain signal
+    /// the report's one sign of it is the `SIGNAL:` line (measured
+    /// 2026-12-22, fuzz-sandbox 0.2.4, `raise(SIGFPE)` in a build without a
+    /// sanitizer). The fault check knows `SIGSEGV` and `SIGABRT` by name and
+    /// read every other one as an input that no longer crashes.
+    #[test]
+    fn a_report_for_a_plain_signal_reads_as_a_fault() {
+        let input = std::path::Path::new("/work/runs/r/out/SIGFPE.PC.0.STACK.0.fuzz");
+        for signal in ["SIGFPE (8)", "SIGILL (4)", "SIGBUS (7)", "SIGTRAP (5)"] {
+            let report = honggfuzz_report(
+                "",
+                signal,
+                " !ERROR: If 32bit fuzz target in aarch64 system, try ARM 32bit build",
+            );
+            assert!(
+                !super::replay_reports_a_fault(&report, input),
+                "the report by itself names no marker for {signal}"
+            );
+            let trace = super::honggfuzz_report_trace(report);
+            assert!(super::replay_reports_a_fault(&trace, input), "{signal}");
+            assert_eq!(
+                super::regression_summary(&trace),
+                format!("SIGNAL: {signal}"),
+                "the summary still names the signal"
+            );
+        }
+    }
+
+    /// A report the fault check already reads is passed on as it is, and no
+    /// report stays the empty trace of an input that did not crash.
+    #[test]
+    fn a_report_with_a_sanitizer_verdict_and_an_absent_report_are_unchanged() {
+        let report = honggfuzz_report(
+            "AddressSanitizer: stack-buffer-overflow on address 0xffff8e2004e0",
+            "SIGABRT (6)",
+            " <0x0000aaaabb4924f0> [func:output file:/work/targets/badcode1.c line:15 module:]",
+        );
+        assert_eq!(super::honggfuzz_report_trace(report.clone()), report);
+        assert_eq!(super::honggfuzz_report_trace(String::new()), "");
+        assert_eq!(super::honggfuzz_report_trace(" \n".to_owned()), " \n");
     }
 
     #[test]
