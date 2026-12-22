@@ -2694,9 +2694,10 @@ fn coverage_replay_script_within(
 /// project (generated `config.h`, several programs with their own `main`)
 /// therefore builds for coverage exactly when it built for fuzzing.
 ///
-/// `None` for languages without an LLVM source-coverage build, and for an
-/// AFL++ persistent-mode harness, which owns `main` and cannot link the
-/// libFuzzer driver.
+/// `None` for languages without an LLVM source-coverage build, and for a
+/// harness that owns its input loop (AFL++ persistent mode, or a project's
+/// own `HF_ITER` harness), which owns `main` and cannot link the libFuzzer
+/// driver.
 #[must_use]
 pub fn coverage_build_script(
     harness: &Harness,
@@ -2708,7 +2709,7 @@ pub fn coverage_build_script(
         TargetLanguage::Cpp => "clang++",
         _ => return None,
     };
-    if crate::persistent::is_persistent_source(&harness.source) {
+    if crate::persistent::owns_input_loop(&harness.source) {
         return None;
     }
     let source_name = source_filename(harness.language);
@@ -4432,6 +4433,28 @@ printf '%s' "$seen" > "$out"
         assert!(coverage_build_script(&harness, workspace.path(), "fuzz_cov").is_none());
         let persistent = persistent_harness(EngineKind::AflPlusPlus, false);
         assert!(coverage_build_script(&persistent, workspace.path(), "fuzz_cov").is_none());
+    }
+
+    /// A project's own harness that calls `HF_ITER` owns `main` and gets its
+    /// input from honggfuzz. The coverage build is clang with the libFuzzer
+    /// driver, which defines `main` too and no `HF_ITER`: the link fails. Such
+    /// a harness has no coverage build, like one that owns its AFL++ loop.
+    #[test]
+    fn a_harness_that_owns_its_honggfuzz_loop_has_no_coverage_build() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut harness = sample_harness();
+        harness.engine = EngineKind::Honggfuzz;
+        harness.source = "#include <stddef.h>\n#include <stdint.h>\n\
+            extern void HF_ITER(const uint8_t **buf, size_t *len);\n\
+            int main(void) { for (;;) { const uint8_t *b; size_t n; HF_ITER(&b, &n); } }\n"
+            .to_owned();
+        assert!(coverage_build_script(&harness, workspace.path(), "fuzz_cov").is_none());
+        // A harness the libFuzzer driver runs keeps its coverage build under
+        // honggfuzz, also when a comment names the macro.
+        harness.source = "// HF_ITER is the other way to write this.\n\
+            int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }\n"
+            .to_owned();
+        assert!(coverage_build_script(&harness, workspace.path(), "fuzz_cov").is_some());
     }
 
     /// A harness in the AFL++ persistent-mode shape: owns `main`, the
