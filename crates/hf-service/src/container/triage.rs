@@ -2822,7 +2822,7 @@ impl CrashReplay {
 
     /// Whether the harness reads its input from standard input outside its
     /// fuzzer, so a replay gives it the file there as well as by name.
-    pub(super) fn reads_standard_input(self) -> bool {
+    pub(crate) fn reads_standard_input(self) -> bool {
         self.feed() == ReplayFeed::StandardInput
     }
 
@@ -2874,7 +2874,7 @@ impl CrashReplay {
 
     /// The environment of the replay. honggfuzz sets the sanitizer options of
     /// the process it runs, so a replay through it adds none.
-    pub(super) fn env(self) -> std::collections::HashMap<String, String> {
+    pub(crate) fn env(self) -> std::collections::HashMap<String, String> {
         if self.reads_standard_input() {
             persistent_replay_env()
         } else {
