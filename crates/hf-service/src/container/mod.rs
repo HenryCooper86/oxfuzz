@@ -140,6 +140,8 @@ mod system;
 mod target_source;
 mod target_usage;
 mod triage;
+#[cfg(feature = "patch-to-proof")]
+pub(crate) use triage::{replay_input_len, CrashReplay};
 #[cfg(feature = "unreached-surface")]
 mod unreached_surface;
 mod workspace;

@@ -1293,6 +1293,39 @@ async fn a_persistent_harness_bundle_replays_it_on_standard_input() {
     }
 }
 
+/// A harness that owns its honggfuzz loop stops in `HonggfuzzFetchData` when
+/// it is run by itself, so `./fuzz_bin crash_input` reproduces nothing. The
+/// bundle replays the input under honggfuzz, as the service does.
+#[tokio::test]
+async fn a_honggfuzz_loop_harness_bundle_replays_it_under_honggfuzz() {
+    let source = "#include <stddef.h>\n#include <stdint.h>\n\
+                  extern void HF_ITER(const uint8_t **buf, size_t *len);\n\
+                  int main(void) {\n  for (;;) {\n    const uint8_t *buf;\n    size_t len;\n    \
+                  HF_ITER(&buf, &len);\n    parse(buf, len);\n  }\n}\n";
+    let (reproduce, advisory) = bundle_text(
+        TargetLanguage::C,
+        EngineKind::Honggfuzz,
+        source,
+        b"crash bytes",
+        &[],
+    )
+    .await;
+    // Eleven bytes are reached by the third dry-run step (4, 8, 16).
+    let replay = "honggfuzz --input replay/in --output replay/out --workspace /dev/shm \
+                  --crashdir replay/out --report replay/out/HONGGFUZZ.REPORT.TXT --threads 1 \
+                  --iterations 3 --mutations_per_run 0 --timeout 5 --exit_upon_crash \
+                  --linux_keep_aslr -- ./fuzz_bin";
+    for (name, text) in [("REPRODUCE.md", reproduce), ("ADVISORY.md", advisory)] {
+        assert!(text.contains(replay), "{name}: {text}");
+        assert!(
+            text.contains("cp crash_input replay/in/input"),
+            "{name}: {text}"
+        );
+        assert!(!text.contains("./fuzz_bin crash_input"), "{name}: {text}");
+        assert!(text.contains("hfuzz-cc"), "{name}: {text}");
+    }
+}
+
 #[cfg(feature = "go-native-fuzzing")]
 #[tokio::test]
 async fn a_go_bundle_replays_the_saved_input_by_name() {

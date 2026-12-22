@@ -70,6 +70,13 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- Crashes of a project's own honggfuzz harness that owns its loop (`HF_ITER`)
+  are replayed under honggfuzz. Such a program reads nothing when it is
+  started by itself, so the replays the service ran on it (the triage scan, a
+  bisection) saw no fault, and a reproduction bundle printed
+  `./fuzz_bin crash_input`, which reproduces nothing. The bundle now prints
+  the honggfuzz replay.
+
 - A reproduction bundle prints Build and Reproduce steps that work for the
   program it holds. A C or C++ harness that owns its input loop is replayed on
   standard input with `handle_abort=1`, and is built without the libFuzzer
