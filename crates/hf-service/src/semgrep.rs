@@ -5413,7 +5413,7 @@ mod lifecycle_tests {
         TargetLanguage,
     };
     use hf_storage::{SemgrepRunStatus, Store};
-    use tokio::sync::Notify;
+    use tokio::sync::{Notify, Semaphore};
     use tokio_util::sync::CancellationToken;
     use tracing::field::{Field, Visit};
     use tracing::span::{Attributes, Id, Record};
@@ -5527,7 +5527,8 @@ mod lifecycle_tests {
         image: bool,
         behavior: RuntimeBehavior,
         calls: Mutex<Vec<RuntimeCall>>,
-        started: Notify,
+        /// One permit for each start of the runtime.
+        started: Semaphore,
         release: Notify,
         cancellation_observed: AtomicBool,
     }
@@ -5538,7 +5539,7 @@ mod lifecycle_tests {
                 image: true,
                 behavior,
                 calls: Mutex::new(Vec::new()),
-                started: Notify::new(),
+                started: Semaphore::new(0),
                 release: Notify::new(),
                 cancellation_observed: AtomicBool::new(false),
             }
@@ -5555,10 +5556,19 @@ mod lifecycle_tests {
             self.calls.lock().unwrap().clone()
         }
 
+        /// Records one start. A permit outlives the moment it is added, so a
+        /// start that comes before the test waits is not lost.
+        fn mark_started(&self) {
+            self.started.add_permits(1);
+        }
+
+        /// Waits for one start that no earlier wait has taken.
         async fn wait_started(&self) {
-            tokio::time::timeout(Duration::from_secs(5), self.started.notified())
+            tokio::time::timeout(Duration::from_secs(5), self.started.acquire())
                 .await
-                .expect("runtime must start");
+                .expect("runtime must start")
+                .expect("the start counter is never closed")
+                .forget();
         }
 
         fn output_dir(options: &SandboxOptions) -> PathBuf {
@@ -5665,7 +5675,7 @@ mod lifecycle_tests {
                 limits: limits.clone(),
                 options: options.clone(),
             });
-            self.started.notify_waiters();
+            self.mark_started();
             let termination = match self.behavior {
                 RuntimeBehavior::Block => {
                     tokio::select! {
@@ -6324,6 +6334,19 @@ mod lifecycle_tests {
             SemgrepCancelOutcome::Accepted
         );
         wait_for_state(&first, id, SemgrepOperationState::Cancelled).await;
+    }
+
+    /// The operation runs on its own task and can reach the runtime before
+    /// the test waits for it. That start must still be seen: the wait ran
+    /// into its limit on a loaded machine when the signal came first.
+    #[tokio::test]
+    async fn a_start_before_the_wait_is_still_seen() {
+        let runtime = RecordingRuntime::new(RuntimeBehavior::Block);
+        runtime.mark_started();
+        runtime.wait_started().await;
+        // Each wait takes one start, so a second start is waited for.
+        runtime.mark_started();
+        runtime.wait_started().await;
     }
 
     #[tokio::test]
