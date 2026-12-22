@@ -221,9 +221,23 @@ the binary was built under decides which one it runs
 (`CrashReplay::built_under`); the AFL++ tools, which name no engine, keep
 feeding such a harness on standard input.
 
-Not covered: fix verification still starts a harness that owns an AFL++ loop
-with the input as its argument only, and a source-coverage build of a harness
-that owns its honggfuzz loop does not link.
+Fix verification feeds a harness that owns its input loop the same way: one
+that owns an AFL++ loop gets the input by name and on standard input with
+`handle_abort=1`, because a project's own such harness reads nothing from an
+argument and exits 0 (measured 2026-12-22, fuzz-sandbox 0.2.4). A harness
+built around `LLVMFuzzerTestOneInput` is started with the input as its
+argument.
+
+A regression check of a honggfuzz run replays through honggfuzz and reads the
+report it writes. honggfuzz writes the report only for a crash; for a plain
+signal its one sign of the fault is the `SIGNAL:` line, so a report the fault
+check does not read gets the same line the loop replay prints above a report
+without a sanitizer verdict.
+
+A harness that owns its input loop has no source-coverage build: that build
+is clang with the libFuzzer driver, which cannot link a harness that owns
+`main` (`coverage_build_script` returns `None` for an AFL++ loop and for an
+`HF_ITER` loop alike).
 
 Rejected alternative: a separate `advisory` command. The bundle is what a
 maintainer is sent, and the advisory's commands need the bundle's files.
