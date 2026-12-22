@@ -787,6 +787,7 @@ impl ServiceContainer {
         let command = feed.command(
             &binary_path,
             &container_input_path(workspace, &crash.input_path),
+            input.len() as u64,
         );
         let mut baseline = Vec::with_capacity(CONTROL_BASELINE_RUNS);
         for _ in 0..CONTROL_BASELINE_RUNS {
@@ -823,7 +824,8 @@ impl ServiceContainer {
         let staged =
             crate::crash_minimization::stage_controls(workspace, run.id, crash.id, input.len())?;
         for control in staged.inputs() {
-            let command = feed.command(&binary_path, &control.container_path);
+            // Every control is staged at the size of the crash input.
+            let command = feed.command(&binary_path, &control.container_path, input.len() as u64);
             let mut observation = self
                 .replay_observation(&command, workspace, &limits, &sandbox)
                 .await;
@@ -886,6 +888,7 @@ impl ServiceContainer {
             let command = replay.command(
                 &container_input_path(workspace, binary),
                 &container_input_path(workspace, input),
+                super::triage::replay_input_len(input),
             );
             for _ in 0..policy.confirmation_runs {
                 observations.push(

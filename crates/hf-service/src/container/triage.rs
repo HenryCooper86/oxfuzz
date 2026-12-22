@@ -405,7 +405,9 @@ impl ServiceContainer {
             CrashReplay::of_source(source_context.as_deref())
         } else {
             CrashReplay::of_workspace(&workspace)
-        };
+        }
+        .built_under(engine)
+        .with_input_timeout(run.config.as_ref().and_then(|config| config.input_timeout));
 
         // Prefer CASR: it reproduces each crash, classifies exploitability and
         // severity, and clusters/deduplicates -- all in the sandbox. Fall back to
@@ -1095,6 +1097,8 @@ impl ServiceContainer {
         }
         let binary = container_input_path(workspace, binary_host);
         let go_replay = go_failing_input(workspace, input_host_path);
+        // A Go failing input has its own command; `replay` builds every other.
+        let fed_by_replay = go_replay.is_none();
         let (cmd, workdir) = match go_replay {
             // A Go failing input is replayed by name from the directory that
             // holds its `testdata/fuzz` tree, with no fuzzing.
@@ -1103,7 +1107,11 @@ impl ServiceContainer {
                 Some(go.working_directory),
             ),
             None => (
-                replay.command(&binary, &container_input_path(workspace, input_host_path)),
+                replay.command(
+                    &binary,
+                    &container_input_path(workspace, input_host_path),
+                    replay_input_len(input_host_path),
+                ),
                 None,
             ),
         };
@@ -1121,6 +1129,18 @@ impl ServiceContainer {
             ..hf_core::runtime::SandboxOptions::default()
         };
         match self.scan_command(&cmd, workspace, &limits, &sandbox).await {
+            // A replay through honggfuzz that could not start observed nothing.
+            Ok(result)
+                if result.termination == hf_core::runtime::CommandTermination::Completed
+                    && fed_by_replay
+                    && replay.did_not_run(result.exit_code) =>
+            {
+                tracing::warn!(
+                    output = %result.stderr.chars().take(400).collect::<String>(),
+                    "the replay through honggfuzz did not run"
+                );
+                None
+            }
             // A crashing input exits non-zero; the trace is the useful output.
             Ok(result) if result.termination == hf_core::runtime::CommandTermination::Completed => {
                 Some(replay_log(&result.stdout, &result.stderr, result.exit_code))
@@ -1260,15 +1280,7 @@ impl ServiceContainer {
         )>,
         ClassifiedError,
     > {
-        // CASR replays a libFuzzer- or AFL-shaped binary under a sanitizer
-        // and a debugger. A Go test binary is neither; its failures are
-        // replayed by name and classified from the Go runtime's own report.
-        // An Atheris, Jazzer or Jazzer.js harness is a launcher whose
-        // findings are exception reports, classified from the replay output.
-        if matches!(
-            engine,
-            EngineKind::GoNative | EngineKind::Atheris | EngineKind::Jazzer | EngineKind::JazzerJs
-        ) {
+        if !casr_replays(engine, replay) {
             return Ok(None);
         }
         if !binary_host.is_file() {
@@ -2077,7 +2089,11 @@ impl ServiceContainer {
                         &workspace,
                         &binary,
                         &input,
-                        CrashReplay::of_workspace(&workspace),
+                        latest_run
+                            .as_ref()
+                            .map_or(CrashReplay::of_workspace(&workspace), |run| {
+                                CrashReplay::of_workspace(&workspace).built_under(run.engine)
+                            }),
                         image.clone(),
                     )
                     .await
@@ -2700,17 +2716,65 @@ fn persistent_replay_env() -> std::collections::HashMap<String, String> {
         .collect()
 }
 
+/// How a harness takes one input outside a fuzzing run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayFeed {
+    /// The input file is the binary's argument: a harness built around
+    /// `LLVMFuzzerTestOneInput`, whichever engine's driver runs it.
+    Argument,
+    /// The harness owns its AFL++ loop and reads standard input by itself.
+    StandardInput,
+    /// The harness owns its honggfuzz loop (`HF_ITER`). It gets its input
+    /// from honggfuzz alone: run by itself it stops in `HonggfuzzFetchData`
+    /// with exit 1 before it reads anything (measured 2026-12-22,
+    /// fuzz-sandbox 0.2.4).
+    Honggfuzz,
+}
+
 /// How the crash inputs of one harness are replayed. Every replay of a crash
 /// goes through it, so a harness is fed the same way by all of them.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct CrashReplay {
-    persistent: bool,
+pub(crate) struct CrashReplay {
+    /// The source owns an AFL++ loop (`__AFL_LOOP`, `__AFL_FUZZ_INIT`).
+    afl_loop: bool,
+    /// The source owns a honggfuzz loop (`HF_ITER`).
+    honggfuzz_loop: bool,
+    /// The engine the binary was built under, when the caller knows it.
+    engine: Option<EngineKind>,
+    /// The per-input timeout the run was fuzzed under, for a replay through
+    /// honggfuzz. `None` away from a run, and for a run that recorded none.
+    input_timeout: Option<std::time::Duration>,
 }
 
 impl CrashReplay {
-    pub(super) fn of_source(source: Option<&str>) -> Self {
+    pub(crate) fn of_source(source: Option<&str>) -> Self {
         Self {
-            persistent: source.is_some_and(hf_harness::persistent::is_persistent_source),
+            afl_loop: source.is_some_and(hf_harness::persistent::is_persistent_source),
+            honggfuzz_loop: source.is_some_and(|source| {
+                hf_core::c_unit::persistent_engine(source) == Some(EngineKind::Honggfuzz)
+            }),
+            engine: None,
+            input_timeout: None,
+        }
+    }
+
+    /// The same harness, built under `engine`. A project's harness may carry
+    /// both loops behind the preprocessor; the engine it was built under
+    /// decides which of them the binary runs.
+    #[must_use]
+    pub(crate) fn built_under(self, engine: EngineKind) -> Self {
+        Self {
+            engine: Some(engine),
+            ..self
+        }
+    }
+
+    /// The same replay under the per-input timeout a run was fuzzed with.
+    #[must_use]
+    pub(super) fn with_input_timeout(self, input_timeout: Option<std::time::Duration>) -> Self {
+        Self {
+            input_timeout,
+            ..self
         }
     }
 
@@ -2730,35 +2794,72 @@ impl CrashReplay {
         workspace: &Path,
         run: &hf_storage::RunRecord,
     ) -> Result<Self, ClassifiedError> {
-        if run.harness_rev.is_none() {
-            return Ok(Self::of_workspace(workspace));
+        let of_source = if run.harness_rev.is_none() {
+            Self::of_workspace(workspace)
+        } else {
+            let source = run_source_path(workspace, run)?;
+            // An unreadable source leaves the argument delivery every harness
+            // accepts unless it was built to read standard input.
+            Self::of_source(std::fs::read_to_string(source).ok().as_deref())
+        };
+        Ok(of_source
+            .built_under(run.engine)
+            .with_input_timeout(run.config.as_ref().and_then(|config| config.input_timeout)))
+    }
+
+    /// How the binary takes an input. A source with both loops runs its
+    /// honggfuzz loop only in a honggfuzz build; without a known engine it is
+    /// taken for the AFL++ build.
+    fn feed(self) -> ReplayFeed {
+        if self.honggfuzz_loop && (self.engine == Some(EngineKind::Honggfuzz) || !self.afl_loop) {
+            ReplayFeed::Honggfuzz
+        } else if self.afl_loop {
+            ReplayFeed::StandardInput
+        } else {
+            ReplayFeed::Argument
         }
-        let source = run_source_path(workspace, run)?;
-        // An unreadable source leaves the argument delivery every harness
-        // accepts unless it was built to read standard input.
-        Ok(Self::of_source(
-            std::fs::read_to_string(source).ok().as_deref(),
-        ))
     }
 
     /// Whether the harness reads its input from standard input outside its
     /// fuzzer, so a replay gives it the file there as well as by name.
     pub(super) fn reads_standard_input(self) -> bool {
-        self.persistent
+        self.feed() == ReplayFeed::StandardInput
     }
 
-    pub(super) fn command(self, binary: &str, input: &str) -> Vec<String> {
-        if self.persistent {
-            persistent_replay_command(binary, input)
-        } else {
-            libfuzzer_replay_command(binary, input)
+    /// Whether the binary takes an input when it is started by itself. A tool
+    /// that runs the binary on its own (CASR, a bundle's `./binary input`)
+    /// reaches nothing in one that does not.
+    pub(crate) fn runs_by_itself(self) -> bool {
+        self.feed() != ReplayFeed::Honggfuzz
+    }
+
+    /// Whether a replay that ended with `exit_code` did not run at all: the
+    /// replay through honggfuzz could not stage its input, or honggfuzz
+    /// itself failed. Its output then says nothing about the input.
+    pub(crate) fn did_not_run(self, exit_code: i32) -> bool {
+        self.feed() == ReplayFeed::Honggfuzz
+            && exit_code == hf_engine::honggfuzz::LOOP_REPLAY_NOT_RUN_EXIT
+    }
+
+    /// The command that replays `input`, a file of `input_len` bytes (see
+    /// [`replay_input_len`]), on `binary`.
+    pub(crate) fn command(self, binary: &str, input: &str, input_len: u64) -> Vec<String> {
+        match self.feed() {
+            ReplayFeed::Argument => libfuzzer_replay_command(binary, input),
+            ReplayFeed::StandardInput => persistent_replay_command(binary, input),
+            ReplayFeed::Honggfuzz => hf_engine::honggfuzz::build_loop_replay_command(
+                binary,
+                input,
+                self.input_timeout,
+                input_len,
+            ),
         }
     }
 
     /// How the AFL++ tools feed the same harness: a run, a distillation and a
     /// coverage map must give it its input the way a replay does.
     pub(super) fn afl_delivery(self) -> hf_engine::afl::AflDelivery {
-        if self.persistent {
+        if self.reads_standard_input() {
             hf_engine::afl::AflDelivery::StdinAndFile
         } else {
             hf_engine::afl::AflDelivery::File
@@ -2768,16 +2869,43 @@ impl CrashReplay {
     /// Whether an AFL++ run of the harness records standard-input delivery
     /// (`FuzzRunConfig.stdin_input`). Other engines have one delivery.
     pub(super) fn stdin_input(self, engine: hf_core::engine::EngineKind) -> bool {
-        engine == hf_core::engine::EngineKind::AflPlusPlus && self.persistent
+        engine == hf_core::engine::EngineKind::AflPlusPlus && self.reads_standard_input()
     }
 
+    /// The environment of the replay. honggfuzz sets the sanitizer options of
+    /// the process it runs, so a replay through it adds none.
     pub(super) fn env(self) -> std::collections::HashMap<String, String> {
-        if self.persistent {
+        if self.reads_standard_input() {
             persistent_replay_env()
         } else {
             std::collections::HashMap::new()
         }
     }
+}
+
+/// The size of a crash input, for [`CrashReplay::command`]. An input whose
+/// size cannot be read counts as the largest there is: a replay through
+/// honggfuzz then runs every dry-run step instead of too few to reach the
+/// whole input.
+pub(crate) fn replay_input_len(input: &Path) -> u64 {
+    std::fs::metadata(input).map_or(u64::MAX, |metadata| metadata.len())
+}
+
+/// Whether CASR can triage the crashes of `engine` for a harness replayed as
+/// `replay`.
+///
+/// CASR replays a binary that takes an input the way a libFuzzer or AFL++
+/// target does, under a sanitizer and a debugger. A Go test binary is neither; its failures are replayed by name
+/// and classified from the Go runtime's own report. An Atheris, Jazzer or
+/// Jazzer.js harness is a launcher whose findings are exception reports,
+/// classified from the replay output. A harness that owns its honggfuzz loop
+/// takes no input from CASR, which starts the binary itself.
+fn casr_replays(engine: EngineKind, replay: CrashReplay) -> bool {
+    replay.runs_by_itself()
+        && !matches!(
+            engine,
+            EngineKind::GoNative | EngineKind::Atheris | EngineKind::Jazzer | EngineKind::JazzerJs
+        )
 }
 
 /// Move faults blamed on the harness to the code under test.
@@ -3252,7 +3380,7 @@ mod replay_command_tests {
             "#include <unistd.h>\nint main(void) { while (__AFL_LOOP(1000)) {} return 0; }\n",
         ));
         assert_eq!(
-            persistent.command("/work/fuzz_p", "/work/in"),
+            persistent.command("/work/fuzz_p", "/work/in", 71),
             super::persistent_replay_command("/work/fuzz_p", "/work/in")
         );
         assert_eq!(persistent.env(), super::persistent_replay_env());
@@ -3262,11 +3390,190 @@ mod replay_command_tests {
         ] {
             let driver = super::CrashReplay::of_source(source);
             assert_eq!(
-                driver.command("/work/fuzz_p", "/work/in"),
+                driver.command("/work/fuzz_p", "/work/in", 71),
                 ["/work/fuzz_p", "/work/in"]
             );
             assert!(driver.env().is_empty());
+            assert!(driver.runs_by_itself());
         }
+    }
+
+    const HF_ITER_SOURCE: &str = "#include <stdint.h>\n#include <stddef.h>\n\
+        extern void HF_ITER(const uint8_t **buf, size_t *len);\n\
+        int main(void) { for (;;) { const uint8_t *b; size_t n; HF_ITER(&b, &n); } }\n";
+
+    /// A harness that owns its honggfuzz loop reads nothing when it is run by
+    /// itself: it stops in `HonggfuzzFetchData` with exit 1 (measured
+    /// 2026-12-22, fuzz-sandbox 0.2.4). Its replays go through honggfuzz.
+    #[test]
+    fn a_harness_that_owns_its_honggfuzz_loop_is_replayed_through_honggfuzz() {
+        let replay = super::CrashReplay::of_source(Some(HF_ITER_SOURCE));
+        assert_eq!(
+            replay.command("/work/fuzz_p", "/work/in", 71),
+            hf_engine::honggfuzz::build_loop_replay_command("/work/fuzz_p", "/work/in", None, 71)
+        );
+        // honggfuzz sets the sanitizer options of the process it runs.
+        assert!(replay.env().is_empty());
+        assert!(!replay.runs_by_itself());
+        assert!(!replay.reads_standard_input());
+        // Such a harness builds under honggfuzz alone, so no AFL++ tool feeds it.
+        assert_eq!(replay.afl_delivery(), hf_engine::afl::AflDelivery::File);
+        assert!(!replay.stdin_input(hf_core::engine::EngineKind::AflPlusPlus));
+    }
+
+    /// A comment or a string that names the macro does not make the harness
+    /// one that owns its loop, and neither does a libFuzzer entry beside it.
+    #[test]
+    fn only_a_call_in_a_loop_owning_harness_selects_the_honggfuzz_replay() {
+        for source in [
+            "// HF_ITER(&buf, &len);\nint LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }\n",
+            "const char *doc = \"HF_ITER\";\nint main(void) { return 0; }\n",
+            "extern void HF_ITER(const unsigned char **b, unsigned long *n);\n\
+             int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }\n",
+        ] {
+            assert!(
+                super::CrashReplay::of_source(Some(source)).runs_by_itself(),
+                "{source}"
+            );
+        }
+    }
+
+    /// A project's harness may carry both loops behind the preprocessor. The
+    /// shipped-harness check admits it under honggfuzz alone
+    /// (`c_unit::persistent_engine`), and that build runs the `HF_ITER` loop.
+    #[test]
+    fn a_harness_with_both_loops_is_replayed_the_way_its_engine_built_it() {
+        use hf_core::engine::EngineKind;
+        const BOTH: &str = "#ifdef __AFL_FUZZ_TESTCASE_LEN\n\
+            int main(void) { while (__AFL_LOOP(1000)) {} return 0; }\n\
+            #else\n\
+            int main(void) { for (;;) { const unsigned char *b; unsigned long n; HF_ITER(&b, &n); } }\n\
+            #endif\n";
+        assert_eq!(
+            hf_core::c_unit::persistent_engine(BOTH),
+            Some(EngineKind::Honggfuzz)
+        );
+        let replay = super::CrashReplay::of_source(Some(BOTH));
+        assert!(!replay.built_under(EngineKind::Honggfuzz).runs_by_itself());
+        assert_eq!(
+            replay
+                .built_under(EngineKind::Honggfuzz)
+                .command("/work/fuzz_p", "/work/in", 4),
+            hf_engine::honggfuzz::build_loop_replay_command("/work/fuzz_p", "/work/in", None, 4)
+        );
+        let afl = replay.built_under(EngineKind::AflPlusPlus);
+        assert!(afl.reads_standard_input());
+        assert_eq!(
+            afl.afl_delivery(),
+            hf_engine::afl::AflDelivery::StdinAndFile
+        );
+        // The AFL++ tools that build a replay without naming the engine keep
+        // feeding such a harness on standard input.
+        assert!(replay.reads_standard_input());
+        // A source with the honggfuzz loop alone has one way to run.
+        let honggfuzz_only = super::CrashReplay::of_source(Some(HF_ITER_SOURCE));
+        assert!(!honggfuzz_only
+            .built_under(EngineKind::AflPlusPlus)
+            .runs_by_itself());
+    }
+
+    /// Exit 125 of the replay through honggfuzz means it could not stage the
+    /// input or honggfuzz failed: nothing was observed about the input. The
+    /// same status from a binary that was started by itself is its own.
+    #[test]
+    fn only_a_replay_through_honggfuzz_can_end_without_having_run() {
+        let through = super::CrashReplay::of_source(Some(HF_ITER_SOURCE));
+        assert!(through.did_not_run(hf_engine::honggfuzz::LOOP_REPLAY_NOT_RUN_EXIT));
+        assert!(!through.did_not_run(1));
+        assert!(!through.did_not_run(0));
+        let alone = super::CrashReplay::of_source(None);
+        assert!(!alone.did_not_run(hf_engine::honggfuzz::LOOP_REPLAY_NOT_RUN_EXIT));
+    }
+
+    #[test]
+    fn a_replay_takes_the_input_timeout_it_is_given() {
+        let timeout = Some(std::time::Duration::from_secs(12));
+        assert_eq!(
+            super::CrashReplay::of_source(Some(HF_ITER_SOURCE))
+                .with_input_timeout(timeout)
+                .command("/work/fuzz_p", "/work/in", 4),
+            hf_engine::honggfuzz::build_loop_replay_command("/work/fuzz_p", "/work/in", timeout, 4)
+        );
+    }
+
+    /// The replay judges an input by the clock its run was fuzzed under.
+    #[test]
+    fn a_run_replays_its_honggfuzz_loop_under_its_own_input_timeout() {
+        use sha2::{Digest as _, Sha256};
+        let workspace = tempfile::tempdir().unwrap();
+        let mut run = hf_storage::RunRecord::new(
+            "/project",
+            hf_core::engine::EngineKind::Honggfuzz,
+            None,
+            chrono::Utc::now(),
+        );
+        let retained = workspace
+            .path()
+            .join("runs")
+            .join(run.id.to_string())
+            .join("input");
+        std::fs::create_dir_all(&retained).unwrap();
+        std::fs::write(retained.join("harness.source"), HF_ITER_SOURCE).unwrap();
+        run.harness_rev = Some(format!("{:x}", Sha256::digest(HF_ITER_SOURCE.as_bytes())));
+        let timeout = std::time::Duration::from_secs(9);
+        let mut config: hf_core::engine::FuzzRunConfig =
+            serde_json::from_value(serde_json::json!({
+                "harness_id": uuid::Uuid::nil(), "engine": "honggfuzz",
+                "duration": {"secs": 1, "nanos": 0}, "max_mem_mb": 512, "max_cpus": 1,
+                "seed_corpus": null, "sanitizer": "Address", "env": [], "extra_args": []
+            }))
+            .unwrap();
+        config.input_timeout = Some(timeout);
+        run.config = Some(config);
+
+        let replay = super::CrashReplay::of_run(workspace.path(), &run).unwrap();
+        assert_eq!(
+            replay.command("/work/fuzz_p", "/work/in", 4),
+            hf_engine::honggfuzz::build_loop_replay_command(
+                "/work/fuzz_p",
+                "/work/in",
+                Some(timeout),
+                4
+            )
+        );
+    }
+
+    /// CASR runs the binary itself, which such a harness cannot do.
+    #[test]
+    fn casr_is_not_asked_to_replay_a_harness_that_runs_only_under_honggfuzz() {
+        use hf_core::engine::EngineKind;
+        let alone = super::CrashReplay::of_source(None);
+        let under_honggfuzz = super::CrashReplay::of_source(Some(HF_ITER_SOURCE));
+        assert!(super::casr_replays(EngineKind::Honggfuzz, alone));
+        assert!(super::casr_replays(EngineKind::LibFuzzer, alone));
+        assert!(!super::casr_replays(EngineKind::Honggfuzz, under_honggfuzz));
+        for engine in [
+            EngineKind::GoNative,
+            EngineKind::Atheris,
+            EngineKind::Jazzer,
+            EngineKind::JazzerJs,
+        ] {
+            assert!(!super::casr_replays(engine, alone), "{engine:?}");
+        }
+    }
+
+    /// An input whose size cannot be read is replayed with every dry-run step
+    /// honggfuzz has, never with too few to reach the whole input.
+    #[test]
+    fn an_unreadable_input_length_asks_for_every_replay_step() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("input");
+        std::fs::write(&input, [0_u8; 71]).unwrap();
+        assert_eq!(super::replay_input_len(&input), 71);
+        assert_eq!(
+            super::replay_input_len(&directory.path().join("absent")),
+            u64::MAX
+        );
     }
 
     /// honggfuzz' own `badcode1.c`: the fault is in an interceptor without

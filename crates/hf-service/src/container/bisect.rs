@@ -607,8 +607,13 @@ impl SandboxTester<'_> {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .ok_or_else(|| ClassifiedError::Internal("harness has no output name".to_owned()))?;
-        let replay = super::triage::CrashReplay::of_source(Some(&compiled.source));
-        let command = replay.command(&format!("/work/{binary}"), &format!("/work/{INPUT_NAME}"));
+        let replay = super::triage::CrashReplay::of_source(Some(&compiled.source))
+            .built_under(compiled.engine);
+        let command = replay.command(
+            &format!("/work/{binary}"),
+            &format!("/work/{INPUT_NAME}"),
+            self.input.len() as u64,
+        );
         let limits = hf_core::runtime::ResourceLimits {
             max_mem_mb: 2048,
             max_cpus: 1,
@@ -630,21 +635,38 @@ impl SandboxTester<'_> {
                 "the replay did not complete within its limits".to_owned(),
             ));
         }
-        Ok((
-            replay_verdict(&result.stdout, &result.stderr, result.exit_code),
-            String::new(),
+        Ok(replay_verdict(
+            replay,
+            &result.stdout,
+            &result.stderr,
+            result.exit_code,
         ))
     }
 }
 
 /// A completed replay is bad when it reports a fault, including the memory
-/// limit kill that prints nothing of its own.
-fn replay_verdict(stdout: &str, stderr: &str, exit_code: i32) -> BisectVerdict {
-    if hf_crash::looks_like_crash(&super::triage::replay_log(stdout, stderr, exit_code)) {
-        BisectVerdict::Bad
-    } else {
-        BisectVerdict::Good
+/// limit kill that prints nothing of its own. A replay through honggfuzz that
+/// did not run says nothing about the commit, which is skipped with the
+/// reason.
+fn replay_verdict(
+    replay: super::triage::CrashReplay,
+    stdout: &str,
+    stderr: &str,
+    exit_code: i32,
+) -> (BisectVerdict, String) {
+    if replay.did_not_run(exit_code) {
+        return (
+            BisectVerdict::Skip,
+            "the replay through honggfuzz did not run at this commit".to_owned(),
+        );
     }
+    let verdict =
+        if hf_crash::looks_like_crash(&super::triage::replay_log(stdout, stderr, exit_code)) {
+            BisectVerdict::Bad
+        } else {
+            BisectVerdict::Good
+        };
+    (verdict, String::new())
 }
 
 impl CommitTester for SandboxTester<'_> {
@@ -984,11 +1006,37 @@ mod tests {
 
     #[test]
     fn a_replay_killed_at_the_memory_limit_is_a_bad_revision() {
-        assert_eq!(replay_verdict("", "", 137), BisectVerdict::Bad);
-        assert_eq!(replay_verdict("ok", "", 0), BisectVerdict::Good);
+        let alone = super::super::triage::CrashReplay::of_source(None);
+        let verdict = |stdout, stderr, exit| replay_verdict(alone, stdout, stderr, exit).0;
+        assert_eq!(verdict("", "", 137), BisectVerdict::Bad);
+        assert_eq!(verdict("ok", "", 0), BisectVerdict::Good);
         assert_eq!(
-            replay_verdict("", "==1==ERROR: AddressSanitizer: heap-buffer-overflow", 1),
+            verdict("", "==1==ERROR: AddressSanitizer: heap-buffer-overflow", 1),
             BisectVerdict::Bad
+        );
+    }
+
+    /// A replay through honggfuzz that could not start (exit 125) observed
+    /// nothing: calling the commit good could name it the last good one.
+    #[test]
+    fn a_replay_through_honggfuzz_that_did_not_run_skips_the_revision() {
+        let through = super::super::triage::CrashReplay::of_source(Some(
+            "int main(void) { for (;;) { const unsigned char *b; unsigned long n; HF_ITER(&b, &n); } }",
+        ));
+        let not_run = hf_engine::honggfuzz::LOOP_REPLAY_NOT_RUN_EXIT;
+        let (verdict, reason) = replay_verdict(through, "", "cp: cannot stat", not_run);
+        assert_eq!(verdict, BisectVerdict::Skip);
+        assert!(reason.contains("did not run"), "{reason}");
+        assert_eq!(
+            replay_verdict(through, "", "==1==ERROR: AddressSanitizer: SEGV", 1).0,
+            BisectVerdict::Bad
+        );
+        assert_eq!(replay_verdict(through, "", "", 0).0, BisectVerdict::Good);
+        // The same status from a binary started by itself is that binary's.
+        let alone = super::super::triage::CrashReplay::of_source(None);
+        assert_eq!(
+            replay_verdict(alone, "", "", not_run).0,
+            BisectVerdict::Good
         );
     }
 
