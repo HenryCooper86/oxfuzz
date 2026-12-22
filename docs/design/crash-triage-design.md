@@ -188,7 +188,9 @@ around `LLVMFuzzerTestOneInput` is run as `./fuzz_bin crash_input`. A harness
 that owns its input loop (`__AFL_LOOP`, `__AFL_FUZZ_INIT`) is run the way the
 service replays it: the input as the argument and on standard input, with
 `ASAN_OPTIONS`, `UBSAN_OPTIONS` and `MSAN_OPTIONS` set to `handle_abort=1`, and
-it is built without the libFuzzer driver. A Go, Python, Java, JavaScript or
+it is built without the libFuzzer driver. A harness that owns its honggfuzz
+loop (`HF_ITER`) takes its input from honggfuzz alone, so it is replayed under
+honggfuzz, unmutated, and the report honggfuzz writes is printed. A Go, Python, Java, JavaScript or
 Rust bundle carries only the harness and the input, not the project, and says
 so. It prints the steps the service runs, restated for the language's own
 toolchain and the public fuzzing package at the version the sandbox image pins:
@@ -197,6 +199,31 @@ toolchain and the public fuzzing package at the version the sandbox image pins:
 launcher the harness starts, and a cargo-fuzz crate. It names what the reader
 supplies (the project checkout and its dependencies) and never a compiler line
 the language does not use.
+
+A harness that owns its honggfuzz loop cannot be started by itself: it stops
+in `HonggfuzzFetchData` with exit 1 before it reads an argument or standard
+input (measured 2026-12-22, fuzz-sandbox 0.2.4). The replays of its crashes
+(the triage scan, a bisection, a regression check without a honggfuzz run, and
+the original, patched and corpus replays of fix verification) are therefore
+one command, `hf_engine::honggfuzz::build_loop_replay_command`: it stages the
+input in a temporary directory inside the container, runs the dry run of a
+replay through honggfuzz, and prints the sanitizer report honggfuzz keeps
+(`HF.sanitizer.log.<pid>`), or a line that names a deadly signal and
+honggfuzz's own report when no sanitizer wrote one. It exits 1 on a crash, 0
+without one and 125 when the replay did not run. A replay that did not run is
+no observation: the scan and the regression check treat it as a replay that
+did not complete, a bisection skips the commit, and fix verification reads
+125 as a sandbox failure. CASR starts the binary itself, so it is not asked to
+triage such a harness; the built-in replay classifies its crashes.
+
+A project's harness may carry both loops behind the preprocessor. The engine
+the binary was built under decides which one it runs
+(`CrashReplay::built_under`); the AFL++ tools, which name no engine, keep
+feeding such a harness on standard input.
+
+Not covered: fix verification still starts a harness that owns an AFL++ loop
+with the input as its argument only, and a source-coverage build of a harness
+that owns its honggfuzz loop does not link.
 
 Rejected alternative: a separate `advisory` command. The bundle is what a
 maintainer is sent, and the advisory's commands need the bundle's files.

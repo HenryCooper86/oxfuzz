@@ -57,6 +57,10 @@ inventory because the unit is never linked next to a harness.
 - **Attribution**: a fault in a shipped C or C++ harness is the project's, so
   triage records it as a target fault. "Harness defect" means code oxfuzz
   wrote.
+- **Replay**: an `HF_ITER` harness takes its input from honggfuzz alone, so
+  its crashes are replayed under honggfuzz and a reproduction bundle prints
+  those steps (`crash-triage-design.md`). An AFL++ loop reads standard input by
+  itself and is replayed there.
 - **Unchanged**: the sandboxed build, the independent review, the smoke
   test and human approval apply exactly as for a drafted harness.
 - **Selection**: the one-click pipeline prefers a library function over bytes
