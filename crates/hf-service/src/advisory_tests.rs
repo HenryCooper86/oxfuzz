@@ -92,6 +92,7 @@ fn manifest() -> ReproManifest {
         crash_summary: "heap-buffer-overflow".to_owned(),
         stack_signature: "sig".to_owned(),
         minimized: true,
+        replay: crate::repro::ReproReplay::Argument,
     }
 }
 
@@ -134,6 +135,21 @@ fn an_advisory_is_enough_on_its_own_and_names_no_host_path() {
         "fuzz_bin+0x3",
     ] {
         assert!(!text.contains(hidden), "{hidden}:\n{text}");
+    }
+}
+
+/// The advisory prints the run line of the bundle it accompanies, not its own.
+#[test]
+fn an_advisory_prints_the_run_line_of_its_bundle() {
+    let mut loop_owner = manifest();
+    loop_owner.replay = crate::repro::ReproReplay::Stdin;
+    let mut managed = manifest();
+    managed.replay =
+        crate::repro::ReproReplay::Steps("python3 -I harness.py crash_input".to_owned());
+    for manifest in [loop_owner, managed] {
+        let text = render_advisory(&crash(), None, &manifest, "harness", b"x", None);
+        assert!(text.contains(&manifest.run_command()), "{text}");
+        assert!(!text.contains("\n./fuzz_bin crash_input\n"), "{text}");
     }
 }
 

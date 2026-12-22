@@ -82,6 +82,7 @@ pub mod report;
 pub mod report_export;
 pub mod report_store;
 pub mod repro;
+mod repro_recipe;
 #[cfg(any(
     feature = "campaign-health",
     feature = "campaign-trust",

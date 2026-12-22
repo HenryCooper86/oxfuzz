@@ -18,6 +18,11 @@ retain only the current release; older entries remain here as the record.
 
 ### Changed
 
+- The guardrails layer no longer carries its deny guards, advisors and
+  callback gate. Nothing installed them, so every action was already decided
+  by the policy and the approval gate alone, and that is unchanged. Work
+  restored after a restart still waits for the scheduler to be armed.
+
 - A JavaScript harness instruments the packages the project's `package.json`
   names as dependencies, not only the project's own code. A function that hands
   its input to a package was fuzzed without coverage of the code that reads it.
@@ -65,6 +70,13 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- A reproduction bundle prints Build and Reproduce steps that work for the
+  program it holds. A C or C++ harness that owns its input loop is replayed on
+  standard input with `handle_abort=1`, and is built without the libFuzzer
+  driver. A Go, Python, Java, JavaScript or Rust bundle printed a compiler
+  line that does not build it, and `./fuzz_bin crash_input`; it now says it
+  holds the harness and input only, and prints the language's own steps. The
+  advisory prints the same run line.
 - **Fuzz this project** without an AI provider says what to do in the app's own
   words (configure a provider, or skip the model review) when the smoke test
   stops for the missing model review. The message named a command-line flag

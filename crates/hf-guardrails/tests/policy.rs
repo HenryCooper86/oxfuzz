@@ -331,40 +331,8 @@ async fn permissive_allows_everything() {
 }
 
 // ---------------------------------------------------------------------------
-// Monotonic guards
-//
-// The property under test is that no extension point can re-permit what the
-// safety layer denied. Every assertion goes through `authorize`, the operation
-// that makes the decision -- not through the policy or the gate in isolation,
-// because a facade that agrees with the executor proves nothing about callers
-// that bypass it.
+// Approval gate replacement
 // ---------------------------------------------------------------------------
-
-struct DenyEverything(&'static str);
-
-impl hf_guardrails::DenyGuard for DenyEverything {
-    fn deny_reason(&self, _action: &Action) -> Option<String> {
-        Some(self.0.to_owned())
-    }
-}
-
-struct Abstain;
-
-impl hf_guardrails::DenyGuard for Abstain {
-    fn deny_reason(&self, _action: &Action) -> Option<String> {
-        None
-    }
-}
-
-struct AlwaysAsk;
-
-impl hf_guardrails::Advisor for AlwaysAsk {
-    fn advise(&self, _action: &Action) -> hf_guardrails::Advice {
-        hf_guardrails::Advice::RequireApproval {
-            reason: "advisor asked".to_owned(),
-        }
-    }
-}
 
 #[tokio::test]
 async fn replacement_approval_gate_applies_only_to_the_consumed_clone() {
@@ -394,152 +362,6 @@ async fn replacement_approval_gate_preserves_configured_policy() {
 
     let declined = original.with_approval_gate(std::sync::Arc::new(DenyAll));
     assert!(declined.authorize(Action::CompileHarness).await.is_err());
-}
-
-#[tokio::test]
-async fn replacement_approval_gate_preserves_advisor_requests() {
-    let guardrails = Guardrails::new(GuardrailPolicy::default(), std::sync::Arc::new(AutoApprove))
-        .with_advisor(std::sync::Arc::new(AlwaysAsk))
-        .with_approval_gate(std::sync::Arc::new(DenyAll));
-
-    let error = guardrails.authorize(Action::Discover).await.unwrap_err();
-    assert!(error.to_string().contains("advisor asked"), "{error}");
-}
-
-#[tokio::test]
-async fn replacement_approval_gate_preserves_deny_guards() {
-    let guardrails = Guardrails::new(GuardrailPolicy::default(), std::sync::Arc::new(DenyAll))
-        .with_guard(std::sync::Arc::new(DenyEverything("retained guard")))
-        .with_approval_gate(std::sync::Arc::new(AutoApprove));
-
-    let error = guardrails.authorize(Action::RunHarness).await.unwrap_err();
-    assert!(error.to_string().contains("retained guard"), "{error}");
-}
-
-#[tokio::test]
-async fn a_guard_denies_what_the_policy_would_have_allowed() {
-    let g = Guardrails::permissive().with_guard(std::sync::Arc::new(DenyEverything("nope")));
-    // Discover is low risk and auto-allowed by every policy.
-    assert!(
-        g.authorize(Action::Discover).await.is_err(),
-        "a guard must be able to deny an action the policy allows"
-    );
-}
-
-#[tokio::test]
-async fn a_guard_outranks_an_approval_that_was_granted() {
-    // The monotonicity property: the gate said yes, and it does not matter.
-    let g = Guardrails::new(GuardrailPolicy::default(), std::sync::Arc::new(AutoApprove))
-        .with_guard(std::sync::Arc::new(DenyEverything("denied after approval")));
-    let outcome = g.authorize(run_fuzzer()).await;
-    assert!(
-        outcome.is_err(),
-        "an approved action must still be deniable by a guard"
-    );
-    assert!(outcome
-        .unwrap_err()
-        .to_string()
-        .contains("denied after approval"));
-}
-
-#[tokio::test]
-async fn guard_registration_order_cannot_turn_a_denial_into_permission() {
-    let deny_first = Guardrails::permissive()
-        .with_guard(std::sync::Arc::new(DenyEverything("denied")))
-        .with_guard(std::sync::Arc::new(Abstain));
-    let deny_last = Guardrails::permissive()
-        .with_guard(std::sync::Arc::new(Abstain))
-        .with_guard(std::sync::Arc::new(DenyEverything("denied")));
-
-    assert!(deny_first.authorize(Action::Discover).await.is_err());
-    assert!(
-        deny_last.authorize(Action::Discover).await.is_err(),
-        "an abstaining guard registered first must not absorb a later denial"
-    );
-}
-
-#[tokio::test]
-async fn an_advisor_can_require_approval_the_policy_would_have_skipped() {
-    // Permissive policy auto-allows Discover. An advisor asks for consent, and
-    // the gate declines, so the action is denied: the advisor tightened.
-    let g = Guardrails::new(GuardrailPolicy::permissive(), std::sync::Arc::new(DenyAll))
-        .with_advisor(std::sync::Arc::new(AlwaysAsk));
-    assert!(
-        g.authorize(Action::Discover).await.is_err(),
-        "an advisor must be able to add a prompt the policy would have skipped"
-    );
-}
-
-#[tokio::test]
-async fn an_advisor_cannot_loosen_a_policy_denial() {
-    // The advisor's only vocabulary is "abstain" or "ask", so there is no way
-    // to express permission; a Critical action stays denied.
-    let g = Guardrails::new(GuardrailPolicy::default(), std::sync::Arc::new(AutoApprove))
-        .with_advisor(std::sync::Arc::new(AlwaysAsk));
-    assert!(
-        g.authorize(Action::ShellExec {
-            command: "id".to_owned(),
-        })
-        .await
-        .is_err(),
-        "no advice may re-permit a policy denial"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Disarm on recovery
-// ---------------------------------------------------------------------------
-
-fn armed_guardrails(state: &hf_core::armed::ArmedState) -> Guardrails {
-    Guardrails::new(
-        GuardrailPolicy::permissive(),
-        std::sync::Arc::new(AutoApprove),
-    )
-    .with_guard(std::sync::Arc::new(hf_guardrails::DisarmedGuard::new(
-        state.clone(),
-    )))
-}
-
-#[tokio::test]
-async fn a_disarmed_process_may_not_run_a_fuzzer() {
-    let state = hf_core::armed::ArmedState::new();
-    let g = armed_guardrails(&state);
-    // Permissive policy, auto-approving gate: the only thing standing between
-    // a restored campaign and execution is the armed state.
-    assert!(
-        g.authorize(run_fuzzer()).await.is_err(),
-        "a fresh process must not resume a campaign without being armed"
-    );
-}
-
-#[tokio::test]
-async fn a_disarmed_process_may_still_inspect() {
-    let state = hf_core::armed::ArmedState::new();
-    let g = armed_guardrails(&state);
-    // Restoring what the system was doing is the point; only acting is gated.
-    assert!(g.authorize(Action::Discover).await.is_ok());
-    assert!(g.authorize(Action::Triage).await.is_ok());
-}
-
-#[tokio::test]
-async fn arming_lets_the_restored_campaign_proceed() {
-    let state = hf_core::armed::ArmedState::new();
-    let g = armed_guardrails(&state);
-    state.arm();
-    assert!(g.authorize(run_fuzzer()).await.is_ok());
-}
-
-#[tokio::test]
-async fn disarming_stops_a_campaign_that_was_previously_authorized() {
-    let state = hf_core::armed::ArmedState::new();
-    let g = armed_guardrails(&state);
-    state.arm();
-    assert!(g.authorize(run_fuzzer()).await.is_ok());
-    state.disarm();
-    assert!(
-        g.authorize(run_fuzzer()).await.is_err(),
-        "withdrawing authorization must take effect immediately"
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -595,4 +417,118 @@ async fn from_env_with_gate_uses_the_given_gate_unless_permissive() {
         "HF_GUARDRAILS=permissive must keep auto-approving past a denying gate"
     );
     std::env::remove_var("HF_GUARDRAILS");
+}
+
+/// The label is what a person reads in an approval prompt and the audit log,
+/// so it names the operation and carries the detail that sets one request
+/// apart from another.
+#[test]
+fn every_label_names_its_operation_and_carries_its_detail() {
+    let labels = [
+        (Action::Discover, "discover targets"),
+        (Action::DraftHarness, "draft harness"),
+        (Action::Triage, "triage crash artifacts"),
+        (Action::CorpusOp, "corpus operation"),
+        (Action::Chat, "chat turn"),
+        (
+            Action::WriteHostFile {
+                path: "out/report.md".to_owned(),
+            },
+            "write host file: out/report.md",
+        ),
+        (
+            Action::AgentTool {
+                name: "grep".to_owned(),
+            },
+            "agent tool: grep",
+        ),
+        (
+            Action::AutomotiveVirtualCan {
+                protocol: "uds".to_owned(),
+                duration_secs: 30,
+                simulator_sha256: Some("ab12".to_owned()),
+            },
+            "automotive virtual CAN uds for 30s with simulator program sha256:ab12",
+        ),
+    ];
+    for (action, label) in labels {
+        assert_eq!(action.label(), label);
+    }
+}
+
+/// A refusal reaches the service as a validation error that still says why.
+#[tokio::test]
+async fn a_refusal_becomes_a_validation_error_that_keeps_its_reason() {
+    let guardrails = Guardrails::new(GuardrailPolicy::default(), std::sync::Arc::new(DenyAll));
+
+    let refusal = guardrails
+        .authorize(run_fuzzer())
+        .await
+        .expect_err("the gate declines");
+    let reason = refusal.to_string();
+    let classified: hf_core::error::ClassifiedError = refusal.into();
+
+    assert!(matches!(
+        &classified,
+        hf_core::error::ClassifiedError::Validation(message) if *message == reason
+    ));
+}
+
+/// `require_approval` asks the gate even for an action the policy would let
+/// through, and the gate handed back is the one that was installed.
+#[tokio::test]
+async fn consent_can_be_required_for_an_action_the_policy_allows() {
+    let declining = Guardrails::new(GuardrailPolicy::permissive(), std::sync::Arc::new(DenyAll));
+    let approving = Guardrails::new(
+        GuardrailPolicy::permissive(),
+        std::sync::Arc::new(AutoApprove),
+    );
+
+    assert!(declining.authorize(Action::Discover).await.is_ok());
+    assert!(
+        !declining
+            .require_approval(&Action::Discover, "manual mode")
+            .await
+    );
+    assert!(
+        approving
+            .require_approval(&Action::Discover, "manual mode")
+            .await
+    );
+    assert!(
+        !declining
+            .approval_gate()
+            .request_approval(&Action::Discover, "manual mode")
+            .await
+    );
+}
+
+/// The pattern names are written to logs and events, so they stay fixed.
+#[test]
+fn loop_patterns_have_fixed_names() {
+    use hf_guardrails::LoopPattern;
+
+    let names = [
+        LoopPattern::Repetition,
+        LoopPattern::Oscillation,
+        LoopPattern::RedundantToolCall,
+        LoopPattern::Drift,
+    ]
+    .map(LoopPattern::as_str);
+
+    assert_eq!(
+        names,
+        ["repetition", "oscillation", "redundant_tool_call", "drift"]
+    );
+}
+
+/// A guard built with the defaults reports nothing for distinct steps.
+#[test]
+fn a_default_loop_guard_passes_distinct_steps() {
+    use hf_guardrails::{LoopGuard, StepRecord};
+
+    let mut guard = LoopGuard::with_defaults();
+
+    assert!(guard.record(StepRecord::action("discover")).is_none());
+    assert!(guard.record(StepRecord::action("draft")).is_none());
 }

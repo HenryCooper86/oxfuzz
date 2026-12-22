@@ -40,7 +40,7 @@ The desktop assistant asks through an interactive dialog. In desktop workflow
 tools, an explicit execution or publication button supplies consent for that
 operation on the selected inputs. Smoke qualification and campaign promotion
 remain separate approvals. The command uses a temporary, action-scoped approval
-gate; the configured policy, advisors, and deny guards still apply. It does not
+gate; the configured policy still applies. It does not
 grant consent to the startup container, background work, or unrelated actions.
 Opening a view or expanding a call tree does not supply execution consent.
 

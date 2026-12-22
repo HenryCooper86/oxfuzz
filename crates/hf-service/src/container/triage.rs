@@ -2694,9 +2694,9 @@ fn persistent_replay_command(binary: &str, input: &str) -> Vec<String> {
 /// Without a libFuzzer driver nothing handles `SIGABRT`, so a target that calls
 /// `abort` would end without a stack to classify.
 fn persistent_replay_env() -> std::collections::HashMap<String, String> {
-    ["ASAN_OPTIONS", "UBSAN_OPTIONS", "MSAN_OPTIONS"]
+    crate::repro::STDIN_REPLAY_ENV
         .into_iter()
-        .map(|name| (name.to_owned(), "handle_abort=1".to_owned()))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect()
 }
 
@@ -2739,6 +2739,12 @@ impl CrashReplay {
         Ok(Self::of_source(
             std::fs::read_to_string(source).ok().as_deref(),
         ))
+    }
+
+    /// Whether the harness reads its input from standard input outside its
+    /// fuzzer, so a replay gives it the file there as well as by name.
+    pub(super) fn reads_standard_input(self) -> bool {
+        self.persistent
     }
 
     pub(super) fn command(self, binary: &str, input: &str) -> Vec<String> {

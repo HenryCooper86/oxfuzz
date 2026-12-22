@@ -38,14 +38,62 @@ pub struct ReproManifest {
     pub crash_summary: String,
     pub stack_signature: String,
     pub minimized: bool,
+    /// How the crash input is fed to the built program.
+    pub replay: ReproReplay,
+}
+
+/// The environment the service replays a harness that owns its input loop
+/// under: without a libFuzzer driver nothing handles `SIGABRT`, so a target
+/// that calls `abort` would end without a sanitizer report. The service's
+/// replay and the bundle's run line both read this list.
+pub(crate) const STDIN_REPLAY_ENV: [(&str, &str); 3] = [
+    ("ASAN_OPTIONS", "handle_abort=1"),
+    ("UBSAN_OPTIONS", "handle_abort=1"),
+    ("MSAN_OPTIONS", "handle_abort=1"),
+];
+
+/// How a bundle's run line feeds the crash input to the built program.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ReproReplay {
+    /// The input file is the program's first argument: a harness built around
+    /// `LLVMFuzzerTestOneInput`, whichever engine drives it.
+    #[default]
+    Argument,
+    /// The program owns its input loop (`__AFL_LOOP`, `__AFL_FUZZ_INIT`) and
+    /// reads standard input outside its fuzzer. The service replays it with
+    /// the file as both the argument and standard input, under
+    /// `STDIN_REPLAY_ENV`.
+    Stdin,
+    /// The exact text of the Reproduce block, for a language whose program is
+    /// not started as `./binary input` (see `repro_recipe`).
+    Steps(String),
 }
 
 impl ReproManifest {
-    /// The command that re-triggers the crash: a libFuzzer/AFL persistent binary
-    /// replays a single input passed as its first argument.
+    /// The command that re-triggers the crash.
+    ///
+    /// A libFuzzer-style binary replays a single input passed as its first
+    /// argument. A harness that owns its input loop is given the input on
+    /// standard input as well, with the environment the service replays it
+    /// under. A managed language prints its own steps.
     #[must_use]
     pub fn run_command(&self) -> String {
-        format!("./{} {}", self.binary_name, self.input_filename)
+        let plain = format!("./{} {}", self.binary_name, self.input_filename);
+        match &self.replay {
+            ReproReplay::Argument => plain,
+            ReproReplay::Stdin => {
+                let environment: Vec<String> = STDIN_REPLAY_ENV
+                    .iter()
+                    .map(|(name, value)| format!("{name}={value}"))
+                    .collect();
+                format!(
+                    "{} {plain} < {}",
+                    environment.join(" "),
+                    self.input_filename
+                )
+            }
+            ReproReplay::Steps(steps) => steps.trim_end().to_owned(),
+        }
     }
 }
 
@@ -76,11 +124,36 @@ pub fn render_repro_manifest(manifest: &ReproManifest) -> String {
     } else {
         format!("`{}`", manifest.stack_signature)
     };
+    let (intro, closing) = match &manifest.replay {
+        ReproReplay::Steps(_) => (
+            "Reproducer for a crash found by oxfuzz. It needs no oxfuzz \
+             install, but it carries only the harness and the crash input: \
+             the project's own source and dependencies are not in it. The \
+             Build section says what to set up.",
+            format!(
+                "The steps above use `{harness}` and `{input}` from this \
+                 bundle; running them re-triggers the crash.\n",
+                harness = manifest.harness_filename,
+                input = manifest.input_filename,
+            ),
+        ),
+        _ => (
+            "Self-contained reproducer for a crash found by oxfuzz. It needs only \
+             the target's toolchain -- no oxfuzz install.",
+            format!(
+                "The build compiles `{harness}` together with the project sources \
+                 included above into `{binary}`; running it on `{input}` re-triggers \
+                 the crash under the sanitizer above.\n",
+                harness = manifest.harness_filename,
+                binary = manifest.binary_name,
+                input = manifest.input_filename,
+            ),
+        ),
+    };
     format!(
         "# Reproduction bundle: {target}\n\
          \n\
-         Self-contained reproducer for a crash found by oxfuzz. It needs only \
-         the target's toolchain -- no oxfuzz install.\n\
+         {intro}\n\
          \n\
          ## Finding\n\
          - Project: `{project}`\n\
@@ -99,9 +172,7 @@ pub fn render_repro_manifest(manifest: &ReproManifest) -> String {
          ```sh\n{run}\n```\n\
          \n\
          {sources_note}\n\
-         The build compiles `{harness}` together with the project sources \
-         included above into `{binary}`; running it on `{input}` re-triggers \
-         the crash under the sanitizer above.\n",
+         {closing}",
         target = manifest.target,
         project = manifest.project,
         language = manifest.language,
@@ -114,8 +185,8 @@ pub fn render_repro_manifest(manifest: &ReproManifest) -> String {
         input_state = input_state,
         build = manifest.build_command,
         run = manifest.run_command(),
-        harness = manifest.harness_filename,
-        binary = manifest.binary_name,
+        intro = intro,
+        closing = closing,
         sources_note = sources_note(manifest),
     )
 }
@@ -196,6 +267,7 @@ mod tests {
             minimized: true,
             bundled_sources: vec!["parse.c".to_owned(), "src/util.c".to_owned()],
             omitted_sources: 0,
+            replay: ReproReplay::Argument,
         }
     }
 
@@ -304,5 +376,81 @@ mod tests {
             md.contains("3 further translation unit(s) were omitted"),
             "the shortfall must be stated: {md}"
         );
+    }
+
+    /// The C and C++ bundle read this way before replays differed; it stays
+    /// as it was, word for word.
+    #[test]
+    fn a_libfuzzer_bundle_renders_as_it_always_did() {
+        let expected = "# Reproduction bundle: parse_header\n\
+             \n\
+             Self-contained reproducer for a crash found by oxfuzz. It needs only the \
+             target's toolchain -- no oxfuzz install.\n\
+             \n\
+             ## Finding\n\
+             - Project: `/src/libfoo`\n\
+             - Target: `parse_header` (C)\n\
+             - Engine: libfuzzer\n\
+             - Sanitizer: address\n\
+             - Crash kind: Asan\n\
+             - Stack signature: `abc123`\n\
+             - Summary: heap-buffer-overflow\n\
+             - Input: `crash_input` (minimized)\n\
+             \n\
+             ## Build\n\
+             ```sh\n\
+             clang -g -O1 -fsanitize=address,fuzzer harness.c -o fuzz_bin\n\
+             ```\n\
+             \n\
+             ## Reproduce\n\
+             ```sh\n\
+             ./fuzz_bin crash_input\n\
+             ```\n\
+             \n\
+             ## Sources\n\
+             \n\
+             - `parse.c`\n\
+             - `src/util.c`\n\
+             \n\
+             The build compiles `harness.c` together with the project sources included \
+             above into `fuzz_bin`; running it on `crash_input` re-triggers the crash \
+             under the sanitizer above.\n";
+        assert_eq!(render_repro_manifest(&sample()), expected);
+    }
+
+    /// A harness that owns its loop reads standard input: the line is the
+    /// service's own replay, `sh -c 'exec "$0" "$1" < "$1"'` with the abort
+    /// handling the service sets.
+    #[test]
+    fn a_loop_owning_harness_is_replayed_on_standard_input() {
+        let mut manifest = sample();
+        manifest.replay = ReproReplay::Stdin;
+        assert_eq!(
+            manifest.run_command(),
+            "ASAN_OPTIONS=handle_abort=1 UBSAN_OPTIONS=handle_abort=1 \
+             MSAN_OPTIONS=handle_abort=1 ./fuzz_bin crash_input < crash_input"
+        );
+        assert!(render_repro_manifest(&manifest).contains(&manifest.run_command()));
+    }
+
+    #[test]
+    fn a_managed_language_prints_its_own_steps_and_no_compiler_claim() {
+        let mut manifest = sample();
+        manifest.language = "Python".to_owned();
+        manifest.build_command = "# Install atheris.\npip install atheris".to_owned();
+        manifest.replay = ReproReplay::Steps("python3 -I harness.py crash_input\n".to_owned());
+        manifest.bundled_sources = Vec::new();
+        let md = render_repro_manifest(&manifest);
+        assert!(
+            md.contains("```sh\npython3 -I harness.py crash_input\n```"),
+            "{md}"
+        );
+        assert!(
+            md.contains("the project's own source and dependencies are not in it"),
+            "{md}"
+        );
+        assert!(!md.contains("Self-contained"), "{md}");
+        assert!(!md.contains("compiles `harness.c`"), "{md}");
+        assert!(!md.contains("./fuzz_bin crash_input"), "{md}");
     }
 }
