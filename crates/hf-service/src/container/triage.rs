@@ -1257,7 +1257,9 @@ impl ServiceContainer {
             &mut std::io::Read::take(report, hf_crash::MAX_SANITIZER_REPORT_BYTES as u64),
             &mut text,
         )?;
-        Ok(Some(String::from_utf8_lossy(&text).into_owned()))
+        Ok(Some(honggfuzz_report_trace(
+            String::from_utf8_lossy(&text).into_owned(),
+        )))
     }
 
     /// Run CASR over the crash dir in the sandbox, returning one `Crash` per
@@ -2822,7 +2824,7 @@ impl CrashReplay {
 
     /// Whether the harness reads its input from standard input outside its
     /// fuzzer, so a replay gives it the file there as well as by name.
-    pub(super) fn reads_standard_input(self) -> bool {
+    pub(crate) fn reads_standard_input(self) -> bool {
         self.feed() == ReplayFeed::StandardInput
     }
 
@@ -2874,7 +2876,7 @@ impl CrashReplay {
 
     /// The environment of the replay. honggfuzz sets the sanitizer options of
     /// the process it runs, so a replay through it adds none.
-    pub(super) fn env(self) -> std::collections::HashMap<String, String> {
+    pub(crate) fn env(self) -> std::collections::HashMap<String, String> {
         if self.reads_standard_input() {
             persistent_replay_env()
         } else {
@@ -2959,6 +2961,25 @@ fn regression_summary(trace: &str) -> String {
         .chars()
         .take(200)
         .collect()
+}
+
+/// The trace of a replay through honggfuzz, from the report it wrote.
+///
+/// honggfuzz writes the report only for a crash. For a plain signal its one
+/// sign of the fault is the `SIGNAL:` line, and the fault check knows only
+/// `SIGSEGV` and `SIGABRT` by name: a `SIGFPE`, `SIGILL`, `SIGBUS` or
+/// `SIGTRAP` report read as an input that no longer crashes. Such a report
+/// gets the line the loop replay prints for the same case
+/// (`hf_engine::honggfuzz::LOOP_REPLAY_SIGNAL_NOTE`). A report the fault check
+/// reads, and the absence of one, are passed on unchanged.
+fn honggfuzz_report_trace(report: String) -> String {
+    if report.trim().is_empty() || hf_crash::looks_like_crash(&report) {
+        return report;
+    }
+    format!(
+        "{}\n{report}",
+        hf_engine::honggfuzz::LOOP_REPLAY_SIGNAL_NOTE
+    )
 }
 
 fn replay_reports_a_fault(log: &str, input: &Path) -> bool {
@@ -3673,10 +3694,15 @@ fn coverage_unmeasured(harness: &hf_core::harness::Harness) -> Option<String> {
         TargetLanguage::C | TargetLanguage::Cpp => {
             // The coverage build links the libFuzzer driver, which a harness
             // with its own `main` and input loop cannot take.
-            return hf_harness::persistent::is_persistent_source(&harness.source).then(|| {
+            let owned_loop = if harness.engine == EngineKind::Honggfuzz {
+                "honggfuzz's `HF_ITER`"
+            } else {
+                "AFL++ persistent mode"
+            };
+            return hf_harness::persistent::owns_input_loop(&harness.source).then(|| {
                 format!(
                     "source coverage is measured through a libFuzzer entry point; this harness \
-                     owns its input loop (AFL++ persistent mode) and has no coverage build, so \
+                     owns its input loop ({owned_loop}) and has no coverage build, so \
                      its coverage is the edge count {engine} reports in each run summary"
                 )
             });
@@ -3764,6 +3790,37 @@ mod coverage_unmeasured_tests {
             "the reason is given exactly where no coverage build exists"
         );
     }
+
+    /// A project's own honggfuzz harness that calls `HF_ITER` has no coverage
+    /// build either. Without a reason the report advised compiling a harness
+    /// and approving a run, which cannot help.
+    #[test]
+    fn a_harness_that_owns_its_honggfuzz_loop_says_why_it_has_no_source_coverage() {
+        let source = "extern void HF_ITER(const unsigned char **b, unsigned long *n);\n\
+            int main(void) { for (;;) { const unsigned char *b; unsigned long n; HF_ITER(&b, &n); } }\n";
+        let owns_loop = harness(TargetLanguage::C, EngineKind::Honggfuzz, source);
+        let why = super::coverage_unmeasured(&owns_loop).unwrap();
+        assert!(why.contains("owns its input loop"), "{why}");
+        assert!(why.contains("`HF_ITER`"), "{why}");
+        assert!(!why.contains("AFL++"), "{why}");
+        assert!(why.contains("honggfuzz reports"), "{why}");
+        assert!(
+            hf_harness::generator::coverage_build_script(
+                &owns_loop,
+                std::path::Path::new("/nonexistent"),
+                "fuzz_cov"
+            )
+            .is_none(),
+            "the reason is given exactly where no coverage build exists"
+        );
+        // A harness the libFuzzer driver runs is measured under honggfuzz.
+        let driven = harness(
+            TargetLanguage::C,
+            EngineKind::Honggfuzz,
+            "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }",
+        );
+        assert!(super::coverage_unmeasured(&driven).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -3800,6 +3857,48 @@ mod regression_summary_tests {
             " !ERROR: If 32bit fuzz target in aarch64 system, try ARM 32bit build",
         );
         assert_eq!(super::regression_summary(&report), "SIGNAL: SIGSEGV (11)");
+    }
+
+    /// honggfuzz writes its report only for a crash, and for a plain signal
+    /// the report's one sign of it is the `SIGNAL:` line (measured
+    /// 2026-12-22, fuzz-sandbox 0.2.4, `raise(SIGFPE)` in a build without a
+    /// sanitizer). The fault check knows `SIGSEGV` and `SIGABRT` by name and
+    /// read every other one as an input that no longer crashes.
+    #[test]
+    fn a_report_for_a_plain_signal_reads_as_a_fault() {
+        let input = std::path::Path::new("/work/runs/r/out/SIGFPE.PC.0.STACK.0.fuzz");
+        for signal in ["SIGFPE (8)", "SIGILL (4)", "SIGBUS (7)", "SIGTRAP (5)"] {
+            let report = honggfuzz_report(
+                "",
+                signal,
+                " !ERROR: If 32bit fuzz target in aarch64 system, try ARM 32bit build",
+            );
+            assert!(
+                !super::replay_reports_a_fault(&report, input),
+                "the report by itself names no marker for {signal}"
+            );
+            let trace = super::honggfuzz_report_trace(report);
+            assert!(super::replay_reports_a_fault(&trace, input), "{signal}");
+            assert_eq!(
+                super::regression_summary(&trace),
+                format!("SIGNAL: {signal}"),
+                "the summary still names the signal"
+            );
+        }
+    }
+
+    /// A report the fault check already reads is passed on as it is, and no
+    /// report stays the empty trace of an input that did not crash.
+    #[test]
+    fn a_report_with_a_sanitizer_verdict_and_an_absent_report_are_unchanged() {
+        let report = honggfuzz_report(
+            "AddressSanitizer: stack-buffer-overflow on address 0xffff8e2004e0",
+            "SIGABRT (6)",
+            " <0x0000aaaabb4924f0> [func:output file:/work/targets/badcode1.c line:15 module:]",
+        );
+        assert_eq!(super::honggfuzz_report_trace(report.clone()), report);
+        assert_eq!(super::honggfuzz_report_trace(String::new()), "");
+        assert_eq!(super::honggfuzz_report_trace(" \n".to_owned()), " \n");
     }
 
     #[test]

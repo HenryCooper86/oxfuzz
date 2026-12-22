@@ -58,6 +58,17 @@ pub fn is_persistent_source(source: &str) -> bool {
     })
 }
 
+/// Whether the harness source owns its input loop and `main`: an AFL++
+/// persistent-mode harness ([`is_persistent_source`]), or a project's own
+/// harness that loops on AFL++'s or honggfuzz's (`HF_ITER`) macro
+/// (`hf_core::c_unit::persistent_engine`). Such a harness cannot link the
+/// libFuzzer driver, so it has no source-coverage build; the build and the
+/// reason given for its absence both read this.
+#[must_use]
+pub fn owns_input_loop(source: &str) -> bool {
+    is_persistent_source(source) || hf_core::c_unit::persistent_engine(source).is_some()
+}
+
 /// Whether `line` calls `name` as a macro: the token preceded by a
 /// non-identifier byte and followed by `(`.
 pub(crate) fn line_calls_macro(line: &str, name: &str) -> bool {

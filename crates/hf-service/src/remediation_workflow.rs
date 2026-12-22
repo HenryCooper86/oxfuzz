@@ -819,20 +819,23 @@ fn replay_outcome(
 /// The command that replays `input` (the file `input_host` as the sandbox
 /// sees it) on `binary`, a build of `harness`.
 ///
-/// A binary is started with the input as its argument. A harness that owns
-/// its honggfuzz loop (`HF_ITER`) takes no input that way, so it is replayed
-/// through honggfuzz: exit 1 with the fault printed for a crash, 0 for none,
-/// and 125, which [`SANDBOX_FAILURE_EXIT_CODES`] holds, when the replay did
-/// not run.
+/// A binary built around `LLVMFuzzerTestOneInput` is started with the input
+/// as its argument. A harness that owns its input loop is fed the way the
+/// service's other replays feed it (`CrashReplay`): one that owns an AFL++
+/// loop reads standard input outside AFL++, so it gets the file there as well
+/// as by name; one that owns its honggfuzz loop (`HF_ITER`) takes no input by
+/// itself and is replayed through honggfuzz, which exits 1 with the fault
+/// printed for a crash, 0 for none, and 125, which
+/// [`SANDBOX_FAILURE_EXIT_CODES`] holds, when the replay did not run.
 fn replay_command(
     harness: &Harness,
     binary: String,
     input: String,
     input_host: &Path,
 ) -> Vec<String> {
-    let replay =
-        crate::container::CrashReplay::of_source(Some(&harness.source)).built_under(harness.engine);
-    if replay.runs_by_itself() {
+    let replay = harness_replay(harness);
+    // Neither loop: a harness built around `LLVMFuzzerTestOneInput`.
+    if replay.runs_by_itself() && !replay.reads_standard_input() {
         vec![binary, input]
     } else {
         replay.command(
@@ -840,6 +843,26 @@ fn replay_command(
             &input,
             crate::container::replay_input_len(input_host),
         )
+    }
+}
+
+/// How the crash inputs of `harness` are replayed.
+fn harness_replay(harness: &Harness) -> crate::container::CrashReplay {
+    crate::container::CrashReplay::of_source(Some(&harness.source)).built_under(harness.engine)
+}
+
+/// The environment a replay of `harness` runs under: the sanitizer options
+/// that report an `abort` for a harness that reads standard input, and
+/// nothing otherwise.
+fn replay_env(harness: &Harness) -> HashMap<String, String> {
+    harness_replay(harness).env()
+}
+
+/// The limits of one replay of `harness`.
+fn replay_limits(harness: &Harness, spec: &RemediationVerificationSpec) -> ResourceLimits {
+    ResourceLimits {
+        env: replay_env(harness),
+        ..resource_limits(spec, spec.replay_timeout_secs)
     }
 }
 
@@ -1170,7 +1193,7 @@ async fn stage_original_replay(
                 &context.reproducer,
             ),
             &context.run_root,
-            &resource_limits(spec, spec.replay_timeout_secs),
+            &replay_limits(&context.harness, spec),
             opts,
         )
         .await
@@ -1348,7 +1371,7 @@ async fn stage_patched_replay(
                 &context.reproducer,
             ),
             &context.build_dir,
-            &resource_limits(spec, spec.replay_timeout_secs),
+            &replay_limits(&context.harness, spec),
             &with_read_only_mounts(opts, &[(&context.run_root, SANDBOX_EVIDENCE)]),
         )
         .await
@@ -1401,7 +1424,7 @@ async fn stage_regression(
             .run_command_opts(
                 &replay_command(&context.harness, patched_binary.clone(), input, entry),
                 &context.build_dir,
-                &resource_limits(spec, spec.replay_timeout_secs),
+                &replay_limits(&context.harness, spec),
                 &opts,
             )
             .await
@@ -1875,19 +1898,19 @@ mod follow_up_tests {
             ),
             hf_engine::honggfuzz::build_loop_replay_command("/work/fuzz", "/work/in", None, 71)
         );
-        for (engine, source) in [
-            (
-                EngineKind::Honggfuzz,
-                "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }",
-            ),
-            (
-                EngineKind::AflPlusPlus,
-                "int main(void) { while (__AFL_LOOP(1000)) {} return 0; }",
-            ),
+        assert!(replay_env(&owns_loop).is_empty());
+        for engine in [
+            EngineKind::Honggfuzz,
+            EngineKind::AflPlusPlus,
+            EngineKind::LibFuzzer,
         ] {
+            let driven = harness(
+                engine,
+                "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }",
+            );
             assert_eq!(
                 replay_command(
-                    &harness(engine, source),
+                    &driven,
                     "/work/fuzz".to_owned(),
                     "/work/in".to_owned(),
                     &input
@@ -1895,12 +1918,57 @@ mod follow_up_tests {
                 ["/work/fuzz", "/work/in"],
                 "{engine:?}"
             );
+            assert!(replay_env(&driven).is_empty(), "{engine:?}");
         }
         // The status of a replay that did not run is one the outcome already
         // reads as the sandbox failing, never as a clean replay.
         assert!(
             SANDBOX_FAILURE_EXIT_CODES.contains(&hf_engine::honggfuzz::LOOP_REPLAY_NOT_RUN_EXIT)
         );
+    }
+
+    /// A harness that owns its AFL++ loop reads standard input outside AFL++.
+    /// Started as `[binary, input]`, a project's own such harness reads
+    /// nothing and exits 0 (measured 2026-12-22, fuzz-sandbox 0.2.4), so the
+    /// original replay could not reproduce. It is fed the way the service's
+    /// other replays feed it: by name and on standard input, with a sanitizer
+    /// report for an `abort`.
+    #[test]
+    fn an_afl_loop_harness_is_verified_on_standard_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("reproducer");
+        std::fs::write(&input, b"crash").unwrap();
+        let owns_loop = harness(
+            EngineKind::AflPlusPlus,
+            "int main(void) { while (__AFL_LOOP(1000)) {} return 0; }",
+        );
+        assert_eq!(
+            replay_command(
+                &owns_loop,
+                "/work/fuzz".to_owned(),
+                "/work/in".to_owned(),
+                &input
+            ),
+            [
+                "sh",
+                "-c",
+                "exec \"$0\" \"$1\" < \"$1\"",
+                "/work/fuzz",
+                "/work/in"
+            ]
+        );
+        let env = replay_env(&owns_loop);
+        for sanitizer in ["ASAN_OPTIONS", "UBSAN_OPTIONS", "MSAN_OPTIONS"] {
+            assert_eq!(
+                env.get(sanitizer).map(String::as_str),
+                Some("handle_abort=1")
+            );
+        }
+        let spec = spec(EngineKind::AflPlusPlus);
+        let limits = replay_limits(&owns_loop, &spec);
+        assert_eq!(limits.env, env);
+        assert_eq!(limits.max_duration_secs, spec.replay_timeout_secs);
+        assert_eq!(limits.max_mem_mb, spec.max_mem_mb);
     }
 
     fn harness(engine: EngineKind, source: &str) -> Harness {

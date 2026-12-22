@@ -70,6 +70,19 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- Fix verification reproduces a crash of a project's own harness that owns
+  its AFL++ loop. It started the program with the crash input as its argument
+  only; such a program reads standard input, so the original replay found
+  nothing and the verification ended inconclusive.
+- A regression check of a honggfuzz run lists an input that still ends in
+  `SIGFPE`, `SIGILL`, `SIGBUS` or `SIGTRAP` in a build without a sanitizer as
+  still crashing. It was listed as no longer crashing.
+- A coverage read of a project's own honggfuzz harness that owns its loop
+  (`HF_ITER`) no longer runs a build that cannot link; such a harness has no
+  source-coverage build, like one that owns its AFL++ loop. The coverage
+  report says so and points to the edge count honggfuzz reports in each run
+  summary, where it advised compiling a harness and approving a run.
+
 - Crashes of a project's own honggfuzz harness that owns its loop (`HF_ITER`)
   are replayed under honggfuzz. Such a program reads nothing when it is
   started by itself, so the replays the service ran on it (the triage scan, a

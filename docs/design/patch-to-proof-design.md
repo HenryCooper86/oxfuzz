@@ -15,7 +15,7 @@ libFuzzer harnesses of C and C++ targets. Syzkaller verification remains
 unavailable because its kernel build, VM reset, and reproducer requirements
 need a separate typed workflow. Go native, Atheris, Jazzer, and Jazzer.js
 findings are unavailable too: the stages rebuild a C or C++ harness and replay
-the reproducer as a program argument, and each of those runtimes needs its own
+the reproducer on that program, and each of those runtimes needs its own
 build, replay, and finding detection. A draft for an unsupported engine is
 refused before it is persisted, with the engine named. An AFL++ or libFuzzer
 finding must be minimized first; honggfuzz has no minimizer in the sandbox, so
@@ -100,7 +100,13 @@ After durable approval and guardrail authorization, the service performs these
 steps through `hf-runtime` with the pinned image and no network access:
 
 1. **Original replay** -- execute the exact retained original binary with the
-   exact reproducer of the binding. Only an observed crash counts as
+   exact reproducer of the binding. A harness built around
+   `LLVMFuzzerTestOneInput` gets the reproducer as its argument. A harness
+   that owns its input loop is fed as every other replay of the service feeds
+   it (`crash-triage-design.md`): an AFL++ loop gets the reproducer by name
+   and on standard input with `handle_abort=1`, and an `HF_ITER` loop is
+   replayed through honggfuzz. The patched and retained-corpus replays feed
+   the patched binary the same way. Only an observed crash counts as
    reproduction: a sanitizer or engine fault report, or an exit by a fault
    signal (SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGTRAP). A SIGKILL
    (exit 137) counts only when the finding is itself a kill at the sandbox
