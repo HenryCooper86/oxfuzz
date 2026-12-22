@@ -281,13 +281,78 @@ pub fn replay_iterations(input_len: u64) -> u64 {
 /// The replay timeout in seconds when the run recorded none.
 pub const REPLAY_DEFAULT_TIMEOUT_SECS: u64 = 5;
 
+/// The exit status of [`build_loop_replay_command`] when the replay did not
+/// run: the input could not be staged, or honggfuzz itself failed. It tells
+/// that apart from a crash (1) and from an input that no longer crashes (0).
+pub const LOOP_REPLAY_NOT_RUN_EXIT: i32 = 125;
+
+/// The line [`build_loop_replay_command`] prints above honggfuzz's own report,
+/// which it prints when no sanitizer reported the crash. That report names a
+/// plain signal only on its `SIGNAL:` line, and a reader that looks for a
+/// fault in the text would miss a `SIGFPE`, `SIGILL` or `SIGBUS` there.
+pub const LOOP_REPLAY_SIGNAL_NOTE: &str =
+    "honggfuzz recorded a crash without a sanitizer report (deadly signal); its report follows";
+
+/// One command that replays `input` on a harness that owns its honggfuzz loop
+/// (`HF_ITER`), and prints the fault.
+///
+/// Such a harness gets its input from honggfuzz alone: run by itself it stops
+/// in `HonggfuzzFetchData` before it reads anything, whatever it is given as
+/// an argument or on standard input. So the replay is the dry run of
+/// [`build_replay_args`], staged in a temporary directory inside the
+/// container, which leaves a read-only workspace untouched.
+///
+/// A crash prints the sanitizer's report (honggfuzz keeps it in its workspace
+/// as `HF.sanitizer.log.<pid>`), or [`LOOP_REPLAY_SIGNAL_NOTE`] and
+/// honggfuzz's own report when no sanitizer wrote one, and exits 1. An input that does not crash exits 0 and prints
+/// nothing. [`LOOP_REPLAY_NOT_RUN_EXIT`] means the replay did not run.
+///
+/// `binary` and `input` are passed as positional parameters, never as script
+/// text. `input_timeout` and `input_len` are as in [`build_replay_args`].
+#[must_use]
+pub fn build_loop_replay_command(
+    binary: &str,
+    input: &str,
+    input_timeout: Option<std::time::Duration>,
+    input_len: u64,
+) -> Vec<String> {
+    let honggfuzz = build_replay_args(
+        "\"$0\"",
+        "\"$d/in\"",
+        "\"$d/out\"",
+        input_timeout,
+        input_len,
+    )
+    .join(" ");
+    let not_run = LOOP_REPLAY_NOT_RUN_EXIT;
+    let script = format!(
+        "d=$(mktemp -d) && mkdir \"$d/in\" \"$d/out\" && cp -- \"$1\" \"$d/in/input\" \
+         || exit {not_run}\n\
+         {honggfuzz} >\"$d/log\" 2>&1 || {{ cat \"$d/log\" >&2; exit {not_run}; }}\n\
+         cat /dev/shm/HF.sanitizer.log.* >&2 2>/dev/null && exit 1\n\
+         [ -s \"$d/out\"/HONGGFUZZ.REPORT.TXT ] || exit 0\n\
+         echo \"{LOOP_REPLAY_SIGNAL_NOTE}\" >&2\n\
+         cat \"$d/out\"/HONGGFUZZ.REPORT.TXT >&2\n\
+         exit 1"
+    );
+    vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        script,
+        binary.to_owned(),
+        input.to_owned(),
+    ]
+}
+
 /// The honggfuzz engine adapter. See [`build_run_args`] and the
 /// [`EngineAdapter`](crate::registry::EngineAdapter) impl in `registry`.
 pub struct Honggfuzz;
 
 #[cfg(test)]
 mod replay_args_tests {
-    use super::{build_replay_args, replay_iterations};
+    use super::{
+        build_loop_replay_command, build_replay_args, replay_iterations, LOOP_REPLAY_NOT_RUN_EXIT,
+    };
 
     #[test]
     fn a_replay_runs_the_input_once_without_mutating_it() {
@@ -368,5 +433,54 @@ mod replay_args_tests {
             .position(|a| a == "--iterations")
             .expect("--iterations");
         assert_eq!(args[at + 1], "6");
+    }
+
+    #[test]
+    fn a_loop_replay_is_one_shell_command_that_takes_the_binary_and_input_as_parameters() {
+        let command = build_loop_replay_command("/work/fuzz bin", "/work/out/SIGSEGV;x", None, 71);
+        assert_eq!(command.len(), 5, "{command:?}");
+        assert_eq!(&command[..2], ["sh", "-c"]);
+        // The two paths are positional parameters, never script text: a name
+        // with a space or a shell character cannot change the script.
+        assert_eq!(&command[3..], ["/work/fuzz bin", "/work/out/SIGSEGV;x"]);
+        let script = &command[2];
+        assert!(!script.contains("/work/"), "{script}");
+        assert!(script.contains("cp -- \"$1\" \"$d/in/input\""), "{script}");
+        assert!(script.contains("-- \"$0\""), "{script}");
+    }
+
+    #[test]
+    fn a_loop_replay_runs_the_same_dry_run_as_a_replay_through_honggfuzz() {
+        let timeout = Some(std::time::Duration::from_millis(2500));
+        let script = build_loop_replay_command("/work/fuzz", "/work/in", timeout, 71)[2].clone();
+        let through = build_replay_args("\"$0\"", "\"$d/in\"", "\"$d/out\"", timeout, 71).join(" ");
+        assert!(script.contains(&through), "{through} missing from {script}");
+        for expected in ["--iterations 6", "--timeout 3", "--mutations_per_run 0"] {
+            assert!(
+                script.contains(expected),
+                "{expected} missing from {script}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_loop_replay_prints_the_fault_and_tells_a_crash_from_a_replay_that_did_not_run() {
+        let script = build_loop_replay_command("/work/fuzz", "/work/in", None, 4)[2].clone();
+        // The sanitizer's own report first, honggfuzz's report without one.
+        let sanitizer = script
+            .find("cat /dev/shm/HF.sanitizer.log.* >&2")
+            .expect("sanitizer log");
+        let report = script
+            .find("cat \"$d/out\"/HONGGFUZZ.REPORT.TXT >&2")
+            .expect("report");
+        assert!(sanitizer < report, "{script}");
+        assert_eq!(
+            script
+                .matches(&format!("exit {LOOP_REPLAY_NOT_RUN_EXIT}"))
+                .count(),
+            2,
+            "staging and honggfuzz itself each have a way out: {script}"
+        );
+        assert!(script.trim_end().ends_with("exit 1"), "{script}");
     }
 }
