@@ -3694,10 +3694,15 @@ fn coverage_unmeasured(harness: &hf_core::harness::Harness) -> Option<String> {
         TargetLanguage::C | TargetLanguage::Cpp => {
             // The coverage build links the libFuzzer driver, which a harness
             // with its own `main` and input loop cannot take.
-            return hf_harness::persistent::is_persistent_source(&harness.source).then(|| {
+            let owned_loop = if harness.engine == EngineKind::Honggfuzz {
+                "honggfuzz's `HF_ITER`"
+            } else {
+                "AFL++ persistent mode"
+            };
+            return hf_harness::persistent::owns_input_loop(&harness.source).then(|| {
                 format!(
                     "source coverage is measured through a libFuzzer entry point; this harness \
-                     owns its input loop (AFL++ persistent mode) and has no coverage build, so \
+                     owns its input loop ({owned_loop}) and has no coverage build, so \
                      its coverage is the edge count {engine} reports in each run summary"
                 )
             });
@@ -3784,6 +3789,37 @@ mod coverage_unmeasured_tests {
             .is_none(),
             "the reason is given exactly where no coverage build exists"
         );
+    }
+
+    /// A project's own honggfuzz harness that calls `HF_ITER` has no coverage
+    /// build either. Without a reason the report advised compiling a harness
+    /// and approving a run, which cannot help.
+    #[test]
+    fn a_harness_that_owns_its_honggfuzz_loop_says_why_it_has_no_source_coverage() {
+        let source = "extern void HF_ITER(const unsigned char **b, unsigned long *n);\n\
+            int main(void) { for (;;) { const unsigned char *b; unsigned long n; HF_ITER(&b, &n); } }\n";
+        let owns_loop = harness(TargetLanguage::C, EngineKind::Honggfuzz, source);
+        let why = super::coverage_unmeasured(&owns_loop).unwrap();
+        assert!(why.contains("owns its input loop"), "{why}");
+        assert!(why.contains("`HF_ITER`"), "{why}");
+        assert!(!why.contains("AFL++"), "{why}");
+        assert!(why.contains("honggfuzz reports"), "{why}");
+        assert!(
+            hf_harness::generator::coverage_build_script(
+                &owns_loop,
+                std::path::Path::new("/nonexistent"),
+                "fuzz_cov"
+            )
+            .is_none(),
+            "the reason is given exactly where no coverage build exists"
+        );
+        // A harness the libFuzzer driver runs is measured under honggfuzz.
+        let driven = harness(
+            TargetLanguage::C,
+            EngineKind::Honggfuzz,
+            "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }",
+        );
+        assert!(super::coverage_unmeasured(&driven).is_none());
     }
 }
 
