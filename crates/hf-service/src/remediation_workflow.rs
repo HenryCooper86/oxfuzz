@@ -809,6 +809,15 @@ fn replay_outcome(
         code if SANDBOX_FAILURE_EXIT_CODES.contains(&code) => {
             ReplayOutcome::Unproven(Unproven::SandboxFailure)
         }
+        // The replay through honggfuzz says so itself when honggfuzz stopped
+        // the input at the per-input timeout: neither a crash nor a clean run.
+        hf_engine::honggfuzz::LOOP_REPLAY_TIMED_OUT_EXIT
+            if result
+                .stderr
+                .contains(hf_engine::honggfuzz::LOOP_REPLAY_TIMEOUT_NOTE) =>
+        {
+            ReplayOutcome::Unproven(Unproven::TimedOut)
+        }
         _ if reports_fault(result, input) => ReplayOutcome::Crashed,
         code if FAULT_SIGNAL_EXIT_CODES.contains(&code) => ReplayOutcome::Crashed,
         KILLED_EXIT_CODE if finding_is_memory_kill => ReplayOutcome::Crashed,
@@ -817,7 +826,7 @@ fn replay_outcome(
 }
 
 /// The command that replays `input` (the file `input_host` as the sandbox
-/// sees it) on `binary`, a build of `harness`.
+/// sees it) on a binary that `replay` describes.
 ///
 /// A binary built around `LLVMFuzzerTestOneInput` is started with the input
 /// as its argument. A harness that owns its input loop is fed the way the
@@ -825,15 +834,15 @@ fn replay_outcome(
 /// loop reads standard input outside AFL++, so it gets the file there as well
 /// as by name; one that owns its honggfuzz loop (`HF_ITER`) takes no input by
 /// itself and is replayed through honggfuzz, which exits 1 with the fault
-/// printed for a crash, 0 for none, and 125, which
-/// [`SANDBOX_FAILURE_EXIT_CODES`] holds, when the replay did not run.
+/// printed for a crash, 0 for none, 125, which
+/// [`SANDBOX_FAILURE_EXIT_CODES`] holds, when the replay did not run, and 124
+/// with a note when honggfuzz stopped the input at the per-input timeout.
 fn replay_command(
-    harness: &Harness,
+    replay: crate::container::CrashReplay,
     binary: String,
     input: String,
     input_host: &Path,
 ) -> Vec<String> {
-    let replay = harness_replay(harness);
     // Neither loop: a harness built around `LLVMFuzzerTestOneInput`.
     if replay.runs_by_itself() && !replay.reads_standard_input() {
         vec![binary, input]
@@ -846,22 +855,30 @@ fn replay_command(
     }
 }
 
-/// How the crash inputs of `harness` are replayed.
-fn harness_replay(harness: &Harness) -> crate::container::CrashReplay {
-    crate::container::CrashReplay::of_source(Some(&harness.source)).built_under(harness.engine)
+/// How the crash inputs of `harness` are replayed, for a binary the run
+/// configured as `run` fuzzed: under that run's per-input timeout, and
+/// without leak detection when the run fuzzed without it.
+fn harness_replay(
+    harness: &Harness,
+    run: Option<&hf_core::engine::FuzzRunConfig>,
+) -> crate::container::CrashReplay {
+    crate::container::CrashReplay::of_source(Some(&harness.source))
+        .built_under(harness.engine)
+        .fuzzed_with(run)
 }
 
-/// The environment a replay of `harness` runs under: the sanitizer options
-/// that report an `abort` for a harness that reads standard input, and
-/// nothing otherwise.
-fn replay_env(harness: &Harness) -> HashMap<String, String> {
-    harness_replay(harness).env()
-}
-
-/// The limits of one replay of `harness`.
-fn replay_limits(harness: &Harness, spec: &RemediationVerificationSpec) -> ResourceLimits {
+/// The limits of one replay, with the environment of `replay`
+/// (`CrashReplay::env`): the sanitizer options that report an `abort` for a
+/// harness that reads standard input, and leak detection off for a binary
+/// that was fuzzed without it. A patched target that leaks on every input
+/// would otherwise end its replay with a `LeakSanitizer` report and read as
+/// still crashing.
+fn replay_limits(
+    replay: crate::container::CrashReplay,
+    spec: &RemediationVerificationSpec,
+) -> ResourceLimits {
     ResourceLimits {
-        env: replay_env(harness),
+        env: replay.env(),
         ..resource_limits(spec, spec.replay_timeout_secs)
     }
 }
@@ -999,6 +1016,10 @@ fn sha256_bytes(bytes: &[u8]) -> String {
 struct VerificationContext {
     binding: RemediationBinding,
     harness: Harness,
+    /// How a replay feeds the harness's binary and what it runs under.
+    replay: crate::container::CrashReplay,
+    /// The configuration of the run that found the crash.
+    run: Option<hf_core::engine::FuzzRunConfig>,
     project_root: PathBuf,
     run_root: PathBuf,
     original_binary: PathBuf,
@@ -1087,6 +1108,8 @@ async fn load_verification_context(
     let artifact_root = target_workspace.join(&record.artifact_dir);
     Ok(VerificationContext {
         binding,
+        replay: harness_replay(&harness, Some(config)),
+        run: Some(config.clone()),
         harness,
         finding_is_memory_kill: is_memory_kill_finding(&crash.stack_signature),
         original_binary: run_root.join("input").join("harness"),
@@ -1187,13 +1210,13 @@ async fn stage_original_replay(
         .as_ref()
         .run_command_opts(
             &replay_command(
-                &context.harness,
+                context.replay,
                 original_binary,
                 reproducer,
                 &context.reproducer,
             ),
             &context.run_root,
-            &replay_limits(&context.harness, spec),
+            &replay_limits(context.replay, spec),
             opts,
         )
         .await
@@ -1365,13 +1388,13 @@ async fn stage_patched_replay(
         .as_ref()
         .run_command_opts(
             &replay_command(
-                &context.harness,
+                context.replay,
                 context.patched_binary_in(SANDBOX_WORK),
                 reproducer,
                 &context.reproducer,
             ),
             &context.build_dir,
-            &replay_limits(&context.harness, spec),
+            &replay_limits(context.replay, spec),
             &with_read_only_mounts(opts, &[(&context.run_root, SANDBOX_EVIDENCE)]),
         )
         .await
@@ -1422,9 +1445,9 @@ async fn stage_regression(
         match runtime
             .as_ref()
             .run_command_opts(
-                &replay_command(&context.harness, patched_binary.clone(), input, entry),
+                &replay_command(context.replay, patched_binary.clone(), input, entry),
                 &context.build_dir,
-                &replay_limits(&context.harness, spec),
+                &replay_limits(context.replay, spec),
                 &opts,
             )
             .await
@@ -1466,6 +1489,7 @@ async fn stage_follow_up_fuzz(
     let plan = match follow_up_plan(
         spec,
         &context.harness,
+        context.run.as_ref(),
         &context.patched_binary_in(SANDBOX_PATCHED),
         &retained_corpus,
     ) {
@@ -1595,9 +1619,16 @@ struct FollowUpPlan {
 
 /// The follow-up run for the harness's engine, or `None` when no adapter is
 /// wired for it here. `patched` and `retained_corpus` are sandbox paths.
+///
+/// `run` is the configuration of the run that found the crash. A libFuzzer
+/// follow-up looks for leaks only when that run did: the follow-up asks
+/// whether the patch left a finding of the kind the run could make, and a
+/// leak the run never looked for is not one. AFL++ and honggfuzz turn leak
+/// detection off themselves.
 fn follow_up_plan(
     spec: &RemediationVerificationSpec,
     harness: &Harness,
+    run: Option<&hf_core::engine::FuzzRunConfig>,
     patched: &str,
     retained_corpus: &str,
 ) -> Result<Option<FollowUpPlan>, ClassifiedError> {
@@ -1625,20 +1656,35 @@ fn follow_up_plan(
         fuzz_test: None,
     };
     match spec.engine {
-        EngineKind::LibFuzzer => Ok(Some(FollowUpPlan {
-            // libFuzzer writes into its first corpus directory.
-            command: vec![
+        EngineKind::LibFuzzer => {
+            // libFuzzer's flag stops its check after each input, the
+            // sanitizer's setting the one at exit; a leaking target ends the
+            // run cleanly only under both.
+            let leaks_off = run.is_some_and(|run| !hf_engine::libfuzzer::detects_leaks(run));
+            let mut command = vec![
                 patched.to_owned(),
                 format!("-max_total_time={}", spec.follow_up_fuzz_seconds),
                 format!("-seed={}", hf_engine::seed::engine_seed(spec.seed)),
-                format!("{SANDBOX_WORK}/{FOLLOW_UP_CORPUS}"),
-                retained_corpus.to_owned(),
-            ],
-            env: HashMap::new(),
-            findings: FollowUpFindings::ExitStatus,
-            shm_size_mb: None,
-            max_file_size_bytes: None,
-        })),
+            ];
+            let mut env = HashMap::new();
+            if leaks_off {
+                command.push("-detect_leaks=0".to_owned());
+                env.insert(
+                    "ASAN_OPTIONS".to_owned(),
+                    crate::repro::LEAK_DETECTION_OFF.to_owned(),
+                );
+            }
+            // libFuzzer writes into its first corpus directory.
+            command.push(format!("{SANDBOX_WORK}/{FOLLOW_UP_CORPUS}"));
+            command.push(retained_corpus.to_owned());
+            Ok(Some(FollowUpPlan {
+                command,
+                env,
+                findings: FollowUpFindings::ExitStatus,
+                shm_size_mb: None,
+                max_file_size_bytes: None,
+            }))
+        }
         EngineKind::AflPlusPlus => {
             // The same adapter, environment and input delivery as a campaign
             // of this harness (ENGINE_ADAPTER_STANDARD section 3.2).
@@ -1802,6 +1848,31 @@ mod replay_outcome_tests {
         );
     }
 
+    /// honggfuzz stops an input at the per-input timeout without a report.
+    /// The replay through it then ends with its own status, which is a
+    /// timeout of the stage and never a clean replay: a patch that turns the
+    /// crash into a hang must not pass the patched replay.
+    #[test]
+    fn a_replay_through_honggfuzz_that_timed_out_is_a_timeout() {
+        let timed_out = completed(
+            hf_engine::honggfuzz::LOOP_REPLAY_TIMED_OUT_EXIT,
+            hf_engine::honggfuzz::LOOP_REPLAY_TIMEOUT_NOTE,
+        );
+        assert_eq!(
+            replay_outcome(&timed_out, None, false),
+            ReplayOutcome::Unproven(Unproven::TimedOut)
+        );
+        // The status alone, from a program started by itself, is its own.
+        assert_eq!(
+            replay_outcome(
+                &completed(hf_engine::honggfuzz::LOOP_REPLAY_TIMED_OUT_EXIT, ""),
+                None,
+                false
+            ),
+            ReplayOutcome::Unproven(Unproven::Unattributed)
+        );
+    }
+
     /// honggfuzz names a saved input after the signal of its run; a driver
     /// that echoes that name has not reported a fault.
     #[test]
@@ -1891,14 +1962,33 @@ mod follow_up_tests {
         );
         assert_eq!(
             replay_command(
-                &owns_loop,
+                harness_replay(&owns_loop, None),
                 "/work/fuzz".to_owned(),
                 "/work/in".to_owned(),
                 &input
             ),
             hf_engine::honggfuzz::build_loop_replay_command("/work/fuzz", "/work/in", None, 71)
         );
-        assert!(replay_env(&owns_loop).is_empty());
+        assert!(harness_replay(&owns_loop, None).env().is_empty());
+        // The replay runs under the per-input timeout the run was fuzzed
+        // with, as a scan's does, where it used the replay default.
+        let timeout = std::time::Duration::from_secs(9);
+        let mut run = run_config(EngineKind::Honggfuzz);
+        run.input_timeout = Some(timeout);
+        assert_eq!(
+            replay_command(
+                harness_replay(&owns_loop, Some(&run)),
+                "/work/fuzz".to_owned(),
+                "/work/in".to_owned(),
+                &input
+            ),
+            hf_engine::honggfuzz::build_loop_replay_command(
+                "/work/fuzz",
+                "/work/in",
+                Some(timeout),
+                71
+            )
+        );
         for engine in [
             EngineKind::Honggfuzz,
             EngineKind::AflPlusPlus,
@@ -1910,7 +2000,7 @@ mod follow_up_tests {
             );
             assert_eq!(
                 replay_command(
-                    &driven,
+                    harness_replay(&driven, None),
                     "/work/fuzz".to_owned(),
                     "/work/in".to_owned(),
                     &input
@@ -1918,7 +2008,6 @@ mod follow_up_tests {
                 ["/work/fuzz", "/work/in"],
                 "{engine:?}"
             );
-            assert!(replay_env(&driven).is_empty(), "{engine:?}");
         }
         // The status of a replay that did not run is one the outcome already
         // reads as the sandbox failing, never as a clean replay.
@@ -1944,7 +2033,7 @@ mod follow_up_tests {
         );
         assert_eq!(
             replay_command(
-                &owns_loop,
+                harness_replay(&owns_loop, None),
                 "/work/fuzz".to_owned(),
                 "/work/in".to_owned(),
                 &input
@@ -1957,18 +2046,69 @@ mod follow_up_tests {
                 "/work/in"
             ]
         );
-        let env = replay_env(&owns_loop);
+        let env = harness_replay(&owns_loop, None).env();
         for sanitizer in ["ASAN_OPTIONS", "UBSAN_OPTIONS", "MSAN_OPTIONS"] {
-            assert_eq!(
-                env.get(sanitizer).map(String::as_str),
-                Some("handle_abort=1")
+            assert!(
+                env.get(sanitizer)
+                    .is_some_and(|options| options.split(':').any(|o| o == "handle_abort=1")),
+                "{sanitizer}: {env:?}"
             );
         }
         let spec = spec(EngineKind::AflPlusPlus);
-        let limits = replay_limits(&owns_loop, &spec);
+        let limits = replay_limits(harness_replay(&owns_loop, None), &spec);
         assert_eq!(limits.env, env);
         assert_eq!(limits.max_duration_secs, spec.replay_timeout_secs);
         assert_eq!(limits.max_mem_mb, spec.max_mem_mb);
+    }
+
+    /// AFL++ and honggfuzz fuzz with leak detection off, and so does a
+    /// libFuzzer run in fork mode. A fixed target that leaks on every input
+    /// must not read as still crashing: the patched replay of such a binary
+    /// exits 1 with a `LeakSanitizer` report unless leak detection is off for
+    /// it too (measured 2026-12-23, fuzz-sandbox 0.2.4).
+    #[test]
+    fn a_leak_the_run_did_not_look_for_is_not_read_as_the_crash() {
+        const ENTRY: &str =
+            "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }";
+        let leaks_off = |harness: &Harness, run: &hf_core::engine::FuzzRunConfig| {
+            let limits = replay_limits(harness_replay(harness, Some(run)), &spec(harness.engine));
+            limits.env.get("ASAN_OPTIONS").cloned()
+        };
+        for engine in [EngineKind::AflPlusPlus, EngineKind::Honggfuzz] {
+            assert_eq!(
+                leaks_off(&harness(engine, ENTRY), &run_config(engine)).as_deref(),
+                Some("detect_leaks=0"),
+                "{engine:?}"
+            );
+        }
+        let owns_loop = harness(
+            EngineKind::AflPlusPlus,
+            "int main(void) { while (__AFL_LOOP(1000)) {} return 0; }",
+        );
+        assert_eq!(
+            leaks_off(&owns_loop, &run_config(EngineKind::AflPlusPlus)).as_deref(),
+            Some("handle_abort=1:detect_leaks=0")
+        );
+        // libFuzzer looks for leaks while it fuzzes, and a leak is one of
+        // its findings; in fork mode it does not.
+        let libfuzzer = harness(EngineKind::LibFuzzer, ENTRY);
+        let single = run_config(EngineKind::LibFuzzer);
+        assert_eq!(leaks_off(&libfuzzer, &single), None);
+        let mut forked = run_config(EngineKind::LibFuzzer);
+        forked.max_cpus = 4;
+        assert_eq!(
+            leaks_off(&libfuzzer, &forked).as_deref(),
+            Some("detect_leaks=0")
+        );
+    }
+
+    fn run_config(engine: EngineKind) -> hf_core::engine::FuzzRunConfig {
+        serde_json::from_value(serde_json::json!({
+            "harness_id": Uuid::nil(), "engine": engine,
+            "duration": {"secs": 1, "nanos": 0}, "max_mem_mb": 512, "max_cpus": 1,
+            "seed_corpus": null, "sanitizer": "Address", "env": [], "extra_args": []
+        }))
+        .unwrap()
     }
 
     fn harness(engine: EngineKind, source: &str) -> Harness {
@@ -2002,6 +2142,7 @@ mod follow_up_tests {
         let plan = follow_up_plan(
             &spec(EngineKind::AflPlusPlus),
             &harness(EngineKind::AflPlusPlus, driver),
+            None,
             "/patched/fuzz_parse",
             "/evidence/corpus",
         )
@@ -2029,6 +2170,7 @@ mod follow_up_tests {
         let plan = follow_up_plan(
             &spec(EngineKind::AflPlusPlus),
             &harness(EngineKind::AflPlusPlus, owns_loop),
+            None,
             "/patched/fuzz_parse",
             "/evidence/corpus",
         )
@@ -2048,6 +2190,7 @@ mod follow_up_tests {
         let plan = follow_up_plan(
             &spec(EngineKind::LibFuzzer),
             &harness(EngineKind::LibFuzzer, ""),
+            None,
             "/patched/fuzz_parse",
             "/evidence/corpus",
         )
@@ -2058,6 +2201,56 @@ mod follow_up_tests {
             ["/work/corpus".to_owned(), "/evidence/corpus".to_owned()]
         );
         assert_eq!(plan.findings, FollowUpFindings::ExitStatus);
+        assert!(plan.env.is_empty(), "{:?}", plan.env);
+    }
+
+    /// The follow-up of a libFuzzer finding is one libFuzzer process, which
+    /// looks for leaks by default. For a run that did not (fork mode), a
+    /// patched target that leaks ended the follow-up with exit 77 and a
+    /// `LeakSanitizer` report, which read as a new crash (measured
+    /// 2026-12-23, fuzz-sandbox 0.2.4). Only the flag together with the
+    /// sanitizer's own setting ends such a run with exit 0.
+    #[test]
+    fn a_libfuzzer_follow_up_looks_for_leaks_only_where_the_run_did() {
+        let harness = harness(EngineKind::LibFuzzer, "");
+        let plan_of = |run: &hf_core::engine::FuzzRunConfig| {
+            follow_up_plan(
+                &spec(EngineKind::LibFuzzer),
+                &harness,
+                Some(run),
+                "/patched/fuzz_parse",
+                "/evidence/corpus",
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let mut run = run_config(EngineKind::LibFuzzer);
+        let single = plan_of(&run);
+        assert!(single.env.is_empty(), "{:?}", single.env);
+        assert!(
+            !single
+                .command
+                .iter()
+                .any(|arg| arg.contains("detect_leaks")),
+            "{:?}",
+            single.command
+        );
+        run.max_cpus = 4;
+        let forked = plan_of(&run);
+        assert_eq!(
+            forked.env.get("ASAN_OPTIONS").map(String::as_str),
+            Some("detect_leaks=0")
+        );
+        assert_eq!(
+            forked.command[1..],
+            [
+                "-max_total_time=60".to_owned(),
+                format!("-seed={}", hf_engine::seed::engine_seed(7)),
+                "-detect_leaks=0".to_owned(),
+                "/work/corpus".to_owned(),
+                "/evidence/corpus".to_owned(),
+            ]
+        );
     }
 
     /// honggfuzz is one of the three engines the design covers; its follow-up
@@ -2067,6 +2260,7 @@ mod follow_up_tests {
         let plan = follow_up_plan(
             &spec(EngineKind::Honggfuzz),
             &harness(EngineKind::Honggfuzz, ""),
+            None,
             "/patched/fuzz_parse",
             "/evidence/corpus",
         )
@@ -2108,6 +2302,7 @@ mod follow_up_tests {
             assert!(follow_up_plan(
                 &spec(engine),
                 &harness(engine, ""),
+                None,
                 "/patched/fuzz_parse",
                 "/evidence/corpus",
             )

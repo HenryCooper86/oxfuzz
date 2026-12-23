@@ -105,14 +105,19 @@ steps through `hf-runtime` with the pinned image and no network access:
    that owns its input loop is fed as every other replay of the service feeds
    it (`crash-triage-design.md`): an AFL++ loop gets the reproducer by name
    and on standard input with `handle_abort=1`, and an `HF_ITER` loop is
-   replayed through honggfuzz. The patched and retained-corpus replays feed
-   the patched binary the same way. Only an observed crash counts as
+   replayed through honggfuzz under the run's per-input timeout. A binary
+   that was fuzzed without leak detection (AFL++, honggfuzz, libFuzzer in
+   fork mode) is replayed without it, so a leak in the patched target is not
+   read as the crash. The patched and retained-corpus replays feed the
+   patched binary the same way. Only an observed crash counts as
    reproduction: a sanitizer or engine fault report, or an exit by a fault
    signal (SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGTRAP). A SIGKILL
    (exit 137) counts only when the finding is itself a kill at the sandbox
    memory limit. A clean exit, a timeout, a sandbox failure (docker's 125,
    126, 127, or no exit status), or a failing status without a fault report
-   makes the result inconclusive, and later steps are skipped.
+   makes the result inconclusive, and later steps are skipped. A replay
+   through honggfuzz that stopped the input at the per-input timeout is a
+   timeout: honggfuzz reports no crash for it, and it is not a clean replay.
 2. **Patch and build** -- copy the current staged source snapshot into the
    operation directory, prove that its digest still equals the original source
    revision, apply the reviewed patch with fixed arguments, and compile the
@@ -133,7 +138,12 @@ steps through `hf-runtime` with the pinned image and no network access:
    against the retained corpus (read-only) for the approved duration and seed,
    writing into a disposable directory. A new crash rejects the candidate:
    libFuzzer reports it by its exit status, AFL++ and honggfuzz by the crash
-   files they save. Missing completion is inconclusive.
+   files they save. Missing completion is inconclusive. The follow-up looks
+   for leaks only where the run did: AFL++ and honggfuzz turn leak detection
+   off themselves, and the libFuzzer follow-up of a run that fuzzed without
+   it gets `-detect_leaks=0` and `ASAN_OPTIONS=detect_leaks=0`, because a
+   leaking target ends a libFuzzer run with exit 77 under the flag alone
+   (measured 2026-12-23, fuzz-sandbox 0.2.4).
 
 Each command uses an operation-owned writable directory below the managed
 workspace. The original run inputs and corpus remain read-only. The service

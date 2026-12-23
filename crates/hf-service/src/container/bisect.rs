@@ -511,6 +511,8 @@ struct SandboxTester<'a> {
     runtime: &'a dyn hf_core::runtime::RuntimeAdapter,
     project: &'a Path,
     harness: &'a Harness,
+    /// The configuration of the run that found the crash, when it is recorded.
+    run: Option<&'a hf_core::engine::FuzzRunConfig>,
     input: &'a [u8],
     /// `<workspace_root>/<project>/.bisect/<crash id>`.
     root: PathBuf,
@@ -607,8 +609,7 @@ impl SandboxTester<'_> {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .ok_or_else(|| ClassifiedError::Internal("harness has no output name".to_owned()))?;
-        let replay = super::triage::CrashReplay::of_source(Some(&compiled.source))
-            .built_under(compiled.engine);
+        let replay = revision_replay(&compiled.source, compiled.engine, self.run);
         let command = replay.command(
             &format!("/work/{binary}"),
             &format!("/work/{INPUT_NAME}"),
@@ -644,10 +645,25 @@ impl SandboxTester<'_> {
     }
 }
 
+/// How a revision's build of a harness with `source`, compiled for `engine`,
+/// is replayed: fed the way that harness reads its input, under the per-input
+/// timeout and the leak setting of `run`, the run that found the crash. The
+/// other replays of the finding follow the same run, so a commit is judged by
+/// the fault the run could report.
+fn revision_replay(
+    source: &str,
+    engine: hf_core::engine::EngineKind,
+    run: Option<&hf_core::engine::FuzzRunConfig>,
+) -> super::triage::CrashReplay {
+    super::triage::CrashReplay::of_source(Some(source))
+        .built_under(engine)
+        .fuzzed_with(run)
+}
+
 /// A completed replay is bad when it reports a fault, including the memory
 /// limit kill that prints nothing of its own. A replay through honggfuzz that
-/// did not run says nothing about the commit, which is skipped with the
-/// reason.
+/// did not run, or that honggfuzz stopped at the per-input timeout, says
+/// nothing about the commit, which is skipped with the reason.
 fn replay_verdict(
     replay: super::triage::CrashReplay,
     stdout: &str,
@@ -658,6 +674,12 @@ fn replay_verdict(
         return (
             BisectVerdict::Skip,
             "the replay through honggfuzz did not run at this commit".to_owned(),
+        );
+    }
+    if replay.timed_out(exit_code) {
+        return (
+            BisectVerdict::Skip,
+            "the input ran past the per-input timeout at this commit".to_owned(),
         );
     }
     let verdict =
@@ -768,6 +790,7 @@ impl ServiceContainer {
             runtime: self.runtime.as_ref(),
             project,
             harness: &harness,
+            run: run.config.as_ref(),
             input: &input,
             root: root.clone(),
             generated: Some(generated_dir),
@@ -1040,6 +1063,51 @@ mod tests {
         );
     }
 
+    /// A commit at which the input runs past the per-input timeout shows
+    /// neither the crash nor its absence: calling it good could name it the
+    /// last good commit.
+    #[test]
+    fn a_replay_through_honggfuzz_that_timed_out_skips_the_revision() {
+        let through = super::super::triage::CrashReplay::of_source(Some(
+            "int main(void) { for (;;) { const unsigned char *b; unsigned long n; HF_ITER(&b, &n); } }",
+        ));
+        let (verdict, reason) = replay_verdict(
+            through,
+            "",
+            hf_engine::honggfuzz::LOOP_REPLAY_TIMEOUT_NOTE,
+            hf_engine::honggfuzz::LOOP_REPLAY_TIMED_OUT_EXIT,
+        );
+        assert_eq!(verdict, BisectVerdict::Skip);
+        assert!(reason.contains("timeout"), "{reason}");
+    }
+
+    /// A revision's binary is replayed under the settings of the run that
+    /// found the crash, like every other replay of that finding: a libFuzzer
+    /// run in fork mode did not look for leaks, so a commit without the crash
+    /// must not read as bad because the target leaks.
+    #[test]
+    fn a_revision_is_replayed_under_the_settings_of_the_run() {
+        let driver =
+            "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }";
+        let mut forked: hf_core::engine::FuzzRunConfig =
+            serde_json::from_value(serde_json::json!({
+                "harness_id": uuid::Uuid::nil(), "engine": "LibFuzzer",
+                "duration": {"secs": 1, "nanos": 0}, "max_mem_mb": 512, "max_cpus": 4,
+                "seed_corpus": null, "sanitizer": "Address", "env": [], "extra_args": []
+            }))
+            .unwrap();
+        let of = |run: Option<&hf_core::engine::FuzzRunConfig>| {
+            revision_replay(driver, hf_core::engine::EngineKind::LibFuzzer, run).env()
+        };
+        assert_eq!(
+            of(Some(&forked)).get("ASAN_OPTIONS").map(String::as_str),
+            Some("detect_leaks=0")
+        );
+        forked.max_cpus = 1;
+        assert!(of(Some(&forked)).is_empty());
+        assert!(of(None).is_empty());
+    }
+
     #[test]
     fn only_exit_status_one_means_not_an_ancestor() {
         assert!(is_ancestor(Some(0)).unwrap());
@@ -1281,6 +1349,7 @@ mod tests {
             runtime: &runtime,
             project: repo.path(),
             harness: &harness,
+            run: None,
             input: &input,
             root: workspace.path().to_path_buf(),
             generated: None,

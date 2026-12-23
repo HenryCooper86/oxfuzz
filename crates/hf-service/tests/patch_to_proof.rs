@@ -178,9 +178,88 @@ async fn fixture_with(
     Uuid,
     Uuid,
 ) {
+    let runtime = Arc::new(runtime);
+    let (container, project, run_id, finding_id) =
+        fixture_of(&Evidence::stand_in(), runtime.clone()).await;
+    (container, runtime, project, run_id, finding_id)
+}
+
+/// What a finished run retained about one finding: the project source, the
+/// approved harness and its binary, and the input that crashes it.
+struct Evidence {
+    engine: EngineKind,
+    harness_source: String,
+    compiler: &'static str,
+    build_args: Vec<String>,
+    /// The content of the project's `parser.c`.
+    project_source: Vec<u8>,
+    original_binary: Vec<u8>,
+    reproducer: Vec<u8>,
+    sandbox_image_sha256: String,
+    /// The run fed the harness on standard input (it owns its AFL++ loop).
+    stdin_input: bool,
+}
+
+impl Evidence {
+    /// Evidence no program reads: the stand-in runtime compiles and runs
+    /// nothing.
+    fn stand_in() -> Self {
+        Self {
+            engine: EngineKind::LibFuzzer,
+            harness_source:
+                "int LLVMFuzzerTestOneInput(const unsigned char*d,unsigned long n){return n>0?d[0]:0;}"
+                    .to_owned(),
+            compiler: "clang",
+            build_args: Vec::new(),
+            project_source: b"unsafe();\n".to_vec(),
+            original_binary: b"original-binary".to_vec(),
+            reproducer: b"crash".to_vec(),
+            sandbox_image_sha256: "f".repeat(64),
+            stdin_input: false,
+        }
+    }
+
+    /// The harness of the evidence, built to `output`.
+    fn harness(&self, target_id: Uuid, output: PathBuf) -> Harness {
+        let original_binary_sha256 = sha256(&self.original_binary);
+        Harness {
+            id: Uuid::new_v4(),
+            target_id,
+            engine: self.engine,
+            source: self.harness_source.clone(),
+            language: TargetLanguage::C,
+            build_cmd: BuildCommand {
+                compiler: self.compiler.to_owned(),
+                args: self.build_args.clone(),
+                output,
+                extra_flags: Vec::new(),
+            },
+            sanitizer: Sanitizer::Address,
+            status: HarnessStatus::SmokePassed,
+            smoke_run: Some(SmokeRunSummary {
+                duration_secs: 60,
+                execs_per_sec: 1.0,
+                crashes: 0,
+                passed: true,
+                source_sha256: Some(sha256(self.harness_source.as_bytes())),
+                binary_sha256: Some(original_binary_sha256),
+                run_id: Some(Uuid::new_v4()),
+            }),
+            custom_mutator: None,
+            cmplog: None,
+        }
+    }
+}
+
+/// A store and workspace holding a finished run of `evidence` with one
+/// finding, and a container that executes through `runtime`.
+async fn fixture_of(
+    evidence: &Evidence,
+    runtime: Arc<dyn RuntimeAdapter>,
+) -> (ServiceContainer, tempfile::TempDir, Uuid, Uuid) {
     let _ = workspace_root();
     let project = tempfile::tempdir().unwrap();
-    std::fs::write(project.path().join("parser.c"), b"unsafe();\n").unwrap();
+    std::fs::write(project.path().join("parser.c"), &evidence.project_source).unwrap();
     let store = Arc::new(
         Store::connect(project.path().join("oxfuzz.db"))
             .await
@@ -210,40 +289,16 @@ async fn fixture_with(
     };
     store.upsert_target(&target, Utc::now()).await.unwrap();
 
-    let harness_source =
-        "int LLVMFuzzerTestOneInput(const unsigned char*d,unsigned long n){return n>0?d[0]:0;}";
-    let original_binary = b"original-binary";
+    let harness_source = evidence.harness_source.as_str();
+    let original_binary = evidence.original_binary.as_slice();
     let harness_sha256 = sha256(harness_source.as_bytes());
     let original_binary_sha256 = sha256(original_binary);
-    let mut harness = Harness {
-        id: Uuid::new_v4(),
-        target_id: target.id,
-        engine: EngineKind::LibFuzzer,
-        source: harness_source.to_owned(),
-        language: TargetLanguage::C,
-        build_cmd: BuildCommand {
-            compiler: "clang".to_owned(),
-            args: Vec::new(),
-            // As the harness pipeline records it: the absolute host path of
-            // the approved binary in the target's workspace.
-            output: hf_service::workspace_dir(project.path(), "parse_packet")
-                .join("fuzz_parse_packet"),
-            extra_flags: Vec::new(),
-        },
-        sanitizer: Sanitizer::Address,
-        status: HarnessStatus::SmokePassed,
-        smoke_run: Some(SmokeRunSummary {
-            duration_secs: 60,
-            execs_per_sec: 1.0,
-            crashes: 0,
-            passed: true,
-            source_sha256: Some(harness_sha256.clone()),
-            binary_sha256: Some(original_binary_sha256.clone()),
-            run_id: Some(Uuid::new_v4()),
-        }),
-        custom_mutator: None,
-        cmplog: None,
-    };
+    // As the harness pipeline records it: the absolute host path of the
+    // approved binary in the target's workspace.
+    let mut harness = evidence.harness(
+        target.id,
+        hf_service::workspace_dir(project.path(), "parse_packet").join("fuzz_parse_packet"),
+    );
     store.upsert_harness(&harness).await.unwrap();
     harness.status = HarnessStatus::Promoted;
     store
@@ -259,10 +314,10 @@ async fn fixture_with(
 
     let mut run = RunRecord::new(
         project.path().to_string_lossy(),
-        EngineKind::LibFuzzer,
+        evidence.engine,
         Some(FuzzRunConfig {
             harness_id: harness.id,
-            engine: EngineKind::LibFuzzer,
+            engine: evidence.engine,
             duration: Some(std::time::Duration::from_secs(60)),
             max_mem_mb: 2048,
             max_cpus: 1,
@@ -276,7 +331,7 @@ async fn fixture_with(
             input_timeout: None,
             resume: false,
             cmplog: false,
-            stdin_input: false,
+            stdin_input: evidence.stdin_input,
             fuzz_test: None,
         }),
         Utc::now(),
@@ -288,13 +343,16 @@ async fn fixture_with(
     run.context_rev = Some("4".repeat(64));
     run.source_rev = Some(component_digest(
         b"oxfuzz-run-source-v1\0",
-        &[("parser.c", b"unsafe();\n")],
+        &[("parser.c", evidence.project_source.as_slice())],
     ));
     run.corpus_rev = Some(component_digest(
         b"oxfuzz-run-corpus-v1\0",
         &[("corpus/seed", b"seed")],
     ));
-    run.sandbox_rev = Some(format!("docker-image-id-sha256:{}", "f".repeat(64)));
+    run.sandbox_rev = Some(format!(
+        "docker-image-id-sha256:{}",
+        evidence.sandbox_image_sha256
+    ));
     run.evidence_dir = Some(format!("runs/{}/out", run.id));
     store.insert_run(&run).await.unwrap();
     store
@@ -308,10 +366,20 @@ async fn fixture_with(
     std::fs::create_dir_all(run_root.join("corpus")).unwrap();
     std::fs::create_dir_all(run_root.join("out")).unwrap();
     std::fs::write(run_root.join("input/harness"), original_binary).unwrap();
+    // A run retains its binary as the build left it: executable.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(
+            run_root.join("input/harness"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
     std::fs::write(run_root.join("input/harness.source"), harness_source).unwrap();
     std::fs::write(run_root.join("corpus/seed"), b"seed").unwrap();
     let crash_path = run_root.join("out/crash-proof");
-    std::fs::write(&crash_path, b"crash").unwrap();
+    std::fs::write(&crash_path, &evidence.reproducer).unwrap();
     let crash = Crash {
         control_replay: None,
         fault: None,
@@ -331,9 +399,8 @@ async fn fixture_with(
     };
     store.upsert_crash(&crash).await.unwrap();
 
-    let runtime = Arc::new(runtime);
-    let container = ServiceContainer::new(runtime.clone(), None).with_store(store);
-    (container, runtime, project, run.id, crash.id)
+    let container = ServiceContainer::new(runtime, None).with_store(store);
+    (container, project, run.id, crash.id)
 }
 
 /// Draft, approve and verify the fixture's patch, and wait for the terminal
@@ -839,4 +906,219 @@ async fn the_newest_operation_of_a_finding_is_found_again_from_the_finding() {
         .expect("the draft is found from its finding");
     assert_eq!(found.operation_id, draft.operation_id);
     assert_eq!(found.status, RemediationOperationStatus::Draft);
+}
+
+/// The project of the live test. Every input leaks 64 bytes; an input that
+/// starts with `X` and is longer than eight bytes overflows `small`.
+#[cfg(unix)]
+const LEAKING_PARSER: &str = "#include <stdlib.h>\n\
+#include <string.h>\n\
+int parse_packet(const unsigned char *data, long len) {\n\
+\x20 char *volatile kept = malloc(64);\n\
+\x20 char small[8];\n\
+\x20 char *volatile out = small;\n\
+\x20 memset(kept, 1, 64);\n\
+\x20 kept = 0;\n\
+\x20 if (len > 0 && data[0] == 'X') memcpy(out, data, (unsigned long)len);\n\
+\x20 return out == small;\n\
+}\n";
+
+/// The fix of the overflow. The leak stays.
+#[cfg(unix)]
+const BOUNDED_COPY_PATCH: &str = "--- a/parser.c\n\
++++ b/parser.c\n\
+@@ -7,5 +7,5 @@\n\
+\x20  memset(kept, 1, 64);\n\
+\x20  kept = 0;\n\
+-  if (len > 0 && data[0] == 'X') memcpy(out, data, (unsigned long)len);\n\
++  if (len > 0 && len <= 8 && data[0] == 'X') memcpy(out, data, (unsigned long)len);\n\
+\x20  return out == small;\n\
+\x20}\n";
+
+/// A project's own harness that owns its AFL++ loop: started with a file
+/// name alone it reads nothing.
+#[cfg(unix)]
+const AFL_LOOP_HARNESS: &str = "#include <unistd.h>\n\
+__AFL_FUZZ_INIT();\n\
+int parse_packet(const unsigned char *data, long len);\n\
+int main(void) {\n\
+\x20 __AFL_INIT();\n\
+\x20 unsigned char *buf = __AFL_FUZZ_TESTCASE_BUF;\n\
+\x20 while (__AFL_LOOP(1000)) {\n\
+\x20   long len = __AFL_FUZZ_TESTCASE_LEN;\n\
+\x20   parse_packet(buf, len);\n\
+\x20 }\n\
+\x20 return 0;\n\
+}\n";
+
+/// Fix verification against the real sandbox, for the two things a stand-in
+/// runtime cannot show. The harness owns its AFL++ loop, so every replay has
+/// to feed it on standard input: started with the reproducer as its argument
+/// it reads nothing and the original replay cannot reproduce. The target
+/// leaks on every input, patched or not: AFL++ fuzzes without leak detection,
+/// and a replay that looked for leaks ended the patched replay with a
+/// `LeakSanitizer` report, which read as the crash still being there.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires a local Docker daemon and the pinned sandbox image"]
+async fn live_a_fix_behind_an_afl_loop_harness_of_a_leaking_target_is_verified() {
+    let root = workspace_root();
+    let runtime = Arc::new(hf_runtime::docker::DockerRuntime::new(
+        hf_runtime::RuntimeConfig::default(),
+        root,
+    ));
+    let image = runtime
+        .resolve_image_reference(&hf_runtime::RuntimeConfig::default().image)
+        .await
+        .unwrap()
+        .expect("the pinned sandbox image is present");
+    let mut evidence = Evidence {
+        engine: EngineKind::AflPlusPlus,
+        harness_source: AFL_LOOP_HARNESS.to_owned(),
+        compiler: "afl-clang-fast",
+        build_args: ["-g", "-O0", "-fsanitize=address"]
+            .map(str::to_owned)
+            .to_vec(),
+        project_source: LEAKING_PARSER.as_bytes().to_vec(),
+        original_binary: Vec::new(),
+        reproducer: vec![b'X'; 64],
+        sandbox_image_sha256: image.sha256().to_owned(),
+        stdin_input: true,
+    };
+
+    // The original binary, built the way the verification builds the patched
+    // one: the harness's own compiler line over the project's units.
+    let build = root.join(format!("live-build-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&build).unwrap();
+    std::fs::write(build.join("parser.c"), LEAKING_PARSER).unwrap();
+    std::fs::write(build.join("harness.c"), AFL_LOOP_HARNESS).unwrap();
+    let script = hf_harness::rebuild_script(
+        &evidence.harness(Uuid::new_v4(), build.join("harness")),
+        &build,
+        "harness",
+    )
+    .unwrap();
+    let compiled = runtime
+        .run_command_opts(
+            &["bash".to_owned(), "-c".to_owned(), script],
+            &build,
+            &ResourceLimits {
+                max_mem_mb: 2048,
+                max_cpus: 1,
+                max_duration_secs: 120,
+                env: std::collections::HashMap::new(),
+                ptrace: false,
+            },
+            &hf_core::runtime::SandboxOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        compiled.exit_code, 0,
+        "{}\n{}",
+        compiled.stdout, compiled.stderr
+    );
+    evidence.original_binary = std::fs::read(build.join("harness")).unwrap();
+
+    // The target does leak, and a replay that looks for leaks says so even
+    // on an input that crashes nothing. Without this the verification below
+    // could pass with no leak to ignore.
+    std::fs::write(build.join("harmless"), b"ok").unwrap();
+    let leaking = runtime
+        .run_command_opts(
+            &[
+                "bash".to_owned(),
+                "-c".to_owned(),
+                "./harness harmless < harmless".to_owned(),
+            ],
+            &build,
+            &ResourceLimits {
+                max_mem_mb: 2048,
+                max_cpus: 1,
+                max_duration_secs: 30,
+                env: std::iter::once(("ASAN_OPTIONS".to_owned(), "handle_abort=1".to_owned()))
+                    .collect(),
+                ptrace: false,
+            },
+            &hf_core::runtime::SandboxOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        leaking.exit_code != 0 && leaking.stderr.contains("LeakSanitizer"),
+        "{}\n{}",
+        leaking.exit_code,
+        leaking.stderr
+    );
+
+    let (container, _project, run_id, finding_id) = fixture_of(&evidence, runtime.clone()).await;
+    let draft = container
+        .create_remediation_operation(RemediationDraftRequest {
+            run_id,
+            finding_id,
+            patch: BOUNDED_COPY_PATCH.to_owned(),
+            follow_up_fuzz_seconds: 10,
+            pricing: CampaignEvidencePricing {
+                compute_usd_per_hour: 0.0,
+                model_cost_usd: 0.0,
+            },
+        })
+        .await
+        .unwrap();
+    container
+        .approve_remediation_operation(draft.operation_id, RemediationApprover::DesktopOperator)
+        .await
+        .unwrap();
+    container
+        .start_remediation_verification(RemediationStartRequest {
+            operation_id: draft.operation_id,
+        })
+        .await
+        .unwrap();
+    let terminal = tokio::time::timeout(std::time::Duration::from_secs(600), async {
+        loop {
+            let view = container
+                .remediation_operation(draft.operation_id)
+                .await
+                .unwrap();
+            if matches!(
+                view.status,
+                RemediationOperationStatus::Verified
+                    | RemediationOperationStatus::Rejected
+                    | RemediationOperationStatus::Inconclusive
+            ) {
+                break view;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("verification should finish");
+
+    let evidence = terminal
+        .verification
+        .clone()
+        .expect("terminal sandbox evidence");
+    assert_eq!(
+        evidence.original_replay.detail_code, "original_reproduced",
+        "{terminal:?}"
+    );
+    assert_eq!(
+        evidence.patch_build.detail_code, "patch_built",
+        "{terminal:?}"
+    );
+    assert_eq!(
+        evidence.patched_replay.detail_code, "patched_replay_clean",
+        "{terminal:?}"
+    );
+    assert_eq!(evidence.regression.failures, 0, "{terminal:?}");
+    assert_eq!(
+        evidence.follow_up_fuzz.detail_code, "follow_up_clean",
+        "{terminal:?}"
+    );
+    assert_eq!(
+        terminal.status,
+        RemediationOperationStatus::Verified,
+        "{terminal:?}"
+    );
 }

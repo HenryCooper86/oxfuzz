@@ -293,6 +293,17 @@ pub const LOOP_REPLAY_NOT_RUN_EXIT: i32 = 125;
 pub const LOOP_REPLAY_SIGNAL_NOTE: &str =
     "honggfuzz recorded a crash without a sanitizer report (deadly signal); its report follows";
 
+/// The exit status of [`build_loop_replay_command`] when honggfuzz stopped the
+/// input at the per-input timeout and recorded no crash. The replay then
+/// shows neither a crash nor a clean run: honggfuzz kills such an input,
+/// counts it and writes no report. The status is `timeout(1)`'s.
+pub const LOOP_REPLAY_TIMED_OUT_EXIT: i32 = 124;
+
+/// The line [`build_loop_replay_command`] prints when it exits
+/// [`LOOP_REPLAY_TIMED_OUT_EXIT`].
+pub const LOOP_REPLAY_TIMEOUT_NOTE: &str =
+    "honggfuzz stopped the input at the per-input timeout; the replay shows no result";
+
 /// One command that replays `input` on a harness that owns its honggfuzz loop
 /// (`HF_ITER`), and prints the fault.
 ///
@@ -304,8 +315,12 @@ pub const LOOP_REPLAY_SIGNAL_NOTE: &str =
 ///
 /// A crash prints the sanitizer's report (honggfuzz keeps it in its workspace
 /// as `HF.sanitizer.log.<pid>`), or [`LOOP_REPLAY_SIGNAL_NOTE`] and
-/// honggfuzz's own report when no sanitizer wrote one, and exits 1. An input that does not crash exits 0 and prints
-/// nothing. [`LOOP_REPLAY_NOT_RUN_EXIT`] means the replay did not run.
+/// honggfuzz's own report when no sanitizer wrote one, and exits 1. An input
+/// that does not crash exits 0 and prints nothing. An input honggfuzz stopped
+/// at the per-input timeout, on any dry-run step and without a crash, exits
+/// [`LOOP_REPLAY_TIMED_OUT_EXIT`]: honggfuzz 2.6 reports it only as
+/// `timeout_count` in the summary line of its log, which the script reads.
+/// [`LOOP_REPLAY_NOT_RUN_EXIT`] means the replay did not run.
 ///
 /// `binary` and `input` are passed as positional parameters, never as script
 /// text. `input_timeout` and `input_len` are as in [`build_replay_args`].
@@ -325,15 +340,20 @@ pub fn build_loop_replay_command(
     )
     .join(" ");
     let not_run = LOOP_REPLAY_NOT_RUN_EXIT;
+    let timed_out = LOOP_REPLAY_TIMED_OUT_EXIT;
     let script = format!(
         "d=$(mktemp -d) && mkdir \"$d/in\" \"$d/out\" && cp -- \"$1\" \"$d/in/input\" \
          || exit {not_run}\n\
          {honggfuzz} >\"$d/log\" 2>&1 || {{ cat \"$d/log\" >&2; exit {not_run}; }}\n\
          cat /dev/shm/HF.sanitizer.log.* >&2 2>/dev/null && exit 1\n\
-         [ -s \"$d/out\"/HONGGFUZZ.REPORT.TXT ] || exit 0\n\
+         if [ -s \"$d/out\"/HONGGFUZZ.REPORT.TXT ]; then\n\
          echo \"{LOOP_REPLAY_SIGNAL_NOTE}\" >&2\n\
          cat \"$d/out\"/HONGGFUZZ.REPORT.TXT >&2\n\
-         exit 1"
+         exit 1\n\
+         fi\n\
+         grep -q 'timeout_count:[1-9]' \"$d/log\" || exit 0\n\
+         echo \"{LOOP_REPLAY_TIMEOUT_NOTE}\" >&2\n\
+         exit {timed_out}"
     );
     vec![
         "sh".to_owned(),
@@ -352,6 +372,7 @@ pub struct Honggfuzz;
 mod replay_args_tests {
     use super::{
         build_loop_replay_command, build_replay_args, replay_iterations, LOOP_REPLAY_NOT_RUN_EXIT,
+        LOOP_REPLAY_TIMED_OUT_EXIT,
     };
 
     #[test]
@@ -481,6 +502,18 @@ mod replay_args_tests {
             2,
             "staging and honggfuzz itself each have a way out: {script}"
         );
-        assert!(script.trim_end().ends_with("exit 1"), "{script}");
+        // A crash is answered before the timeout count is read, and a run
+        // with neither a report nor a timeout is the clean one.
+        let crashed = script.rfind("exit 1\nfi").expect("crash exit");
+        let clean = script
+            .find("grep -q 'timeout_count:[1-9]' \"$d/log\" || exit 0")
+            .expect("timeout count");
+        assert!(report < crashed && crashed < clean, "{script}");
+        assert!(
+            script
+                .trim_end()
+                .ends_with(&format!("exit {LOOP_REPLAY_TIMED_OUT_EXIT}")),
+            "{script}"
+        );
     }
 }

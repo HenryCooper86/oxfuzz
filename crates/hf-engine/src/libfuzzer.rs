@@ -96,6 +96,33 @@ pub fn build_run_args(
     Ok(args)
 }
 
+/// Whether a run of `cfg` looks for leaks while it fuzzes, as
+/// [`build_run_args`] starts it: fork mode (an allocation above one CPU)
+/// turns leak detection off, and a `-detect_leaks=` among the caller's own
+/// arguments wins, since libFuzzer applies the last occurrence. An
+/// `ASAN_OPTIONS` in the run's environment that sets `detect_leaks=0` turns
+/// it off whatever the flag says: the sanitizer then finds nothing for
+/// libFuzzer to report.
+///
+/// A run that does not look for leaks has no leak among its findings, so a
+/// replay of its binary must not report one in place of the crash.
+#[must_use]
+pub fn detects_leaks(cfg: &FuzzRunConfig) -> bool {
+    let sanitizer_looks = !cfg.env.iter().any(|(name, value)| {
+        name == "ASAN_OPTIONS"
+            && value
+                .split([':', ',', ' '])
+                .any(|option| option == "detect_leaks=0")
+    });
+    let libfuzzer_looks = cfg
+        .extra_args
+        .iter()
+        .rev()
+        .find_map(|arg| arg.strip_prefix("-detect_leaks="))
+        .map_or(cfg.max_cpus <= 1, |value| value != "0");
+    sanitizer_looks && libfuzzer_looks
+}
+
 /// `-rss_limit_mb=<n>` keeping each of `processes` libFuzzer processes below
 /// its share of the sandbox memory, derived as honggfuzz derives `--rlimit_rss`
 /// (three quarters of the share, leaving room for the parent and the corpus).

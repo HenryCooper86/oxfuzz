@@ -187,8 +187,9 @@ The bundle's Build and Reproduce text follows the program it describes
 around `LLVMFuzzerTestOneInput` is run as `./fuzz_bin crash_input`. A harness
 that owns its input loop (`__AFL_LOOP`, `__AFL_FUZZ_INIT`) is run the way the
 service replays it: the input as the argument and on standard input, with
-`ASAN_OPTIONS`, `UBSAN_OPTIONS` and `MSAN_OPTIONS` set to `handle_abort=1`, and
-it is built without the libFuzzer driver. A harness that owns its honggfuzz
+`ASAN_OPTIONS`, `UBSAN_OPTIONS` and `MSAN_OPTIONS` set to `handle_abort=1` and
+`ASan`'s leak detection off (`detect_leaks=0`), and it is built without the
+libFuzzer driver. A harness that owns its honggfuzz
 loop (`HF_ITER`) takes its input from honggfuzz alone, so it is replayed under
 honggfuzz, unmutated, and the report honggfuzz writes is printed. A Go, Python, Java, JavaScript or
 Rust bundle carries only the harness and the input, not the project, and says
@@ -216,6 +217,16 @@ did not complete, a bisection skips the commit, and fix verification reads
 125 as a sandbox failure. CASR starts the binary itself, so it is not asked to
 triage such a harness; the built-in replay classifies its crashes.
 
+An input that runs past the per-input timeout is no observation either.
+honggfuzz kills it, counts it and writes no report, and exits 0: only
+`timeout_count` in the summary line of its log tells the run from a clean one
+(measured 2026-12-23, fuzz-sandbox 0.2.4, honggfuzz 2.6). The command reads
+that count when no crash was recorded and exits 124 with a line that says so.
+The scan and the regression check treat it as a replay that did not complete,
+a bisection skips the commit, and fix verification ends the stage as a
+timeout, so a patch that turns the crash into a hang does not pass the
+patched replay.
+
 A project's harness may carry both loops behind the preprocessor. The engine
 the binary was built under decides which one it runs
 (`CrashReplay::built_under`); the AFL++ tools, which name no engine, keep
@@ -226,7 +237,30 @@ that owns an AFL++ loop gets the input by name and on standard input with
 `handle_abort=1`, because a project's own such harness reads nothing from an
 argument and exits 0 (measured 2026-12-22, fuzz-sandbox 0.2.4). A harness
 built around `LLVMFuzzerTestOneInput` is started with the input as its
-argument.
+argument. Every replay of fix verification follows the run the finding comes
+from (`CrashReplay::fuzzed_with`): its leak setting, and for a replay through
+honggfuzz its per-input timeout, where the replay default is 5 seconds.
+
+A replay looks for leaks only where the run did. AFL++ and honggfuzz fuzz
+with `ASan`'s leak detection off, so no finding of theirs is a leak, and a
+binary built under either is replayed with `ASAN_OPTIONS=detect_leaks=0`
+(`CrashReplay::env`; honggfuzz sets it itself for a replay through it). With
+leak detection on, a patched binary that no longer overflows but leaks 64
+bytes per input exits 1 with a `LeakSanitizer` report, which a fix
+verification reads as the crash still being there and a regression check as
+an input that still crashes (measured 2026-12-23, fuzz-sandbox 0.2.4, for a
+harness that owns its AFL++ loop and for entry-point builds of both engines).
+libFuzzer looks for leaks while it fuzzes and names such an input `leak-`, so
+a replay of its binary keeps the default. The exception is a libFuzzer run
+that fuzzed without leak detection, which is fork mode (more than one CPU, or
+a run that continues past known findings) or the caller's own
+`-detect_leaks=0`, or an `ASAN_OPTIONS` of the run that sets `detect_leaks=0`
+(`hf_engine::libfuzzer::detects_leaks`). Every replay of a finding follows
+the run that found it: the scan, confirmation and its controls, a regression
+check, a bisection (each revision's build is replayed under the settings of
+the finding's run), and fix verification. The bundle's run line of an
+entry-point binary carries the same setting
+(`ASAN_OPTIONS=detect_leaks=0 ./fuzz_bin crash_input`).
 
 A regression check of a honggfuzz run replays through honggfuzz and reads the
 report it writes. honggfuzz writes the report only for a crash; for a plain

@@ -393,12 +393,21 @@ impl ServiceContainer {
                 "fuzz_bin",
             )
             .unwrap_or_default();
-            let service_replay =
-                super::triage::CrashReplay::of_source(Some(&harness_source)).built_under(engine);
+            let service_replay = super::triage::CrashReplay::of_source(Some(&harness_source))
+                .built_under(engine)
+                .fuzzed_with(run_config.as_ref());
             let replay = if service_replay.reads_standard_input() {
                 crate::repro::ReproReplay::Stdin
             } else if service_replay.runs_by_itself() {
-                crate::repro::ReproReplay::Argument
+                // What the service's replay of this binary runs under.
+                let mut environment: Vec<(String, String)> =
+                    service_replay.env().into_iter().collect();
+                environment.sort();
+                if environment.is_empty() {
+                    crate::repro::ReproReplay::Argument
+                } else {
+                    crate::repro::ReproReplay::ArgumentWith { environment }
+                }
             } else {
                 crate::repro::ReproReplay::Honggfuzz {
                     input_len: input.len() as u64,
