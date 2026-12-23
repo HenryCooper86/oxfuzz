@@ -5316,7 +5316,23 @@ mod tests {
         manager.set_dispatcher(dispatcher.clone()).await;
         manager.register(due_one_time(&stored.schedule_id)).await;
         manager.start(Duration::from_millis(10)).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The tick that finds the receipt consumes the cursor. Waiting a fixed
+        // time for it was too short on a loaded machine, where the scheduler
+        // was stopped before the tick had finished.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let consumed = manager
+                    .get_schedule(&stored.schedule_id)
+                    .await
+                    .is_some_and(|schedule| schedule.last_fire.is_some());
+                if consumed && !persistence.schedule_updates.lock().await.is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the cursor was not consumed");
         manager.stop().await;
 
         assert_eq!(dispatcher.total_calls().await, 0);
