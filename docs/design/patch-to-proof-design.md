@@ -108,8 +108,20 @@ steps through `hf-runtime` with the pinned image and no network access:
    replayed through honggfuzz under the run's per-input timeout. A binary
    that was fuzzed without leak detection (AFL++, honggfuzz, libFuzzer in
    fork mode) is replayed without it, so a leak in the patched target is not
-   read as the crash. The patched and retained-corpus replays feed the
-   patched binary the same way. Only an observed crash counts as
+   read as the crash. The reproducer of an out-of-memory finding of libFuzzer
+   is replayed under the per-allocation limit of the finding
+   (`-malloc_limit_mb`: 1024 MiB, or the run's own limit where that is lower;
+   `crash-triage-design.md`), whatever its file is named: a minimized
+   reproducer that asks for 1100 MiB exits 0 without it, and the verification
+   ended with the original crash not reproduced. The patched and
+   retained-corpus replays feed the patched binary the same way; the limit
+   belongs to the reproducer and is not passed to a corpus replay. A patch
+   that splits one allocation into several below the limit passes the patched
+   replay. No later step measures memory use as a whole: the libFuzzer
+   follow-up of step 5 is started without the run's `-rss_limit_mb`, so a
+   target that still uses too much memory there is killed at the sandbox
+   limit, which makes the step inconclusive and not a rejection. Only an
+   observed crash counts as
    reproduction: a sanitizer or engine fault report, or an exit by a fault
    signal (SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGTRAP). A SIGKILL
    (exit 137) counts only when the finding is itself a kill at the sandbox
