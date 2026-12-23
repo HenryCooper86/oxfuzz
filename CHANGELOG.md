@@ -70,6 +70,40 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- An out-of-memory finding of libFuzzer can be minimized, confirmed and used
+  to verify a fix. Its input shows the fault only under a per-allocation
+  limit, which a replay passed only to a file still named `oom-`: the
+  minimizer answered that the input did not crash, and the minimized input, a
+  bisection's copy and the reproducer of fix verification replayed cleanly.
+  The limit now follows the finding in the minimizer, confirmation and its
+  controls, a regression check, a bisection and fix verification, and the
+  reproduction bundle prints it on the run line, for a Rust target as well.
+  It is the limit the run fuzzed under where that is below 1024 MiB: a run
+  on several CPUs gives each process a share of its memory, and an
+  allocation it saved replayed cleanly under the larger limit. No replay of
+  such a finding was counted either, because an allocation above the limit
+  had no failure class: it has one now, and two reports match when the
+  program asked for the memory at the same place. Triage a saved run again
+  to test its findings.
+- Two places of a program that allocate more than libFuzzer's limit are two
+  findings. They were signed by libFuzzer's own frames, which are the same
+  in every such report, so the second was never shown.
+- A run that saved an out-of-memory input beside other crashes no longer
+  loses the out-of-memory finding. CASR replays inputs without the limit and
+  writes no report for one that exits cleanly, so the service's own replay
+  now scans those inputs after CASR. Where the service scans every input
+  itself, it replays them first: many inputs of one crash ended the scan
+  before the out-of-memory input was reached.
+- Triaging a run again minimizes a finding again when no replay confirmed
+  its minimized input. The unconfirmed file stayed on disk and was taken for
+  finished work, so a finding stayed unminimized however often it was
+  triaged.
+- A crash of a target that leaks, found by a libFuzzer run that fuzzed
+  without leak detection (fork mode, or `-detect_leaks=0`), is no longer
+  "minimized" to an input that only leaks. libFuzzer's minimizer ran with
+  leak detection on and kept any smaller input that leaked, which no replay
+  then confirmed. It now follows the leak setting of the run, as the replays
+  do. Triage a saved run again to minimize such a finding.
 - A fix is no longer reported as "still crashes" because the target leaks.
   AFL++ and honggfuzz fuzz with leak detection off, and so does libFuzzer in
   fork mode, but replays of their binaries ran with it on: a patched target

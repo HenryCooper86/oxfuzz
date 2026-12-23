@@ -2425,10 +2425,11 @@ async fn program_output_of_a_clean_replay_does_not_title_a_finding() {
 const FIXTURE_HARNESS_SOURCE: &str =
     "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return n && d[0]; }";
 
-/// Every replay is clean; keeps the image each one ran.
+/// Every replay is clean; keeps the image and the command of each one.
 #[derive(Default)]
 struct RegressionReplays {
     images: std::sync::Mutex<Vec<Option<String>>>,
+    commands: std::sync::Mutex<Vec<Vec<String>>>,
 }
 
 #[async_trait]
@@ -2451,12 +2452,13 @@ impl RuntimeAdapter for RegressionReplays {
 
     async fn run_command_opts(
         &self,
-        _cmd: &[String],
+        cmd: &[String],
         cwd: &Path,
         _limits: &ResourceLimits,
         opts: &SandboxOptions,
     ) -> Result<CommandResult, ClassifiedError> {
         self.images.lock().unwrap().push(opts.image.clone());
+        self.commands.lock().unwrap().push(cmd.to_vec());
         Ok(completed(0, "", "", cwd))
     }
 
@@ -2652,4 +2654,89 @@ async fn a_stored_crash_whose_input_is_gone_is_reported_as_not_checked() {
         results[0].summary
     );
     assert!(runtime.images.lock().unwrap().is_empty());
+}
+
+/// A regression check replays the input a finding names, which for a
+/// minimized finding is `<crash id>.min`. An out-of-memory finding shows only
+/// under its allocation limit, so a check that went by the file name replayed
+/// the minimized input without it and reported the unfixed finding as one
+/// that no longer crashes.
+#[tokio::test]
+async fn a_regression_check_replays_a_minimized_out_of_memory_finding_under_its_limit() {
+    let fixture = regression_fixture_for(
+        "regress-oom",
+        EngineKind::LibFuzzer,
+        "oom-1a2b",
+        true,
+        RUN_BINARY,
+    )
+    .await;
+    let target_id = fixture
+        .store
+        .list_all_targets()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|target| target.symbol == fixture.symbol)
+        .unwrap()
+        .id;
+    let run_root = hf_service::workspace_dir(&fixture.project, &fixture.symbol)
+        .join("runs")
+        .join(fixture.run_id.to_string());
+    let crash_id = Uuid::new_v4();
+    let minimized = run_root
+        .join("triage/minimized")
+        .join(format!("{crash_id}.min"));
+    std::fs::create_dir_all(minimized.parent().unwrap()).unwrap();
+    std::fs::write(&minimized, b"O\x40\x06").unwrap();
+    let reproduction = serde_json::from_value(serde_json::json!({
+        "original_input": run_root.join("out/oom-1a2b"),
+        "original_sha256": "",
+        "candidate_input": minimized,
+        "candidate_sha256": "",
+        "binary_sha256": "",
+        "image": "",
+        "original": [],
+        "candidate": [],
+        "confirmed": true,
+    }))
+    .unwrap();
+    let crash = hf_core::crash::Crash {
+        control_replay: None,
+        fault: None,
+        source_excerpts: Vec::new(),
+        reproduction: Some(reproduction),
+        id: crash_id,
+        run_id: fixture.run_id,
+        target_id,
+        input_path: minimized.clone(),
+        stack_signature: "sig".to_owned(),
+        kind: CrashKind::Other,
+        summary: "libFuzzer: out-of-memory".to_owned(),
+        minimized: true,
+        bug_report: None,
+        casr: None,
+        origin: hf_core::crash::CrashOrigin::Target,
+    };
+    fixture.store.upsert_crash(&crash).await.unwrap();
+    let runtime = Arc::new(RegressionReplays::default());
+
+    let results = regress(&fixture, &runtime).await.unwrap();
+
+    assert_eq!(results.len(), 1);
+    assert!(results[0].verified, "{}", results[0].summary);
+    let commands = runtime.commands.lock().unwrap();
+    let replay = commands
+        .iter()
+        .find(|command| {
+            command
+                .last()
+                .is_some_and(|input| Path::new(input).extension().is_some_and(|ext| ext == "min"))
+        })
+        .unwrap_or_else(|| panic!("the minimized input was replayed: {commands:?}"));
+    // The limit of the run that saved it: three quarters of its 512 MiB.
+    assert!(
+        replay.contains(&"-malloc_limit_mb=384".to_owned()),
+        "{replay:?}"
+    );
 }

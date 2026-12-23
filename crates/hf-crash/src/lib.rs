@@ -35,6 +35,7 @@ pub use ingest::{
     MAX_CRASH_ARTIFACTS, MAX_SANITIZER_REPORT_BYTES,
 };
 pub use minimize::{
-    build_minimize_args, build_minimize_args_with_timeout, AFL_TMIN_DEFAULT_TIMEOUT,
+    build_minimize_args, build_minimize_args_under, build_minimize_args_with_timeout,
+    AFL_TMIN_DEFAULT_TIMEOUT,
 };
 pub use report::bug_report_from_response;

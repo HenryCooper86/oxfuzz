@@ -87,7 +87,10 @@ pub struct Crash {
 3. **Dedup** -- group by `stack_signature`; keep one representative per group.
    An abort is raised in libc and reported from libFuzzer's handler, and so is
    every Rust panic, so its signature is made of the innermost frames outside the
-   runtime (the toolchain, Rust's standard library and the fuzzer's driver). A
+   runtime (the toolchain, Rust's standard library and the fuzzer's driver). An
+   allocation above libFuzzer's limit is reported from libFuzzer's allocation
+   hook, and is signed by the same kind of frames: two places of a program
+   that trust a length are two findings. A
    saved finding is matched by its crash file when its signature changed.
    A leak is signed by the same kind of frames of the first leak in the report, at
    most four, from a replay log and from a CASR report alike. CASR's crash line and
@@ -95,6 +98,11 @@ pub struct Crash {
    wrapper has that wrapper's line in every leak. Callers behind more than three
    wrappers are not told apart.
 4. **Minimize** -- call `engine.minimize` (afl-tmin / libFuzzer `-minimize_crash`).
+   libFuzzer judges each candidate by starting the binary again with the
+   flags it was given itself, so its minimizer runs under the flags and the
+   environment of the replay (`CrashReplay::minimizer_flags`,
+   `minimizer_env`): the per-allocation limit of an out-of-memory finding,
+   and the leak setting of the run.
 5. **Draft report** -- LLM produces a bug report: title, summary, repro steps,
    stack, severity guess, root cause, and suggested fix. The prompt
    (`hf_prompt::render_bug_report_prompt`, version 3) shows the measured fault
@@ -262,6 +270,59 @@ the finding's run), and fix verification. The bundle's run line of an
 entry-point binary carries the same setting
 (`ASAN_OPTIONS=detect_leaks=0 ./fuzz_bin crash_input`).
 
+An out-of-memory finding of libFuzzer is replayed under a per-allocation
+limit. libFuzzer saves an input as `oom-<sha1>` when one allocation, or the
+memory of the process, crossed the limit of the run (`-rss_limit_mb`). A
+plain replay runs under libFuzzer's default of 2048 MiB, which is all the
+memory the replay has: an input that asks for 1600 MiB exits 0 in a 2 GiB
+sandbox. Replays of the finding therefore pass `-malloc_limit_mb`, and
+libFuzzer reports the allocation with the stack that made it (exit 71). The
+limit is 1024 MiB, half the replay's memory, or the limit the run itself
+fuzzed under where that is lower (`hf_engine::libfuzzer::allocation_limit_mb`).
+A run given 512 MiB fuzzes under 384 MiB, and so does each of four processes
+that share 2048 MiB. A 500 MiB allocation such a run saved as `oom-` exits 0
+at 1024 (measured 2026-12-23, fuzz-sandbox 0.2.4: exit 71, and a minimized
+input of 3 bytes, at 384). The limit follows the
+finding, not the name of the file a replay is given (`CrashReplay::reproducing`): the minimized input is
+`<crash id>.min`, a bisection stages it under another name and a bundle
+copies it as `crash_input`, and each is still the same finding. What says so
+is the engine's own artifact: the original input of a minimized finding, the
+input itself otherwise. Without the limit the minimizer answered that the
+input "did not crash" and wrote nothing, and with it a 36-byte input became 3
+bytes (measured 2026-12-23, fuzz-sandbox 0.2.4). The service's own scan, the
+minimizer, confirmation and its controls, a regression check, a bisection and
+the reproducer replays of fix verification pass the limit, and the bundle's
+run line prints it (`./fuzz_bin -malloc_limit_mb=1024 crash_input`), for a
+C or C++ binary and for a Rust one built by cargo-fuzz. Only a binary that
+takes libFuzzer's flags gets it: one built under AFL++ or honggfuzz, or fed
+on standard input or through honggfuzz, does not. CASR starts the binary on
+each input with no flags of its own, so an out-of-memory input exits 0 under
+it and gets no report; beside another crash of the same run its finding was
+left out of the result. CASR still classifies the run, and the service's own
+replay then scans the inputs that need flags and adds their findings; an
+input CASR did report stays CASR's. Where the service scans every input
+itself, those inputs are replayed first: the scan stops when replays stop
+showing new signatures, and a long row of inputs of one crash ended it before
+an `oom-` file, which is listed after them, was replayed. A run without leak
+detection (fork mode) saves an input as `oom-` only for memory in use, since
+libFuzzer installs its allocation hook only while its leak detection is on;
+the replay of such an input still shows one allocation above the run's limit.
+The limit is per allocation. An
+input that reaches the run's limit through many allocations, each below the
+replay's limit, replays cleanly and stays unconfirmed.
+
+The minimizer follows the leak setting of the run as the replays do. With
+leak detection on, libFuzzer's minimizer accepts any smaller input that
+leaks: a 64-byte stack overflow of a target that leaks on every input was
+"minimized" to one byte that only leaks, which no replay confirmed. For a run
+that fuzzed without leak detection the minimizer runs under
+`ASAN_OPTIONS=detect_leaks=0`, and the same input becomes 9 bytes that still
+overflow. It does not get libFuzzer's own `-detect_leaks=0`: libFuzzer
+installs its allocation hook only while its leak detection is on, so the flag
+takes the allocation limit away with it, and the minimizer of an
+out-of-memory input answers that the input "did not crash" (both measured
+2026-12-23, fuzz-sandbox 0.2.4).
+
 A regression check of a honggfuzz run replays through honggfuzz and reads the
 report it writes. honggfuzz writes the report only for a crash; for a plain
 signal its one sign of the fault is the `SIGNAL:` line, so a report the fault
@@ -354,6 +415,11 @@ finding's fix-verification determination.
   and `minimized = false`.
 - `minimized = true` requires successful native minimization followed by
   repeated independent sandbox confirmation of both original and candidate.
+  The minimizer's output is published before its replays, so a candidate no
+  replay confirmed stays on disk. A later triage takes a minimized input on
+  disk for finished work only when confirmed evidence names it; any other is
+  removed and made again, because an earlier pass, or an earlier release, may
+  have minimized under other settings than the finding is replayed under.
   Replay uses the retained binary and content-addressed image, read-only inputs,
   and no network. The original and candidate must reproduce the same nonempty
   normalized stack signature, crash kind, failure class, and origin on every
@@ -369,7 +435,14 @@ finding's fix-verification determination.
   `deadly signal` raised through `abort`. CASR's name for an abort fits every abort
   of a program, and the innermost frames of a leak can be an allocator's. An abort
   or a leak must therefore also show the same project frames, and one that names
-  none is not confirmed. An abort CASR read from a debugger has no sanitizer log to
+  none is not confirmed. An allocation above libFuzzer's limit
+  (`ERROR: libFuzzer: out-of-memory (malloc(N))`) is a failure class of its own,
+  compared the same way: its innermost frames are the allocator's and
+  libFuzzer's, so two reports are the same failure when the program asked for
+  the memory at the same place. The size is the input's and may differ between
+  the original and the minimized input. The limit reached across many inputs
+  (`used: ...`) names no allocation, and a kill at the sandbox memory limit
+  prints no report; neither can be confirmed. An abort CASR read from a debugger has no sanitizer log to
   compare. CASR
   findings without a comparable original sanitizer log remain explicitly
   unconfirmed.

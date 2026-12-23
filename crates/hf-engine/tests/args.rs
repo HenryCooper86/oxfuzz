@@ -1389,6 +1389,70 @@ fn libfuzzer_rss_limit_is_derived_from_the_sandbox_memory_per_child() {
     assert_eq!(rss(&args), ["-rss_limit_mb=1536"]);
 }
 
+/// libFuzzer saves an input as `oom-` when one allocation is above the limit
+/// of the run, and a replay shows that fault only under a limit no higher. The
+/// limit must follow the argv the run was started with: `-malloc_limit_mb`
+/// when the caller gave one, else the memory limit, which libFuzzer also
+/// applies to a single allocation (measured 2026-12-23, fuzz-sandbox 0.2.4:
+/// under `-rss_limit_mb=384` a 500 MiB allocation is saved as `oom-`).
+#[test]
+fn libfuzzer_allocation_limit_follows_the_run_arguments() {
+    let limit = hf_engine::libfuzzer::allocation_limit_mb;
+    let mut run = cfg(EngineKind::LibFuzzer, 60);
+    run.max_mem_mb = 2048;
+    assert_eq!(limit(&run), Some(1536));
+    // Four processes share the sandbox memory.
+    run.max_cpus = 4;
+    assert_eq!(limit(&run), Some(384));
+    // A launcher runs one process whatever the CPU allocation.
+    let mut launcher = cfg(EngineKind::Atheris, 60);
+    launcher.max_mem_mb = 2048;
+    launcher.max_cpus = 4;
+    assert_eq!(limit(&launcher), Some(1536));
+    // The caller's own flags come last, and libFuzzer applies the last.
+    run.extra_args = vec!["-rss_limit_mb=512".to_owned()];
+    assert_eq!(limit(&run), Some(512));
+    // libFuzzer applies `-malloc_limit_mb` from its allocation hook, which it
+    // installs only while its own leak detection is on. Fork mode turns that
+    // off, so such a run is held to its memory limit alone, and a replay
+    // under the lower number would report an allocation the run allowed.
+    let both = ["-rss_limit_mb=512", "-malloc_limit_mb=100"].map(str::to_owned);
+    run.extra_args = both.to_vec();
+    assert_eq!(limit(&run), Some(512));
+    run.extra_args.push("-detect_leaks=1".to_owned());
+    assert_eq!(limit(&run), Some(100));
+    let mut single = cfg(EngineKind::LibFuzzer, 60);
+    single.max_mem_mb = 2048;
+    single.extra_args = both.to_vec();
+    assert_eq!(limit(&single), Some(100));
+    single.extra_args.push("-detect_leaks=0".to_owned());
+    assert_eq!(limit(&single), Some(512));
+    // `-malloc_limit_mb=0` is libFuzzer's "same as the memory limit".
+    run.extra_args = ["-malloc_limit_mb=0", "-rss_limit_mb=512"]
+        .map(str::to_owned)
+        .to_vec();
+    assert_eq!(limit(&run), Some(512));
+    // No memory limit: no allocation is too big for libFuzzer.
+    run.extra_args = vec!["-rss_limit_mb=0".to_owned()];
+    assert_eq!(limit(&run), None);
+    // Without a sandbox allocation the run gets no flag from the service.
+    let mut unlimited = cfg(EngineKind::LibFuzzer, 60);
+    unlimited.max_mem_mb = 0;
+    assert_eq!(limit(&unlimited), None);
+
+    // The answer agrees with the flag the run is started with.
+    let mut started = cfg(EngineKind::LibFuzzer, 60);
+    started.max_mem_mb = 2048;
+    started.max_cpus = 4;
+    let args =
+        hf_engine::libfuzzer::build_run_args(&started, "/work/fuzz_bin", "/work/corpus", "/out")
+            .unwrap();
+    assert!(
+        args.contains(&format!("-rss_limit_mb={}", limit(&started).unwrap())),
+        "{args:?}"
+    );
+}
+
 /// A replay of a run's binary looks for leaks only if the run did, so the
 /// answer must follow the argv the run was started with: fork mode turns
 /// leak detection off, and a caller's own flag wins as libFuzzer applies it

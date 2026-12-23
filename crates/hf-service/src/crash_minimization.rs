@@ -82,10 +82,47 @@ impl Drop for MinimizationRun {
     }
 }
 
+/// Remove the minimized input an earlier pass left for `crash_id` in the run.
+///
+/// [`prepare`] takes a minimized input on disk for finished work. That holds
+/// only for one a confirmation names: the minimizer's output is published
+/// before its replays, so a candidate no replay confirmed stays behind, and
+/// keeping it would keep the finding from ever being minimized again.
+pub(crate) fn discard_unconfirmed(
+    workspace: &Path,
+    run_id: Uuid,
+    crash_id: Uuid,
+) -> Result<(), ClassifiedError> {
+    let minimized = workspace
+        .join("runs")
+        .join(run_id.to_string())
+        .join("triage")
+        .join("minimized");
+    // Only a file in the run's own directory is removed. `prepare` refuses a
+    // link in place of either directory, and nothing is removed through one.
+    for directory in [minimized.parent().unwrap_or(&minimized), &minimized] {
+        if !std::fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.is_dir()) {
+            return Ok(());
+        }
+    }
+    let leftover = minimized.join(format!("{crash_id}.min"));
+    match std::fs::remove_file(&leftover) {
+        Ok(()) => Ok(()),
+        // Nothing was left: the usual case.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(ClassifiedError::Validation(format!(
+            "remove unconfirmed minimized crash {}: {error}",
+            leftover.display()
+        ))),
+    }
+}
+
 /// Validate exact run-owned inputs and construct an argv-only minimizer command.
 ///
 /// `input_timeout` is the run's resolved per-input budget (`input_timeout` on
 /// the retained run config); `None` keeps the pinned AFL++ default.
+/// `libfuzzer_flags` are the flags a replay of the finding runs the binary
+/// with, which libFuzzer's minimizer has to judge its candidates under.
 pub(crate) fn prepare(
     workspace: &Path,
     run_id: Uuid,
@@ -95,6 +132,7 @@ pub(crate) fn prepare(
     crash_id: Uuid,
     input_timeout: Option<std::time::Duration>,
     stdin_input: bool,
+    libfuzzer_flags: &[String],
 ) -> Result<PreparedMinimization, ClassifiedError> {
     if !matches!(engine, EngineKind::LibFuzzer | EngineKind::AflPlusPlus) {
         return Ok(PreparedMinimization::Unsupported);
@@ -153,24 +191,15 @@ pub(crate) fn prepare(
     let binary_container = container_path(&workspace, &binary)?;
     let input_container = container_path(&workspace, &crash_input)?;
     let output_container = container_path(&workspace, &partial_path)?;
-    let command = match input_timeout {
-        Some(timeout) => hf_crash::build_minimize_args_with_timeout(
-            engine,
-            &binary_container,
-            &input_container,
-            &output_container,
-            timeout,
-            stdin_input,
-        ),
-        None => hf_crash::build_minimize_args_with_timeout(
-            engine,
-            &binary_container,
-            &input_container,
-            &output_container,
-            hf_crash::AFL_TMIN_DEFAULT_TIMEOUT,
-            stdin_input,
-        ),
-    }
+    let command = hf_crash::build_minimize_args_under(
+        engine,
+        &binary_container,
+        &input_container,
+        &output_container,
+        input_timeout.unwrap_or(hf_crash::AFL_TMIN_DEFAULT_TIMEOUT),
+        stdin_input,
+        libfuzzer_flags,
+    )
     .ok_or_else(|| ClassifiedError::Validation("engine has no crash minimizer".to_owned()))?;
     let minimized_container = container_path(&workspace, &minimized)?;
     Ok(PreparedMinimization::Run(Box::new(MinimizationRun {
@@ -438,6 +467,7 @@ mod tests {
             Uuid::nil(),
             timeout,
             false,
+            &[],
         )
         .unwrap();
         let command = match prepared {

@@ -431,7 +431,36 @@ impl ServiceContainer {
             )
             .await?
         {
-            Some((crashes, logs)) if !crashes.is_empty() || self.scan_cancelled() => {
+            Some((mut crashes, mut logs)) if !crashes.is_empty() || self.scan_cancelled() => {
+                // CASR starts the binary on each input with no flags of its
+                // own. An out-of-memory input then exits 0 and gets no
+                // report, so beside another crash its finding would be left
+                // out. The service's own replay passes the limit and scans
+                // the inputs that need it; one CASR did report stays CASR's.
+                if !self.scan_cancelled() {
+                    let (own, own_logs) = self
+                        .legacy_triage_locked(
+                            &out_dir,
+                            &workspace,
+                            &run_binary,
+                            (engine, ScanScope::NeedingReplayFlags),
+                            run_id,
+                            target_id,
+                            run_replay,
+                        )
+                        .await?;
+                    for crash in own {
+                        if crashes
+                            .iter()
+                            .all(|reported| reported.input_path != crash.input_path)
+                        {
+                            if let Some(log) = own_logs.get(&crash.input_path) {
+                                logs.insert(crash.input_path.clone(), log.clone());
+                            }
+                            crashes.push(crash);
+                        }
+                    }
+                }
                 (crashes, logs)
             }
             _ => {
@@ -439,7 +468,7 @@ impl ServiceContainer {
                     &out_dir,
                     &workspace,
                     &run_binary,
-                    engine,
+                    (engine, ScanScope::Every),
                     run_id,
                     target_id,
                     run_replay,
@@ -690,7 +719,9 @@ impl ServiceContainer {
         logs: &mut std::collections::HashMap<PathBuf, String>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(), ClassifiedError> {
-        use crate::crash_minimization::{prepare, PreparedMinimization, MAX_CRASH_MINIMIZATIONS};
+        use crate::crash_minimization::{
+            discard_unconfirmed, prepare, PreparedMinimization, MAX_CRASH_MINIMIZATIONS,
+        };
 
         let policy =
             crate::config::effective_triage_settings().map_err(ClassifiedError::Validation)?;
@@ -704,18 +735,21 @@ impl ServiceContainer {
         let image =
             hf_core::runtime::ImmutableImageReference::from_sha256_id(format!("sha256:{digest}"))?;
 
+        // The minimizer judges its candidates the way the finding is
+        // replayed: under the run's leak setting, and for an out-of-memory
+        // input under its allocation limit.
+        let replay = CrashReplay::of_run(workspace, run)?;
         let limits = hf_core::runtime::ResourceLimits {
             max_mem_mb: 2048,
             max_cpus: 1,
             max_duration_secs: 120,
-            env: std::collections::HashMap::new(),
+            env: replay.minimizer_env(),
             ptrace: false,
         };
         // The run's retained per-input budget is the one the crash reproduced
         // under; the minimizer must judge executions by the same clock.
         let input_timeout = run.config.as_ref().and_then(|config| config.input_timeout);
-        let stdin_input = CrashReplay::of_run(workspace, run)?.afl_delivery()
-            == hf_engine::afl::AflDelivery::StdinAndFile;
+        let stdin_input = replay.afl_delivery() == hf_engine::afl::AflDelivery::StdinAndFile;
         for crash in crashes.iter_mut().take(MAX_CRASH_MINIMIZATIONS) {
             if enrichment_window(deadline, tokio::time::Instant::now()).is_none() {
                 tracing::warn!(
@@ -725,16 +759,31 @@ impl ServiceContainer {
                 break;
             }
             let original = crash.input_path.clone();
-            let prepared = match prepare(
-                workspace,
-                run.id,
-                engine,
-                binary,
-                &original,
-                crash.id,
-                input_timeout,
-                stdin_input,
-            ) {
+            // A minimized input on disk is finished work only when confirmed
+            // replays name it. One no replay confirmed is made again: an
+            // earlier pass, or an earlier release, may have minimized under
+            // other settings than the finding is replayed under.
+            let confirmed_minimization = crash.reproduction.as_ref().is_some_and(|evidence| {
+                evidence.confirmed && evidence.candidate_input != evidence.original_input
+            });
+            let staged = if confirmed_minimization {
+                Ok(())
+            } else {
+                discard_unconfirmed(workspace, run.id, crash.id)
+            };
+            let prepared = match staged.and_then(|()| {
+                prepare(
+                    workspace,
+                    run.id,
+                    engine,
+                    binary,
+                    &original,
+                    crash.id,
+                    input_timeout,
+                    stdin_input,
+                    &replay.reproducing_input(&original).minimizer_flags(),
+                )
+            }) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     tracing::warn!(
@@ -1499,7 +1548,7 @@ impl ServiceContainer {
         out_dir: &Path,
         workspace: &Path,
         binary_host: &Path,
-        engine: EngineKind,
+        (engine, scope): (EngineKind, ScanScope),
         run_id: Uuid,
         target_id: Uuid,
         replay: CrashReplay,
@@ -1526,20 +1575,42 @@ impl ServiceContainer {
             );
         }
         let input_limit_reached = ingested.artifact_limit_reached;
-        let crashes = ingested.crashes;
+        let needs_replay_flags = |crash: &hf_core::crash::Crash| {
+            !replay
+                .reproducing_input(&crash.input_path)
+                .replay_flags()
+                .is_empty()
+        };
+        let mut crashes = ingested.crashes;
+        if scope == ScanScope::NeedingReplayFlags {
+            crashes.retain(needs_replay_flags);
+            if crashes.is_empty() {
+                return Ok((Vec::new(), std::collections::HashMap::new()));
+            }
+        }
+        // An input that shows only under replay flags is another kind of
+        // finding than the crashes it is listed after. It goes first, so a
+        // long row of inputs of one crash does not saturate the scan before
+        // it is replayed. The order of the others is kept.
+        crashes.sort_by_key(|crash| !needs_replay_flags(crash));
         let total_ingested = crashes.len();
         let mut logs: std::collections::HashMap<PathBuf, String> = std::collections::HashMap::new();
         let mut reproduced: Vec<hf_core::crash::Crash> = Vec::new();
         let mut seen_signatures: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let mut since_new_signature = 0usize;
-        self.scan_progress(|progress| {
-            progress.phase = ScanPhase::Fallback;
-            progress.replay_limit = MAX_REPRODUCE;
-            progress.total_inputs = Some(total_ingested);
-            progress.input_limit_reached = input_limit_reached;
-            progress.processed_inputs = Some(0);
-        });
+        // The scan that follows CASR's replays inputs CASR's progress has
+        // already counted; only a scan of every input reports its own.
+        let reports_progress = scope == ScanScope::Every;
+        if reports_progress {
+            self.scan_progress(|progress| {
+                progress.phase = ScanPhase::Fallback;
+                progress.replay_limit = MAX_REPRODUCE;
+                progress.total_inputs = Some(total_ingested);
+                progress.input_limit_reached = input_limit_reached;
+                progress.processed_inputs = Some(0);
+            });
+        }
         let mut capped = false;
         for mut crash in crashes {
             if self.scan_cancelled() {
@@ -1605,7 +1676,9 @@ impl ServiceContainer {
                 logs.insert(crash.input_path.clone(), log);
             }
             reproduced.push(crash);
-            self.scan_progress(|progress| progress.processed_inputs = Some(reproduced.len()));
+            if reports_progress {
+                self.scan_progress(|progress| progress.processed_inputs = Some(reproduced.len()));
+            }
         }
         if capped {
             self.scan_progress(|progress| progress.input_limit_reached = true);
@@ -2024,15 +2097,22 @@ impl ServiceContainer {
 
         // (crash_id, input_path) pairs: persisted crashes first, else staged.
         let mut inputs: Vec<(String, PathBuf)> = Vec::new();
+        // The engine's own artifact of each minimized input.
+        let mut artifacts: std::collections::HashMap<PathBuf, PathBuf> =
+            std::collections::HashMap::new();
         let latest_run = self.latest_run_record(project, Some(target)).await?;
         if let Some(store) = &self.store {
             if let Some(run) = &latest_run {
                 let crashes = store.list_crashes_by_run(run.id).await?;
-                inputs.extend(
-                    crashes
-                        .into_iter()
-                        .map(|c| (c.id.to_string(), c.input_path)),
-                );
+                for crash in crashes {
+                    // A minimized input no longer has the name the engine
+                    // gave the finding, which says how it is replayed.
+                    artifacts.insert(
+                        crash.input_path.clone(),
+                        engine_artifact(&crash).to_path_buf(),
+                    );
+                    inputs.push((crash.id.to_string(), crash.input_path));
+                }
             }
         }
         if inputs.is_empty() {
@@ -2098,7 +2178,8 @@ impl ServiceContainer {
                                 CrashReplay::of_workspace(&workspace)
                                     .built_under(run.engine)
                                     .fuzzed_with(run.config.as_ref())
-                            }),
+                            })
+                            .reproducing_input(artifacts.get(&input).unwrap_or(&input)),
                         image.clone(),
                     )
                     .await
@@ -2679,24 +2760,38 @@ mod replay_classification_tests {
 /// replay: half the replay's memory. libFuzzer names an input `oom-` when its
 /// RSS limit was crossed; a plain replay of an allocation under that limit
 /// finishes cleanly and shows nothing. Below the allocation, libFuzzer
-/// reports it with the stack that made it.
-const OOM_REPLAY_MALLOC_LIMIT_MB: u32 = 1_024;
+/// reports it with the stack that made it. A run whose own limit was lower
+/// is replayed under that one ([`CrashReplay::replay_flags`]).
+const OOM_REPLAY_MALLOC_LIMIT_MB: u64 = 1_024;
 
-/// The replay command of a crash input: the harness binary and the input,
-/// and for a libFuzzer `oom-` input a per-allocation limit
-/// ([`OOM_REPLAY_MALLOC_LIMIT_MB`]). Only libFuzzer names an input `oom-`,
-/// so the binary takes libFuzzer flags.
-fn libfuzzer_replay_command(binary: &str, input: &str) -> Vec<String> {
-    let out_of_memory = Path::new(input)
-        .file_name()
+/// The input of `crash` as its engine saved it: the original input of a
+/// minimized finding, the input itself otherwise. Its name says what kind of
+/// finding it is, which the name of a minimized input does not.
+pub(crate) fn engine_artifact(crash: &hf_core::crash::Crash) -> &Path {
+    crash
+        .reproduction
+        .as_ref()
+        .map_or(crash.input_path.as_path(), |evidence| {
+            evidence.original_input.as_path()
+        })
+}
+
+/// Which inputs of a run the service's own scan replays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanScope {
+    /// Every crash input the run saved.
+    Every,
+    /// Only the inputs whose replay needs flags a tool that starts the
+    /// binary by itself does not pass: the scan that follows CASR's.
+    NeedingReplayFlags,
+}
+
+/// Whether `path` is an out-of-memory input as libFuzzer saves one
+/// (`oom-<sha1>`). No other engine uses the name.
+fn is_out_of_memory_artifact(path: &Path) -> bool {
+    path.file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with("oom-"));
-    let mut command = vec![binary.to_owned()];
-    if out_of_memory {
-        command.push(format!("-malloc_limit_mb={OOM_REPLAY_MALLOC_LIMIT_MB}"));
-    }
-    command.push(input.to_owned());
-    command
+        .is_some_and(|name| name.starts_with("oom-"))
 }
 
 /// The replay command of a harness that owns its AFL++ loop. Outside AFL++ such
@@ -2753,6 +2848,14 @@ pub(crate) struct CrashReplay {
     /// The binary comes from a libFuzzer run that did not look for leaks
     /// (`hf_engine::libfuzzer::detects_leaks`). `false` away from a run.
     libfuzzer_run_without_leak_detection: bool,
+    /// The largest allocation, in MiB, the replayed input may make. Set for
+    /// an out-of-memory finding of libFuzzer ([`Self::reproducing`]), which
+    /// shows only under such a limit, whatever the replayed file is called.
+    allocation_limit_mb: Option<u64>,
+    /// The largest allocation the run let its target make
+    /// (`hf_engine::libfuzzer::allocation_limit_mb`). `None` away from a
+    /// run, and for a run without a memory limit.
+    run_allocation_limit_mb: Option<u64>,
 }
 
 impl CrashReplay {
@@ -2765,6 +2868,8 @@ impl CrashReplay {
             engine: None,
             input_timeout: None,
             libfuzzer_run_without_leak_detection: false,
+            allocation_limit_mb: None,
+            run_allocation_limit_mb: None,
         }
     }
 
@@ -2800,6 +2905,7 @@ impl CrashReplay {
                 config.engine == EngineKind::LibFuzzer
                     && !hf_engine::libfuzzer::detects_leaks(config)
             }),
+            run_allocation_limit_mb: config.and_then(hf_engine::libfuzzer::allocation_limit_mb),
             ..self.with_input_timeout(config.and_then(|config| config.input_timeout))
         }
     }
@@ -2867,6 +2973,83 @@ impl CrashReplay {
             && exit_code == hf_engine::honggfuzz::LOOP_REPLAY_NOT_RUN_EXIT
     }
 
+    /// The same replay for the finding of `crash`. An out-of-memory input of
+    /// libFuzzer shows only under a per-allocation limit
+    /// ([`OOM_REPLAY_MALLOC_LIMIT_MB`]), and the finding stays one when its
+    /// input is minimized, staged for a bisection or copied into a bundle
+    /// under another name. The engine's own artifact says what it is: the
+    /// original input of a minimized finding, the input itself otherwise.
+    #[must_use]
+    pub(crate) fn reproducing(self, crash: &hf_core::crash::Crash) -> Self {
+        self.reproducing_input(engine_artifact(crash))
+    }
+
+    /// [`Self::reproducing`] for a finding whose engine artifact is
+    /// `artifact`.
+    #[must_use]
+    pub(crate) fn reproducing_input(self, artifact: &Path) -> Self {
+        Self {
+            allocation_limit_mb: is_out_of_memory_artifact(artifact)
+                .then_some(OOM_REPLAY_MALLOC_LIMIT_MB),
+            ..self
+        }
+    }
+
+    /// Whether the binary takes libFuzzer flags before its input: it is
+    /// started with the input as its argument, and it was not built under
+    /// AFL++ or honggfuzz, whose drivers read every argument as an input file.
+    fn takes_libfuzzer_flags(self) -> bool {
+        self.feed() == ReplayFeed::Argument
+            && !matches!(
+                self.engine,
+                Some(EngineKind::AflPlusPlus | EngineKind::Honggfuzz)
+            )
+    }
+
+    /// The flags a replay of the finding passes before the input: the
+    /// per-allocation limit of an out-of-memory finding. A run line printed
+    /// for a reader carries them too.
+    pub(crate) fn replay_flags(self) -> Vec<String> {
+        self.allocation_limit_mb
+            .filter(|_| self.takes_libfuzzer_flags())
+            // The run saved the input for an allocation above its own limit,
+            // which can be far below the replay's.
+            .map(|limit| self.run_allocation_limit_mb.map_or(limit, |run| run.min(limit)))
+            .map(|limit| format!("-malloc_limit_mb={limit}"))
+            .into_iter()
+            .collect()
+    }
+
+    /// The libFuzzer flags the minimizer of the finding runs under. libFuzzer
+    /// judges each candidate by starting the binary with the flags it was
+    /// given itself, so it needs the ones the replay passes. afl-tmin takes
+    /// none of them.
+    ///
+    /// The leak setting of the run is not among them
+    /// ([`Self::minimizer_env`] carries it). libFuzzer installs its
+    /// allocation hook only while its own leak detection is on, so
+    /// `-detect_leaks=0` takes the allocation limit away with it.
+    pub(crate) fn minimizer_flags(self) -> Vec<String> {
+        if self.engine == Some(EngineKind::LibFuzzer) {
+            self.replay_flags()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The environment of the minimizer: the replay's for libFuzzer, which
+    /// turns the sanitizer's leak detection off for a run that fuzzed without
+    /// it. With it on, a crash of a target that leaks shrinks to an input
+    /// that only leaks. afl-tmin sets the sanitizer options of the target
+    /// itself.
+    pub(crate) fn minimizer_env(self) -> std::collections::HashMap<String, String> {
+        if self.engine == Some(EngineKind::LibFuzzer) {
+            self.env()
+        } else {
+            std::collections::HashMap::new()
+        }
+    }
+
     /// Whether a replay that ended with `exit_code` ran past the per-input
     /// timeout: honggfuzz stopped the input and recorded no crash, which is
     /// neither a crash nor an input that no longer crashes.
@@ -2886,7 +3069,18 @@ impl CrashReplay {
     /// [`replay_input_len`]), on `binary`.
     pub(crate) fn command(self, binary: &str, input: &str, input_len: u64) -> Vec<String> {
         match self.feed() {
-            ReplayFeed::Argument => libfuzzer_replay_command(binary, input),
+            ReplayFeed::Argument => {
+                // An engine's own `oom-` artifact names its finding itself.
+                let replay = if is_out_of_memory_artifact(Path::new(input)) {
+                    self.reproducing_input(Path::new(input))
+                } else {
+                    self
+                };
+                let mut command = vec![binary.to_owned()];
+                command.extend(replay.replay_flags());
+                command.push(input.to_owned());
+                command
+            }
             ReplayFeed::StandardInput => persistent_replay_command(binary, input),
             ReplayFeed::Honggfuzz => hf_engine::honggfuzz::build_loop_replay_command(
                 binary,
@@ -3393,6 +3587,8 @@ mod enrichment_window_tests {
 
 #[cfg(test)]
 mod replay_command_tests {
+    use std::path::Path;
+
     #[test]
     fn a_persistent_harness_is_fed_on_standard_input_and_by_file() {
         assert_eq!(
@@ -3797,8 +3993,9 @@ mod replay_command_tests {
         // Under the 2 GB fuzzing limit that only showed as RSS growth, and a
         // plain replay finished cleanly, so the finding had no stack. Below
         // the allocation, libFuzzer reports it with its allocation site.
+        let replay = super::CrashReplay::of_source(None);
         assert_eq!(
-            super::libfuzzer_replay_command("/work/fuzz_p", "/work/out/oom-1a2b"),
+            replay.command("/work/fuzz_p", "/work/out/oom-1a2b", 4),
             vec![
                 "/work/fuzz_p",
                 "-malloc_limit_mb=1024",
@@ -3806,9 +4003,174 @@ mod replay_command_tests {
             ]
         );
         assert_eq!(
-            super::libfuzzer_replay_command("/work/fuzz_p", "/work/out/crash-1a2b"),
+            replay.command("/work/fuzz_p", "/work/out/crash-1a2b", 4),
             vec!["/work/fuzz_p", "/work/out/crash-1a2b"]
         );
+    }
+
+    const ENTRY_POINT: &str =
+        "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n);";
+
+    /// The limit belongs to the finding. Its minimized input is named after
+    /// the crash id, and a bisection or a bundle renames the input again: a
+    /// limit decided by the name of the replayed file was lost there, the
+    /// replay finished cleanly, and the minimized input was never confirmed
+    /// (measured 2026-12-23, fuzz-sandbox 0.2.4: exit 0 without the limit,
+    /// exit 71 with `libFuzzer: out-of-memory (malloc(N))` under it).
+    #[test]
+    fn an_out_of_memory_finding_keeps_its_limit_on_an_input_of_any_name() {
+        use hf_core::engine::EngineKind;
+        let minimized = "/work/runs/r/triage/minimized/5b1e.min";
+        let artifact = Path::new("/host/ws/runs/r/out/oom-1a2b");
+        let libfuzzer =
+            super::CrashReplay::of_source(Some(ENTRY_POINT)).built_under(EngineKind::LibFuzzer);
+        assert_eq!(
+            libfuzzer.command("/work/fuzz", minimized, 3),
+            ["/work/fuzz", minimized]
+        );
+        let finding = libfuzzer.reproducing_input(artifact);
+        assert_eq!(
+            finding.command("/work/fuzz", minimized, 3),
+            ["/work/fuzz", "-malloc_limit_mb=1024", minimized]
+        );
+        assert_eq!(finding.replay_flags(), ["-malloc_limit_mb=1024"]);
+        // Any other finding of the same binary has no limit to keep.
+        let other = libfuzzer.reproducing_input(Path::new("/host/ws/runs/r/out/crash-1a2b"));
+        assert!(other.replay_flags().is_empty());
+        assert_eq!(
+            other.command("/work/fuzz", minimized, 3),
+            ["/work/fuzz", minimized]
+        );
+    }
+
+    /// `-malloc_limit_mb` is libFuzzer's flag. A binary built under AFL++ or
+    /// honggfuzz reads its arguments as input files, so it gets none, whatever
+    /// the file is called.
+    #[test]
+    fn only_a_binary_that_takes_libfuzzer_flags_gets_the_limit() {
+        use hf_core::engine::EngineKind;
+        let artifact = Path::new("/host/ws/runs/r/out/oom-1a2b");
+        for engine in [EngineKind::AflPlusPlus, EngineKind::Honggfuzz] {
+            let replay = super::CrashReplay::of_source(Some(ENTRY_POINT)).built_under(engine);
+            assert_eq!(
+                replay.command("/work/fuzz", "/work/out/oom-1a2b", 3),
+                ["/work/fuzz", "/work/out/oom-1a2b"],
+                "{engine:?}"
+            );
+            assert!(
+                replay.reproducing_input(artifact).replay_flags().is_empty(),
+                "{engine:?}"
+            );
+        }
+        // A harness that owns its loop is fed another way and takes no flags.
+        let owns_loop = super::CrashReplay::of_source(Some(
+            "int main(void) { while (__AFL_LOOP(1000)) {} return 0; }\n",
+        ));
+        assert!(owns_loop
+            .reproducing_input(artifact)
+            .replay_flags()
+            .is_empty());
+    }
+
+    /// libFuzzer saves an input as `oom-` when one allocation is above the
+    /// limit of the run, which in fork mode is a fraction of the sandbox
+    /// memory. Replayed under a fixed 1024 MiB, a 500 MiB allocation a run
+    /// under 384 MiB had saved exited 0, and its minimizer answered that the
+    /// input did not crash (measured 2026-12-23, fuzz-sandbox 0.2.4: exit 71
+    /// and a 3-byte input under 384). The limit of a replay is the run's
+    /// where that is lower.
+    #[test]
+    fn an_out_of_memory_finding_is_replayed_under_the_limit_of_its_run() {
+        use hf_core::engine::EngineKind;
+        let artifact = Path::new("/host/ws/runs/r/out/oom-1a2b");
+        let mut run: hf_core::engine::FuzzRunConfig = serde_json::from_value(serde_json::json!({
+            "harness_id": uuid::Uuid::nil(), "engine": "libfuzzer",
+            "duration": {"secs": 1, "nanos": 0}, "max_mem_mb": 2048, "max_cpus": 4,
+            "seed_corpus": null, "sanitizer": "Address", "env": [], "extra_args": []
+        }))
+        .unwrap();
+        let libfuzzer =
+            super::CrashReplay::of_source(Some(ENTRY_POINT)).built_under(EngineKind::LibFuzzer);
+        let forked = libfuzzer
+            .fuzzed_with(Some(&run))
+            .reproducing_input(artifact);
+        assert_eq!(forked.replay_flags(), ["-malloc_limit_mb=384"]);
+        assert_eq!(forked.minimizer_flags(), ["-malloc_limit_mb=384"]);
+        // The order the replay learns the two facts in does not matter.
+        assert_eq!(
+            libfuzzer
+                .reproducing_input(artifact)
+                .fuzzed_with(Some(&run))
+                .replay_flags(),
+            ["-malloc_limit_mb=384"]
+        );
+        // The engine's own file name carries the same limit.
+        assert_eq!(
+            libfuzzer
+                .fuzzed_with(Some(&run))
+                .command("/work/fuzz", "/work/out/oom-1a2b", 3),
+            ["/work/fuzz", "-malloc_limit_mb=384", "/work/out/oom-1a2b"]
+        );
+        // A run that allows more than the replay's own memory keeps 1024.
+        run.max_cpus = 1;
+        assert_eq!(
+            libfuzzer
+                .fuzzed_with(Some(&run))
+                .reproducing_input(artifact)
+                .replay_flags(),
+            ["-malloc_limit_mb=1024"]
+        );
+        // A finding of another kind gets no limit from its run.
+        run.max_cpus = 4;
+        assert!(libfuzzer.fuzzed_with(Some(&run)).replay_flags().is_empty());
+    }
+
+    /// libFuzzer's minimizer judges every candidate by starting the binary
+    /// the way it was started itself. Without the allocation limit it answers
+    /// that an out-of-memory input did not crash. With the sanitizer looking
+    /// for leaks, for a run that fuzzed without it, it shrinks a crash of a
+    /// target that leaks to a one-byte input that only leaks (both measured
+    /// 2026-12-23, fuzz-sandbox 0.2.4). afl-tmin takes no libFuzzer flags and
+    /// sets the sanitizer options of the target itself.
+    #[test]
+    fn the_minimizer_runs_under_the_flags_and_environment_of_the_replay() {
+        use hf_core::engine::EngineKind;
+        let artifact = Path::new("/host/ws/runs/r/out/oom-1a2b");
+        // Enough memory that four processes are each allowed more than the
+        // replay's own limit.
+        let mut run: hf_core::engine::FuzzRunConfig = serde_json::from_value(serde_json::json!({
+            "harness_id": uuid::Uuid::nil(), "engine": "libfuzzer",
+            "duration": {"secs": 1, "nanos": 0}, "max_mem_mb": 8192, "max_cpus": 1,
+            "seed_corpus": null, "sanitizer": "Address", "env": [], "extra_args": []
+        }))
+        .unwrap();
+        let libfuzzer =
+            super::CrashReplay::of_source(Some(ENTRY_POINT)).built_under(EngineKind::LibFuzzer);
+        let single = libfuzzer.fuzzed_with(Some(&run));
+        assert!(single.minimizer_flags().is_empty());
+        assert!(single.minimizer_env().is_empty());
+        assert_eq!(
+            single.reproducing_input(artifact).minimizer_flags(),
+            ["-malloc_limit_mb=1024"]
+        );
+        // The leak setting goes through the environment alone. libFuzzer
+        // installs its allocation hook only while its own leak detection is
+        // on, so `-detect_leaks=0` takes the allocation limit away with it:
+        // the minimizer of an out-of-memory input then answers "did not
+        // crash" (measured 2026-12-23, fuzz-sandbox 0.2.4).
+        run.max_cpus = 4;
+        let forked = libfuzzer.fuzzed_with(Some(&run));
+        assert!(forked.minimizer_flags().is_empty());
+        assert_eq!(forked.minimizer_env()["ASAN_OPTIONS"], "detect_leaks=0");
+        assert_eq!(
+            forked.reproducing_input(artifact).minimizer_flags(),
+            ["-malloc_limit_mb=1024"]
+        );
+        let afl = super::CrashReplay::of_source(Some(ENTRY_POINT))
+            .built_under(EngineKind::AflPlusPlus)
+            .reproducing_input(artifact);
+        assert!(afl.minimizer_flags().is_empty());
+        assert!(afl.minimizer_env().is_empty());
     }
 }
 

@@ -308,3 +308,18 @@ fn the_project_stack_tells_aborts_and_leaks_apart() {
     assert_eq!(lines(&echoed)[0], "parse:15");
     assert!(lines("#0 0x1 in parse /work/parse.c:1:1\nAborted\n").is_empty());
 }
+
+/// libFuzzer reports an allocation above its limit itself, not through a
+/// sanitizer: the allocator's and its own frames lead, and the program's
+/// follow a blank line after the header (fuzz-sandbox 0.2.4, 2026-12-23).
+/// The report gave no project frames, so nothing told one such allocation
+/// from another.
+#[test]
+fn the_project_stack_of_an_out_of_memory_report_is_its_allocation_site() {
+    let log = include_str!("fixtures/sanitizer/libfuzzer_out_of_memory.txt");
+    let frames: Vec<String> = hf_crash::project_stack(log)
+        .iter()
+        .map(|frame| format!("{}:{}", frame.function, frame.line))
+        .collect();
+    assert_eq!(frames, ["LLVMFuzzerTestOneInput:10"]);
+}

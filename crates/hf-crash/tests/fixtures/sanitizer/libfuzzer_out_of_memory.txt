@@ -1,0 +1,27 @@
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 3079434040
+INFO: Loaded 1 modules   (6 inline 8-bit counters): 6 [0xaaaae94e2ef8, 0xaaaae94e2efe), 
+INFO: Loaded 1 PC tables (6 PCs): 6 [0xaaaae94e2f00,0xaaaae94e2f60), 
+/work/oomf: Running 1 inputs 1 time(s) each.
+Running: /work/min/limit.min
+==6== ERROR: libFuzzer: out-of-memory (malloc(68518150144))
+   To change the out-of-memory limit use -rss_limit_mb=<N>
+
+    #0 0xaaaae9455890 in __sanitizer_print_stack_trace (/work/oomf+0x115890) (BuildId: dc8de36b80f39c1e9273ef746c35c29adadcc965)
+    #1 0xaaaae93aaf44 in fuzzer::PrintStackTrace() (/work/oomf+0x6af44) (BuildId: dc8de36b80f39c1e9273ef746c35c29adadcc965)
+    #2 0xaaaae9390920 in fuzzer::Fuzzer::HandleMalloc(unsigned long) (/work/oomf+0x50920) (BuildId: dc8de36b80f39c1e9273ef746c35c29adadcc965)
+    #3 0xaaaae939081c in fuzzer::MallocHook(void const volatile*, unsigned long) (/work/oomf+0x5081c) (BuildId: dc8de36b80f39c1e9273ef746c35c29adadcc965)
+    #4 0xaaaae945c95c in __sanitizer::RunMallocHooks(void*, unsigned long) (/work/oomf+0x11c95c) (BuildId: dc8de36b80f39c1e9273ef746c35c29adadcc965)
+    #5 0xaaaae93ad168 in __asan::Allocator::Allocate(unsigned long, unsigned long, __sanitizer::BufferedStackTrace*, __asan::AllocType, bool) (/work/oomf+0x6d168) (BuildId: dc8de36b80f39c1e9273ef746c35c29adadcc965)
+    #6 0xaaaae93acb2c in __asan::asan_malloc(unsigned long, __sanitizer::BufferedStackTrace*) (/work/oomf+0x6cb2c) (BuildId: dc8de36b80f39c1e9273ef746c35c29adadcc965)
+    #7 0xaaaae944a4f8 in malloc (/work/oomf+0x10a4f8) (BuildId: dc8de36b80f39c1e9273ef746c35c29adadcc965)
+    #8 0xaaaae9487eb4 in LLVMFuzzerTestOneInput /work/oomf.c:10:15
+    #9 0xaaaae9392fcc in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/work/oomf+0x52fcc) (BuildId: dc8de36b80f39c1e9273ef746c35c29adadcc965)
+    #10 0xaaaae937d3d4 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) (/work/oomf+0x3d3d4) (BuildId: dc8de36b80f39c1e9273ef746c35c29adadcc965)
+    #11 0xaaaae93829f4 in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) (/work/oomf+0x429f4) (BuildId: dc8de36b80f39c1e9273ef746c35c29adadcc965)
+    #12 0xaaaae93ab954 in main (/work/oomf+0x6b954) (BuildId: dc8de36b80f39c1e9273ef746c35c29adadcc965)
+    #13 0xffff998984c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #14 0xffff99898594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 345abad84f89835d724f49349b1a6b92c6ad4ba3)
+    #15 0xaaaae9378e2c in _start (/work/oomf+0x38e2c) (BuildId: dc8de36b80f39c1e9273ef746c35c29adadcc965)
+
+SUMMARY: libFuzzer: out-of-memory

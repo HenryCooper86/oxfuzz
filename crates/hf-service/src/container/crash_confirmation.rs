@@ -18,7 +18,7 @@ const MAX_REPLAY_LOG_BYTES: usize = 32 * 1024;
 /// Replays of the crash input that must agree before controls are meaningful.
 const CONTROL_BASELINE_RUNS: usize = 2;
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct FailureIdentity {
     kind: CrashKind,
     signature: String,
@@ -30,10 +30,13 @@ struct FailureIdentity {
 
 /// Whether the innermost frames of a `class` are the runtime's or an
 /// allocator's. The signature is made of those, so in one program it can be the
-/// same for every abort and every leak.
+/// same for every abort, every leak and every allocation above the limit.
 fn needs_project_stack(class: &str) -> bool {
-    matches!(class, "sigabrt" | "abrt" | "memory-leak")
+    matches!(class, "sigabrt" | "abrt" | "memory-leak" | OUT_OF_MEMORY)
 }
+
+/// The class of an allocation above libFuzzer's limit.
+const OUT_OF_MEMORY: &str = "out-of-memory";
 
 fn semantic_class(kind: CrashKind, log: &str) -> Option<String> {
     let lower = log.to_ascii_lowercase();
@@ -120,6 +123,17 @@ fn semantic_class(kind: CrashKind, log: &str) -> Option<String> {
         }
         CrashKind::Segv if lower.contains("sigsegv") || lower.contains("segv on") => {
             Some("segv".to_owned())
+        }
+        // libFuzzer reports an allocation above its limit with the stack that
+        // made it: `out-of-memory (malloc(N))` in its log, `out of memory:
+        // malloc(N)` in the title a finding keeps. The limit reached across
+        // many inputs (`used: ...`) names no allocation, and a kill at the
+        // sandbox limit prints nothing; neither is a failure to compare.
+        CrashKind::Other
+            if lower.contains("libfuzzer: out-of-memory (malloc(")
+                || lower.starts_with("out of memory: malloc(") =>
+        {
+            Some(OUT_OF_MEMORY.to_owned())
         }
         // libFuzzer does not name the signal it caught; the kind is `Abort`
         // because the stack goes through `abort`.
@@ -780,7 +794,8 @@ impl ServiceContainer {
     ) -> Result<hf_core::crash::CrashControlReplay, ClassifiedError> {
         let input = read_bounded_input(&crash.input_path)?;
         let input_sha256 = format!("{:x}", Sha256::digest(&input));
-        let feed = super::triage::CrashReplay::of_run(workspace, run)?;
+        // The baseline and each control run as the finding's own replay.
+        let feed = super::triage::CrashReplay::of_run(workspace, run)?.reproducing(crash);
         let limits = replay_limits(policy, feed);
         let sandbox = replay_sandbox(image);
         let binary_path = container_input_path(workspace, binary);
@@ -878,7 +893,10 @@ impl ServiceContainer {
             candidate: Vec::new(),
             confirmed: false,
         };
-        let replay = super::triage::CrashReplay::of_run(workspace, run)?;
+        // Both inputs are replayed as the finding's own: a minimized
+        // out-of-memory input shows under the limit of its original.
+        let replay =
+            super::triage::CrashReplay::of_run(workspace, run)?.reproducing_input(inputs.0);
         let limits = replay_limits(policy, replay);
         let sandbox = replay_sandbox(image);
         for (input, observations) in [
@@ -949,6 +967,58 @@ mod tests {
                 "the title a finding keeps names the same class"
             );
         }
+    }
+
+    /// libFuzzer's report of an allocation above its limit, as a real build
+    /// prints it (fuzz-sandbox 0.2.4): the allocator's frames lead, and the
+    /// allocation site of the program follows them.
+    fn out_of_memory_log(bytes: u64, site: &str) -> String {
+        format!(
+            "==6== ERROR: libFuzzer: out-of-memory (malloc({bytes}))\n\
+             \x20  To change the out-of-memory limit use -rss_limit_mb=<N>\n\n\
+             \x20   #0 0xaaaa01 in __sanitizer_print_stack_trace (/work/fuzz+0x6d2b0)\n\
+             \x20   #1 0xaaaa02 in fuzzer::PrintStackTrace() (/work/fuzz+0x5c0a8)\n\
+             \x20   #2 0xaaaa03 in fuzzer::Fuzzer::HandleMalloc(unsigned long) (/work/fuzz+0x4f0d4)\n\
+             \x20   #3 0xaaaa04 in fuzzer::MallocHook(void const volatile*, unsigned long) (/work/fuzz+0x4f02c)\n\
+             \x20   #4 0xaaaa05 in __asan::asan_malloc(unsigned long, __sanitizer::BufferedStackTrace*) (/work/fuzz+0x6cb2c)\n\
+             \x20   #5 0xaaaa06 in malloc (/work/fuzz+0x10a4f8)\n\
+             \x20   #6 0xaaaa07 in {site}\n\
+             \x20   #7 0xaaaa08 in LLVMFuzzerTestOneInput /work/harness.c:4:3\n\
+             \x20   #8 0xaaaa09 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/work/fuzz+0x52fcc)\n\n\
+             SUMMARY: libFuzzer: out-of-memory\n"
+        )
+    }
+
+    /// An allocation above libFuzzer's limit is a failure a replay can
+    /// repeat. It had no class, so no replay of an out-of-memory finding ever
+    /// counted, on its own input or on a minimized one. The size is the
+    /// input's and may change when the input is minimized; the place the
+    /// program allocates from is what makes two reports the same failure.
+    #[test]
+    fn an_allocation_above_the_limit_establishes_failure_identity() {
+        let reference = out_of_memory_log(1_677_721_600, "parse_record /work/parse.c:10:15");
+        let identity = log_identity(&reference).expect("an identity");
+        assert_eq!(identity.class, "out-of-memory");
+        assert!(!identity.project_stack.is_empty(), "{identity:?}");
+        let (kind, _, summary) = hf_crash::classify(&reference);
+        assert_eq!(
+            semantic_class(kind, &summary),
+            Some("out-of-memory".to_owned()),
+            "the title a finding keeps names the same class: {summary}"
+        );
+        // A minimized input may ask for another size at the same place.
+        let minimized = out_of_memory_log(68_518_150_144, "parse_record /work/parse.c:10:15");
+        assert_eq!(log_identity(&minimized).as_ref(), Some(&identity));
+        // Another allocation site is another failure.
+        let elsewhere = out_of_memory_log(1_677_721_600, "read_table /work/table.c:44:9");
+        assert_ne!(log_identity(&elsewhere).as_ref(), Some(&identity));
+        // The memory limit reached across many inputs names no allocation,
+        // and a kill at the sandbox limit prints nothing to compare.
+        let used = "==6== ERROR: libFuzzer: out-of-memory (used: 2100Mb; limit: 2048Mb)\n\
+                    \x20   #0 0xaaaa07 in parse_record /work/parse.c:10:15\n\
+                    SUMMARY: libFuzzer: out-of-memory\n";
+        assert!(log_identity(used).is_none());
+        assert!(log_identity(&format!("\n{}\n", hf_crash::OOM_KILL_MARKER)).is_none());
     }
 
     #[test]

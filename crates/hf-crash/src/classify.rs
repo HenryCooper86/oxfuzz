@@ -99,7 +99,9 @@ fn own_signature(log: &str, kind: CrashKind) -> Option<String> {
             return Some(sign_frames(kind, &failure.identity()));
         }
     }
-    abort_frames(log, SIGNATURE_FRAMES).map(|frames| sign_frames(kind, &frames))
+    abort_frames(log, SIGNATURE_FRAMES)
+        .or_else(|| out_of_memory_frames(log, SIGNATURE_FRAMES))
+        .map(|frames| sign_frames(kind, &frames))
 }
 
 /// The digest of `frames` for a crash of `kind`; empty without frames.
@@ -141,6 +143,20 @@ fn abort_frames(log: &str, n: usize) -> Option<Vec<String>> {
         .filter_map(|mark| log.find(mark))
         .min()?;
     own_frames(&log[start..], n)
+}
+
+/// How libFuzzer reports one allocation above its limit. The stack below it
+/// is the one that asked for the memory; the limit reached across many inputs
+/// (`used: ...`) is reported without one.
+const ALLOCATION_ABOVE_LIMIT: &str = "ERROR: libFuzzer: out-of-memory (malloc(";
+
+/// The innermost `n` own frames of an allocation above libFuzzer's limit.
+///
+/// libFuzzer prints the stack from its own allocation hook, so the innermost
+/// frames are its own and the allocator's in every such report of a program.
+/// `None` for any other fault, and when every frame is the runtime's.
+fn out_of_memory_frames(log: &str, n: usize) -> Option<Vec<String>> {
+    own_frames(&log[log.find(ALLOCATION_ABOVE_LIMIT)?..], n)
 }
 
 /// The innermost `n` frames outside the runtime, down to the harness, of the
@@ -190,8 +206,9 @@ pub fn leak_signature(text: &str) -> Option<String> {
     own_frames(stack, LEAK_FRAMES).map(|frames| sign_frames(CrashKind::Leak, &frames))
 }
 
-/// The signature an earlier release gave the abort or leak `log` reports, which
-/// findings saved by it still carry. `None` when the signature has not changed.
+/// The signature an earlier release gave the abort, leak or allocation above
+/// libFuzzer's limit that `log` reports, which findings saved by it still
+/// carry. `None` when the signature has not changed.
 ///
 /// Release 0.9.15 took an abort only libFuzzer reported for an `AddressSanitizer`
 /// error, and signed it as one. It never confirmed those, so that value is not

@@ -513,6 +513,8 @@ struct SandboxTester<'a> {
     harness: &'a Harness,
     /// The configuration of the run that found the crash, when it is recorded.
     run: Option<&'a hf_core::engine::FuzzRunConfig>,
+    /// The input as the engine saved it, whose name says what the finding is.
+    artifact: &'a Path,
     input: &'a [u8],
     /// `<workspace_root>/<project>/.bisect/<crash id>`.
     root: PathBuf,
@@ -609,7 +611,7 @@ impl SandboxTester<'_> {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .ok_or_else(|| ClassifiedError::Internal("harness has no output name".to_owned()))?;
-        let replay = revision_replay(&compiled.source, compiled.engine, self.run);
+        let replay = revision_replay(&compiled.source, compiled.engine, self.run, self.artifact);
         let command = replay.command(
             &format!("/work/{binary}"),
             &format!("/work/{INPUT_NAME}"),
@@ -649,15 +651,19 @@ impl SandboxTester<'_> {
 /// is replayed: fed the way that harness reads its input, under the per-input
 /// timeout and the leak setting of `run`, the run that found the crash. The
 /// other replays of the finding follow the same run, so a commit is judged by
-/// the fault the run could report.
+/// the fault the run could report. `artifact` is the input as the engine
+/// saved it: the revision gets the bytes under another name, and an
+/// out-of-memory finding keeps the allocation limit it shows under.
 fn revision_replay(
     source: &str,
     engine: hf_core::engine::EngineKind,
     run: Option<&hf_core::engine::FuzzRunConfig>,
+    artifact: &Path,
 ) -> super::triage::CrashReplay {
     super::triage::CrashReplay::of_source(Some(source))
         .built_under(engine)
         .fuzzed_with(run)
+        .reproducing_input(artifact)
 }
 
 /// A completed replay is bad when it reports a fault, including the memory
@@ -791,6 +797,7 @@ impl ServiceContainer {
             project,
             harness: &harness,
             run: run.config.as_ref(),
+            artifact: super::triage::engine_artifact(&crash),
             input: &input,
             root: root.clone(),
             generated: Some(generated_dir),
@@ -1096,8 +1103,9 @@ mod tests {
                 "seed_corpus": null, "sanitizer": "Address", "env": [], "extra_args": []
             }))
             .unwrap();
+        let crash = Path::new("/host/ws/runs/r/out/crash-1a2b");
         let of = |run: Option<&hf_core::engine::FuzzRunConfig>| {
-            revision_replay(driver, hf_core::engine::EngineKind::LibFuzzer, run).env()
+            revision_replay(driver, hf_core::engine::EngineKind::LibFuzzer, run, crash).env()
         };
         assert_eq!(
             of(Some(&forked)).get("ASAN_OPTIONS").map(String::as_str),
@@ -1106,6 +1114,26 @@ mod tests {
         forked.max_cpus = 1;
         assert!(of(Some(&forked)).is_empty());
         assert!(of(None).is_empty());
+        // The input is staged in each revision as `bisect-crash-input`. An
+        // out-of-memory finding keeps the allocation limit it shows under.
+        let staged = "/work/bisect-crash-input";
+        let command = |artifact: &str| {
+            revision_replay(
+                driver,
+                hf_core::engine::EngineKind::LibFuzzer,
+                None,
+                Path::new(artifact),
+            )
+            .command("/work/fuzz", staged, 3)
+        };
+        assert_eq!(
+            command("/host/ws/runs/r/out/oom-1a2b"),
+            ["/work/fuzz", "-malloc_limit_mb=1024", staged]
+        );
+        assert_eq!(
+            command("/host/ws/runs/r/out/crash-1a2b"),
+            ["/work/fuzz", staged]
+        );
     }
 
     #[test]
@@ -1350,6 +1378,7 @@ mod tests {
             project: repo.path(),
             harness: &harness,
             run: None,
+            artifact: Path::new("crash-live"),
             input: &input,
             root: workspace.path().to_path_buf(),
             generated: None,

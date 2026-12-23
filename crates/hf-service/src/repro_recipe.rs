@@ -45,6 +45,13 @@ pub(crate) struct BundleFiles<'a> {
     /// The `[package] name` of the Rust crate under test, when the staged
     /// project had a readable manifest.
     pub(crate) rust_crate: Option<&'a str>,
+    /// The variables the service's replay of the finding sets, in the order
+    /// they are printed. Only a recipe that runs a libFuzzer binary prints
+    /// them: the Rust one.
+    pub(crate) replay_environment: &'a [(String, String)],
+    /// The libFuzzer flags the service's replay passes before the input,
+    /// printed by the same recipe.
+    pub(crate) replay_flags: &'a [String],
 }
 
 /// The recipe for `language`, or `None` for C and C++, whose bundle documents
@@ -272,12 +279,21 @@ fn rust(files: &BundleFiles<'_>) -> Recipe {
         );
     }
     let _ = writeln!(build, "cargo +nightly fuzz build {target}");
+    // A cargo-fuzz binary is a libFuzzer binary, and the service replays it
+    // as one: without leak detection where the run had none, and under the
+    // per-allocation limit of an out-of-memory finding.
+    let run = files
+        .replay_environment
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .chain(std::iter::once(format!("./fuzz/target/*/release/{target}")))
+        .chain(files.replay_flags.iter().cloned())
+        .chain(std::iter::once(files.input_filename.to_owned()))
+        .collect::<Vec<_>>()
+        .join(" ");
     Recipe {
         build,
-        replay: steps(format!(
-            "./fuzz/target/*/release/{target} {}",
-            files.input_filename
-        )),
+        replay: steps(run),
     }
 }
 
@@ -297,6 +313,8 @@ mod tests {
             input_filename: "crash_input",
             binary_name: "fuzz_bin",
             rust_crate: None,
+            replay_environment: &[],
+            replay_flags: &[],
         }
     }
 
@@ -488,6 +506,30 @@ mod tests {
         assert_eq!(
             steps(&recipe),
             "./fuzz/target/*/release/fuzz_bin crash_input"
+        );
+    }
+
+    /// A cargo-fuzz binary is a libFuzzer binary: the service replays it
+    /// under the leak setting of the run and, for an out-of-memory finding,
+    /// under the per-allocation limit. The printed line ran it plainly, so
+    /// it exited 0 on an input the service had confirmed.
+    #[test]
+    fn rust_runs_the_binary_under_the_settings_of_the_service_replay() {
+        let environment = [("ASAN_OPTIONS".to_owned(), "detect_leaks=0".to_owned())];
+        let flags = ["-malloc_limit_mb=1024".to_owned()];
+        let mut bundle = files("", "harness.rs");
+        bundle.replay_flags = &flags;
+        let recipe = managed_recipe(TargetLanguage::Rust, &bundle).unwrap();
+        assert_eq!(
+            steps(&recipe),
+            "./fuzz/target/*/release/fuzz_bin -malloc_limit_mb=1024 crash_input"
+        );
+        bundle.replay_environment = &environment;
+        let recipe = managed_recipe(TargetLanguage::Rust, &bundle).unwrap();
+        assert_eq!(
+            steps(&recipe),
+            "ASAN_OPTIONS=detect_leaks=0 ./fuzz/target/*/release/fuzz_bin \
+             -malloc_limit_mb=1024 crash_input"
         );
     }
 

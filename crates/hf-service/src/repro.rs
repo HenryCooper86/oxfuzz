@@ -65,13 +65,16 @@ pub enum ReproReplay {
     /// `LLVMFuzzerTestOneInput`, whichever engine drives it.
     #[default]
     Argument,
-    /// As [`Self::Argument`], under the environment the service replays the
-    /// binary with: leak detection off for a binary that was fuzzed without
-    /// it. The line then gives the result the service's replay gives, after
-    /// a fix as well as before it.
+    /// As [`Self::Argument`], under the environment and with the flags the
+    /// service replays the finding with: leak detection off for a binary that
+    /// was fuzzed without it, and the per-allocation limit an out-of-memory
+    /// input shows under. The line then gives the result the service's
+    /// replay gives, after a fix as well as before it.
     ArgumentWith {
         /// The variables and their values, in the order they are printed.
         environment: Vec<(String, String)>,
+        /// The flags the program gets before the input.
+        flags: Vec<String>,
     },
     /// The program owns its input loop (`__AFL_LOOP`, `__AFL_FUZZ_INIT`) and
     /// reads standard input outside its fuzzer. The service replays it with
@@ -114,13 +117,14 @@ impl ReproManifest {
         let plain = format!("./{} {}", self.binary_name, self.input_filename);
         match &self.replay {
             ReproReplay::Argument => plain,
-            ReproReplay::ArgumentWith { environment } => {
-                let environment: Vec<String> = environment
-                    .iter()
-                    .map(|(name, value)| format!("{name}={value}"))
-                    .collect();
-                format!("{} {plain}", environment.join(" "))
-            }
+            ReproReplay::ArgumentWith { environment, flags } => environment
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .chain(std::iter::once(format!("./{}", self.binary_name)))
+                .chain(flags.iter().cloned())
+                .chain(std::iter::once(self.input_filename.clone()))
+                .collect::<Vec<_>>()
+                .join(" "),
             ReproReplay::Stdin => {
                 let environment: Vec<String> = STDIN_REPLAY_ENV
                     .iter()
@@ -521,10 +525,37 @@ mod tests {
         let mut manifest = sample();
         manifest.replay = ReproReplay::ArgumentWith {
             environment: vec![("ASAN_OPTIONS".to_owned(), "detect_leaks=0".to_owned())],
+            flags: Vec::new(),
         };
         assert_eq!(
             manifest.run_command(),
             "ASAN_OPTIONS=detect_leaks=0 ./fuzz_bin crash_input"
+        );
+        assert!(render_repro_manifest(&manifest).contains(&manifest.run_command()));
+    }
+
+    /// The bundle carries the input as `crash_input`, so nothing in the name
+    /// says it is an out-of-memory input. Run plainly it exits 0; the flags
+    /// of the service's replay are on the line (measured 2026-12-23,
+    /// fuzz-sandbox 0.2.4: exit 71 with the allocation named under the limit).
+    #[test]
+    fn an_entry_point_binary_is_run_with_the_flags_of_the_service_replay() {
+        let mut manifest = sample();
+        manifest.replay = ReproReplay::ArgumentWith {
+            environment: Vec::new(),
+            flags: vec!["-malloc_limit_mb=1024".to_owned()],
+        };
+        assert_eq!(
+            manifest.run_command(),
+            "./fuzz_bin -malloc_limit_mb=1024 crash_input"
+        );
+        manifest.replay = ReproReplay::ArgumentWith {
+            environment: vec![("ASAN_OPTIONS".to_owned(), "detect_leaks=0".to_owned())],
+            flags: vec!["-malloc_limit_mb=1024".to_owned()],
+        };
+        assert_eq!(
+            manifest.run_command(),
+            "ASAN_OPTIONS=detect_leaks=0 ./fuzz_bin -malloc_limit_mb=1024 crash_input"
         );
         assert!(render_repro_manifest(&manifest).contains(&manifest.run_command()));
     }
