@@ -794,7 +794,8 @@ impl ServiceContainer {
     ) -> Result<hf_core::crash::CrashControlReplay, ClassifiedError> {
         let input = read_bounded_input(&crash.input_path)?;
         let input_sha256 = format!("{:x}", Sha256::digest(&input));
-        let feed = super::triage::CrashReplay::of_run(workspace, run)?;
+        // The baseline and each control run as the finding's own replay.
+        let feed = super::triage::CrashReplay::of_run(workspace, run)?.reproducing(crash);
         let limits = replay_limits(policy, feed);
         let sandbox = replay_sandbox(image);
         let binary_path = container_input_path(workspace, binary);
@@ -892,7 +893,10 @@ impl ServiceContainer {
             candidate: Vec::new(),
             confirmed: false,
         };
-        let replay = super::triage::CrashReplay::of_run(workspace, run)?;
+        // Both inputs are replayed as the finding's own: a minimized
+        // out-of-memory input shows under the limit of its original.
+        let replay =
+            super::triage::CrashReplay::of_run(workspace, run)?.reproducing_input(inputs.0);
         let limits = replay_limits(policy, replay);
         let sandbox = replay_sandbox(image);
         for (input, observations) in [

@@ -369,6 +369,15 @@ impl ServiceContainer {
         let rust_crate = (lang == TargetLanguage::Rust)
             .then(|| rust_crate_name(&workspace))
             .flatten();
+        // What the service's replay of this finding runs the binary under.
+        let service_replay = super::triage::CrashReplay::of_source(Some(&harness_source))
+            .built_under(engine)
+            .fuzzed_with(run_config.as_ref())
+            .reproducing(crash);
+        let mut replay_environment: Vec<(String, String)> =
+            service_replay.env().into_iter().collect();
+        replay_environment.sort();
+        let replay_flags = service_replay.replay_flags();
         let recipe = crate::repro_recipe::managed_recipe(
             lang,
             &crate::repro_recipe::BundleFiles {
@@ -377,6 +386,8 @@ impl ServiceContainer {
                 input_filename: "crash_input",
                 binary_name: "fuzz_bin",
                 rust_crate: rust_crate.as_deref(),
+                replay_environment: &replay_environment,
+                replay_flags: &replay_flags,
             },
         );
         let (build_command, replay) = if let Some(recipe) = recipe {
@@ -393,20 +404,16 @@ impl ServiceContainer {
                 "fuzz_bin",
             )
             .unwrap_or_default();
-            let service_replay = super::triage::CrashReplay::of_source(Some(&harness_source))
-                .built_under(engine)
-                .fuzzed_with(run_config.as_ref());
             let replay = if service_replay.reads_standard_input() {
                 crate::repro::ReproReplay::Stdin
             } else if service_replay.runs_by_itself() {
-                // What the service's replay of this binary runs under.
-                let mut environment: Vec<(String, String)> =
-                    service_replay.env().into_iter().collect();
-                environment.sort();
-                if environment.is_empty() {
+                if replay_environment.is_empty() && replay_flags.is_empty() {
                     crate::repro::ReproReplay::Argument
                 } else {
-                    crate::repro::ReproReplay::ArgumentWith { environment }
+                    crate::repro::ReproReplay::ArgumentWith {
+                        environment: replay_environment,
+                        flags: replay_flags,
+                    }
                 }
             } else {
                 crate::repro::ReproReplay::Honggfuzz {

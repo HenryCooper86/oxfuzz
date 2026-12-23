@@ -86,6 +86,8 @@ impl Drop for MinimizationRun {
 ///
 /// `input_timeout` is the run's resolved per-input budget (`input_timeout` on
 /// the retained run config); `None` keeps the pinned AFL++ default.
+/// `libfuzzer_flags` are the flags a replay of the finding runs the binary
+/// with, which libFuzzer's minimizer has to judge its candidates under.
 pub(crate) fn prepare(
     workspace: &Path,
     run_id: Uuid,
@@ -95,6 +97,7 @@ pub(crate) fn prepare(
     crash_id: Uuid,
     input_timeout: Option<std::time::Duration>,
     stdin_input: bool,
+    libfuzzer_flags: &[String],
 ) -> Result<PreparedMinimization, ClassifiedError> {
     if !matches!(engine, EngineKind::LibFuzzer | EngineKind::AflPlusPlus) {
         return Ok(PreparedMinimization::Unsupported);
@@ -153,24 +156,15 @@ pub(crate) fn prepare(
     let binary_container = container_path(&workspace, &binary)?;
     let input_container = container_path(&workspace, &crash_input)?;
     let output_container = container_path(&workspace, &partial_path)?;
-    let command = match input_timeout {
-        Some(timeout) => hf_crash::build_minimize_args_with_timeout(
-            engine,
-            &binary_container,
-            &input_container,
-            &output_container,
-            timeout,
-            stdin_input,
-        ),
-        None => hf_crash::build_minimize_args_with_timeout(
-            engine,
-            &binary_container,
-            &input_container,
-            &output_container,
-            hf_crash::AFL_TMIN_DEFAULT_TIMEOUT,
-            stdin_input,
-        ),
-    }
+    let command = hf_crash::build_minimize_args_under(
+        engine,
+        &binary_container,
+        &input_container,
+        &output_container,
+        input_timeout.unwrap_or(hf_crash::AFL_TMIN_DEFAULT_TIMEOUT),
+        stdin_input,
+        libfuzzer_flags,
+    )
     .ok_or_else(|| ClassifiedError::Validation("engine has no crash minimizer".to_owned()))?;
     let minimized_container = container_path(&workspace, &minimized)?;
     Ok(PreparedMinimization::Run(Box::new(MinimizationRun {
@@ -438,6 +432,7 @@ mod tests {
             Uuid::nil(),
             timeout,
             false,
+            &[],
         )
         .unwrap();
         let command = match prepared {

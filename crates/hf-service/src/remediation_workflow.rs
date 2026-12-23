@@ -843,9 +843,13 @@ fn replay_command(
     input: String,
     input_host: &Path,
 ) -> Vec<String> {
-    // Neither loop: a harness built around `LLVMFuzzerTestOneInput`.
+    // Neither loop: a harness built around `LLVMFuzzerTestOneInput`, with
+    // the flags the finding shows under (an out-of-memory input's limit).
     if replay.runs_by_itself() && !replay.reads_standard_input() {
-        vec![binary, input]
+        let mut command = vec![binary];
+        command.extend(replay.replay_flags());
+        command.push(input);
+        command
     } else {
         replay.command(
             &binary,
@@ -1018,6 +1022,10 @@ struct VerificationContext {
     harness: Harness,
     /// How a replay feeds the harness's binary and what it runs under.
     replay: crate::container::CrashReplay,
+    /// [`Self::replay`] for the reproducer: the finding's own replay, which
+    /// for an out-of-memory input carries its allocation limit. The retained
+    /// corpus is replayed as the run accepted it, without that limit.
+    reproducer_replay: crate::container::CrashReplay,
     /// The configuration of the run that found the crash.
     run: Option<hf_core::engine::FuzzRunConfig>,
     project_root: PathBuf,
@@ -1109,6 +1117,7 @@ async fn load_verification_context(
     Ok(VerificationContext {
         binding,
         replay: harness_replay(&harness, Some(config)),
+        reproducer_replay: harness_replay(&harness, Some(config)).reproducing(&crash),
         run: Some(config.clone()),
         harness,
         finding_is_memory_kill: is_memory_kill_finding(&crash.stack_signature),
@@ -1210,13 +1219,13 @@ async fn stage_original_replay(
         .as_ref()
         .run_command_opts(
             &replay_command(
-                context.replay,
+                context.reproducer_replay,
                 original_binary,
                 reproducer,
                 &context.reproducer,
             ),
             &context.run_root,
-            &replay_limits(context.replay, spec),
+            &replay_limits(context.reproducer_replay, spec),
             opts,
         )
         .await
@@ -1388,13 +1397,13 @@ async fn stage_patched_replay(
         .as_ref()
         .run_command_opts(
             &replay_command(
-                context.replay,
+                context.reproducer_replay,
                 context.patched_binary_in(SANDBOX_WORK),
                 reproducer,
                 &context.reproducer,
             ),
             &context.build_dir,
-            &replay_limits(context.replay, spec),
+            &replay_limits(context.reproducer_replay, spec),
             &with_read_only_mounts(opts, &[(&context.run_root, SANDBOX_EVIDENCE)]),
         )
         .await
@@ -2202,6 +2211,44 @@ mod follow_up_tests {
         );
         assert_eq!(plan.findings, FollowUpFindings::ExitStatus);
         assert!(plan.env.is_empty(), "{:?}", plan.env);
+    }
+
+    /// The reproducer of a libFuzzer finding is its minimized input, named
+    /// after the crash id. An out-of-memory finding shows only under its
+    /// allocation limit: without it the original replay exits 0 and the
+    /// verification ends "not reproduced" (measured 2026-12-23, fuzz-sandbox
+    /// 0.2.4). The retained corpus is replayed as the run accepted it.
+    #[test]
+    fn the_reproducer_of_an_out_of_memory_finding_is_replayed_under_its_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("5b1e.min");
+        std::fs::write(&input, b"O\x40\x06").unwrap();
+        let driver =
+            "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }";
+        let of_harness = harness_replay(&harness(EngineKind::LibFuzzer, driver), None);
+        let of_finding = of_harness.reproducing_input(Path::new("/host/ws/runs/r/out/oom-1a2b"));
+        assert_eq!(
+            replay_command(
+                of_finding,
+                "/work/input/harness".to_owned(),
+                "/work/triage/minimized/5b1e.min".to_owned(),
+                &input
+            ),
+            [
+                "/work/input/harness",
+                "-malloc_limit_mb=1024",
+                "/work/triage/minimized/5b1e.min"
+            ]
+        );
+        assert_eq!(
+            replay_command(
+                of_harness,
+                "/patched/fuzz_parse".to_owned(),
+                "/evidence/corpus/seed".to_owned(),
+                &input
+            ),
+            ["/patched/fuzz_parse", "/evidence/corpus/seed"]
+        );
     }
 
     /// The follow-up of a libFuzzer finding is one libFuzzer process, which

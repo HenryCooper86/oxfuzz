@@ -58,20 +58,56 @@ pub fn build_minimize_args_with_timeout(
     timeout: Duration,
     stdin_input: bool,
 ) -> Option<Vec<String>> {
+    build_minimize_args_under(
+        engine,
+        binary,
+        crash_input,
+        output,
+        timeout,
+        stdin_input,
+        &[],
+    )
+}
+
+/// [`build_minimize_args_with_timeout`] for a crash that shows only under
+/// flags of its own.
+///
+/// `libfuzzer_flags` are the libFuzzer flags a replay of the crash runs the
+/// binary with. libFuzzer's minimizer starts the binary on every candidate
+/// with the flags it was given itself, so it has to get them too: an
+/// out-of-memory input replays cleanly without `-malloc_limit_mb`, and the
+/// minimizer then answers that the input did not crash. afl-tmin takes none
+/// of them and is started as without.
+///
+/// Returns `None` if the engine has no built-in minimizer.
+#[must_use]
+pub fn build_minimize_args_under(
+    engine: EngineKind,
+    binary: &str,
+    crash_input: &str,
+    output: &str,
+    timeout: Duration,
+    stdin_input: bool,
+    libfuzzer_flags: &[String],
+) -> Option<Vec<String>> {
     match engine {
         // `binary -minimize_crash=1 -exact_artifact_path=<output> <crash>`:
         // libFuzzer takes the crash file as a positional argument and writes the
         // minimized result to `-exact_artifact_path`. `-runs` bounds the search
         // so a stubborn crash cannot minimize forever, and `-timeout=` bounds
         // each execution at the resolved per-input budget.
-        EngineKind::LibFuzzer => Some(vec![
-            binary.to_owned(),
-            "-minimize_crash=1".to_owned(),
-            "-runs=10000".to_owned(),
-            format!("-timeout={}", timeout_secs_ceil(timeout)),
-            format!("-exact_artifact_path={output}"),
-            crash_input.to_owned(),
-        ]),
+        EngineKind::LibFuzzer => {
+            let mut args = vec![
+                binary.to_owned(),
+                "-minimize_crash=1".to_owned(),
+                "-runs=10000".to_owned(),
+                format!("-timeout={}", timeout_secs_ceil(timeout)),
+            ];
+            args.extend(libfuzzer_flags.iter().cloned());
+            args.push(format!("-exact_artifact_path={output}"));
+            args.push(crash_input.to_owned());
+            Some(args)
+        }
         // `afl-tmin -i <crash> -o <output> -t <ms> -- <binary> @@`: the
         // instrumented target and its `@@` file-argument placeholder must
         // follow `--`, or afl-tmin has no program to run; `-t` takes the

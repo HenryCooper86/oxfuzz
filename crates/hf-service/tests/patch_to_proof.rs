@@ -198,6 +198,10 @@ struct Evidence {
     sandbox_image_sha256: String,
     /// The run fed the harness on standard input (it owns its AFL++ loop).
     stdin_input: bool,
+    /// The name of the input the engine saved, when `reproducer` is the
+    /// minimized input triage made from it (`<crash id>.min`). `None` leaves
+    /// the reproducer under a plain crash name.
+    minimized_from: Option<&'static str>,
 }
 
 impl Evidence {
@@ -216,6 +220,7 @@ impl Evidence {
             reproducer: b"crash".to_vec(),
             sandbox_image_sha256: "f".repeat(64),
             stdin_input: false,
+            minimized_from: None,
         }
     }
 
@@ -339,7 +344,7 @@ async fn fixture_of(
     run.status = RunStatus::Done;
     run.ended_at = Some(Utc::now());
     run.harness_rev = Some(harness_sha256);
-    run.binary_rev = Some(original_binary_sha256);
+    run.binary_rev = Some(original_binary_sha256.clone());
     run.context_rev = Some("4".repeat(64));
     run.source_rev = Some(component_digest(
         b"oxfuzz-run-source-v1\0",
@@ -378,14 +383,44 @@ async fn fixture_of(
     }
     std::fs::write(run_root.join("input/harness.source"), harness_source).unwrap();
     std::fs::write(run_root.join("corpus/seed"), b"seed").unwrap();
-    let crash_path = run_root.join("out/crash-proof");
+    let crash_id = Uuid::new_v4();
+    let (crash_path, reproduction) = match evidence.minimized_from {
+        None => (run_root.join("out/crash-proof"), None),
+        // As triage leaves a minimized finding: the engine's input stays in
+        // the run's output, and the finding names the minimized one.
+        Some(artifact) => {
+            let original = run_root.join("out").join(artifact);
+            std::fs::write(&original, &evidence.reproducer).unwrap();
+            let minimized = run_root
+                .join("triage/minimized")
+                .join(format!("{crash_id}.min"));
+            std::fs::create_dir_all(minimized.parent().unwrap()).unwrap();
+            let reproduction = serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "run_id": run.id,
+                "crash_id": crash_id,
+                "requested_runs": 3,
+                "original_input": original,
+                "original_sha256": sha256(&evidence.reproducer),
+                "candidate_input": minimized,
+                "candidate_sha256": sha256(&evidence.reproducer),
+                "binary_sha256": original_binary_sha256,
+                "image": format!("sha256:{}", evidence.sandbox_image_sha256),
+                "original": [],
+                "candidate": [],
+                "confirmed": true,
+            }))
+            .unwrap();
+            (minimized, Some(reproduction))
+        }
+    };
     std::fs::write(&crash_path, &evidence.reproducer).unwrap();
     let crash = Crash {
         control_replay: None,
         fault: None,
         source_excerpts: Vec::new(),
-        reproduction: None,
-        id: Uuid::new_v4(),
+        reproduction,
+        id: crash_id,
         run_id: run.id,
         target_id: target.id,
         input_path: crash_path,
@@ -411,12 +446,31 @@ async fn verify_to_completion(
     run_id: Uuid,
     finding_id: Uuid,
 ) -> hf_service::RemediationOperationView {
+    verify_patch(
+        container,
+        (run_id, finding_id),
+        "--- a/parser.c\n+++ b/parser.c\n@@ -1 +1 @@\n-unsafe();\n+safe();\n",
+        (1, std::time::Duration::from_secs(5)),
+    )
+    .await
+}
+
+/// Draft, approve and verify `patch` for the finding of the run, with
+/// `follow_up_fuzz_seconds` of follow-up fuzzing, and wait up to `patience`
+/// for the terminal result.
+#[cfg(unix)]
+async fn verify_patch(
+    container: &ServiceContainer,
+    (run_id, finding_id): (Uuid, Uuid),
+    patch: &str,
+    (follow_up_fuzz_seconds, patience): (u64, std::time::Duration),
+) -> hf_service::RemediationOperationView {
     let draft = container
         .create_remediation_operation(RemediationDraftRequest {
             run_id,
             finding_id,
-            patch: "--- a/parser.c\n+++ b/parser.c\n@@ -1 +1 @@\n-unsafe();\n+safe();\n".to_owned(),
-            follow_up_fuzz_seconds: 1,
+            patch: patch.to_owned(),
+            follow_up_fuzz_seconds,
             pricing: CampaignEvidencePricing {
                 compute_usd_per_hour: 0.0,
                 model_cost_usd: 0.0,
@@ -434,7 +488,7 @@ async fn verify_to_completion(
         })
         .await
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(patience, async {
         loop {
             let view = container
                 .remediation_operation(draft.operation_id)
@@ -711,6 +765,58 @@ async fn approved_patch_runs_all_required_stages_and_persists_verified_evidence(
         .any(|value| value.starts_with("-max_total_time="))));
 }
 
+/// The reproducer of a minimized out-of-memory finding is named after the
+/// crash id. Both replays of it run under the limit of the finding, which its
+/// engine's own `oom-` file names; a corpus input is not the finding's and
+/// runs as it did in the run.
+#[cfg(unix)]
+#[tokio::test]
+async fn both_replays_of_an_out_of_memory_reproducer_run_under_its_limit() {
+    let runtime = Arc::new(VerificationRuntime::default());
+    let evidence = Evidence {
+        minimized_from: Some("oom-5e8625d4e1924be1b084e02b15da173bf675ad5c"),
+        ..Evidence::stand_in()
+    };
+    let (container, _project, run_id, finding_id) = fixture_of(&evidence, runtime.clone()).await;
+    let terminal = verify_to_completion(&container, run_id, finding_id).await;
+    assert_eq!(
+        terminal.status,
+        RemediationOperationStatus::Verified,
+        "{terminal:?}"
+    );
+
+    let calls = runtime.calls();
+    let limit = "-malloc_limit_mb=1024".to_owned();
+    let minimized = |command: &&Vec<String>| {
+        command.last().is_some_and(|input| {
+            Path::new(input)
+                .extension()
+                .is_some_and(|extension| extension == "min")
+        })
+    };
+    let of_reproducer: Vec<_> = calls.iter().filter(minimized).collect();
+    let programs: Vec<&str> = of_reproducer
+        .iter()
+        .map(|command| command[0].as_str())
+        .collect();
+    assert_eq!(
+        programs,
+        ["/work/input/harness", "/work/fuzz_parse_packet"],
+        "the original and the patched replay: {calls:?}"
+    );
+    for command in of_reproducer {
+        assert_eq!(command.len(), 3, "{command:?}");
+        assert_eq!(command[1], limit, "{command:?}");
+    }
+    assert!(
+        calls.contains(&vec![
+            "/work/fuzz_parse_packet".to_owned(),
+            "/evidence/corpus/seed".to_owned()
+        ]),
+        "a corpus replay gets no limit: {calls:?}"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn remediation_approval_persists_only_server_authored_attribution() {
@@ -962,16 +1068,7 @@ int main(void) {\n\
 #[tokio::test]
 #[ignore = "requires a local Docker daemon and the pinned sandbox image"]
 async fn live_a_fix_behind_an_afl_loop_harness_of_a_leaking_target_is_verified() {
-    let root = workspace_root();
-    let runtime = Arc::new(hf_runtime::docker::DockerRuntime::new(
-        hf_runtime::RuntimeConfig::default(),
-        root,
-    ));
-    let image = runtime
-        .resolve_image_reference(&hf_runtime::RuntimeConfig::default().image)
-        .await
-        .unwrap()
-        .expect("the pinned sandbox image is present");
+    let (runtime, image_sha256) = live_runtime().await;
     let mut evidence = Evidence {
         engine: EngineKind::AflPlusPlus,
         harness_source: AFL_LOOP_HARNESS.to_owned(),
@@ -982,43 +1079,11 @@ async fn live_a_fix_behind_an_afl_loop_harness_of_a_leaking_target_is_verified()
         project_source: LEAKING_PARSER.as_bytes().to_vec(),
         original_binary: Vec::new(),
         reproducer: vec![b'X'; 64],
-        sandbox_image_sha256: image.sha256().to_owned(),
+        sandbox_image_sha256: image_sha256,
         stdin_input: true,
+        minimized_from: None,
     };
-
-    // The original binary, built the way the verification builds the patched
-    // one: the harness's own compiler line over the project's units.
-    let build = root.join(format!("live-build-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&build).unwrap();
-    std::fs::write(build.join("parser.c"), LEAKING_PARSER).unwrap();
-    std::fs::write(build.join("harness.c"), AFL_LOOP_HARNESS).unwrap();
-    let script = hf_harness::rebuild_script(
-        &evidence.harness(Uuid::new_v4(), build.join("harness")),
-        &build,
-        "harness",
-    )
-    .unwrap();
-    let compiled = runtime
-        .run_command_opts(
-            &["bash".to_owned(), "-c".to_owned(), script],
-            &build,
-            &ResourceLimits {
-                max_mem_mb: 2048,
-                max_cpus: 1,
-                max_duration_secs: 120,
-                env: std::collections::HashMap::new(),
-                ptrace: false,
-            },
-            &hf_core::runtime::SandboxOptions::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        compiled.exit_code, 0,
-        "{}\n{}",
-        compiled.stdout, compiled.stderr
-    );
-    evidence.original_binary = std::fs::read(build.join("harness")).unwrap();
+    let build = live_build(&runtime, &mut evidence).await;
 
     // The target does leak, and a replay that looks for leaks says so even
     // on an input that crashes nothing. Without this the verification below
@@ -1052,49 +1117,77 @@ async fn live_a_fix_behind_an_afl_loop_harness_of_a_leaking_target_is_verified()
     );
 
     let (container, _project, run_id, finding_id) = fixture_of(&evidence, runtime.clone()).await;
-    let draft = container
-        .create_remediation_operation(RemediationDraftRequest {
-            run_id,
-            finding_id,
-            patch: BOUNDED_COPY_PATCH.to_owned(),
-            follow_up_fuzz_seconds: 10,
-            pricing: CampaignEvidencePricing {
-                compute_usd_per_hour: 0.0,
-                model_cost_usd: 0.0,
-            },
-        })
-        .await
-        .unwrap();
-    container
-        .approve_remediation_operation(draft.operation_id, RemediationApprover::DesktopOperator)
-        .await
-        .unwrap();
-    container
-        .start_remediation_verification(RemediationStartRequest {
-            operation_id: draft.operation_id,
-        })
-        .await
-        .unwrap();
-    let terminal = tokio::time::timeout(std::time::Duration::from_secs(600), async {
-        loop {
-            let view = container
-                .remediation_operation(draft.operation_id)
-                .await
-                .unwrap();
-            if matches!(
-                view.status,
-                RemediationOperationStatus::Verified
-                    | RemediationOperationStatus::Rejected
-                    | RemediationOperationStatus::Inconclusive
-            ) {
-                break view;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
-    })
-    .await
-    .expect("verification should finish");
+    let terminal = verify_patch(
+        &container,
+        (run_id, finding_id),
+        BOUNDED_COPY_PATCH,
+        (10, std::time::Duration::from_secs(600)),
+    )
+    .await;
+    assert_verified(&terminal);
+}
 
+/// The real sandbox, and the id of the image it runs.
+#[cfg(unix)]
+async fn live_runtime() -> (Arc<hf_runtime::docker::DockerRuntime>, String) {
+    let runtime = Arc::new(hf_runtime::docker::DockerRuntime::new(
+        hf_runtime::RuntimeConfig::default(),
+        workspace_root(),
+    ));
+    let image = runtime
+        .resolve_image_reference(&hf_runtime::RuntimeConfig::default().image)
+        .await
+        .unwrap()
+        .expect("the pinned sandbox image is present");
+    let sha256 = image.sha256().to_owned();
+    (runtime, sha256)
+}
+
+/// Build the original binary of `evidence` in the sandbox, the way the
+/// verification builds the patched one: the harness's own compiler line over
+/// the project's units. Returns the directory it was built in.
+#[cfg(unix)]
+async fn live_build(
+    runtime: &Arc<hf_runtime::docker::DockerRuntime>,
+    evidence: &mut Evidence,
+) -> PathBuf {
+    let build = workspace_root().join(format!("live-build-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&build).unwrap();
+    std::fs::write(build.join("parser.c"), &evidence.project_source).unwrap();
+    std::fs::write(build.join("harness.c"), &evidence.harness_source).unwrap();
+    let script = hf_harness::rebuild_script(
+        &evidence.harness(Uuid::new_v4(), build.join("harness")),
+        &build,
+        "harness",
+    )
+    .unwrap();
+    let compiled = runtime
+        .run_command_opts(
+            &["bash".to_owned(), "-c".to_owned(), script],
+            &build,
+            &ResourceLimits {
+                max_mem_mb: 2048,
+                max_cpus: 1,
+                max_duration_secs: 120,
+                env: std::collections::HashMap::new(),
+                ptrace: false,
+            },
+            &hf_core::runtime::SandboxOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        compiled.exit_code, 0,
+        "{}\n{}",
+        compiled.stdout, compiled.stderr
+    );
+    evidence.original_binary = std::fs::read(build.join("harness")).unwrap();
+    build
+}
+
+/// Every stage passed and the operation ended Verified.
+#[cfg(unix)]
+fn assert_verified(terminal: &hf_service::RemediationOperationView) {
     let evidence = terminal
         .verification
         .clone()
@@ -1121,4 +1214,78 @@ async fn live_a_fix_behind_an_afl_loop_harness_of_a_leaking_target_is_verified()
         RemediationOperationStatus::Verified,
         "{terminal:?}"
     );
+}
+
+/// A parser that trusts a length field: byte 0 is the record type, bytes 1
+/// and 2 a size in MiB, which it allocates whole.
+#[cfg(unix)]
+const TRUSTING_PARSER: &str = "#include <stdlib.h>\n\
+#include <string.h>\n\
+int parse_packet(const unsigned char *data, long len) {\n\
+\x20 if (len >= 3 && data[0] == 'O') {\n\
+\x20   size_t n = ((size_t)data[1] | ((size_t)data[2] << 8)) << 20;\n\
+\x20   char *p = malloc(n);\n\
+\x20   if (p) { memset(p, 1, n > 4096 ? 4096 : n); free(p); }\n\
+\x20 }\n\
+\x20 return 0;\n\
+}\n";
+
+/// The fix: a record may ask for at most 64 MiB.
+#[cfg(unix)]
+const BOUNDED_LENGTH_PATCH: &str = "--- a/parser.c\n\
++++ b/parser.c\n\
+@@ -4,5 +4,6 @@\n\
+\x20  if (len >= 3 && data[0] == 'O') {\n\
+\x20    size_t n = ((size_t)data[1] | ((size_t)data[2] << 8)) << 20;\n\
++    if (n > ((size_t)64 << 20)) return 0;\n\
+\x20    char *p = malloc(n);\n\
+\x20    if (p) { memset(p, 1, n > 4096 ? 4096 : n); free(p); }\n\
+\x20  }\n";
+
+#[cfg(unix)]
+const ENTRY_POINT_HARNESS: &str = "#include <stddef.h>\n\
+#include <stdint.h>\n\
+int parse_packet(const unsigned char *data, long len);\n\
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {\n\
+\x20 parse_packet(data, (long)size);\n\
+\x20 return 0;\n\
+}\n";
+
+/// Fix verification of an out-of-memory finding of libFuzzer, against the
+/// real sandbox. The reproducer is the minimized input, named after the crash
+/// id, and asks for 1100 MiB: above the allocation limit an out-of-memory
+/// finding is replayed under, below the 2 GiB a plain run allows. Replayed by
+/// its file name alone it exited 0, and the verification ended with the
+/// original crash not reproduced.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires a local Docker daemon and the pinned sandbox image"]
+async fn live_a_fix_of_an_out_of_memory_finding_is_verified() {
+    let (runtime, image_sha256) = live_runtime().await;
+    let mut evidence = Evidence {
+        engine: EngineKind::LibFuzzer,
+        harness_source: ENTRY_POINT_HARNESS.to_owned(),
+        compiler: "clang",
+        build_args: ["-g", "-O0", "-fsanitize=fuzzer,address"]
+            .map(str::to_owned)
+            .to_vec(),
+        project_source: TRUSTING_PARSER.as_bytes().to_vec(),
+        original_binary: Vec::new(),
+        // Record type `O`, 1100 MiB.
+        reproducer: vec![b'O', 0x4c, 0x04],
+        sandbox_image_sha256: image_sha256,
+        stdin_input: false,
+        minimized_from: Some("oom-5e8625d4e1924be1b084e02b15da173bf675ad5c"),
+    };
+    live_build(&runtime, &mut evidence).await;
+
+    let (container, _project, run_id, finding_id) = fixture_of(&evidence, runtime).await;
+    let terminal = verify_patch(
+        &container,
+        (run_id, finding_id),
+        BOUNDED_LENGTH_PATCH,
+        (10, std::time::Duration::from_secs(600)),
+    )
+    .await;
+    assert_verified(&terminal);
 }

@@ -253,3 +253,75 @@ fn an_unparseable_response_falls_back_to_the_crash_evidence() {
         "without frames the fallback leaves the stack empty"
     );
 }
+
+/// libFuzzer's minimizer starts the binary on each candidate with the flags
+/// it was given itself, so a crash that shows only under a flag has to be
+/// minimized under it. An `oom-` input replays cleanly without
+/// `-malloc_limit_mb`: the minimizer then answers "the input did not crash"
+/// and writes nothing (measured 2026-12-23, fuzz-sandbox 0.2.4).
+#[test]
+fn the_libfuzzer_minimizer_runs_under_the_flags_of_the_replay() {
+    use std::time::Duration;
+
+    let flags = [
+        "-malloc_limit_mb=1024".to_owned(),
+        "-detect_leaks=0".to_owned(),
+    ];
+    let args = hf_crash::build_minimize_args_under(
+        EngineKind::LibFuzzer,
+        "/work/fuzz_bin",
+        "/work/out/oom-1",
+        "/work/min/out",
+        Duration::from_millis(1000),
+        false,
+        &flags,
+    )
+    .expect("libFuzzer should have a minimizer");
+    assert_eq!(
+        args,
+        [
+            "/work/fuzz_bin",
+            "-minimize_crash=1",
+            "-runs=10000",
+            "-timeout=1",
+            "-malloc_limit_mb=1024",
+            "-detect_leaks=0",
+            "-exact_artifact_path=/work/min/out",
+            "/work/out/oom-1",
+        ]
+    );
+    // They are libFuzzer's flags: afl-tmin, which takes none of them, is
+    // started as before.
+    let afl = |flags: &[String]| {
+        hf_crash::build_minimize_args_under(
+            EngineKind::AflPlusPlus,
+            "/work/fuzz_bin",
+            "/work/crash-1",
+            "/work/minimized",
+            Duration::from_millis(1000),
+            false,
+            flags,
+        )
+    };
+    assert_eq!(afl(&flags), afl(&[]));
+    // Without flags the command is the one of the shorter form.
+    assert_eq!(
+        hf_crash::build_minimize_args_under(
+            EngineKind::LibFuzzer,
+            "/work/fuzz_bin",
+            "/work/crash-1",
+            "/work/out",
+            Duration::from_millis(1000),
+            false,
+            &[],
+        ),
+        hf_crash::build_minimize_args_with_timeout(
+            EngineKind::LibFuzzer,
+            "/work/fuzz_bin",
+            "/work/crash-1",
+            "/work/out",
+            Duration::from_millis(1000),
+            false,
+        )
+    );
+}

@@ -32,6 +32,9 @@ enum MinimizeOutcome {
     DifferentUbsanClass,
     /// The image the run was pinned to no longer exists.
     ImageMissing,
+    /// Every replay ends with libFuzzer's report of an allocation above its
+    /// limit, of the size its input asks for.
+    OutOfMemory,
     /// CASR classifies the failure, and every replay repeats it.
     Classified(CasrFault),
     /// The minimized input fails in another way of the same class.
@@ -220,6 +223,30 @@ impl RuntimeAdapter for MinimizeRuntime {
         let count = self.commands.lock().unwrap().len();
         let different_class =
             minimized_replay && matches!(self.outcome, MinimizeOutcome::DifferentClass);
+        if matches!(self.outcome, MinimizeOutcome::OutOfMemory) {
+            // A minimized input keeps the allocation, not its size.
+            let bytes: u64 = if minimized_replay {
+                68_518_150_144
+            } else {
+                1_677_721_600
+            };
+            return Ok(CommandResult {
+                exit_code: 71,
+                stdout: String::new(),
+                stderr: format!(
+                    "=={count}== ERROR: libFuzzer: out-of-memory (malloc({bytes}))\n\
+                     \x20  To change the out-of-memory limit use -rss_limit_mb=<N>\n\n\
+                     \x20   #0 0xa1 in __sanitizer_print_stack_trace (/work/h+0x1)\n\
+                     \x20   #1 0xa2 in fuzzer::PrintStackTrace() (/work/h+0x2)\n\
+                     \x20   #2 0xa3 in fuzzer::Fuzzer::HandleMalloc(unsigned long) (/work/h+0x3)\n\
+                     \x20   #3 0xa4 in malloc (/work/h+0x4)\n\
+                     \x20   #4 0xa5 in parse_input /work/parse.c:1:2\n\n\
+                     SUMMARY: libFuzzer: out-of-memory\n"
+                ),
+                workspace: cwd.to_path_buf(),
+                termination: CommandTermination::Completed,
+            });
+        }
         Ok(CommandResult {
             exit_code: i32::from(!clean),
             stdout: String::new(),
@@ -293,6 +320,50 @@ async fn fixture(name: &str) -> Fixture {
 }
 
 async fn fixture_for(name: &str, engine: EngineKind) -> Fixture {
+    let artifact = if engine == EngineKind::Honggfuzz {
+        "SIGSEGV.PC.4f2a80.STACK.1a2b3c.CODE.1.ADDR.0.INSTR.mov"
+    } else {
+        "crash-original"
+    };
+    fixture_of(name, engine, artifact, 1).await
+}
+
+/// A finished run of `engine` on `max_cpus` CPUs that saved one input as
+/// `artifact`. Its binary and image are stand-ins no program runs.
+async fn fixture_of(name: &str, engine: EngineKind, artifact: &str, max_cpus: u32) -> Fixture {
+    fixture_from(
+        name,
+        engine,
+        max_cpus,
+        &RunFiles {
+            artifact,
+            input: b"crashing input that should become smaller",
+            binary: b"immutable run binary",
+            image_sha256: hf_test_utils::immutable_test_image()
+                .unwrap()
+                .sha256()
+                .to_owned(),
+        },
+    )
+    .await
+}
+
+/// What a finished run left behind: its binary, the image it ran on and the
+/// one input it saved.
+struct RunFiles<'a> {
+    artifact: &'a str,
+    input: &'a [u8],
+    binary: &'a [u8],
+    image_sha256: String,
+}
+
+async fn fixture_from(
+    name: &str,
+    engine: EngineKind,
+    max_cpus: u32,
+    files: &RunFiles<'_>,
+) -> Fixture {
+    let artifact = files.artifact;
     let root = tempfile::tempdir().unwrap();
     common::install_managed_workspace("oxfuzz_crash_minimization_tests");
     let project = root.path().join(format!("{name}-{}", uuid::Uuid::new_v4()));
@@ -345,7 +416,7 @@ async fn fixture_for(name: &str, engine: EngineKind) -> Fixture {
             engine,
             duration: Some(std::time::Duration::from_secs(1)),
             max_mem_mb: 512,
-            max_cpus: 1,
+            max_cpus,
             seed_corpus: None,
             sanitizer: Sanitizer::Address,
             env: Vec::new(),
@@ -374,18 +445,17 @@ async fn fixture_for(name: &str, engine: EngineKind) -> Fixture {
     std::fs::create_dir_all(&input_dir).unwrap();
     std::fs::create_dir_all(&output_dir).unwrap();
     let binary = input_dir.join("harness");
-    std::fs::write(&binary, b"immutable run binary").unwrap();
-    run.binary_rev = Some(format!("{:x}", Sha256::digest(b"immutable run binary")));
-    run.sandbox_rev = Some(format!(
-        "docker-image-id-sha256:{}",
-        hf_test_utils::immutable_test_image().unwrap().sha256()
-    ));
-    let original = output_dir.join(if engine == EngineKind::Honggfuzz {
-        "SIGSEGV.PC.4f2a80.STACK.1a2b3c.CODE.1.ADDR.0.INSTR.mov"
-    } else {
-        "crash-original"
-    });
-    std::fs::write(&original, b"crashing input that should become smaller").unwrap();
+    std::fs::write(&binary, files.binary).unwrap();
+    // A run retains its binary as the build left it: executable.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    run.binary_rev = Some(format!("{:x}", Sha256::digest(files.binary)));
+    run.sandbox_rev = Some(format!("docker-image-id-sha256:{}", files.image_sha256));
+    let original = output_dir.join(artifact);
+    std::fs::write(&original, files.input).unwrap();
     let original = std::fs::canonicalize(original).unwrap();
 
     let store = Arc::new(
@@ -833,5 +903,337 @@ async fn a_later_clean_replay_replaces_an_earlier_confirmation() {
             confirmed
         );
         assert_eq!(crashes[0].minimized, confirmed);
+    }
+}
+
+/// libFuzzer saves an input that crossed its allocation limit as `oom-<sha1>`.
+/// Such an input shows only under `-malloc_limit_mb`: the minimizer, started
+/// without it, answers that the input did not crash, and a minimized file,
+/// named after the crash id, replayed cleanly because the limit went by the
+/// `oom-` name (measured 2026-12-23, fuzz-sandbox 0.2.4). The finding then
+/// stayed unminimized, and fix verification refuses an unminimized libFuzzer
+/// finding. The limit follows the finding through the minimizer and every
+/// replay of the minimized input.
+#[tokio::test]
+async fn an_out_of_memory_finding_is_minimized_and_replayed_under_its_allocation_limit() {
+    let fixture = fixture_of("minimize-oom", EngineKind::LibFuzzer, "oom-original", 1).await;
+    let runtime = Arc::new(MinimizeRuntime::new(MinimizeOutcome::OutOfMemory));
+    let service =
+        ServiceContainer::new(runtime.clone(), None).with_store(Arc::clone(&fixture.store));
+
+    let crashes = service
+        .triage_run(
+            &fixture.project,
+            &fixture.target.symbol,
+            fixture.run.id,
+            hf_service::AiPolicy::Auto,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(crashes.len(), 1);
+    // The replays report the allocation as libFuzzer does, at another size
+    // for the minimized input, and confirm the finding by where it is made.
+    assert!(crashes[0].minimized, "{:?}", crashes[0]);
+    assert_eq!(crashes[0].summary, "out of memory: malloc(1677721600)");
+    assert!(
+        crashes[0]
+            .reproduction
+            .as_ref()
+            .is_some_and(|evidence| evidence.confirmed),
+        "{:?}",
+        crashes[0]
+    );
+    // The run of the fixture was given 512 MiB, so its own limit is three
+    // quarters of that, below the 1024 MiB of a replay.
+    let limit = "-malloc_limit_mb=384".to_owned();
+    let commands = runtime.commands.lock().unwrap();
+    let minimizers: Vec<_> = commands
+        .iter()
+        .filter(|command| command.iter().any(|part| part == "-minimize_crash=1"))
+        .collect();
+    assert_eq!(minimizers.len(), 1);
+    assert!(minimizers[0].contains(&limit), "{:?}", minimizers[0]);
+    let of_minimized: Vec<_> = commands
+        .iter()
+        .filter(|command| {
+            command.last().is_some_and(|input| {
+                std::path::Path::new(input)
+                    .extension()
+                    .is_some_and(|ext| ext == "min")
+            })
+        })
+        .collect();
+    assert!(of_minimized.len() >= 3, "{of_minimized:?}");
+    for command in of_minimized {
+        assert!(command.contains(&limit), "{command:?}");
+    }
+    // A control is another input of the same finding: it is replayed the way
+    // the baseline is, or it would be clean for the wrong reason.
+    #[cfg(feature = "control-replay")]
+    {
+        let of_controls: Vec<_> = commands
+            .iter()
+            .filter(|command| {
+                command
+                    .last()
+                    .is_some_and(|input| input.contains("/triage/controls/"))
+            })
+            .collect();
+        assert!(!of_controls.is_empty(), "{commands:?}");
+        for command in of_controls {
+            assert!(command.contains(&limit), "{command:?}");
+        }
+    }
+}
+
+/// CASR starts the binary on each input with no flags of its own, and an
+/// out-of-memory input then exits 0 (measured 2026-12-23, fuzz-sandbox
+/// 0.2.4). A run that had saved a crash beside it was classified from CASR's
+/// reports alone, and the out-of-memory finding was not in the result. CASR
+/// still classifies the run; the service's own replay, which passes the
+/// limit, scans the inputs that need it.
+#[tokio::test]
+async fn an_out_of_memory_input_beside_a_crash_is_scanned_by_the_service_replay() {
+    let fixture = fixture("casr-oom").await;
+    std::fs::write(fixture.original.with_file_name("oom-second"), b"O\x40\x06").unwrap();
+    let runtime = Arc::new(MinimizeRuntime::new(MinimizeOutcome::Classified(
+        CasrFault::WildRead,
+    )));
+    let service =
+        ServiceContainer::new(runtime.clone(), None).with_store(Arc::clone(&fixture.store));
+    let crashes = service
+        .triage_run(
+            &fixture.project,
+            &fixture.target.symbol,
+            fixture.run.id,
+            hf_service::AiPolicy::Auto,
+        )
+        .await
+        .unwrap();
+
+    let artifact = |crash: &hf_core::crash::Crash| {
+        crash
+            .reproduction
+            .as_ref()
+            .map_or(&crash.input_path, |evidence| &evidence.original_input)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let found: Vec<(String, bool)> = crashes
+        .iter()
+        .map(|crash| (artifact(crash), crash.casr.is_some()))
+        .collect();
+    assert_eq!(crashes.len(), 2, "{found:?}");
+    assert!(
+        found.contains(&("crash-original".to_owned(), true)),
+        "{found:?}"
+    );
+    assert!(
+        found.contains(&("oom-second".to_owned(), false)),
+        "{found:?}"
+    );
+    let commands = runtime.commands.lock().unwrap();
+    assert!(
+        commands
+            .iter()
+            .any(|command| command[0].starts_with("casr-")),
+        "{commands:?}"
+    );
+    let scan = commands
+        .iter()
+        .find(|command| {
+            command
+                .last()
+                .is_some_and(|input| input.ends_with("/out/oom-second"))
+        })
+        .expect("the out-of-memory input was replayed");
+    assert!(
+        scan.contains(&"-malloc_limit_mb=384".to_owned()),
+        "{scan:?}"
+    );
+}
+
+/// The service's own scan stops when replays stop showing new signatures. An
+/// out-of-memory input is named after the crashes of a run, so a long row of
+/// inputs of one crash ended the scan before it was replayed. An input that
+/// needs replay flags is another kind of finding, and is replayed first.
+#[tokio::test]
+async fn an_out_of_memory_input_is_replayed_before_the_scan_saturates() {
+    let fixture = fixture("scan-oom").await;
+    for index in 0..45 {
+        std::fs::write(
+            fixture
+                .original
+                .with_file_name(format!("crash-same-{index:02}")),
+            format!("another input of the same crash {index}"),
+        )
+        .unwrap();
+    }
+    std::fs::write(fixture.original.with_file_name("oom-last"), b"O\x40\x06").unwrap();
+    // CASR is unavailable to this runtime: the service scans by itself.
+    let runtime = Arc::new(MinimizeRuntime::new(MinimizeOutcome::Success));
+    let service =
+        ServiceContainer::new(runtime.clone(), None).with_store(Arc::clone(&fixture.store));
+    service
+        .triage_run(
+            &fixture.project,
+            &fixture.target.symbol,
+            fixture.run.id,
+            hf_service::AiPolicy::Auto,
+        )
+        .await
+        .unwrap();
+
+    let commands = runtime.commands.lock().unwrap();
+    let scan = commands
+        .iter()
+        .find(|command| {
+            command
+                .last()
+                .is_some_and(|input| input.ends_with("/out/oom-last"))
+        })
+        .unwrap_or_else(|| panic!("the out-of-memory input was replayed: {commands:?}"));
+    assert!(
+        scan.contains(&"-malloc_limit_mb=384".to_owned()),
+        "{scan:?}"
+    );
+}
+
+/// A parser that trusts a length field: byte 0 is the record type, bytes 1
+/// and 2 a size in MiB, which it allocates whole.
+#[cfg(unix)]
+const TRUSTED_LENGTH_HARNESS: &str = "#include <stddef.h>\n\
+#include <stdint.h>\n\
+#include <stdlib.h>\n\
+#include <string.h>\n\
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {\n\
+\x20 if (size >= 3 && data[0] == 'O') {\n\
+\x20   size_t n = ((size_t)data[1] | ((size_t)data[2] << 8)) << 20;\n\
+\x20   char *p = malloc(n);\n\
+\x20   if (p) { memset(p, 1, n > 4096 ? 4096 : n); free(p); }\n\
+\x20 }\n\
+\x20 return 0;\n\
+}\n";
+
+/// Triage of one saved input of a libFuzzer run of `source` on `max_cpus`
+/// CPUs, against the real sandbox: the harness is compiled there, and the
+/// scan, the minimizer and every replay run in it.
+#[cfg(unix)]
+async fn live_triage(
+    name: &str,
+    source: &str,
+    max_cpus: u32,
+    (artifact, input): (&str, &[u8]),
+) -> hf_core::crash::Crash {
+    let root = common::install_managed_workspace("oxfuzz_crash_minimization_tests");
+    let runtime = Arc::new(hf_runtime::docker::DockerRuntime::new(
+        hf_runtime::RuntimeConfig::default(),
+        &root,
+    ));
+    let image = runtime
+        .resolve_image_reference(&hf_runtime::RuntimeConfig::default().image)
+        .await
+        .unwrap()
+        .expect("the pinned sandbox image is present");
+    let build = root.join(format!("live-build-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&build).unwrap();
+    std::fs::write(build.join("harness.c"), source).unwrap();
+    let compiled = runtime
+        .run_command_opts(
+            &[
+                "clang",
+                "-g",
+                "-O0",
+                "-fsanitize=fuzzer,address",
+                "harness.c",
+                "-o",
+                "harness",
+            ]
+            .map(str::to_owned),
+            &build,
+            &ResourceLimits {
+                max_mem_mb: 2048,
+                max_cpus: 1,
+                max_duration_secs: 120,
+                env: std::collections::HashMap::new(),
+                ptrace: false,
+            },
+            &SandboxOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        compiled.exit_code, 0,
+        "{}\n{}",
+        compiled.stdout, compiled.stderr
+    );
+    let fixture = fixture_from(
+        name,
+        EngineKind::LibFuzzer,
+        max_cpus,
+        &RunFiles {
+            artifact,
+            input,
+            binary: &std::fs::read(build.join("harness")).unwrap(),
+            image_sha256: image.sha256().to_owned(),
+        },
+    )
+    .await;
+    let service = ServiceContainer::new(runtime, None).with_store(Arc::clone(&fixture.store));
+    let mut crashes = service
+        .triage_run(
+            &fixture.project,
+            &fixture.target.symbol,
+            fixture.run.id,
+            hf_service::AiPolicy::Off,
+        )
+        .await
+        .unwrap();
+    assert_eq!(crashes.len(), 1, "{crashes:#?}");
+    crashes.remove(0)
+}
+
+/// The out-of-memory input of a real libFuzzer build is minimized and
+/// confirmed. Before the allocation limit followed the finding, the minimizer
+/// answered that the input did not crash and the finding kept its saved
+/// input, which fix verification refuses for libFuzzer.
+///
+/// The second run is one of four processes, each under 384 MiB of the run's
+/// 2048. Its input is placed here, not found by a run: fork mode saves an
+/// input as `oom-` for memory in use, and this stand-in leaves its 500 MiB
+/// untouched. They are below the 1024 MiB of a replay, and show only under
+/// the limit of the run.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires a local Docker daemon and the pinned sandbox image"]
+async fn live_an_out_of_memory_finding_is_minimized_and_confirmed() {
+    // Record type `O`, a size in MiB, and bytes the parser never reads.
+    for (name, max_cpus, mebibytes) in [("live-oom", 1, 1600_u16), ("live-oom-fork", 4, 500)] {
+        let mut input = vec![b'O'];
+        input.extend_from_slice(&mebibytes.to_le_bytes());
+        input.extend_from_slice(b"trailing bytes that do not matter");
+        let crash = live_triage(
+            name,
+            TRUSTED_LENGTH_HARNESS,
+            max_cpus,
+            ("oom-5e8625d4e1924be1b084e02b15da173bf675ad5c", &input),
+        )
+        .await;
+
+        assert!(crash.minimized, "{name}: {crash:#?}");
+        let minimized = std::fs::read(&crash.input_path).unwrap();
+        assert!(minimized.len() < input.len(), "{name}: {minimized:?}");
+        assert_eq!(minimized.first(), Some(&b'O'), "{name}: {minimized:?}");
+        let evidence = crash.reproduction.as_ref().expect("replay evidence");
+        assert!(evidence.confirmed, "{name}: {evidence:#?}");
+        for observation in evidence.original.iter().chain(&evidence.candidate) {
+            assert!(
+                observation.log.contains("libFuzzer: out-of-memory"),
+                "{name}: {observation:#?}"
+            );
+        }
     }
 }

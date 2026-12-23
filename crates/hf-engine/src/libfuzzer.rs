@@ -2,7 +2,7 @@
 //!
 //! See `docs/standards/ENGINE_ADAPTER_STANDARD.md`.
 
-use hf_core::engine::FuzzRunConfig;
+use hf_core::engine::{EngineKind, FuzzRunConfig};
 use hf_core::error::ClassifiedError;
 
 /// Construct the libFuzzer argument list for a fuzz run.
@@ -121,6 +121,53 @@ pub fn detects_leaks(cfg: &FuzzRunConfig) -> bool {
         .find_map(|arg| arg.strip_prefix("-detect_leaks="))
         .map_or(cfg.max_cpus <= 1, |value| value != "0");
     sanitizer_looks && libfuzzer_looks
+}
+
+/// The allocation limit, in MiB, a run of `cfg` holds its target to, as
+/// [`build_run_args`] and the launchers start it. `None` when the run has no
+/// memory limit (`-rss_limit_mb=0`), or the service gave it none and
+/// libFuzzer's default applied.
+///
+/// libFuzzer checks single allocations from its allocation hook, which it
+/// installs only while its own leak detection is on. Such a run applies the
+/// last `-malloc_limit_mb` it is given, and without one (or with 0) its
+/// memory limit: the caller's own `-rss_limit_mb` or the one derived from the
+/// sandbox allocation. It saves an input that asks for more in one allocation
+/// as `oom-`. A run without the hook (fork mode, `-detect_leaks=0`) applies
+/// no `-malloc_limit_mb`, and saves an input as `oom-` only for memory in use
+/// above its memory limit, which is then the answer. Either way a replay of
+/// the input shows an allocation only under a limit no higher than this one.
+#[must_use]
+pub fn allocation_limit_mb(cfg: &FuzzRunConfig) -> Option<u64> {
+    let given = |flag: &str| {
+        cfg.extra_args
+            .iter()
+            .rev()
+            .find_map(|arg| arg.strip_prefix(flag))
+    };
+    // libFuzzer reads a value it cannot parse as 0.
+    let megabytes = |value: &str| value.parse::<u64>().unwrap_or(0);
+    // Fork mode is libFuzzer's own; a launcher runs one process.
+    let processes = if cfg.engine == EngineKind::LibFuzzer {
+        cfg.max_cpus
+    } else {
+        1
+    };
+    let checks_single_allocations =
+        given("-detect_leaks=").map_or(processes <= 1, |value| value != "0");
+    let per_allocation = given("-malloc_limit_mb=")
+        .map(megabytes)
+        .filter(|limit| checks_single_allocations && *limit != 0);
+    if per_allocation.is_some() {
+        return per_allocation;
+    }
+    given("-rss_limit_mb=")
+        .map(megabytes)
+        .or_else(|| {
+            crate::honggfuzz::process_memory_share_mb(cfg.max_mem_mb, processes)
+                .map(|share| (share * 3 / 4).max(1))
+        })
+        .filter(|limit| *limit != 0)
 }
 
 /// `-rss_limit_mb=<n>` keeping each of `processes` libFuzzer processes below

@@ -1229,17 +1229,28 @@ async fn bundle_text(
     input: &[u8],
     workspace_files: &[(&str, &str)],
 ) -> (String, String) {
-    bundle_text_of_run(language, engine, source, input, workspace_files, 1).await
+    bundle_text_of_run(
+        language,
+        engine,
+        source,
+        input,
+        workspace_files,
+        (1, "crash-input"),
+    )
+    .await
 }
 
-/// [`bundle_text`] for a finding of a run that was given `max_cpus` CPUs.
+/// [`bundle_text`] for a finding of a run that was given `max_cpus` CPUs and
+/// saved the input as `artifact`. An `artifact` that ends in `.min` is a
+/// minimized input, as triage leaves one: the finding names it, and its
+/// replay evidence names the `oom-` file the engine saved.
 async fn bundle_text_of_run(
     language: TargetLanguage,
     engine: EngineKind,
     source: &str,
     input: &[u8],
     workspace_files: &[(&str, &str)],
-    max_cpus: u32,
+    (max_cpus, artifact): (u32, &str),
 ) -> (String, String) {
     let (container, directory, mut target, mut harness) = fixture().await;
     target.project_root = directory.path().to_path_buf();
@@ -1262,8 +1273,28 @@ async fn bundle_text_of_run(
     }
     store.insert_run(&retained).await.unwrap();
     let mut finding = crash(&retained, &target, CrashOrigin::Target);
-    finding.input_path = directory.path().join("crash-input");
+    finding.input_path = directory.path().join(artifact);
     std::fs::write(&finding.input_path, input).unwrap();
+    if Path::new(artifact)
+        .extension()
+        .is_some_and(|extension| extension == "min")
+    {
+        finding.minimized = true;
+        finding.reproduction = Some(
+            serde_json::from_value(serde_json::json!({
+                "original_input": directory.path().join("oom-1a2b"),
+                "original_sha256": "",
+                "candidate_input": finding.input_path,
+                "candidate_sha256": "",
+                "binary_sha256": "",
+                "image": "",
+                "original": [],
+                "candidate": [],
+                "confirmed": true,
+            }))
+            .unwrap(),
+        );
+    }
     store.upsert_crash(&finding).await.unwrap();
     let bundle = container
         .export_repro_bundle_for_latest(
@@ -1354,7 +1385,7 @@ async fn a_bundle_of_a_fork_mode_libfuzzer_run_turns_leak_detection_off() {
         source,
         b"crash bytes",
         &[],
-        4,
+        (4, "crash-input"),
     )
     .await;
     for (name, text) in [("REPRODUCE.md", reproduce), ("ADVISORY.md", advisory)] {
@@ -1362,6 +1393,47 @@ async fn a_bundle_of_a_fork_mode_libfuzzer_run_turns_leak_detection_off() {
             text.contains("ASAN_OPTIONS=detect_leaks=0 ./fuzz_bin crash_input"),
             "{name}: {text}"
         );
+    }
+}
+
+/// An out-of-memory input of libFuzzer shows only under a per-allocation
+/// limit. The bundle carries the input as `crash_input`, so its run line has
+/// to name the limit: `./fuzz_bin crash_input` exits 0 (measured 2026-12-23,
+/// fuzz-sandbox 0.2.4). The finding is the same one after it was minimized,
+/// when its input is named after the crash id, and the limit is the one the
+/// run fuzzed under where that is below a replay's 1024 MiB.
+#[tokio::test]
+async fn a_bundle_of_an_out_of_memory_finding_runs_under_its_allocation_limit() {
+    let source =
+        "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }\n";
+    // The run of the fixture was given 512 MiB: its own limit is three
+    // quarters of one process's share.
+    for (max_cpus, artifact, line) in [
+        (1, "oom-1a2b", "./fuzz_bin -malloc_limit_mb=384 crash_input"),
+        (
+            1,
+            "5e8625d4-e192-4be1-b084-e02b15da173b.min",
+            "./fuzz_bin -malloc_limit_mb=384 crash_input",
+        ),
+        // Four processes share the memory, and fork mode looks for no leaks.
+        (
+            4,
+            "oom-1a2b",
+            "ASAN_OPTIONS=detect_leaks=0 ./fuzz_bin -malloc_limit_mb=96 crash_input",
+        ),
+    ] {
+        let (reproduce, advisory) = bundle_text_of_run(
+            TargetLanguage::C,
+            EngineKind::LibFuzzer,
+            source,
+            b"O\x40\x06",
+            &[],
+            (max_cpus, artifact),
+        )
+        .await;
+        for (name, text) in [("REPRODUCE.md", reproduce), ("ADVISORY.md", advisory)] {
+            assert!(text.contains(line), "{artifact} in {name}: {text}");
+        }
     }
 }
 
@@ -1516,4 +1588,31 @@ async fn a_rust_bundle_lays_out_the_cargo_fuzz_crate_the_service_builds() {
         "{reproduce}"
     );
     assert!(!reproduce.contains("cargo fuzz build -o"), "{reproduce}");
+}
+
+/// A cargo-fuzz binary is a libFuzzer binary, and the service replays an
+/// out-of-memory finding of it under the limit, and a finding of a fork-mode
+/// run without leak detection. The Rust steps ran the binary plainly.
+#[tokio::test]
+async fn a_rust_bundle_runs_the_binary_under_the_settings_of_the_service_replay() {
+    let (reproduce, _) = bundle_text_of_run(
+        TargetLanguage::Rust,
+        EngineKind::LibFuzzer,
+        "#![no_main]\n",
+        b"O\x40\x06",
+        &[(
+            "Cargo.toml",
+            "[package]\nname = \"libfoo\"\nversion = \"0.1.0\"\n",
+        )],
+        (4, "oom-1a2b"),
+    )
+    .await;
+    // Four processes share the 512 MiB of the fixture's run.
+    assert!(
+        reproduce.contains(
+            "ASAN_OPTIONS=detect_leaks=0 ./fuzz/target/*/release/fuzz_bin \
+             -malloc_limit_mb=96 crash_input"
+        ),
+        "{reproduce}"
+    );
 }
