@@ -1388,3 +1388,55 @@ fn libfuzzer_rss_limit_is_derived_from_the_sandbox_memory_per_child() {
             .unwrap();
     assert_eq!(rss(&args), ["-rss_limit_mb=1536"]);
 }
+
+/// A replay of a run's binary looks for leaks only if the run did, so the
+/// answer must follow the argv the run was started with: fork mode turns
+/// leak detection off, and a caller's own flag wins as libFuzzer applies it
+/// (the last occurrence).
+#[test]
+fn libfuzzer_leak_detection_follows_the_run_arguments() {
+    let single = cfg(EngineKind::LibFuzzer, 60);
+    assert!(hf_engine::libfuzzer::detects_leaks(&single));
+
+    let mut parallel = cfg(EngineKind::LibFuzzer, 60);
+    parallel.max_cpus = 4;
+    assert!(!hf_engine::libfuzzer::detects_leaks(&parallel));
+
+    // One CPU that continues past known findings runs fork mode by flag.
+    let mut continued = cfg(EngineKind::LibFuzzer, 60);
+    continued.extra_args = ["-fork=1", "-ignore_crashes=1", "-detect_leaks=0"]
+        .map(str::to_owned)
+        .to_vec();
+    assert!(!hf_engine::libfuzzer::detects_leaks(&continued));
+
+    let mut forced_on = cfg(EngineKind::LibFuzzer, 60);
+    forced_on.max_cpus = 4;
+    forced_on.extra_args = vec!["-detect_leaks=1".to_owned()];
+    assert!(hf_engine::libfuzzer::detects_leaks(&forced_on));
+
+    // The sanitizer is asked not to look, whatever libFuzzer's flag says.
+    let mut environment_off = cfg(EngineKind::LibFuzzer, 60);
+    environment_off.env = vec![(
+        "ASAN_OPTIONS".to_owned(),
+        "abort_on_error=1:detect_leaks=0".to_owned(),
+    )];
+    assert!(!hf_engine::libfuzzer::detects_leaks(&environment_off));
+    let mut environment_on = cfg(EngineKind::LibFuzzer, 60);
+    environment_on.env = vec![("ASAN_OPTIONS".to_owned(), "detect_leaks=1".to_owned())];
+    assert!(hf_engine::libfuzzer::detects_leaks(&environment_on));
+
+    for config in [&single, &parallel, &continued, &forced_on] {
+        let args =
+            hf_engine::libfuzzer::build_run_args(config, "/work/fuzz_bin", "/work/corpus", "/out")
+                .unwrap();
+        let last = args
+            .iter()
+            .rev()
+            .find_map(|arg| arg.strip_prefix("-detect_leaks="));
+        assert_eq!(
+            hf_engine::libfuzzer::detects_leaks(config),
+            last != Some("0"),
+            "{args:?}"
+        );
+    }
+}
