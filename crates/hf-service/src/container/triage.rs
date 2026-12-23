@@ -734,13 +734,14 @@ impl ServiceContainer {
             hf_core::runtime::ImmutableImageReference::from_sha256_id(format!("sha256:{digest}"))?;
 
         // The minimizer judges its candidates the way the finding is
-        // replayed: an out-of-memory input under its allocation limit.
+        // replayed: under the run's leak setting, and for an out-of-memory
+        // input under its allocation limit.
         let replay = CrashReplay::of_run(workspace, run)?;
         let limits = hf_core::runtime::ResourceLimits {
             max_mem_mb: 2048,
             max_cpus: 1,
             max_duration_secs: 120,
-            env: std::collections::HashMap::new(),
+            env: replay.minimizer_env(),
             ptrace: false,
         };
         // The run's retained per-input budget is the one the crash reproduced
@@ -3007,11 +3008,29 @@ impl CrashReplay {
     /// judges each candidate by starting the binary with the flags it was
     /// given itself, so it needs the ones the replay passes. afl-tmin takes
     /// none of them.
+    ///
+    /// The leak setting of the run is not among them
+    /// ([`Self::minimizer_env`] carries it). libFuzzer installs its
+    /// allocation hook only while its own leak detection is on, so
+    /// `-detect_leaks=0` takes the allocation limit away with it.
     pub(crate) fn minimizer_flags(self) -> Vec<String> {
         if self.engine == Some(EngineKind::LibFuzzer) {
             self.replay_flags()
         } else {
             Vec::new()
+        }
+    }
+
+    /// The environment of the minimizer: the replay's for libFuzzer, which
+    /// turns the sanitizer's leak detection off for a run that fuzzed without
+    /// it. With it on, a crash of a target that leaks shrinks to an input
+    /// that only leaks. afl-tmin sets the sanitizer options of the target
+    /// itself.
+    pub(crate) fn minimizer_env(self) -> std::collections::HashMap<String, String> {
+        if self.engine == Some(EngineKind::LibFuzzer) {
+            self.env()
+        } else {
+            std::collections::HashMap::new()
         }
     }
 
@@ -4092,23 +4111,50 @@ mod replay_command_tests {
 
     /// libFuzzer's minimizer judges every candidate by starting the binary
     /// the way it was started itself. Without the allocation limit it answers
-    /// that an out-of-memory input did not crash (measured 2026-12-23,
-    /// fuzz-sandbox 0.2.4). afl-tmin takes no libFuzzer flags.
+    /// that an out-of-memory input did not crash. With the sanitizer looking
+    /// for leaks, for a run that fuzzed without it, it shrinks a crash of a
+    /// target that leaks to a one-byte input that only leaks (both measured
+    /// 2026-12-23, fuzz-sandbox 0.2.4). afl-tmin takes no libFuzzer flags and
+    /// sets the sanitizer options of the target itself.
     #[test]
-    fn the_minimizer_runs_under_the_flags_of_the_replay() {
+    fn the_minimizer_runs_under_the_flags_and_environment_of_the_replay() {
         use hf_core::engine::EngineKind;
         let artifact = Path::new("/host/ws/runs/r/out/oom-1a2b");
+        // Enough memory that four processes are each allowed more than the
+        // replay's own limit.
+        let mut run: hf_core::engine::FuzzRunConfig = serde_json::from_value(serde_json::json!({
+            "harness_id": uuid::Uuid::nil(), "engine": "libfuzzer",
+            "duration": {"secs": 1, "nanos": 0}, "max_mem_mb": 8192, "max_cpus": 1,
+            "seed_corpus": null, "sanitizer": "Address", "env": [], "extra_args": []
+        }))
+        .unwrap();
         let libfuzzer =
             super::CrashReplay::of_source(Some(ENTRY_POINT)).built_under(EngineKind::LibFuzzer);
-        assert!(libfuzzer.minimizer_flags().is_empty());
+        let single = libfuzzer.fuzzed_with(Some(&run));
+        assert!(single.minimizer_flags().is_empty());
+        assert!(single.minimizer_env().is_empty());
         assert_eq!(
-            libfuzzer.reproducing_input(artifact).minimizer_flags(),
+            single.reproducing_input(artifact).minimizer_flags(),
+            ["-malloc_limit_mb=1024"]
+        );
+        // The leak setting goes through the environment alone. libFuzzer
+        // installs its allocation hook only while its own leak detection is
+        // on, so `-detect_leaks=0` takes the allocation limit away with it:
+        // the minimizer of an out-of-memory input then answers "did not
+        // crash" (measured 2026-12-23, fuzz-sandbox 0.2.4).
+        run.max_cpus = 4;
+        let forked = libfuzzer.fuzzed_with(Some(&run));
+        assert!(forked.minimizer_flags().is_empty());
+        assert_eq!(forked.minimizer_env()["ASAN_OPTIONS"], "detect_leaks=0");
+        assert_eq!(
+            forked.reproducing_input(artifact).minimizer_flags(),
             ["-malloc_limit_mb=1024"]
         );
         let afl = super::CrashReplay::of_source(Some(ENTRY_POINT))
             .built_under(EngineKind::AflPlusPlus)
             .reproducing_input(artifact);
         assert!(afl.minimizer_flags().is_empty());
+        assert!(afl.minimizer_env().is_empty());
     }
 }
 

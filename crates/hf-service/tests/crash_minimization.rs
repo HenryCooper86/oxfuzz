@@ -95,6 +95,8 @@ struct MinimizeRuntime {
     outcome: MinimizeOutcome,
     commands: Mutex<Vec<Vec<String>>>,
     minimize_options: Mutex<Vec<SandboxOptions>>,
+    /// The environment each minimizer was started under.
+    minimize_env: Mutex<Vec<std::collections::HashMap<String, String>>>,
 }
 
 impl MinimizeRuntime {
@@ -103,6 +105,7 @@ impl MinimizeRuntime {
             outcome,
             commands: Mutex::new(Vec::new()),
             minimize_options: Mutex::new(Vec::new()),
+            minimize_env: Mutex::new(Vec::new()),
         }
     }
 }
@@ -130,7 +133,7 @@ impl RuntimeAdapter for MinimizeRuntime {
         &self,
         cmd: &[String],
         cwd: &Path,
-        _limits: &ResourceLimits,
+        limits: &ResourceLimits,
         options: &SandboxOptions,
     ) -> Result<CommandResult, hf_core::error::ClassifiedError> {
         self.commands.lock().unwrap().push(cmd.to_vec());
@@ -174,6 +177,7 @@ impl RuntimeAdapter for MinimizeRuntime {
             .find_map(|part| part.strip_prefix("-exact_artifact_path="))
         {
             self.minimize_options.lock().unwrap().push(options.clone());
+            self.minimize_env.lock().unwrap().push(limits.env.clone());
             if !matches!(self.outcome, MinimizeOutcome::TimedOut) {
                 let mount = options
                     .extra_mounts
@@ -987,6 +991,55 @@ async fn an_out_of_memory_finding_is_minimized_and_replayed_under_its_allocation
     }
 }
 
+/// libFuzzer in fork mode fuzzes without leak detection. Its minimizer ran
+/// with it on, so a crash of a target that leaks shrank to a one-byte input
+/// that only leaks; no replay of that input showed the crash, and the finding
+/// stayed unminimized (measured 2026-12-23, fuzz-sandbox 0.2.4: one byte with
+/// leak detection on, nine bytes that still overflow with it off).
+#[tokio::test]
+async fn the_minimizer_of_a_fork_mode_run_does_not_look_for_leaks() {
+    for (max_cpus, leaks_off) in [(1, false), (4, true)] {
+        let fixture = fixture_of(
+            "minimize-fork",
+            EngineKind::LibFuzzer,
+            "crash-original",
+            max_cpus,
+        )
+        .await;
+        let runtime = Arc::new(MinimizeRuntime::new(MinimizeOutcome::Success));
+        let service =
+            ServiceContainer::new(runtime.clone(), None).with_store(Arc::clone(&fixture.store));
+        service
+            .triage_run(
+                &fixture.project,
+                &fixture.target.symbol,
+                fixture.run.id,
+                hf_service::AiPolicy::Auto,
+            )
+            .await
+            .unwrap();
+        let commands = runtime.commands.lock().unwrap();
+        let minimizer = commands
+            .iter()
+            .find(|command| command.iter().any(|part| part == "-minimize_crash=1"))
+            .expect("the minimizer ran");
+        // The setting is the sanitizer's. libFuzzer's own flag would also
+        // take its allocation hook away, and with it the limit an
+        // out-of-memory finding is minimized under.
+        assert!(
+            !minimizer.iter().any(|part| part == "-detect_leaks=0"),
+            "{max_cpus} CPUs: {minimizer:?}"
+        );
+        let environments = runtime.minimize_env.lock().unwrap();
+        assert_eq!(environments.len(), 1);
+        assert_eq!(
+            environments[0].get("ASAN_OPTIONS").map(String::as_str),
+            leaks_off.then_some("detect_leaks=0"),
+            "{max_cpus} CPUs"
+        );
+    }
+}
+
 /// CASR starts the binary on each input with no flags of its own, and an
 /// out-of-memory input then exits 0 (measured 2026-12-23, fuzz-sandbox
 /// 0.2.4). A run that had saved a crash beside it was classified from CASR's
@@ -1118,6 +1171,23 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {\n\
 \x20 return 0;\n\
 }\n";
 
+/// A parser that leaks 64 bytes on every input and overflows `small` on an
+/// input that starts with `X` and is longer than eight bytes.
+#[cfg(unix)]
+const LEAKING_OVERFLOW_HARNESS: &str = "#include <stddef.h>\n\
+#include <stdint.h>\n\
+#include <stdlib.h>\n\
+#include <string.h>\n\
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {\n\
+\x20 char *volatile kept = malloc(64);\n\
+\x20 char small[8];\n\
+\x20 char *volatile out = small;\n\
+\x20 memset(kept, 1, 64);\n\
+\x20 kept = 0;\n\
+\x20 if (size > 0 && data[0] == 'X') memcpy(out, data, size);\n\
+\x20 return 0;\n\
+}\n";
+
 /// Triage of one saved input of a libFuzzer run of `source` on `max_cpus`
 /// CPUs, against the real sandbox: the harness is compiled there, and the
 /// scan, the minimizer and every replay run in it.
@@ -1235,5 +1305,37 @@ async fn live_an_out_of_memory_finding_is_minimized_and_confirmed() {
                 "{name}: {observation:#?}"
             );
         }
+    }
+}
+
+/// A crash of a target that leaks, found by a run in fork mode, is minimized
+/// to an input that still overflows. With leak detection on in the minimizer
+/// it shrank to one byte that only leaks, which no replay confirmed.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires a local Docker daemon and the pinned sandbox image"]
+async fn live_a_crash_of_a_leaking_target_from_a_fork_mode_run_is_minimized() {
+    let input = [b'X'; 64];
+    let crash = live_triage(
+        "live-fork-leak",
+        LEAKING_OVERFLOW_HARNESS,
+        4,
+        ("crash-0a1b2c3d4e5f60718293a4b5c6d7e8f901234567", &input),
+    )
+    .await;
+
+    assert!(crash.minimized, "{crash:#?}");
+    let minimized = std::fs::read(&crash.input_path).unwrap();
+    assert!(
+        minimized.len() > 8 && minimized.len() < input.len() && minimized[0] == b'X',
+        "{minimized:?}"
+    );
+    let evidence = crash.reproduction.as_ref().expect("replay evidence");
+    assert!(evidence.confirmed, "{evidence:#?}");
+    for observation in evidence.original.iter().chain(&evidence.candidate) {
+        assert!(
+            observation.log.contains("stack-buffer-overflow"),
+            "{observation:#?}"
+        );
     }
 }
