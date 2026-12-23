@@ -2090,7 +2090,7 @@ async fn casr_replays_a_persistent_harness_with_the_environment_of_a_plain_repla
     assert_eq!(envs.len(), 1);
     assert_eq!(
         envs[0].get("ASAN_OPTIONS").map(String::as_str),
-        Some("handle_abort=1")
+        Some("handle_abort=1:detect_leaks=0")
     );
 }
 

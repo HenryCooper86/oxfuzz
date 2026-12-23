@@ -511,6 +511,8 @@ struct SandboxTester<'a> {
     runtime: &'a dyn hf_core::runtime::RuntimeAdapter,
     project: &'a Path,
     harness: &'a Harness,
+    /// The configuration of the run that found the crash, when it is recorded.
+    run: Option<&'a hf_core::engine::FuzzRunConfig>,
     input: &'a [u8],
     /// `<workspace_root>/<project>/.bisect/<crash id>`.
     root: PathBuf,
@@ -607,8 +609,7 @@ impl SandboxTester<'_> {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .ok_or_else(|| ClassifiedError::Internal("harness has no output name".to_owned()))?;
-        let replay = super::triage::CrashReplay::of_source(Some(&compiled.source))
-            .built_under(compiled.engine);
+        let replay = revision_replay(&compiled.source, compiled.engine, self.run);
         let command = replay.command(
             &format!("/work/{binary}"),
             &format!("/work/{INPUT_NAME}"),
@@ -642,6 +643,21 @@ impl SandboxTester<'_> {
             result.exit_code,
         ))
     }
+}
+
+/// How a revision's build of a harness with `source`, compiled for `engine`,
+/// is replayed: fed the way that harness reads its input, under the per-input
+/// timeout and the leak setting of `run`, the run that found the crash. The
+/// other replays of the finding follow the same run, so a commit is judged by
+/// the fault the run could report.
+fn revision_replay(
+    source: &str,
+    engine: hf_core::engine::EngineKind,
+    run: Option<&hf_core::engine::FuzzRunConfig>,
+) -> super::triage::CrashReplay {
+    super::triage::CrashReplay::of_source(Some(source))
+        .built_under(engine)
+        .fuzzed_with(run)
 }
 
 /// A completed replay is bad when it reports a fault, including the memory
@@ -768,6 +784,7 @@ impl ServiceContainer {
             runtime: self.runtime.as_ref(),
             project,
             harness: &harness,
+            run: run.config.as_ref(),
             input: &input,
             root: root.clone(),
             generated: Some(generated_dir),
@@ -1281,6 +1298,7 @@ mod tests {
             runtime: &runtime,
             project: repo.path(),
             harness: &harness,
+            run: None,
             input: &input,
             root: workspace.path().to_path_buf(),
             generated: None,

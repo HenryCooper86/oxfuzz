@@ -407,7 +407,7 @@ impl ServiceContainer {
             CrashReplay::of_workspace(&workspace)
         }
         .built_under(engine)
-        .with_input_timeout(run.config.as_ref().and_then(|config| config.input_timeout));
+        .fuzzed_with(run.config.as_ref());
 
         // Prefer CASR: it reproduces each crash, classifies exploitability and
         // severity, and clusters/deduplicates -- all in the sandbox. Fall back to
@@ -2094,7 +2094,9 @@ impl ServiceContainer {
                         latest_run
                             .as_ref()
                             .map_or(CrashReplay::of_workspace(&workspace), |run| {
-                                CrashReplay::of_workspace(&workspace).built_under(run.engine)
+                                CrashReplay::of_workspace(&workspace)
+                                    .built_under(run.engine)
+                                    .fuzzed_with(run.config.as_ref())
                             }),
                         image.clone(),
                     )
@@ -2710,7 +2712,8 @@ fn persistent_replay_command(binary: &str, input: &str) -> Vec<String> {
 }
 
 /// Without a libFuzzer driver nothing handles `SIGABRT`, so a target that calls
-/// `abort` would end without a stack to classify.
+/// `abort` would end without a stack to classify. Leak detection is off, as
+/// it is while AFL++ fuzzes the harness.
 fn persistent_replay_env() -> std::collections::HashMap<String, String> {
     crate::repro::STDIN_REPLAY_ENV
         .into_iter()
@@ -2746,6 +2749,9 @@ pub(crate) struct CrashReplay {
     /// The per-input timeout the run was fuzzed under, for a replay through
     /// honggfuzz. `None` away from a run, and for a run that recorded none.
     input_timeout: Option<std::time::Duration>,
+    /// The binary comes from a libFuzzer run that did not look for leaks
+    /// (`hf_engine::libfuzzer::detects_leaks`). `false` away from a run.
+    libfuzzer_run_without_leak_detection: bool,
 }
 
 impl CrashReplay {
@@ -2757,6 +2763,7 @@ impl CrashReplay {
             }),
             engine: None,
             input_timeout: None,
+            libfuzzer_run_without_leak_detection: false,
         }
     }
 
@@ -2773,10 +2780,26 @@ impl CrashReplay {
 
     /// The same replay under the per-input timeout a run was fuzzed with.
     #[must_use]
-    pub(super) fn with_input_timeout(self, input_timeout: Option<std::time::Duration>) -> Self {
+    fn with_input_timeout(self, input_timeout: Option<std::time::Duration>) -> Self {
         Self {
             input_timeout,
             ..self
+        }
+    }
+
+    /// The same replay for a binary that the run configured as `config`
+    /// fuzzed: under that run's per-input timeout, and without leak detection
+    /// when it was a libFuzzer run that did not look for leaks (fork mode, the
+    /// caller's own `-detect_leaks=0`, or the sanitizer told not to in the
+    /// run's environment). `None` is a binary with no recorded run.
+    #[must_use]
+    pub(crate) fn fuzzed_with(self, config: Option<&hf_core::engine::FuzzRunConfig>) -> Self {
+        Self {
+            libfuzzer_run_without_leak_detection: config.is_some_and(|config| {
+                config.engine == EngineKind::LibFuzzer
+                    && !hf_engine::libfuzzer::detects_leaks(config)
+            }),
+            ..self.with_input_timeout(config.and_then(|config| config.input_timeout))
         }
     }
 
@@ -2806,7 +2829,7 @@ impl CrashReplay {
         };
         Ok(of_source
             .built_under(run.engine)
-            .with_input_timeout(run.config.as_ref().and_then(|config| config.input_timeout)))
+            .fuzzed_with(run.config.as_ref()))
     }
 
     /// How the binary takes an input. A source with both loops runs its
@@ -2876,12 +2899,32 @@ impl CrashReplay {
 
     /// The environment of the replay. honggfuzz sets the sanitizer options of
     /// the process it runs, so a replay through it adds none.
+    ///
+    /// AFL++ and honggfuzz fuzz with `ASan`'s leak detection off, so a binary
+    /// built under either is replayed without it: a leak the run never looked
+    /// for would otherwise be reported for an input that no longer crashes,
+    /// and read as its crash. libFuzzer looks for leaks while it fuzzes and a
+    /// leak is one of its findings, so its replay keeps the default, unless
+    /// the run it comes from fuzzed without it ([`Self::fuzzed_with`]).
     pub(crate) fn env(self) -> std::collections::HashMap<String, String> {
-        if self.reads_standard_input() {
-            persistent_replay_env()
-        } else {
-            std::collections::HashMap::new()
+        match self.feed() {
+            ReplayFeed::StandardInput => persistent_replay_env(),
+            ReplayFeed::Argument if self.fuzzed_without_leak_detection() => std::iter::once((
+                "ASAN_OPTIONS".to_owned(),
+                crate::repro::LEAK_DETECTION_OFF.to_owned(),
+            ))
+            .collect(),
+            ReplayFeed::Argument | ReplayFeed::Honggfuzz => std::collections::HashMap::new(),
         }
+    }
+
+    /// Whether the run that produced the binary fuzzed without leak
+    /// detection, as far as the caller told this replay about it.
+    fn fuzzed_without_leak_detection(self) -> bool {
+        matches!(
+            self.engine,
+            Some(EngineKind::AflPlusPlus | EngineKind::Honggfuzz)
+        ) || self.libfuzzer_run_without_leak_detection
     }
 }
 
@@ -3348,7 +3391,7 @@ mod replay_command_tests {
         );
         assert_eq!(
             super::persistent_replay_env()["ASAN_OPTIONS"],
-            "handle_abort=1"
+            "handle_abort=1:detect_leaks=0"
         );
     }
 
@@ -3417,6 +3460,62 @@ mod replay_command_tests {
             assert!(driver.env().is_empty());
             assert!(driver.runs_by_itself());
         }
+    }
+
+    /// AFL++ and honggfuzz fuzz with `ASan`'s leak detection off, so no
+    /// finding of theirs is a leak. A replay with it on reports a leak the
+    /// run never saw: a patched binary that no longer overflows but leaks 64
+    /// bytes per input exits 1 with a `LeakSanitizer` report, which reads as
+    /// the crash still being there, and exits 0 with `detect_leaks=0`
+    /// (measured 2026-12-23, fuzz-sandbox 0.2.4, for a harness that owns its
+    /// AFL++ loop and for entry-point builds of both engines). libFuzzer
+    /// detects leaks while it fuzzes and names such an input `leak-`.
+    #[test]
+    fn a_replay_detects_leaks_only_where_the_engine_fuzzed_with_them() {
+        use hf_core::engine::EngineKind;
+        const ENTRY: &str = "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n);";
+        let owns_afl_loop = super::CrashReplay::of_source(Some(
+            "int main(void) { while (__AFL_LOOP(1000)) {} return 0; }\n",
+        ));
+        for replay in [
+            owns_afl_loop,
+            owns_afl_loop.built_under(EngineKind::AflPlusPlus),
+        ] {
+            let env = replay.env();
+            assert_eq!(env["ASAN_OPTIONS"], "handle_abort=1:detect_leaks=0");
+            assert_eq!(env["UBSAN_OPTIONS"], "handle_abort=1");
+            assert_eq!(env["MSAN_OPTIONS"], "handle_abort=1");
+        }
+        for engine in [EngineKind::AflPlusPlus, EngineKind::Honggfuzz] {
+            let env = super::CrashReplay::of_source(Some(ENTRY))
+                .built_under(engine)
+                .env();
+            assert_eq!(env.len(), 1, "{engine:?}: {env:?}");
+            assert_eq!(env["ASAN_OPTIONS"], "detect_leaks=0", "{engine:?}");
+        }
+        let libfuzzer =
+            super::CrashReplay::of_source(Some(ENTRY)).built_under(EngineKind::LibFuzzer);
+        assert!(libfuzzer.env().is_empty());
+        // A libFuzzer run in fork mode fuzzes without leak detection, and a
+        // replay of its binary follows it.
+        let mut run: hf_core::engine::FuzzRunConfig = serde_json::from_value(serde_json::json!({
+            "harness_id": uuid::Uuid::nil(), "engine": "libfuzzer",
+            "duration": {"secs": 1, "nanos": 0}, "max_mem_mb": 512, "max_cpus": 1,
+            "seed_corpus": null, "sanitizer": "Address", "env": [], "extra_args": []
+        }))
+        .unwrap();
+        assert!(libfuzzer.fuzzed_with(Some(&run)).env().is_empty());
+        run.max_cpus = 4;
+        assert_eq!(
+            libfuzzer.fuzzed_with(Some(&run)).env()["ASAN_OPTIONS"],
+            "detect_leaks=0"
+        );
+        // honggfuzz sets the options of the process it runs, leak detection
+        // off among them.
+        assert!(super::CrashReplay::of_source(Some(HF_ITER_SOURCE))
+            .built_under(EngineKind::Honggfuzz)
+            .env()
+            .is_empty());
     }
 
     const HF_ITER_SOURCE: &str = "#include <stdint.h>\n#include <stddef.h>\n\

@@ -1229,6 +1229,18 @@ async fn bundle_text(
     input: &[u8],
     workspace_files: &[(&str, &str)],
 ) -> (String, String) {
+    bundle_text_of_run(language, engine, source, input, workspace_files, 1).await
+}
+
+/// [`bundle_text`] for a finding of a run that was given `max_cpus` CPUs.
+async fn bundle_text_of_run(
+    language: TargetLanguage,
+    engine: EngineKind,
+    source: &str,
+    input: &[u8],
+    workspace_files: &[(&str, &str)],
+    max_cpus: u32,
+) -> (String, String) {
     let (container, directory, mut target, mut harness) = fixture().await;
     target.project_root = directory.path().to_path_buf();
     target.language = language;
@@ -1244,7 +1256,10 @@ async fn bundle_text(
     for (name, contents) in workspace_files {
         std::fs::write(workspace.join(name), contents).unwrap();
     }
-    let retained = run(directory.path().to_str().unwrap(), harness.id, engine, 0);
+    let mut retained = run(directory.path().to_str().unwrap(), harness.id, engine, 0);
+    if let Some(config) = retained.config.as_mut() {
+        config.max_cpus = max_cpus;
+    }
     store.insert_run(&retained).await.unwrap();
     let mut finding = crash(&retained, &target, CrashOrigin::Target);
     finding.input_path = directory.path().join("crash-input");
@@ -1283,13 +1298,70 @@ async fn a_persistent_harness_bundle_replays_it_on_standard_input() {
         &[],
     )
     .await;
-    let line = "ASAN_OPTIONS=handle_abort=1 UBSAN_OPTIONS=handle_abort=1 \
+    let line = "ASAN_OPTIONS=handle_abort=1:detect_leaks=0 UBSAN_OPTIONS=handle_abort=1 \
                 MSAN_OPTIONS=handle_abort=1 ./fuzz_bin crash_input < crash_input";
     for (name, text) in [("REPRODUCE.md", reproduce), ("ADVISORY.md", advisory)] {
         assert!(text.contains(line), "{name}: {text}");
         // The loop-owning harness is built without the libFuzzer driver, as
         // the run built it; the driver and the loop cannot link together.
         assert!(!text.contains("-fsanitize=fuzzer"), "{name}: {text}");
+    }
+}
+
+/// AFL++ and honggfuzz fuzz with leak detection off and the service replays
+/// their binaries the same way. The bundle's line carries that setting, so a
+/// maintainer who fixes the crash in a target that leaks sees a clean run
+/// where a plain `./fuzz_bin crash_input` ends with a `LeakSanitizer` report.
+/// A libFuzzer binary keeps the plain line: a leak is one of its findings.
+#[tokio::test]
+async fn an_entry_point_bundle_runs_under_the_leak_setting_of_its_engine() {
+    let source =
+        "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }\n";
+    for (engine, line) in [
+        (
+            EngineKind::AflPlusPlus,
+            "ASAN_OPTIONS=detect_leaks=0 ./fuzz_bin crash_input",
+        ),
+        (
+            EngineKind::Honggfuzz,
+            "ASAN_OPTIONS=detect_leaks=0 ./fuzz_bin crash_input",
+        ),
+        (EngineKind::LibFuzzer, "./fuzz_bin crash_input"),
+    ] {
+        let (reproduce, advisory) =
+            bundle_text(TargetLanguage::C, engine, source, b"crash bytes", &[]).await;
+        for (name, text) in [("REPRODUCE.md", reproduce), ("ADVISORY.md", advisory)] {
+            assert!(text.contains(line), "{engine:?} {name}: {text}");
+            assert_eq!(
+                text.contains("detect_leaks"),
+                engine != EngineKind::LibFuzzer,
+                "{engine:?} {name}: {text}"
+            );
+        }
+    }
+}
+
+/// libFuzzer in fork mode (more than one CPU) fuzzes without leak detection,
+/// so the bundle of such a run's finding turns it off like the service's own
+/// replay of that binary.
+#[tokio::test]
+async fn a_bundle_of_a_fork_mode_libfuzzer_run_turns_leak_detection_off() {
+    let source =
+        "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }\n";
+    let (reproduce, advisory) = bundle_text_of_run(
+        TargetLanguage::C,
+        EngineKind::LibFuzzer,
+        source,
+        b"crash bytes",
+        &[],
+        4,
+    )
+    .await;
+    for (name, text) in [("REPRODUCE.md", reproduce), ("ADVISORY.md", advisory)] {
+        assert!(
+            text.contains("ASAN_OPTIONS=detect_leaks=0 ./fuzz_bin crash_input"),
+            "{name}: {text}"
+        );
     }
 }
 

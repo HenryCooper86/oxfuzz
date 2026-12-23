@@ -42,12 +42,18 @@ pub struct ReproManifest {
     pub replay: ReproReplay,
 }
 
+/// The `ASAN_OPTIONS` entry that turns leak detection off, as AFL++ and
+/// honggfuzz have it while they fuzz.
+pub(crate) const LEAK_DETECTION_OFF: &str = "detect_leaks=0";
+
 /// The environment the service replays a harness that owns its input loop
 /// under: without a libFuzzer driver nothing handles `SIGABRT`, so a target
-/// that calls `abort` would end without a sanitizer report. The service's
-/// replay and the bundle's run line both read this list.
+/// that calls `abort` would end without a sanitizer report. `ASan` also runs
+/// without leak detection ([`LEAK_DETECTION_OFF`]), as it does under AFL++,
+/// so a leak the run never looked for is not reported in place of the crash.
+/// The service's replay and the bundle's run line both read this list.
 pub(crate) const STDIN_REPLAY_ENV: [(&str, &str); 3] = [
-    ("ASAN_OPTIONS", "handle_abort=1"),
+    ("ASAN_OPTIONS", "handle_abort=1:detect_leaks=0"),
     ("UBSAN_OPTIONS", "handle_abort=1"),
     ("MSAN_OPTIONS", "handle_abort=1"),
 ];
@@ -59,6 +65,14 @@ pub enum ReproReplay {
     /// `LLVMFuzzerTestOneInput`, whichever engine drives it.
     #[default]
     Argument,
+    /// As [`Self::Argument`], under the environment the service replays the
+    /// binary with: leak detection off for a binary that was fuzzed without
+    /// it. The line then gives the result the service's replay gives, after
+    /// a fix as well as before it.
+    ArgumentWith {
+        /// The variables and their values, in the order they are printed.
+        environment: Vec<(String, String)>,
+    },
     /// The program owns its input loop (`__AFL_LOOP`, `__AFL_FUZZ_INIT`) and
     /// reads standard input outside its fuzzer. The service replays it with
     /// the file as both the argument and standard input, under
@@ -100,6 +114,13 @@ impl ReproManifest {
         let plain = format!("./{} {}", self.binary_name, self.input_filename);
         match &self.replay {
             ReproReplay::Argument => plain,
+            ReproReplay::ArgumentWith { environment } => {
+                let environment: Vec<String> = environment
+                    .iter()
+                    .map(|(name, value)| format!("{name}={value}"))
+                    .collect();
+                format!("{} {plain}", environment.join(" "))
+            }
             ReproReplay::Stdin => {
                 let environment: Vec<String> = STDIN_REPLAY_ENV
                     .iter()
@@ -485,8 +506,25 @@ mod tests {
         manifest.replay = ReproReplay::Stdin;
         assert_eq!(
             manifest.run_command(),
-            "ASAN_OPTIONS=handle_abort=1 UBSAN_OPTIONS=handle_abort=1 \
+            "ASAN_OPTIONS=handle_abort=1:detect_leaks=0 UBSAN_OPTIONS=handle_abort=1 \
              MSAN_OPTIONS=handle_abort=1 ./fuzz_bin crash_input < crash_input"
+        );
+        assert!(render_repro_manifest(&manifest).contains(&manifest.run_command()));
+    }
+
+    /// A binary that was fuzzed without leak detection is replayed without
+    /// it by the service, and the line says so: run plainly, a fixed target
+    /// that leaks ends with a `LeakSanitizer` report where the service's
+    /// replay is clean (measured 2026-12-23, fuzz-sandbox 0.2.4).
+    #[test]
+    fn an_entry_point_binary_is_run_under_the_environment_of_the_service_replay() {
+        let mut manifest = sample();
+        manifest.replay = ReproReplay::ArgumentWith {
+            environment: vec![("ASAN_OPTIONS".to_owned(), "detect_leaks=0".to_owned())],
+        };
+        assert_eq!(
+            manifest.run_command(),
+            "ASAN_OPTIONS=detect_leaks=0 ./fuzz_bin crash_input"
         );
         assert!(render_repro_manifest(&manifest).contains(&manifest.run_command()));
     }
