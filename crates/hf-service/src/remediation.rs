@@ -185,8 +185,8 @@ fn require_usable_reproducer(
 
 /// Refuse an engine or harness language the verification stages cannot check.
 ///
-/// The stages rebuild a C or C++ harness, replay the reproducer as a program
-/// argument and fuzz through the AFL++, honggfuzz or libFuzzer adapter
+/// The stages rebuild a C or C++ harness, replay the reproducer on that
+/// program and fuzz through the AFL++, honggfuzz or libFuzzer adapter
 /// (`docs/design/patch-to-proof-design.md`). Run on a Go, Python, Java or
 /// JavaScript harness they would report a build failure for a correct patch,
 /// which reads as "the patch is wrong".
