@@ -70,6 +70,26 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- A fix is no longer reported as "still crashes" because the target leaks.
+  AFL++ and honggfuzz fuzz with leak detection off, and so does libFuzzer in
+  fork mode, but replays of their binaries ran with it on: a patched target
+  that leaks on every input ended its replay with a LeakSanitizer report,
+  and a regression check read the same report as an input that still
+  crashes. Such a binary is now replayed with leak detection off: in the
+  scan, confirmation, a regression check, a bisection and fix verification,
+  whose follow-up fuzzing of a libFuzzer finding follows the run as well.
+  The reproduction bundle prints the same setting on the run line. A
+  libFuzzer run that looks for leaks is replayed as before.
+- A replay through honggfuzz no longer reads an input that hangs as one that
+  does not crash. honggfuzz kills an input at the per-input timeout without
+  a report and exits 0, so a patch that turned the crash into a hang passed
+  the patched replay of fix verification, and a bisection called such a
+  commit good. The replay now ends as a timeout: inconclusive in fix
+  verification and in a regression check, and a skipped commit in a
+  bisection.
+- Fix verification and bisection replay a harness that owns its honggfuzz
+  loop under the per-input timeout of the run the finding comes from, as a
+  scan does. They used the replay default of 5 seconds.
 - Fix verification reproduces a crash of a project's own harness that owns
   its AFL++ loop. It started the program with the crash input as its argument
   only; such a program reads standard input, so the original replay found
