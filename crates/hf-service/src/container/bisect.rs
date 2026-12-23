@@ -662,8 +662,8 @@ fn revision_replay(
 
 /// A completed replay is bad when it reports a fault, including the memory
 /// limit kill that prints nothing of its own. A replay through honggfuzz that
-/// did not run says nothing about the commit, which is skipped with the
-/// reason.
+/// did not run, or that honggfuzz stopped at the per-input timeout, says
+/// nothing about the commit, which is skipped with the reason.
 fn replay_verdict(
     replay: super::triage::CrashReplay,
     stdout: &str,
@@ -674,6 +674,12 @@ fn replay_verdict(
         return (
             BisectVerdict::Skip,
             "the replay through honggfuzz did not run at this commit".to_owned(),
+        );
+    }
+    if replay.timed_out(exit_code) {
+        return (
+            BisectVerdict::Skip,
+            "the input ran past the per-input timeout at this commit".to_owned(),
         );
     }
     let verdict =
@@ -1055,6 +1061,51 @@ mod tests {
             replay_verdict(alone, "", "", not_run).0,
             BisectVerdict::Good
         );
+    }
+
+    /// A commit at which the input runs past the per-input timeout shows
+    /// neither the crash nor its absence: calling it good could name it the
+    /// last good commit.
+    #[test]
+    fn a_replay_through_honggfuzz_that_timed_out_skips_the_revision() {
+        let through = super::super::triage::CrashReplay::of_source(Some(
+            "int main(void) { for (;;) { const unsigned char *b; unsigned long n; HF_ITER(&b, &n); } }",
+        ));
+        let (verdict, reason) = replay_verdict(
+            through,
+            "",
+            hf_engine::honggfuzz::LOOP_REPLAY_TIMEOUT_NOTE,
+            hf_engine::honggfuzz::LOOP_REPLAY_TIMED_OUT_EXIT,
+        );
+        assert_eq!(verdict, BisectVerdict::Skip);
+        assert!(reason.contains("timeout"), "{reason}");
+    }
+
+    /// A revision's binary is replayed under the settings of the run that
+    /// found the crash, like every other replay of that finding: a libFuzzer
+    /// run in fork mode did not look for leaks, so a commit without the crash
+    /// must not read as bad because the target leaks.
+    #[test]
+    fn a_revision_is_replayed_under_the_settings_of_the_run() {
+        let driver =
+            "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { return 0; }";
+        let mut forked: hf_core::engine::FuzzRunConfig =
+            serde_json::from_value(serde_json::json!({
+                "harness_id": uuid::Uuid::nil(), "engine": "LibFuzzer",
+                "duration": {"secs": 1, "nanos": 0}, "max_mem_mb": 512, "max_cpus": 4,
+                "seed_corpus": null, "sanitizer": "Address", "env": [], "extra_args": []
+            }))
+            .unwrap();
+        let of = |run: Option<&hf_core::engine::FuzzRunConfig>| {
+            revision_replay(driver, hf_core::engine::EngineKind::LibFuzzer, run).env()
+        };
+        assert_eq!(
+            of(Some(&forked)).get("ASAN_OPTIONS").map(String::as_str),
+            Some("detect_leaks=0")
+        );
+        forked.max_cpus = 1;
+        assert!(of(Some(&forked)).is_empty());
+        assert!(of(None).is_empty());
     }
 
     #[test]

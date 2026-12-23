@@ -809,6 +809,15 @@ fn replay_outcome(
         code if SANDBOX_FAILURE_EXIT_CODES.contains(&code) => {
             ReplayOutcome::Unproven(Unproven::SandboxFailure)
         }
+        // The replay through honggfuzz says so itself when honggfuzz stopped
+        // the input at the per-input timeout: neither a crash nor a clean run.
+        hf_engine::honggfuzz::LOOP_REPLAY_TIMED_OUT_EXIT
+            if result
+                .stderr
+                .contains(hf_engine::honggfuzz::LOOP_REPLAY_TIMEOUT_NOTE) =>
+        {
+            ReplayOutcome::Unproven(Unproven::TimedOut)
+        }
         _ if reports_fault(result, input) => ReplayOutcome::Crashed,
         code if FAULT_SIGNAL_EXIT_CODES.contains(&code) => ReplayOutcome::Crashed,
         KILLED_EXIT_CODE if finding_is_memory_kill => ReplayOutcome::Crashed,
@@ -825,8 +834,9 @@ fn replay_outcome(
 /// loop reads standard input outside AFL++, so it gets the file there as well
 /// as by name; one that owns its honggfuzz loop (`HF_ITER`) takes no input by
 /// itself and is replayed through honggfuzz, which exits 1 with the fault
-/// printed for a crash, 0 for none, and 125, which
-/// [`SANDBOX_FAILURE_EXIT_CODES`] holds, when the replay did not run.
+/// printed for a crash, 0 for none, 125, which
+/// [`SANDBOX_FAILURE_EXIT_CODES`] holds, when the replay did not run, and 124
+/// with a note when honggfuzz stopped the input at the per-input timeout.
 fn replay_command(
     replay: crate::container::CrashReplay,
     binary: String,
@@ -1835,6 +1845,31 @@ mod replay_outcome_tests {
         assert_eq!(
             replay_outcome(&timed_out, None, false),
             ReplayOutcome::Unproven(Unproven::TimedOut)
+        );
+    }
+
+    /// honggfuzz stops an input at the per-input timeout without a report.
+    /// The replay through it then ends with its own status, which is a
+    /// timeout of the stage and never a clean replay: a patch that turns the
+    /// crash into a hang must not pass the patched replay.
+    #[test]
+    fn a_replay_through_honggfuzz_that_timed_out_is_a_timeout() {
+        let timed_out = completed(
+            hf_engine::honggfuzz::LOOP_REPLAY_TIMED_OUT_EXIT,
+            hf_engine::honggfuzz::LOOP_REPLAY_TIMEOUT_NOTE,
+        );
+        assert_eq!(
+            replay_outcome(&timed_out, None, false),
+            ReplayOutcome::Unproven(Unproven::TimedOut)
+        );
+        // The status alone, from a program started by itself, is its own.
+        assert_eq!(
+            replay_outcome(
+                &completed(hf_engine::honggfuzz::LOOP_REPLAY_TIMED_OUT_EXIT, ""),
+                None,
+                false
+            ),
+            ReplayOutcome::Unproven(Unproven::Unattributed)
         );
     }
 

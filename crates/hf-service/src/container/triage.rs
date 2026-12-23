@@ -1129,15 +1129,16 @@ impl ServiceContainer {
             ..hf_core::runtime::SandboxOptions::default()
         };
         match self.scan_command(&cmd, workspace, &limits, &sandbox).await {
-            // A replay through honggfuzz that could not start observed nothing.
+            // A replay through honggfuzz that could not start, or that
+            // honggfuzz stopped at the per-input timeout, observed nothing.
             Ok(result)
                 if result.termination == hf_core::runtime::CommandTermination::Completed
                     && fed_by_replay
-                    && replay.did_not_run(result.exit_code) =>
+                    && replay.showed_nothing(result.exit_code) =>
             {
                 tracing::warn!(
                     output = %result.stderr.chars().take(400).collect::<String>(),
-                    "the replay through honggfuzz did not run"
+                    "the replay through honggfuzz showed nothing about the input"
                 );
                 None
             }
@@ -2866,6 +2867,21 @@ impl CrashReplay {
             && exit_code == hf_engine::honggfuzz::LOOP_REPLAY_NOT_RUN_EXIT
     }
 
+    /// Whether a replay that ended with `exit_code` ran past the per-input
+    /// timeout: honggfuzz stopped the input and recorded no crash, which is
+    /// neither a crash nor an input that no longer crashes.
+    pub(crate) fn timed_out(self, exit_code: i32) -> bool {
+        self.feed() == ReplayFeed::Honggfuzz
+            && exit_code == hf_engine::honggfuzz::LOOP_REPLAY_TIMED_OUT_EXIT
+    }
+
+    /// Whether a replay that ended with `exit_code` showed nothing about the
+    /// input: it [did not run](Self::did_not_run) or it
+    /// [timed out](Self::timed_out).
+    pub(crate) fn showed_nothing(self, exit_code: i32) -> bool {
+        self.did_not_run(exit_code) || self.timed_out(exit_code)
+    }
+
     /// The command that replays `input`, a file of `input_len` bytes (see
     /// [`replay_input_len`]), on `binary`.
     pub(crate) fn command(self, binary: &str, input: &str, input_len: u64) -> Vec<String> {
@@ -3608,6 +3624,25 @@ mod replay_command_tests {
         assert!(!through.did_not_run(0));
         let alone = super::CrashReplay::of_source(None);
         assert!(!alone.did_not_run(hf_engine::honggfuzz::LOOP_REPLAY_NOT_RUN_EXIT));
+    }
+
+    /// honggfuzz kills an input at the per-input timeout and reports neither
+    /// a crash nor a clean run. Such a replay showed nothing about the input,
+    /// like one that did not run; it is not an input that no longer crashes.
+    #[test]
+    fn a_replay_through_honggfuzz_that_timed_out_showed_nothing() {
+        let timed_out = hf_engine::honggfuzz::LOOP_REPLAY_TIMED_OUT_EXIT;
+        let through = super::CrashReplay::of_source(Some(HF_ITER_SOURCE));
+        assert!(through.timed_out(timed_out));
+        assert!(!through.did_not_run(timed_out));
+        assert!(through.showed_nothing(timed_out));
+        assert!(through.showed_nothing(hf_engine::honggfuzz::LOOP_REPLAY_NOT_RUN_EXIT));
+        assert!(!through.showed_nothing(0));
+        assert!(!through.showed_nothing(1));
+        // The same status from a binary started by itself is its own.
+        let alone = super::CrashReplay::of_source(None);
+        assert!(!alone.timed_out(timed_out));
+        assert!(!alone.showed_nothing(timed_out));
     }
 
     #[test]
