@@ -719,7 +719,9 @@ impl ServiceContainer {
         logs: &mut std::collections::HashMap<PathBuf, String>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(), ClassifiedError> {
-        use crate::crash_minimization::{prepare, PreparedMinimization, MAX_CRASH_MINIMIZATIONS};
+        use crate::crash_minimization::{
+            discard_unconfirmed, prepare, PreparedMinimization, MAX_CRASH_MINIMIZATIONS,
+        };
 
         let policy =
             crate::config::effective_triage_settings().map_err(ClassifiedError::Validation)?;
@@ -757,17 +759,31 @@ impl ServiceContainer {
                 break;
             }
             let original = crash.input_path.clone();
-            let prepared = match prepare(
-                workspace,
-                run.id,
-                engine,
-                binary,
-                &original,
-                crash.id,
-                input_timeout,
-                stdin_input,
-                &replay.reproducing_input(&original).minimizer_flags(),
-            ) {
+            // A minimized input on disk is finished work only when confirmed
+            // replays name it. One no replay confirmed is made again: an
+            // earlier pass, or an earlier release, may have minimized under
+            // other settings than the finding is replayed under.
+            let confirmed_minimization = crash.reproduction.as_ref().is_some_and(|evidence| {
+                evidence.confirmed && evidence.candidate_input != evidence.original_input
+            });
+            let staged = if confirmed_minimization {
+                Ok(())
+            } else {
+                discard_unconfirmed(workspace, run.id, crash.id)
+            };
+            let prepared = match staged.and_then(|()| {
+                prepare(
+                    workspace,
+                    run.id,
+                    engine,
+                    binary,
+                    &original,
+                    crash.id,
+                    input_timeout,
+                    stdin_input,
+                    &replay.reproducing_input(&original).minimizer_flags(),
+                )
+            }) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     tracing::warn!(

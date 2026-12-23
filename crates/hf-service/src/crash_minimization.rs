@@ -82,6 +82,41 @@ impl Drop for MinimizationRun {
     }
 }
 
+/// Remove the minimized input an earlier pass left for `crash_id` in the run.
+///
+/// [`prepare`] takes a minimized input on disk for finished work. That holds
+/// only for one a confirmation names: the minimizer's output is published
+/// before its replays, so a candidate no replay confirmed stays behind, and
+/// keeping it would keep the finding from ever being minimized again.
+pub(crate) fn discard_unconfirmed(
+    workspace: &Path,
+    run_id: Uuid,
+    crash_id: Uuid,
+) -> Result<(), ClassifiedError> {
+    let minimized = workspace
+        .join("runs")
+        .join(run_id.to_string())
+        .join("triage")
+        .join("minimized");
+    // Only a file in the run's own directory is removed. `prepare` refuses a
+    // link in place of either directory, and nothing is removed through one.
+    for directory in [minimized.parent().unwrap_or(&minimized), &minimized] {
+        if !std::fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.is_dir()) {
+            return Ok(());
+        }
+    }
+    let leftover = minimized.join(format!("{crash_id}.min"));
+    match std::fs::remove_file(&leftover) {
+        Ok(()) => Ok(()),
+        // Nothing was left: the usual case.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(ClassifiedError::Validation(format!(
+            "remove unconfirmed minimized crash {}: {error}",
+            leftover.display()
+        ))),
+    }
+}
+
 /// Validate exact run-owned inputs and construct an argv-only minimizer command.
 ///
 /// `input_timeout` is the run's resolved per-input budget (`input_timeout` on

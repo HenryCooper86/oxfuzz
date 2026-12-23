@@ -1155,6 +1155,54 @@ async fn an_out_of_memory_input_is_replayed_before_the_scan_saturates() {
     );
 }
 
+/// A minimized input no replay confirmed is not the finding's. It stayed on
+/// disk, and the next triage took it for finished work: the minimizer did not
+/// run again, so a finding an earlier release had minimized to an input that
+/// only leaks kept that input however often it was triaged. Such a file is
+/// made anew; one a stored confirmation names is kept.
+#[tokio::test]
+async fn a_minimized_input_no_replay_confirmed_is_made_again() {
+    let fixture = fixture("minimize-again").await;
+    let triage = |outcome| {
+        let fixture = &fixture;
+        async move {
+            let runtime = Arc::new(MinimizeRuntime::new(outcome));
+            let service =
+                ServiceContainer::new(runtime.clone(), None).with_store(Arc::clone(&fixture.store));
+            let mut crashes = service
+                .triage_run(
+                    &fixture.project,
+                    &fixture.target.symbol,
+                    fixture.run.id,
+                    hf_service::AiPolicy::Auto,
+                )
+                .await
+                .unwrap();
+            assert_eq!(crashes.len(), 1);
+            let minimizer_runs = runtime.minimize_options.lock().unwrap().len();
+            (crashes.remove(0), minimizer_runs)
+        }
+    };
+
+    // The candidate of the first pass replays cleanly.
+    let (unconfirmed, runs) = triage(MinimizeOutcome::CleanReplay).await;
+    assert_eq!(runs, 1);
+    assert!(!unconfirmed.minimized, "{unconfirmed:?}");
+    let run_root = fixture.original.parent().and_then(Path::parent).unwrap();
+    let leftover = run_root
+        .join("triage/minimized")
+        .join(format!("{}.min", unconfirmed.id));
+    assert!(leftover.is_file(), "the unconfirmed candidate is on disk");
+
+    let (confirmed, runs) = triage(MinimizeOutcome::Success).await;
+    assert_eq!(runs, 1, "the leftover is not taken for a minimized input");
+    assert!(confirmed.minimized, "{confirmed:?}");
+
+    let (kept, runs) = triage(MinimizeOutcome::Success).await;
+    assert_eq!(runs, 0, "a confirmed minimized input is not made again");
+    assert!(kept.minimized, "{kept:?}");
+}
+
 /// A parser that trusts a length field: byte 0 is the record type, bytes 1
 /// and 2 a size in MiB, which it allocates whole.
 #[cfg(unix)]
