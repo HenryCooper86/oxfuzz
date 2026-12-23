@@ -464,3 +464,53 @@ fn a_leak_only_the_harness_makes_is_not_blamed_on_the_project() {
         hf_core::crash::CrashOrigin::Target
     );
 }
+
+/// libFuzzer's report of an allocation above its limit, as a real build
+/// prints it (fuzz-sandbox 0.2.4): its own frames and the allocator's lead.
+fn out_of_memory_report(bytes: u64, site: &str) -> String {
+    format!(
+        "==6== ERROR: libFuzzer: out-of-memory (malloc({bytes}))\n\
+         \x20  To change the out-of-memory limit use -rss_limit_mb=<N>\n\n\
+         \x20   #0 0xaaaa01 in __sanitizer_print_stack_trace (/work/fuzz+0x6d2b0)\n\
+         \x20   #1 0xaaaa02 in fuzzer::PrintStackTrace() (/work/fuzz+0x5c0a8)\n\
+         \x20   #2 0xaaaa03 in fuzzer::Fuzzer::HandleMalloc(unsigned long) (/work/fuzz+0x4f0d4)\n\
+         \x20   #3 0xaaaa04 in fuzzer::MallocHook(void const volatile*, unsigned long) (/work/fuzz+0x4f02c)\n\
+         \x20   #4 0xaaaa05 in __asan::asan_malloc(unsigned long, __sanitizer::BufferedStackTrace*) (/work/fuzz+0x6cb2c)\n\
+         \x20   #5 0xaaaa06 in malloc (/work/fuzz+0x10a4f8)\n\
+         \x20   #6 0xaaaa07 in {site}\n\
+         \x20   #7 0xaaaa08 in LLVMFuzzerTestOneInput /work/harness.c:4:3\n\
+         \x20   #8 0xaaaa09 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) (/work/fuzz+0x52fcc)\n\n\
+         SUMMARY: libFuzzer: out-of-memory\n"
+    )
+}
+
+/// The three innermost frames of every such report are libFuzzer's, so a
+/// signature made of them was the same for every allocation of a program:
+/// two places that trust a length became one finding, and the second was
+/// never shown. The signature is made of the program's frames, as an abort's
+/// is, and does not change with the size the input asks for.
+#[test]
+fn an_out_of_memory_report_is_signed_by_where_the_program_allocates() {
+    let signature = |log: &str| hf_crash::classify(log).1;
+    let record = out_of_memory_report(1_677_721_600, "parse_record /work/parse.c:10:15");
+    let table = out_of_memory_report(1_677_721_600, "read_table /work/table.c:44:9");
+    assert!(!signature(&record).is_empty());
+    assert_ne!(signature(&record), signature(&table));
+    assert_eq!(
+        signature(&record),
+        signature(&out_of_memory_report(
+            68_518_150_144,
+            "parse_record /work/parse.c:10:15"
+        ))
+    );
+    // A real report signs, too.
+    assert!(!signature(include_str!(
+        "fixtures/sanitizer/libfuzzer_out_of_memory.txt"
+    ))
+    .is_empty());
+    // A finding an earlier release saved carries the signature of libFuzzer's
+    // own frames, which is still known.
+    let earlier = hf_crash::earlier_signature(&record).expect("a changed signature");
+    assert_ne!(earlier, signature(&record));
+    assert_eq!(hf_crash::earlier_signature(&table), Some(earlier));
+}
