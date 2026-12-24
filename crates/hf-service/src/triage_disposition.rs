@@ -164,7 +164,7 @@ pub struct TriageOrderKey {
 ///
 /// `engine` is the engine of the run that found the crash, `None` when that
 /// run is not known. Only an engine with a crash minimizer can take the
-/// "minimize the input" step ([`can_minimize`]).
+/// "minimize the input" step (`can_minimize`).
 #[must_use]
 pub fn triage_disposition(
     crash: &Crash,
