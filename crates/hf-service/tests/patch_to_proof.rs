@@ -774,6 +774,55 @@ async fn verification_holds_the_targets_revision_while_its_stages_run() {
         .unwrap();
 }
 
+/// Lock the revision file of `target` and nothing else, which is all this
+/// process sees of another one that holds the target. The file is named as
+/// the service names it: after the digest of the resolved workspace path.
+#[cfg(unix)]
+fn hold_target_as_another_process(project: &Path, target: &str) -> std::fs::File {
+    let workspace = std::fs::canonicalize(hf_service::workspace_dir(project, target)).unwrap();
+    let digest = Sha256::digest(workspace.as_os_str().as_encoded_bytes());
+    let locks = hf_service::init::user_app_dir().join("locks");
+    std::fs::create_dir_all(&locks).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(locks.join(format!("harness-revision-{digest:x}.lock")))
+        .unwrap();
+    file.try_lock().expect("nothing else holds the target");
+    file
+}
+
+/// A verification is claimed before it runs, and a claimed one cannot be
+/// started again. When another oxfuzz process held the target at that
+/// moment, the claimed verification ended inconclusive without a single
+/// stage, and the approved patch needed a new draft and a new approval. It
+/// waits for the other process as it waits for a campaign in its own.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_verification_waits_for_a_target_another_process_holds() {
+    let (container, runtime, project, run_id, finding_id) = fixture().await;
+    let other_process = hold_target_as_another_process(project.path(), "parse_packet");
+    let verifying = container.clone();
+    let verification =
+        tokio::spawn(async move { verify_to_completion(&verifying, run_id, finding_id).await });
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(
+        !verification.is_finished(),
+        "the verification ended while the target was held"
+    );
+    assert!(runtime.calls().is_empty(), "a stage ran on a held target");
+
+    drop(other_process);
+    let terminal = verification.await.unwrap();
+    assert_eq!(
+        terminal.status,
+        RemediationOperationStatus::Verified,
+        "{terminal:?}"
+    );
+}
+
 #[tokio::test]
 async fn approved_patch_runs_all_required_stages_and_persists_verified_evidence() {
     let (container, runtime, _project, run_id, finding_id) = fixture().await;

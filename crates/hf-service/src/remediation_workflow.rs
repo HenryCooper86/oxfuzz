@@ -411,9 +411,12 @@ impl ServiceContainer {
         // has the same workspace mounted writable. Holding what a build
         // holds keeps one from putting a link in between the look and the
         // write. A campaign of the target holds it too, so a verification
-        // started meanwhile waits for the campaign.
+        // started meanwhile waits for the campaign, in this process or in
+        // another: the operation is already claimed and cannot be started a
+        // second time, so being refused here would spend the approval on
+        // nothing.
         let _target_revision = self
-            .acquire_target_revision(&context.project_root, &context.target_selector)
+            .wait_for_target_revision(&context.project_root, &context.target_selector)
             .await?;
 
         // Pre-flight: stage the patched build tree and revalidate every

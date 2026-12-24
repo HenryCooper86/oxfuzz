@@ -248,6 +248,9 @@ pub(crate) const WORKSPACE_CLEANUP_BUSY_MESSAGE: &str =
 /// one process an operation waits for the target instead.
 pub(crate) const TARGET_REVISION_BUSY_MESSAGE: &str =
     "another oxfuzz process is working on this target; try again when it has finished";
+/// How often an operation that waits for another process looks again. The
+/// file lock two processes share has no queue to wait in.
+const TARGET_REVISION_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 pub(crate) use hf_core::runtime::EXACT_DOCKER_IMAGE_REV_PREFIX;
 
 // Fields drop in declaration order: close the advisory lock before releasing
@@ -1341,6 +1344,28 @@ impl ServiceContainer {
             _process_guard: process_guard,
             system_guard,
         })
+    }
+
+    /// Take the target's revision lease, waiting for another process that
+    /// holds the target as [`Self::acquire_target_revision`] waits for this
+    /// one. For work nobody is waiting on at a prompt and that has already
+    /// been started or claimed: failing it because another process had the
+    /// target for a moment would lose it.
+    pub(crate) async fn wait_for_target_revision(
+        &self,
+        project: &Path,
+        target: &str,
+    ) -> Result<TargetRevisionLease, ClassifiedError> {
+        loop {
+            match self.acquire_target_revision(project, target).await {
+                Err(ClassifiedError::Validation(message))
+                    if message == TARGET_REVISION_BUSY_MESSAGE =>
+                {
+                    tokio::time::sleep(TARGET_REVISION_RETRY).await;
+                }
+                lease => return lease,
+            }
+        }
     }
 
     /// Enter a synchronous workspace read without racing whole-root cleanup.
