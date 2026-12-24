@@ -701,9 +701,11 @@ mod tests {
 
     /// The approvals of the desktop app come from its dialogs. A variable
     /// exported for the CLI in the shell the app was started from must not
-    /// answer them.
+    /// answer them. This checks the two names and that a named variable is
+    /// removed; that `build_app_state` does it before anything reads the
+    /// environment is its first statement, which no test here runs.
     #[test]
-    fn the_approval_variables_are_dropped_before_the_service_starts() {
+    fn the_approval_variables_are_named_and_a_named_variable_is_removed() {
         assert_eq!(APPROVAL_ENVIRONMENT, ["HF_AUTO_APPROVE", "HF_GUARDRAILS"]);
 
         // A name of this test's own: other tests read the real ones.
