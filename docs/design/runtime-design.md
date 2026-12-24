@@ -333,9 +333,13 @@ lease, the one a build holds while it has the workspace mounted writable: a
 crash scan and a fix verification for their whole work, a bisection while it
 reads the harness, the crash input and the recorded link units. A campaign
 holds the lease for its run, so in one process such an operation waits for
-the campaign; from another process it is refused at once with a message that
-the target is busy. The wait is not counted against the time budget of a
-triage pass or a scan, and a queued scan can be stopped.
+the campaign; from another process an operation someone asked for is refused
+at once with a message that the target is busy. Two operations wait for
+another process as well, because refusing them would lose work that is
+already done or claimed: a fix verification, which is claimed before it runs
+and cannot be started twice, and the triage a campaign runs on its own
+finished run. The wait is not counted against the time budget of a triage
+pass or a scan, and a queued scan can be stopped.
 
 One limit remains: a few writes still go by path, on files the same
 operation has just replaced under that lease (the staged marker of a build

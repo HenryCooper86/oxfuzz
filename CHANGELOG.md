@@ -59,7 +59,8 @@ retain only the current release; older entries remain here as the record.
   and go on when it has finished. The wait does not use up the time a scan or
   a triage pass is allowed, and a waiting scan can be stopped. When another
   oxfuzz process holds the target, the operation is refused with a message
-  that says so.
+  that says so; a fix verification that is already started and a campaign's
+  own triage wait for the other process instead.
 
 - On a web server with a token, filing a binary finding and replaying on a
   private virtual CAN bus are the operator's decision for that one request,

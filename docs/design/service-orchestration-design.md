@@ -270,7 +270,8 @@ A target's revision lease is exclusive per target and is taken after the
 workspace lease and before the lock of a run. Builds, smoke runs, campaigns,
 crash scans, fix verifications and the reading step of a bisection hold it;
 within one process a second holder waits, and across processes it is refused
-as busy.
+as busy, except a claimed fix verification and a campaign's own triage, which
+wait.
 Combined workspace and target revision leases explicitly unlock the advisory
 file before releasing the process guard on completion or cancellation. Releasing the process
 guard wakes queued local callers, so the file lock must already be available
