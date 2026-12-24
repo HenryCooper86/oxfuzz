@@ -5549,6 +5549,7 @@ mod exact_qualification_tests {
     /// and then read the rest with nothing held, so a build of the target
     /// could change the workspace in between. All of it is read under one
     /// hold of the revision.
+    #[cfg(feature = "crash-bisection")]
     #[tokio::test]
     async fn bisection_takes_its_evidence_under_the_revision_lease() {
         let _gate = qualification_test_gate().lock().await;
