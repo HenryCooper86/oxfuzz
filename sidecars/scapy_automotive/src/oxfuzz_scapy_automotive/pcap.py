@@ -149,7 +149,7 @@ def decode_pcap(
         raise validation_error("path must identify a regular, non-symlink file", field="path")
     if not isinstance(limits_value, Mapping):
         raise validation_error("limits must be an object", field="limits")
-    unknown = sorted(set(limits_value) - {"max_events", "max_payload_bytes"})
+    unknown = sorted(set(limits_value) - {"max_events", "max_file_bytes"})
     if unknown:
         raise validation_error(
             "PCAP limits contain unknown fields",
@@ -157,10 +157,11 @@ def decode_pcap(
             details={"unknown_fields": unknown},
         )
     max_events = _positive_integer(limits_value.get("max_events"), "limits.max_events")
-    max_payload_bytes = _positive_integer(
-        limits_value.get("max_payload_bytes"), "limits.max_payload_bytes"
-    )
-    capture_sha256 = bounded_file_sha256(path, max_payload_bytes)
+    # The size the request declares for the capture, which the artifact store
+    # verified. The operation's payload budget bounds what may be transmitted,
+    # not how large a capture may be.
+    max_file_bytes = _positive_integer(limits_value.get("max_file_bytes"), "limits.max_file_bytes")
+    capture_sha256 = bounded_file_sha256(path, max_file_bytes)
     selected_decoder = decoder or ScapyPcapDecoder()
     packets = selected_decoder.decode(path, max_events)
     if not isinstance(packets, list) or len(packets) > max_events:

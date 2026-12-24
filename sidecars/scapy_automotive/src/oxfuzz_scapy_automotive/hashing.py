@@ -84,8 +84,8 @@ def bounded_file_sha256(path: Path, max_bytes: int) -> str:
                 if total > max_bytes:
                     raise SidecarError(
                         "limit_exceeded",
-                        "artifact exceeds max_payload_bytes",
-                        field="limits.max_payload_bytes",
+                        "artifact is larger than its expected size",
+                        field="artifact.size_bytes",
                         details={"observed_bytes": total, "maximum_bytes": max_bytes},
                     )
                 digest.update(chunk)
