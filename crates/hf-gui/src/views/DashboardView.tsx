@@ -160,6 +160,12 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
   const [tab, setTab] = useState<WorkbenchTab>("overview");
   const [dashboard, setDashboard] = useState<WorkbenchDashboard>(() => emptyDashboard(activeProject, target));
   const [reports, setReports] = useState<ReportDraft[]>([]);
+  // The open project and the list on screen, readable by a request that
+  // answers after the project changed.
+  const openProject = useRef(activeProject);
+  openProject.current = activeProject;
+  const shownReports = useRef<ReportDraft[]>([]);
+  const loadedProject = useRef<string | null>(null);
   const [editor, setEditor] = useState<ReportEditorState>(() => emptyEditor(activeProject, target, t));
   const editorSession = useRef(0);
   const savePending = useRef(false);
@@ -222,16 +228,26 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
   // The workbench is one project's: its report list, the report it opens
   // first and its count of reports awaiting review are that project's (and
   // the drafts no project owns). The Reports view lists every project's.
+  //
+  // An answer is shown only while the project it was asked for is still the
+  // open one: a slower answer for the project that was left, or the reload
+  // after a save that finished there, must not replace this project's list.
   const reloadReports = useCallback(async () => {
+    const asked = activeProject;
+    const show = (next: ReportDraft[]) => {
+      if (openProject.current !== asked) return;
+      shownReports.current = next;
+      setReports(next);
+    };
     try {
       const next = await getTransport().invoke<ReportDraft[]>(
         "list_report_drafts",
-        activeProject ? { project: activeProject } : undefined,
+        asked ? { project: asked } : undefined,
       );
-      setReports(next);
+      show(next);
       return next;
     } catch (e) {
-      setReports([]);
+      show([]);
       toast({ title: t("dashboard.failedLoadReports"), description: String(e), variant: "error" });
       return [];
     }
@@ -265,6 +281,11 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
   useEffect(() => {
     if (!activeProject) return;
     let cancelled = false;
+    // After a switch of project the editor still holds a report of the one
+    // that was left. One that is as it was saved gives way to this project's;
+    // one with words not saved yet stays until the operator deals with it.
+    const switched = loadedProject.current !== null && loadedProject.current !== activeProject;
+    const leftBehind = shownReports.current;
     async function loadInitialDashboard() {
       const [nextDashboard, nextReports, nextSystem] = await Promise.all([
         loadDashboard(),
@@ -272,11 +293,15 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
         getTransport().invoke<SystemStatus>("system_status_cmd").catch(() => null),
       ]);
       if (!cancelled) {
+        loadedProject.current = activeProject;
         setDashboard(nextDashboard);
         setSystem(nextSystem);
         setEditor((current) => {
-          if (current.content || nextReports.length === 0) return current;
-          return editorFromReport(nextReports[0]);
+          const saved = switched ? leftBehind.find((report) => report.id === current.id) : undefined;
+          const asSaved = saved !== undefined && editorIsAsSaved(current, saved);
+          if (current.content && !asSaved) return current;
+          if (nextReports.length > 0) return editorFromReport(nextReports[0]);
+          return asSaved ? emptyEditor(activeProject, target, t) : current;
         });
         setLoading(false);
       }
@@ -289,7 +314,9 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
       cancelled = true;
       unsubscribe();
     };
-  }, [activeProject, loadDashboard, reloadReports]);
+    // `loadDashboard` already changes with `target` and `t`, so naming them
+    // here adds no run of this effect.
+  }, [activeProject, loadDashboard, reloadReports, target, t]);
 
   function selectReport(report: ReportDraft) {
     editorSession.current += 1;
@@ -1459,6 +1486,14 @@ function editorFromReport(report: ReportDraft): ReportEditorState {
     status: report.status,
     content: report.content,
   };
+}
+
+function editorIsAsSaved(editor: ReportEditorState, saved: ReportDraft): boolean {
+  return !editor.projectEdited
+    && editor.title === saved.title
+    && editor.target === (saved.target ?? "")
+    && editor.status === saved.status
+    && editor.content === saved.content;
 }
 
 function formatDate(value: string): string {

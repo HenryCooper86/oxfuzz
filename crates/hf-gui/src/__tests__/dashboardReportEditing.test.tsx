@@ -207,3 +207,44 @@ it("does not assign an earlier save ID to an automatically selected report", asy
   expect(stored.id).toBe(other.id);
   expect(stored.content).toBe(other.content);
 });
+
+function reportsByProject(lists: Record<string, ReportDraft[]>, slow?: { project: string; until: Promise<void> }) {
+  const original = runtime.invoke.getMockImplementation()!;
+  runtime.invoke.mockImplementation(async (command, args) => {
+    if (command !== "list_report_drafts") return original(command, args);
+    if (slow && args?.project === slow.project) await slow.until;
+    return lists[args?.project] ?? [];
+  });
+}
+
+const titleField = () => host.querySelector<HTMLInputElement>("label input")?.value;
+
+it("does not show a slower answer for the project that was left", async () => {
+  const ofA = { ...stored, id: "a-report", title: "Report of A", content: "# A", project: "<redacted-path>" };
+  const ofB = { ...stored, id: "b-report", title: "Report of B", content: "# B", project: "<redacted-path>" };
+  let release!: () => void;
+  const until = new Promise<void>(resolve => { release = resolve; });
+  reportsByProject({ "/projects/a": [ofA], "/projects/b": [ofB] }, { project: "/projects/a", until });
+
+  await mount("/projects/a");
+  await mount("/projects/b");
+  await act(async () => release());
+
+  expect(host.textContent).toContain("Report of B");
+  expect(host.textContent).not.toContain("Report of A");
+});
+
+it("opens a report of the project switched to, unless the open one has unsaved edits", async () => {
+  const ofA = { ...stored, id: "a-report", title: "Report of A", content: "# A", project: "<redacted-path>" };
+  const ofB = { ...stored, id: "b-report", title: "Report of B", content: "# B", project: "<redacted-path>" };
+  reportsByProject({ "/projects/a": [ofA], "/projects/b": [ofB] });
+
+  await mount("/projects/a");
+  expect(titleField()).toBe("Report of A");
+  await mount("/projects/b");
+  expect(titleField()).toBe("Report of B");
+
+  await edit("dashboard.labelTitle", "Words not saved yet");
+  await mount("/projects/a");
+  expect(titleField()).toBe("Words not saved yet");
+});
