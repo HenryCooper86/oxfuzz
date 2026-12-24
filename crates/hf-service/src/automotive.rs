@@ -328,7 +328,15 @@ pub struct AutomotiveStateCorpusEntry {
 
 struct PreparedInput {
     artifact: ArtifactRef,
-    bytes: Vec<u8>,
+    content: InputContent,
+}
+
+/// Where the bytes of a prepared input are until they are staged.
+enum InputContent {
+    /// Held in memory, for inputs the service also reads back.
+    Bytes(Vec<u8>),
+    /// Left in the source file and copied in pieces, for captures.
+    File(PathBuf),
 }
 
 struct PreparedOperation {
@@ -2054,12 +2062,7 @@ fn preflight(
             protocol,
             capture_path,
         } => {
-            let prepared = read_input(
-                capture_path,
-                "capture.pcap",
-                "application/vnd.tcpdump.pcap",
-                capture_size_limit(settings),
-            )?;
+            let prepared = read_capture(capture_path, settings.limits.max_input_bytes)?;
             let artifact = prepared.artifact.clone();
             input = Some(prepared);
             AutomotiveRequest::AnalyzeCapture(AnalyzeCaptureRequest {
@@ -2219,22 +2222,9 @@ fn operation_limits(settings: &AutomotiveSettings) -> Result<OperationLimits, Cl
     })
 }
 
-/// The largest PCAP the sidecar will decode: it bounds a capture file by the
-/// operation's `max_payload_bytes`, so a larger capture admitted by
-/// `max_input_bytes` alone would only fail inside the sandbox.
-fn capture_size_limit(settings: &AutomotiveSettings) -> u64 {
-    settings
-        .limits
-        .max_input_bytes
-        .min(settings.limits.max_payload_bytes)
-}
-
-fn read_input(
-    path: &Path,
-    artifact_id: &str,
-    media_type: &str,
-    maximum: u64,
-) -> Result<PreparedInput, ClassifiedError> {
+/// Refuse an input that is a link, is not a regular file, or is over
+/// `max_input_bytes`, the value of `maximum`.
+fn require_input_file(path: &Path, maximum: u64) -> Result<(), ClassifiedError> {
     let metadata = std::fs::symlink_metadata(path).map_err(|error| {
         ClassifiedError::Validation(format!(
             "inspect automotive input {}: {error}",
@@ -2243,9 +2233,20 @@ fn read_input(
     })?;
     if !metadata.file_type().is_file() || metadata.len() > maximum {
         return Err(ClassifiedError::Validation(format!(
-            "automotive input must be a regular file no larger than {maximum} bytes"
+            "automotive input must be a regular file no larger than {maximum} bytes \
+             (automotive.limits.max_input_bytes)"
         )));
     }
+    Ok(())
+}
+
+fn read_input(
+    path: &Path,
+    artifact_id: &str,
+    media_type: &str,
+    maximum: u64,
+) -> Result<PreparedInput, ClassifiedError> {
+    require_input_file(path, maximum)?;
     let bytes = std::fs::read(path).map_err(|error| {
         ClassifiedError::Validation(format!("read automotive input {}: {error}", path.display()))
     })?;
@@ -2261,8 +2262,62 @@ fn read_input(
             media_type: media_type.to_owned(),
             size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
         },
-        bytes,
+        content: InputContent::Bytes(bytes),
     })
+}
+
+/// Describe a capture without holding it in memory. The host does not parse it.
+fn read_capture(path: &Path, maximum: u64) -> Result<PreparedInput, ClassifiedError> {
+    require_input_file(path, maximum)?;
+    let (sha256, size_bytes) = copy_input(path, maximum, &mut std::io::sink())?;
+    Ok(PreparedInput {
+        artifact: ArtifactRef {
+            artifact_id: "capture.pcap".to_owned(),
+            sha256,
+            media_type: "application/vnd.tcpdump.pcap".to_owned(),
+            size_bytes,
+        },
+        content: InputContent::File(path.to_path_buf()),
+    })
+}
+
+/// Copy a regular file of at most `maximum` bytes into `destination` in
+/// fixed-size pieces, returning the digest and size of what was copied.
+fn copy_input(
+    path: &Path,
+    maximum: u64,
+    destination: &mut impl std::io::Write,
+) -> Result<(String, u64), ClassifiedError> {
+    let read_error = |error: std::io::Error| {
+        ClassifiedError::Validation(format!("read automotive input {}: {error}", path.display()))
+    };
+    let file = std::fs::File::open(path).map_err(read_error)?;
+    if !file.metadata().map_err(read_error)?.is_file() {
+        return Err(ClassifiedError::Validation(
+            "automotive input changed while it was read".to_owned(),
+        ));
+    }
+    let mut source = file.take(maximum.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut copied = 0_u64;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = source.read(&mut buffer).map_err(read_error)?;
+        if count == 0 {
+            break;
+        }
+        copied = copied.saturating_add(count as u64);
+        if copied > maximum {
+            return Err(ClassifiedError::Validation(
+                "automotive input changed while it was read".to_owned(),
+            ));
+        }
+        hasher.update(&buffer[..count]);
+        destination.write_all(&buffer[..count]).map_err(|error| {
+            ClassifiedError::Internal(format!("copy automotive input {}: {error}", path.display()))
+        })?;
+    }
+    Ok((format!("{:x}", hasher.finalize()), copied))
 }
 
 /// The actionable error returned when the automotive sidecar image is not
@@ -2287,15 +2342,24 @@ fn stage_input(directory: &Path, input: &PreparedInput) -> Result<(), Classified
                 destination.display()
             ))
         })?;
-    file.write_all(&input.bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|error| {
-            ClassifiedError::Internal(format!(
-                "write staged automotive input {}: {error}",
-                destination.display()
-            ))
-        })?;
-    Ok(())
+    let write_error = |error: std::io::Error| {
+        ClassifiedError::Internal(format!(
+            "write staged automotive input {}: {error}",
+            destination.display()
+        ))
+    };
+    match &input.content {
+        InputContent::Bytes(bytes) => file.write_all(bytes).map_err(write_error)?,
+        InputContent::File(source) => {
+            let (sha256, size_bytes) = copy_input(source, input.artifact.size_bytes, &mut file)?;
+            if size_bytes != input.artifact.size_bytes || sha256 != input.artifact.sha256 {
+                return Err(ClassifiedError::Validation(
+                    "automotive input changed while it was staged".to_owned(),
+                ));
+            }
+        }
+    }
+    file.sync_all().map_err(write_error)
 }
 
 fn retain_request_evidence(directory: &Path, encoded: &[u8]) -> Result<(), ClassifiedError> {
@@ -2326,7 +2390,11 @@ fn omitted_events(result: &AutomotiveResult, source: Option<&PreparedInput>) -> 
     let AutomotiveResult::ReplayPlan(plan) = result else {
         return None;
     };
-    let transcript: serde_json::Value = serde_json::from_slice(&source?.bytes).ok()?;
+    // Only a replay plan's source is read back, and it is held in memory.
+    let InputContent::Bytes(bytes) = &source?.content else {
+        return None;
+    };
+    let transcript: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let events = transcript
         .get(2)
         .or_else(|| transcript.get("events"))?
@@ -3626,9 +3694,10 @@ mod tests {
     use super::{
         action_for, approval_mac_key_path, approval_scope_hash, approval_scope_hmac,
         build_execution_config, command_limits, omitted_events, operation_limits, preflight,
-        sha256_bytes, validate_approval_freshness_at, validate_physical_policy,
-        verify_result_artifacts, wire_uds_services, AutomotiveApprovalEvidence, AutomotiveCommand,
-        AutomotiveOperationRequest, AutomotiveStateArtifactSource, AutomotiveStatePromotionRequest,
+        read_capture, sha256_bytes, stage_input, validate_approval_freshness_at,
+        validate_physical_policy, verify_result_artifacts, wire_uds_services,
+        AutomotiveApprovalEvidence, AutomotiveCommand, AutomotiveOperationRequest,
+        AutomotiveStateArtifactSource, AutomotiveStatePromotionRequest, InputContent,
         PreparedInput, APPROVAL_MAX_AGE, DEFAULT_MONITOR_WINDOW_SECS, MONITOR_DEADLINE_MARGIN_SECS,
         REQUEST_EVIDENCE_FILE,
     };
@@ -4635,7 +4704,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capture_larger_than_the_sidecar_payload_limit_is_refused_before_the_sandbox() {
+    async fn capture_larger_than_the_payload_limit_is_staged_and_analyzed() {
+        let temp = tempfile::tempdir().unwrap();
+        let (project, capture) = project_fixture(temp.path());
+        // Larger than the payload limit and than one read buffer, and not
+        // uniform, so a short or reordered copy changes the digest.
+        let bytes: Vec<u8> = (0..=250_u8).cycle().take(3 * 1024 * 1024 + 7).collect();
+        std::fs::write(&capture, &bytes).unwrap();
+        let workspace = temp.path().join("workspace");
+        let (transcript, transcript_artifact, transcript_bytes) = transcript_fixture();
+        let response = ResponseEnvelope::success(
+            "request-placeholder",
+            AutomotiveResult::CaptureAnalysis(CaptureAnalysisResult {
+                protocol: AutomotiveProtocol::Uds,
+                event_count: 1,
+                transcript: transcript_artifact.clone(),
+                transcript_hash: transcript.clone(),
+                state_signatures: Vec::new(),
+            }),
+            Some(transcript),
+        );
+        let runtime = Arc::new(RecordingRuntime::with_response_and_output(
+            &response,
+            &transcript_artifact,
+            &transcript_bytes,
+        ));
+        let (service, _store) = service(Arc::clone(&runtime), temp.path()).await;
+        let settings = AutomotiveSettings {
+            enabled: true,
+            ..AutomotiveSettings::default()
+        };
+        assert!(bytes.len() as u64 > settings.limits.max_payload_bytes);
+        let request = AutomotiveOperationRequest {
+            project_root: project,
+            command: AutomotiveCommand::AnalyzeCapture {
+                protocol: AutomotiveProtocol::Uds,
+                capture_path: capture,
+            },
+            approval: None,
+            simulator_path: None,
+        };
+
+        service
+            .execute_automotive_with_context(request, settings, &workspace, temp.path())
+            .await
+            .unwrap();
+
+        let calls = runtime.calls();
+        assert_eq!(calls.len(), 1);
+        let options = &calls[0].2;
+        let staged = std::fs::read(options.extra_mounts[0].host_path.join("capture.pcap")).unwrap();
+        assert!(
+            staged == bytes,
+            "the staged capture differs from the source"
+        );
+        let sent: serde_json::Value =
+            serde_json::from_slice(options.stdin.as_deref().unwrap()).unwrap();
+        let declared = &sent["payload"]["capture"];
+        assert_eq!(declared["size_bytes"], bytes.len() as u64);
+        assert_eq!(declared["sha256"], sha256_bytes(&bytes));
+    }
+
+    #[tokio::test]
+    async fn capture_larger_than_the_input_limit_is_refused_before_the_sandbox() {
         let temp = tempfile::tempdir().unwrap();
         let (project, capture) = project_fixture(temp.path());
         let workspace = temp.path().join("workspace");
@@ -4646,8 +4777,7 @@ mod tests {
             enabled: true,
             ..AutomotiveSettings::default()
         };
-        settings.limits.max_input_bytes = size * 4;
-        settings.limits.max_payload_bytes = size - 1;
+        settings.limits.max_input_bytes = size - 1;
         let request = AutomotiveOperationRequest {
             project_root: project,
             command: AutomotiveCommand::AnalyzeCapture {
@@ -4661,13 +4791,52 @@ mod tests {
         let error = service
             .execute_automotive_with_context(request, settings, &workspace, temp.path())
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
 
+        assert!(error.contains(&format!("{} bytes", size - 1)), "{error}");
         assert!(
-            error.to_string().contains(&format!("{} bytes", size - 1)),
+            error.contains("automotive.limits.max_input_bytes"),
             "{error}"
         );
         assert!(runtime.calls().is_empty());
+    }
+
+    #[test]
+    fn a_capture_that_changes_before_staging_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_project, capture) = project_fixture(temp.path());
+        let original = std::fs::read(&capture).unwrap();
+        let prepared = read_capture(&capture, 1024).unwrap();
+
+        // Same size with other bytes, shorter, and longer.
+        let mut altered = original.clone();
+        altered[0] ^= 1;
+        let longer = [original.as_slice(), b"more"].concat();
+        for (name, changed) in [
+            ("altered", altered.as_slice()),
+            ("shorter", &original[1..]),
+            ("longer", longer.as_slice()),
+        ] {
+            std::fs::write(&capture, changed).unwrap();
+            let staging = temp.path().join(name);
+            std::fs::create_dir(&staging).unwrap();
+            let error = stage_input(&staging, &prepared).unwrap_err().to_string();
+            assert!(error.contains("changed while it was"), "{name}: {error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_capture_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let (project, capture) = project_fixture(temp.path());
+        let link = project.join("linked.pcap");
+        std::os::unix::fs::symlink(&capture, &link).unwrap();
+
+        let error = read_capture(&link, 1024).map(|_| ()).unwrap_err();
+
+        assert!(error.to_string().contains("regular file"), "{error}");
     }
 
     #[tokio::test]
@@ -5552,7 +5721,7 @@ mod tests {
                 media_type: "application/json".to_owned(),
                 size_bytes: 0,
             },
-            bytes,
+            content: InputContent::Bytes(bytes),
         };
         let transcript = source(serde_json::to_vec(&events).unwrap());
         assert_eq!(omitted_events(&plan, Some(&transcript)), Some(3));
