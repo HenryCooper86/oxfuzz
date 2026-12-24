@@ -356,6 +356,25 @@ fn run_in_isolated_process(test_name: &str) -> bool {
     true
 }
 
+/// The trust audit reads the evidence this run itself retained.
+#[cfg(feature = "campaign-trust")]
+async fn assert_trust_report_reads_the_run(
+    container: &ServiceContainer,
+    run: &hf_storage::RunRecord,
+) {
+    use hf_service::{GateVerdict, TrustClaim};
+
+    let report = container.campaign_trust_report(run.id).await.unwrap();
+    let manifest = run.config.as_ref().unwrap().input_manifest_sha256.clone();
+    let gate = report
+        .gates
+        .iter()
+        .find(|gate| gate.claim == TrustClaim::FuzzerHadInputs)
+        .unwrap();
+    assert_eq!(gate.verdict, GateVerdict::Supported, "{}", gate.detail);
+    assert_eq!(gate.evidence[0].record_id, manifest.unwrap());
+}
+
 #[tokio::test]
 async fn run_records_a_seed_and_replay_reexecutes_with_it() {
     if run_in_isolated_process("run_records_a_seed_and_replay_reexecutes_with_it") {
@@ -482,6 +501,8 @@ async fn run_records_a_seed_and_replay_reexecutes_with_it() {
             .contains("No exact campaign profile export"));
     }
     assert_retained_initial_inputs(&workspace, &records);
+    #[cfg(feature = "campaign-trust")]
+    assert_trust_report_reads_the_run(&container, &run).await;
 
     // Replay: a new run row, the same seed on the argv, a link to the original.
     let retained_workspace = workspace.join(format!("runs/{}/input/workspace", summary.run_id));

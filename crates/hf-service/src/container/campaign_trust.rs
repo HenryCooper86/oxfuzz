@@ -4,10 +4,14 @@
 //! records it rules on. Absence of a record becomes `Unavailable` evidence, so
 //! a missing measurement never arrives as a negative determination.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use hf_core::engine::FuzzRunConfig;
 use uuid::Uuid;
 
 use super::project_identity::stored_project_matches;
+use super::retained_inputs;
+use super::workspace::{resolve_workspace_directory, workspace_dir};
 use crate::campaign_trust::{
     assess_campaign_trust, CampaignTrustInput, CampaignTrustReport, CorpusEvidence,
     CoverageEvidence, HarnessEvidence, RunEvidence, TriageEvidence,
@@ -93,10 +97,14 @@ impl ServiceContainer {
             _ => HarnessEvidence::Unavailable,
         };
 
-        // The run retains a corpus digest but not its starting entry count.
-        // Current target rows and run-local files can change after the run.
-        let corpus_evidence = CorpusEvidence::Unavailable {
-            reason: "The starting entry count of this run is not retained.".to_owned(),
+        let corpus_evidence = match &target {
+            Some(target) => {
+                let workspace = workspace_dir(Path::new(&run.project_root), &target.symbol);
+                starting_corpus_evidence(workspace, run_id, run.config.clone()).await?
+            }
+            None => CorpusEvidence::Unavailable {
+                reason: NO_INPUT_MANIFEST.to_owned(),
+            },
         };
 
         // Aggregate run edges do not identify covered project functions, and
@@ -154,6 +162,54 @@ impl ServiceContainer {
     }
 }
 
+const NO_INPUT_MANIFEST: &str =
+    "The run retained no sealed input manifest, so its starting corpus is unknown.";
+
+/// Count the inputs the run started from, read from its sealed manifest.
+///
+/// The current corpus and the run's writable copy both change after the run
+/// starts, so neither is read. Inputs that are missing or no longer match the
+/// manifest establish nothing, which is `Unavailable` and not a failed audit.
+async fn starting_corpus_evidence(
+    workspace: PathBuf,
+    run_id: Uuid,
+    config: Option<FuzzRunConfig>,
+) -> Result<CorpusEvidence, ClassifiedError> {
+    let Some((config, manifest_sha256)) = config.and_then(|config| {
+        let digest = config.input_manifest_sha256.clone()?;
+        Some((config, digest))
+    }) else {
+        return Ok(CorpusEvidence::Unavailable {
+            reason: NO_INPUT_MANIFEST.to_owned(),
+        });
+    };
+    // Verification hashes every retained input, which can be gigabytes.
+    tokio::task::spawn_blocking(move || {
+        let relative = Path::new("runs").join(run_id.to_string()).join("input");
+        let input = match resolve_workspace_directory(&workspace, &relative) {
+            Ok(input) => input,
+            Err(error) => {
+                // The error names a host path, so it is logged and not reported.
+                tracing::warn!(%run_id, %error, "sealed run inputs are unavailable to the trust audit");
+                return CorpusEvidence::Unavailable {
+                    reason: "The run's sealed inputs were not found in its workspace.".to_owned(),
+                };
+            }
+        };
+        match retained_inputs::verified_starting_inputs(&input, &config) {
+            Ok(entries) => CorpusEvidence::Retained {
+                manifest_sha256,
+                entries,
+            },
+            Err(error) => CorpusEvidence::Unavailable {
+                reason: format!("The run's sealed inputs did not verify: {error}"),
+            },
+        }
+    })
+    .await
+    .map_err(|error| ClassifiedError::Internal(format!("verify sealed run inputs: {error}")))
+}
+
 fn triage_evidence(
     closeout: &[(CloseoutStep, StepOutcome)],
     run_crash_count: Option<u64>,
@@ -200,5 +256,131 @@ fn triage_evidence(
         None => TriageEvidence::Unavailable {
             reason: "Crash ingestion completion is not retained for this run.".to_owned(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> FuzzRunConfig {
+        serde_json::from_value(serde_json::json!({
+            "harness_id": Uuid::nil(), "engine": "libfuzzer",
+            "duration": {"secs": 1, "nanos": 0}, "max_mem_mb": 512, "max_cpus": 1,
+            "seed_corpus": null, "sanitizer": "Address", "env": [], "extra_args": [], "seed": 1
+        }))
+        .unwrap()
+    }
+
+    /// A target workspace holding one run whose inputs were sealed.
+    fn sealed_run(inputs: &[(&str, &str)]) -> (tempfile::TempDir, Uuid, FuzzRunConfig) {
+        let workspace = tempfile::tempdir().unwrap();
+        let run_id = Uuid::new_v4();
+        let input = input_root(workspace.path(), run_id);
+        std::fs::create_dir_all(input.join("corpus")).unwrap();
+        std::fs::write(input.join("harness"), "binary").unwrap();
+        for (name, content) in inputs {
+            std::fs::write(input.join("corpus").join(name), content).unwrap();
+        }
+        let mut config = config();
+        retained_inputs::seal(&input, "image", &mut config).unwrap();
+        (workspace, run_id, config)
+    }
+
+    fn input_root(workspace: &Path, run_id: Uuid) -> PathBuf {
+        workspace
+            .join("runs")
+            .join(run_id.to_string())
+            .join("input")
+    }
+
+    async fn corpus(workspace: &Path, run_id: Uuid, config: &FuzzRunConfig) -> CorpusEvidence {
+        starting_corpus_evidence(workspace.to_path_buf(), run_id, Some(config.clone()))
+            .await
+            .unwrap()
+    }
+
+    fn unavailable_reason(evidence: CorpusEvidence) -> String {
+        match evidence {
+            CorpusEvidence::Unavailable { reason } => reason,
+            CorpusEvidence::Retained { .. } => panic!("must not be retained: {evidence:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_starting_corpus_is_counted_from_the_sealed_manifest() {
+        let (workspace, run_id, config) = sealed_run(&[("a", "A"), ("b", "BB"), ("empty", "")]);
+        // Neither the live corpus nor the run's writable copy is evidence.
+        for mutable in [
+            workspace.path().join("corpus"),
+            workspace.path().join(format!("runs/{run_id}/corpus")),
+        ] {
+            std::fs::create_dir_all(&mutable).unwrap();
+            std::fs::write(mutable.join("added-after-run"), "later").unwrap();
+        }
+
+        assert_eq!(
+            corpus(workspace.path(), run_id, &config).await,
+            CorpusEvidence::Retained {
+                manifest_sha256: config.input_manifest_sha256.clone().unwrap(),
+                entries: 2,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sealed_corpus_of_empty_files_counts_no_inputs() {
+        let (workspace, run_id, config) = sealed_run(&[("empty", "")]);
+
+        assert!(matches!(
+            corpus(workspace.path(), run_id, &config).await,
+            CorpusEvidence::Retained { entries: 0, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn inputs_that_do_not_verify_are_unavailable() {
+        let (workspace, run_id, config) = sealed_run(&[("a", "A")]);
+        let input = input_root(workspace.path(), run_id);
+
+        std::fs::write(input.join("corpus/added"), "later").unwrap();
+        let reason = unavailable_reason(corpus(workspace.path(), run_id, &config).await);
+        assert!(reason.contains("did not verify"), "{reason}");
+        std::fs::remove_file(input.join("corpus/added")).unwrap();
+
+        std::fs::remove_file(input.join("execution-inputs.json")).unwrap();
+        let reason = unavailable_reason(corpus(workspace.path(), run_id, &config).await);
+        assert!(reason.contains("did not verify"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn a_run_without_a_manifest_or_its_inputs_says_so() {
+        let (workspace, run_id, config) = sealed_run(&[("a", "A")]);
+
+        let mut unsealed = config.clone();
+        unsealed.input_manifest_sha256 = None;
+        let reason = unavailable_reason(corpus(workspace.path(), run_id, &unsealed).await);
+        assert_eq!(reason, NO_INPUT_MANIFEST);
+
+        let reason = unavailable_reason(corpus(workspace.path(), Uuid::new_v4(), &config).await);
+        assert!(reason.contains("not found"), "{reason}");
+        assert!(
+            !reason.contains(workspace.path().to_str().unwrap()),
+            "the reason must not carry a host path: {reason}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_linked_input_directory_is_never_followed() {
+        let (elsewhere, run_id, config) = sealed_run(&[("a", "A")]);
+        let workspace = tempfile::tempdir().unwrap();
+        let run = workspace.path().join("runs").join(run_id.to_string());
+        std::fs::create_dir_all(&run).unwrap();
+        std::os::unix::fs::symlink(input_root(elsewhere.path(), run_id), run.join("input"))
+            .unwrap();
+
+        let reason = unavailable_reason(corpus(workspace.path(), run_id, &config).await);
+        assert!(reason.contains("not found"), "{reason}");
     }
 }

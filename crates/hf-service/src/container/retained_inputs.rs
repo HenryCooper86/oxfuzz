@@ -304,7 +304,34 @@ pub(super) fn seal(
 }
 
 /// Verify every input, including unexpected added files, against durable identity.
+/// Returns the image the run was sealed with.
 pub(super) fn verify(root: &Path, config: &FuzzRunConfig) -> Result<String, ClassifiedError> {
+    Ok(verified_manifest(root, config)?.image)
+}
+
+/// Count the starting inputs a verified manifest lists that hold at least one byte.
+#[cfg(feature = "campaign-trust")]
+pub(super) fn verified_starting_inputs(
+    root: &Path,
+    config: &FuzzRunConfig,
+) -> Result<usize, ClassifiedError> {
+    let manifest = verified_manifest(root, config)?;
+    let corpus = Path::new("corpus");
+    if !manifest
+        .entries
+        .iter()
+        .any(|entry| entry.directory && entry.path == corpus)
+    {
+        return Err(invalid("the manifest lists no starting corpus"));
+    }
+    Ok(manifest
+        .entries
+        .iter()
+        .filter(|entry| !entry.directory && entry.bytes > 0 && entry.path.starts_with(corpus))
+        .count())
+}
+
+fn verified_manifest(root: &Path, config: &FuzzRunConfig) -> Result<Manifest, ClassifiedError> {
     use std::io::Read as _;
 
     let expected = config.input_manifest_sha256.as_deref().ok_or_else(|| {
@@ -337,7 +364,7 @@ pub(super) fn verify(root: &Path, config: &FuzzRunConfig) -> Result<String, Clas
     if entries(root, &[MANIFEST])? != manifest.entries {
         return Err(invalid("input files changed or are missing"));
     }
-    Ok(manifest.image)
+    Ok(manifest)
 }
 
 /// Copy verified historical inputs; callers seal the new run's configuration.
