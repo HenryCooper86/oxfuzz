@@ -126,8 +126,11 @@ project owns: a draft is its title, target and whole text, so redacting the
 owner of another project's draft does not make it this server's to show.
 `POST /reports/delete` resolves the saved owner by id and authorizes it
 before deleting; an id with no draft stays a success, and a stored draft that
-cannot be decoded is refused, since its owner cannot be checked. The desktop
-app, a local client, lists and deletes the drafts of every project.
+cannot be decoded is refused, since its owner cannot be checked. A draft
+whose project directory is gone cannot be checked either (approval resolves
+a directory that exists), so the server neither lists nor deletes it. The
+desktop app, a local client, lists and deletes the drafts of every project,
+those included.
 
 Schedule definition lists and create/update/delete responses include only projects
 under the router's approved roots. Exact schedule deletion and enable/disable use
