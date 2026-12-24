@@ -829,6 +829,10 @@ fn project_matches(project: &Path, filter: Option<&str>) -> bool {
 /// run stay retained but no scan reaches them, so counting them left "Scan 4
 /// retained crash artifacts" on the Dashboard after every scan. A run with no
 /// harness (a kernel campaign) is its own unit and always counts.
+///
+/// The smoke qualification of a rebuild that kept no crash is not that run,
+/// here as for the scan itself ([`crate::container::is_clean_qualification`]):
+/// read as the newest, it hid the campaign whose crashes still wait.
 fn scannable_unscanned_crashes(
     runs: &[RunRecord],
     harness_to_target: &HashMap<Uuid, Uuid>,
@@ -848,7 +852,11 @@ fn scannable_unscanned_crashes(
     };
     let mut newest: HashMap<Uuid, &RunRecord> = HashMap::new();
     let mut total = 0;
-    for run in runs.iter().filter(finished) {
+    for run in runs
+        .iter()
+        .filter(finished)
+        .filter(|run| !crate::container::is_clean_qualification(run))
+    {
         match target_of(run) {
             Some(target) => {
                 let current = newest.entry(target).or_insert(run);

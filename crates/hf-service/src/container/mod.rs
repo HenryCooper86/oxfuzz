@@ -362,7 +362,7 @@ fn resolve_internal_run(
 /// report, triage or export: what the target's findings are is still said by
 /// the campaign before it. A smoke run that kept a crash has findings of its
 /// own and is read like a campaign.
-fn is_clean_qualification(run: &RunRecord) -> bool {
+pub(crate) fn is_clean_qualification(run: &RunRecord) -> bool {
     run.kind == hf_storage::RunKind::Smoke && run.crash_count.unwrap_or(0) == 0
 }
 

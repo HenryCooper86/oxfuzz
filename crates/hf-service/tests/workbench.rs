@@ -629,6 +629,45 @@ async fn dashboard_asks_to_scan_only_what_a_scan_covers() {
 }
 
 #[tokio::test]
+async fn dashboard_still_asks_to_scan_a_campaign_after_a_clean_rebuild() {
+    // A rebuild ends with a smoke qualification, which is then the newest
+    // run of the target and kept no crash. A scan, a report and an export
+    // all read the campaign before it; the Dashboard read the smoke run and
+    // stopped asking for the scan of crashes nobody had classified.
+    let (container, _dir) = test_container().await;
+    let store = container.store().unwrap();
+    let target = sample_target("/proj-rebuilt");
+    let harness = sample_harness(target.id);
+    let mut campaign = RunRecord::new(
+        "/proj-rebuilt",
+        EngineKind::LibFuzzer,
+        sample_run("/proj-rebuilt", harness.id).config,
+        Utc::now() - chrono::Duration::minutes(10),
+    );
+    campaign.status = RunStatus::Done;
+    campaign.crash_count = Some(5);
+    let mut smoke = sample_run("/proj-rebuilt", harness.id);
+    smoke.kind = hf_storage::RunKind::Smoke;
+    smoke.status = RunStatus::Done;
+    smoke.crash_count = Some(0);
+    store.upsert_target(&target, Utc::now()).await.unwrap();
+    store.upsert_harness(&harness).await.unwrap();
+    store.insert_run(&campaign).await.unwrap();
+    store.insert_run(&smoke).await.unwrap();
+
+    let dashboard = container
+        .workbench_dashboard(Some(Path::new("/proj-rebuilt")), None)
+        .await
+        .unwrap();
+
+    assert_eq!(dashboard.totals.crashes_unscanned, 5);
+    assert!(dashboard
+        .next_action_items
+        .iter()
+        .any(|item| item.code == "scan_crashes"));
+}
+
+#[tokio::test]
 async fn dashboard_counts_a_runs_crashes_before_they_are_triaged() {
     // Run History reported one crash for a finished run while the Dashboard's
     // Recent Runs said zero for the same run, because the Dashboard counted

@@ -70,6 +70,10 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- The Dashboard still asks for a scan of a campaign's crashes after a clean
+  rebuild. Its count of crashes waiting for a scan read the smoke run of the
+  rebuild as the target's newest run, found nothing in it, and dropped the
+  request while the campaign's crashes were still unclassified.
 - A concolic pass instruments the promoted harness source. It checked the
   promotion against the committed source of the active build and then
   compiled the harness file as it stood in the workspace, where a compile
