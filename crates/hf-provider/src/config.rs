@@ -63,6 +63,21 @@ pub struct ProviderPoolConfig {
     /// `None` means no global limit (only per-provider limits apply).
     #[serde(default)]
     pub max_global_concurrency: Option<usize>,
+
+    /// Longest time, in seconds, that a request not pinned to a provider may
+    /// queue for a free slot when every provider able to serve it is at its
+    /// `max_concurrency`. After that it fails with an error saying the
+    /// providers were busy.
+    ///
+    /// It does not limit a pinned request waiting for its provider, or any
+    /// request waiting for `max_global_concurrency`.
+    ///
+    /// The default of 120 lets a request outlast an ordinary completion ahead
+    /// of it, while a call that hangs (provider calls have no overall time
+    /// limit) still cannot hold up the queue without an error. Raise it for a
+    /// slow local server; `0` means do not wait.
+    #[serde(default = "default_max_queue_wait_secs")]
+    pub max_queue_wait_secs: u64,
 }
 
 /// Configuration for a single LLM provider.
@@ -459,6 +474,10 @@ fn default_health_check_interval_secs() -> u64 {
     60
 }
 
+fn default_max_queue_wait_secs() -> u64 {
+    120
+}
+
 fn default_max_concurrency() -> usize {
     5
 }
@@ -479,6 +498,7 @@ impl Default for ProviderPoolConfig {
             health_check_interval_secs: default_health_check_interval_secs(),
             selection_strategy: SelectionStrategy::default(),
             max_global_concurrency: None,
+            max_queue_wait_secs: default_max_queue_wait_secs(),
         }
     }
 }
@@ -1035,6 +1055,9 @@ mod tests {
         assert_eq!(config.providers[0].tags, vec!["reasoning", "general"]);
         assert_eq!(config.providers[1].model, "claude-3-opus");
         assert_eq!(config.default_freeze_duration_secs, 60);
+        assert_eq!(config.max_queue_wait_secs, 120, "default");
+        let set: ProviderPoolConfig = toml::from_str("max_queue_wait_secs = 900").unwrap();
+        assert_eq!(set.max_queue_wait_secs, 900);
     }
 
     #[test]

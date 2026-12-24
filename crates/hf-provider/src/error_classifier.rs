@@ -1,7 +1,5 @@
 //! Error classifier: normalizes provider errors into a `StandardError` enum.
 //!
-//! Design reference: providers-design.md §Error Classification
-//!
 //! The classifier examines HTTP status codes and error body content to
 //! categorize provider failures into standard types. These standard errors
 //! drive freeze duration decisions, alerting, and retry strategies.
@@ -41,6 +39,9 @@ pub enum StandardError {
     ResponseBodyLimitExceeded,
     /// Successful stream exceeded a finite receive allowance.
     ResponseStreamLimitExceeded,
+    /// Every matching provider was at its concurrency limit for the whole queue
+    /// wait. Worth retrying later, but no provider failed, so none is frozen.
+    ProvidersBusy,
     /// Workflow accounting requires operator action; do not retry or freeze.
     ModelBudgetDenied,
     /// The provider rejected this request as malformed or unacceptable
@@ -78,7 +79,9 @@ impl StandardError {
             // Request-specific context, content filter or response budget — do not freeze.
             // Permanent errors (key invalid, quota, balance) — freeze duration
             // is effectively infinite, handled by freeze_permanent().
-            Self::ModelBudgetDenied
+            // Busy providers are healthy.
+            Self::ProvidersBusy
+            | Self::ModelBudgetDenied
             | Self::ContextWindowExceeded
             | Self::ResponseBodyLimitExceeded
             | Self::ResponseStreamLimitExceeded
@@ -102,7 +105,11 @@ impl StandardError {
     pub fn is_transient(&self) -> bool {
         matches!(
             self,
-            Self::RateLimited { .. } | Self::ServerError | Self::NetworkError | Self::Unknown
+            Self::RateLimited { .. }
+                | Self::ServerError
+                | Self::NetworkError
+                | Self::ProvidersBusy
+                | Self::Unknown
         )
     }
 
@@ -119,7 +126,8 @@ impl StandardError {
     pub fn should_freeze(&self) -> bool {
         !matches!(
             self,
-            Self::ModelBudgetDenied
+            Self::ProvidersBusy
+                | Self::ModelBudgetDenied
                 | Self::ContextWindowExceeded
                 | Self::ContentFiltered
                 | Self::BadRequest
@@ -185,6 +193,7 @@ pub fn classify_provider_error(error: &hf_core::provider::ProviderError) -> Stan
             })
         }
         ProviderError::ModelBudgetDenied { .. } => StandardError::ModelBudgetDenied,
+        ProviderError::ProvidersBusy { .. } => StandardError::ProvidersBusy,
         ProviderError::ResponseBodyLimitExceeded { .. } => StandardError::ResponseBodyLimitExceeded,
         ProviderError::ResponseStreamLimitExceeded { .. } => {
             StandardError::ResponseStreamLimitExceeded
@@ -672,6 +681,19 @@ mod tests {
             );
             assert!(classify_provider_error(&err).is_permanent());
         }
+    }
+
+    #[test]
+    fn busy_providers_are_transient_and_never_frozen() {
+        let class = classify_provider_error(&hf_core::provider::ProviderError::ProvidersBusy {
+            waited_secs: 120,
+            detail: "quota limit".into(),
+        });
+        assert_eq!(class, StandardError::ProvidersBusy);
+        assert!(class.is_transient());
+        assert!(!class.is_permanent());
+        assert!(!class.should_freeze());
+        assert_eq!(class.freeze_duration(), None);
     }
 
     #[test]

@@ -1,6 +1,9 @@
 //! Tag-based provider routing with pluggable selection strategies.
 //!
-//! Design reference: providers-design.md §Tag-Based Routing
+//! The router only chooses. A provider with a free slot is preferred; when
+//! every matching provider is full, a normal or critical request is still given
+//! one of them, and the pool queues for its slot (see [`crate::pool`]). An idle
+//! request is refused instead.
 
 use std::sync::Arc;
 
@@ -8,6 +11,12 @@ use hf_core::provider::{LlmProvider, ProviderError, RoutePriority, RouteRequest}
 use serde::{Deserialize, Serialize};
 
 use crate::freeze::FreezeManager;
+
+/// Request slots of a provider that normal requests leave free for critical
+/// ones (20%, rounded down).
+pub(crate) fn critical_reserve(max_concurrency: usize) -> usize {
+    max_concurrency / 5
+}
 
 /// Entry representing a provider in the routing table.
 pub struct RoutableProvider {
@@ -53,7 +62,8 @@ pub enum SelectionStrategy {
 /// 1. Provider must not be frozen
 /// 2. Provider must match ALL required tags
 /// 3. Preferred model gets priority if specified
-/// 4. Priority-based concurrency reservation
+/// 4. A free slot, counting the share reserved for critical requests, is
+///    preferred over a full provider
 /// 5. Selection strategy among equal candidates
 pub struct TagBasedRouter {
     /// Counter for round-robin distribution.
@@ -87,7 +97,8 @@ impl TagBasedRouter {
     /// Select the best provider for the given route request.
     ///
     /// Returns an index into the providers list, or an error if no provider
-    /// matches the criteria.
+    /// matches the criteria. The provider may be full: the caller has to take
+    /// one of its slots before calling it.
     pub fn select(
         &self,
         providers: &[RoutableProvider],
@@ -99,38 +110,27 @@ impl TagBasedRouter {
             return Self::select_pinned(providers, route, pinned_id);
         }
 
-        // Step 1: Filter to non-frozen providers matching all required tags.
-        let candidates: Vec<usize> = providers
+        // Step 1: Providers able to serve the request, preferring those with a
+        // free slot. When none has one, idle requests are refused; any other
+        // request gets a full provider, whose slots the pool then queues for.
+        let matching = Self::matching(providers, route);
+        let free: Vec<usize> = matching
             .iter()
-            .enumerate()
-            .filter(|(_, p)| !p.freeze_manager.is_frozen())
-            .filter(|(_, p)| {
-                let meta = p.provider.metadata();
-                route
-                    .required_tags
-                    .iter()
-                    .all(|tag| meta.tags.contains(tag))
-            })
-            .filter(|(_, p)| {
-                // Priority-based filtering: idle requests are rejected when at capacity.
+            .copied()
+            .filter(|&i| {
+                let p = &providers[i];
+                let available = p.concurrency_semaphore.available_permits();
                 match route.priority {
-                    RoutePriority::Idle => {
-                        let available = p.concurrency_semaphore.available_permits();
-                        available > 0
-                    }
-                    RoutePriority::Critical => {
-                        // Critical requests can use reserved capacity (last 20%).
-                        true
-                    }
-                    RoutePriority::Normal => {
-                        let available = p.concurrency_semaphore.available_permits();
-                        let reserved = p.max_concurrency / 5; // 20% reserved for critical
-                        available > reserved
-                    }
+                    RoutePriority::Idle | RoutePriority::Critical => available > 0,
+                    RoutePriority::Normal => available > critical_reserve(p.max_concurrency),
                 }
             })
-            .map(|(i, _)| i)
             .collect();
+        let candidates = if free.is_empty() && route.priority != RoutePriority::Idle {
+            matching
+        } else {
+            free
+        };
 
         if candidates.is_empty() {
             return Err(ProviderError::NoProviderAvailable {
@@ -173,6 +173,24 @@ impl TagBasedRouter {
 
         // Step 3: Apply selection strategy among remaining candidates.
         Ok(self.apply_strategy(providers, &candidates))
+    }
+
+    /// Indexes of the providers that are not frozen and carry every required
+    /// tag, whether or not they have a free slot.
+    pub(crate) fn matching(providers: &[RoutableProvider], route: &RouteRequest) -> Vec<usize> {
+        providers
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.freeze_manager.is_frozen())
+            .filter(|(_, p)| {
+                let meta = p.provider.metadata();
+                route
+                    .required_tags
+                    .iter()
+                    .all(|tag| meta.tags.contains(tag))
+            })
+            .map(|(i, _)| i)
+            .collect()
     }
 
     /// Resolve a pinned route: the provider must be registered, not frozen,
@@ -596,6 +614,36 @@ mod tests {
             result,
             Err(ProviderError::NoProviderAvailable { .. })
         ));
+    }
+
+    #[test]
+    fn a_full_provider_is_selected_only_when_no_matching_one_is_free() {
+        let router = TagBasedRouter::new();
+        let full = |id| RoutableProvider {
+            concurrency_semaphore: Arc::new(tokio::sync::Semaphore::new(0)),
+            ..make_routable(id, "gpt-4", vec!["gen"])
+        };
+        for priority in [RoutePriority::Normal, RoutePriority::Critical] {
+            let route = RouteRequest {
+                required_tags: vec!["gen".into()],
+                priority,
+                ..Default::default()
+            };
+            let one_free = vec![full("p1"), make_routable("p2", "gpt-4", vec!["gen"])];
+            assert_eq!(router.select(&one_free, &route).unwrap(), 1, "{priority:?}");
+
+            // The caller queues on what is returned here.
+            let none_free = vec![
+                make_routable("other", "gpt-4", vec!["code"]),
+                make_frozen_routable("frozen", "gpt-4", vec!["gen"]),
+                full("p1"),
+            ];
+            assert_eq!(
+                router.select(&none_free, &route).unwrap(),
+                2,
+                "{priority:?}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------

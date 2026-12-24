@@ -10,6 +10,13 @@ max_freeze_duration_secs = 3600
 # including permanently frozen providers (invalid key, exhausted quota), which
 # have no automatic thaw. Values below 1 are clamped to 1.
 health_check_interval_secs = 30
+# When every provider that could serve a request is at its max_concurrency, the
+# request queues this long (seconds) for a free slot, then fails with an error
+# saying the providers were busy. Default 120; raise it for a slow local server
+# with a low max_concurrency. 0 fails at once instead of queueing. A request
+# pinned to one provider, and a request waiting for the optional
+# max_global_concurrency, wait without a limit.
+max_queue_wait_secs = 120
 
 # Maximum collected response bytes. Chat/image adapters and health probes use
 # these budgets; successful SSE/NDJSON responses use the stream budgets below.

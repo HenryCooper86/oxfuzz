@@ -83,6 +83,19 @@ Top-level pool keys (`default_freeze_duration_secs`, `max_freeze_duration_secs`,
 `[response_stream_limits]`) are documented in
 `config/providers.example.toml`.
 
+When every provider that could serve a request is at its `max_concurrency`, the
+request waits for a free slot instead of failing. The top-level key
+`max_queue_wait_secs` (default `120`) limits that wait in seconds; after it the
+request fails with `providers busy: no request slot became free in 120s`,
+naming the providers. Provider calls have no overall time limit, so with a slow
+local server and a low `max_concurrency`, raise it above the time one reply
+takes. `0` fails at once.
+
+Two waits have no limit and do not count towards `max_queue_wait_secs`: a
+request pinned to one provider waiting for that provider, and any request held
+up by the optional pool-wide `max_global_concurrency`. A request that no
+enabled provider matches, or whose providers are all frozen, does not wait.
+
 Accepted `provider_type` values (`build_providers` in
 `crates/hf-provider/src/pool.rs`); any other value is skipped with a warning:
 

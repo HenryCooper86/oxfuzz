@@ -1,6 +1,5 @@
 //! Per-provider metrics tracking with cost accumulation.
 //!
-//! Design reference: providers-design.md §Observability
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
