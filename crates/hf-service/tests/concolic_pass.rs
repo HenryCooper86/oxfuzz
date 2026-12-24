@@ -496,6 +496,32 @@ async fn a_draft_left_in_the_harness_file_is_not_instrumented_for_the_promoted_o
     );
 }
 
+/// The driver is written on the host into a workspace every sandbox build
+/// can write. A link planted at its name must be replaced, not written
+/// through to whatever it names.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_driver_is_not_written_through_a_link_a_build_left() {
+    let fixture = Fixture::new("driver_link", &[b"AAAA"])
+        .await
+        .with_promoted_harness()
+        .await;
+    let outside = fixture.project.join("outside-the-workspace.txt");
+    std::fs::write(&outside, "kept").unwrap();
+    let driver = fixture.workspace.join("symcc_driver.c");
+    std::os::unix::fs::symlink(&outside, &driver).unwrap();
+    let runtime = Arc::new(ScriptedRuntime::new());
+    let container = fixture.container(Arc::clone(&runtime) as Arc<dyn RuntimeAdapter>);
+
+    container
+        .corpus_concolic(&fixture.project, "parse_packet")
+        .await
+        .expect("the pass stages its own driver");
+
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept");
+    assert!(std::fs::symlink_metadata(&driver).unwrap().is_file());
+}
+
 #[tokio::test]
 async fn an_unharnessed_target_is_diagnosed_rather_than_read_as_a_failed_build() {
     // Promotion is persisted state; the C source the build compiles is a

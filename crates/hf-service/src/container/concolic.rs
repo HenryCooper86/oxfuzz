@@ -157,8 +157,16 @@ impl ServiceContainer {
         let corpus_size_before = hf_corpus::list(&corpus_dir)?.entries.len();
 
         let (selected, skipped_by_cap) = select_inputs(&inputs, &settings);
-        std::fs::write(workspace.join("symcc_driver.c"), DRIVER_SOURCE)
-            .map_err(|e| ClassifiedError::Validation(format!("stage driver: {e}")))?;
+        // Every sandbox build can write the workspace, so the driver replaces
+        // whatever holds its name: written through a link a build left there,
+        // it overwrote the file the link named, on the host.
+        super::workspace_file::replace_workspace_file(
+            &workspace,
+            Path::new("symcc_driver.c"),
+            std::io::Cursor::new(DRIVER_SOURCE.as_bytes()),
+            None,
+        )
+        .map_err(|e| ClassifiedError::Validation(format!("stage driver: {e}")))?;
 
         self.authorize_recorded(
             Action::RunConcolic {

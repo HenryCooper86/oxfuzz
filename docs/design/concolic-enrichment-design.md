@@ -55,7 +55,9 @@ host.
    the harness file in the workspace, which every compile attempt writes
    first, so the file is put back to the promoted record's source before the
    build: a draft left by an attempt that failed is never what is
-   instrumented.
+   instrumented. The pass writes its driver source into the workspace by
+   replacing the file, never through a link a sandbox build may have left
+   at that name.
 2. **Explore.** Run each selected corpus input under that binary with
    `SYMCC_OUTPUT_DIR` naming a staged output directory, and with
    `SYMCC_INPUT_FILE` naming the input. The runtime writes solved inputs to the

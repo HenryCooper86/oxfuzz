@@ -70,6 +70,11 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- A concolic pass no longer writes its driver through a link. The driver
+  source is written on the host into the target's workspace, which every
+  sandbox build can write: a link a build left at the driver's name was
+  followed, and the file it named, anywhere the user can write, was
+  overwritten with the driver source. The file is now replaced.
 - The Dashboard's report list does not show the reports of a project that was
   just left. A slower answer for the earlier project, or the reload after a
   save that finished there, replaced the open project's list. After a switch
