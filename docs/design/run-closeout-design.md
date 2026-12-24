@@ -16,7 +16,9 @@ checks that need no execution; a refusal is a failed step, which a later
 closeout retries. Where nothing can approve (a server with no token, a
 command with no terminal and no `HF_AUTO_APPROVE`) the step fails each time
 and the run stays unprocessed in the morning summary; the step's error says
-where the approval can be given. Failing is deliberate: a skip would record
+where the approval can be given. An on-demand capture does not record the
+step: the closeout after it finds the retained set, needs no approval, and
+records the step as completed. Failing is deliberate: a skip would record
 the set as not needed when it was not allowed. The desktop command and the REST route of a
 token-authenticated server carry the operator's consent for that one action,
 as the capture's own command and route do.

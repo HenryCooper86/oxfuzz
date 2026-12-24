@@ -727,8 +727,9 @@ desktop app and on a token-authenticated server the request to close the run
 out is that approval. A server with no token and a command with no terminal
 (and no `HF_AUTO_APPROVE`) refuse it every time: the edge set step stays
 failed, the other steps complete, and the run stays listed as not closed out
-until a closeout that can be approved, or `runs capture-edges`, measures the
-set.
+until a closeout that can be approved measures the set, or until
+`runs capture-edges` has measured it and the run is closed out once more: that
+closeout finds the retained set and asks for nothing.
 Opening Run History in the desktop app is read-only; the CLI command itself is
 the explicit execution request.
 

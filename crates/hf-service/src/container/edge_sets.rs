@@ -493,7 +493,8 @@ impl ServiceContainer {
                     "the edge set was not measured, because replaying the run's corpus was not \
                      approved ({error}); close the run out again where the approval can be \
                      given (the desktop app, a token-authenticated server, or a terminal), or \
-                     capture the set with `oxfuzz runs capture-edges`"
+                     capture the set with `oxfuzz runs capture-edges` and then close the run \
+                     out again, which finds the set and asks for nothing"
                 ),
             };
         }
