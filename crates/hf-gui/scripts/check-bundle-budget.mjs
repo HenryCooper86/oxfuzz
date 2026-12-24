@@ -34,8 +34,12 @@ const limits = {
   // measured 1,589,611 B. CompCov, stop, the disassembly with the AI note and
   // persistent mode bring it to 1,597,097 B, and the Binary-only Fuzzing help
   // section in English and Chinese to 1,603,551 B; the initial bundle is
-  // unchanged.
-  app: budget("HF_GUI_APP_JS_BUDGET", 1_650_000),
+  // unchanged. The work up to 2026-12-24 (triage, reports, health and trust
+  // screens, their translations) brought it to 1,646,256 B. The question
+  // about unsaved report edits, the schedule settings and the Ollama context
+  // size add 4,996 B, of which 2,975 B are in the initial bundle (783,618 B,
+  // inside its own unchanged budget): measured 1,651,252 B.
+  app: budget("HF_GUI_APP_JS_BUDGET", 1_700_000),
   vendor: budget("HF_GUI_VENDOR_JS_BUDGET", 3_700_000),
 };
 
