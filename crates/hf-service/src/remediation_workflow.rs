@@ -1175,10 +1175,9 @@ async fn stage_build_tree(
     let reproducer = context.reproducer.clone();
     let expected_binary = context.binding.original_binary_sha256.clone();
     let expected_reproducer = context.binding.reproducer_sha256.clone();
+    let target_workspace = context.target_workspace.clone();
+    let build_relative = build_relative.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<(), ClassifiedError> {
-        std::fs::create_dir_all(&build_dir).map_err(|error| {
-            ClassifiedError::Storage(format!("create remediation build directory: {error}"))
-        })?;
         crate::container::copy_project_sources(&project_root, &build_dir);
         let source_digest =
             crate::container::run_context_source_digest(&build_dir, &sandbox_digest)?;
@@ -1204,9 +1203,21 @@ async fn stage_build_tree(
                 "remediation pre-flight: reproducer digest does not match the binding".to_owned(),
             ));
         }
-        std::fs::write(build_dir.join(harness_file), harness_source)
+        // The two files replace what holds their names, opened from the
+        // target's workspace down without following a link: a build of the
+        // target that runs meanwhile can write there, and the staging above
+        // takes long enough for it to leave one.
+        let stage = |name: &str, bytes: &[u8]| {
+            crate::container::replace_workspace_file(
+                &target_workspace,
+                &build_relative.join(name),
+                std::io::Cursor::new(bytes),
+                None,
+            )
+        };
+        stage(harness_file, harness_source.as_bytes())
             .map_err(|error| ClassifiedError::Storage(format!("stage harness source: {error}")))?;
-        std::fs::write(build_dir.join("PATCH.diff"), patch).map_err(|error| {
+        stage("PATCH.diff", patch.as_bytes()).map_err(|error| {
             ClassifiedError::Storage(format!("stage remediation patch: {error}"))
         })?;
         Ok(())
@@ -1529,8 +1540,22 @@ async fn stage_follow_up_fuzz(
     };
     // The engine writes what it finds under this stage's own directory, which
     // starts empty. The retained corpus and the patched build are only read.
+    // The directories above it are checked again here, stages after they
+    // were first made: a link that has taken the place of one since would
+    // have this stage delete and remake its directory wherever it names.
+    let fresh = context
+        .follow_up_dir
+        .strip_prefix(&context.target_workspace)
+        .ok()
+        .and_then(Path::parent)
+        .is_some_and(|parent| {
+            crate::container::ensure_workspace_directory(&context.target_workspace, parent).is_ok()
+        });
+    // Swallowed: a directory that is not there yet is the usual case, and one
+    // that cannot be removed fails the creation below.
     let _ = std::fs::remove_dir_all(&context.follow_up_dir);
-    if std::fs::create_dir_all(context.follow_up_dir.join(FOLLOW_UP_CORPUS)).is_err()
+    if !fresh
+        || std::fs::create_dir_all(context.follow_up_dir.join(FOLLOW_UP_CORPUS)).is_err()
         || std::fs::create_dir_all(context.follow_up_dir.join(FOLLOW_UP_OUTPUT)).is_err()
     {
         return inconclusive("follow_up_runtime_error", 1);

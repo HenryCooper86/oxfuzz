@@ -96,7 +96,7 @@ fn open_workspace_file_impl(
 
 /// Replace a file without following a link left by a sandbox at its destination
 /// or in its parent directories.
-pub(super) fn replace_workspace_file(
+pub(crate) fn replace_workspace_file(
     workspace: &Path,
     relative: &Path,
     mut source: impl Read,
