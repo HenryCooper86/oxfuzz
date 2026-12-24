@@ -122,13 +122,23 @@ impl Fixture {
     }
 
     async fn persist_harness(&self, status: HarnessStatus, source: &str) {
+        self.persist_harness_in(TargetLanguage::C, status, source)
+            .await;
+    }
+
+    async fn persist_harness_in(
+        &self,
+        language: TargetLanguage,
+        status: HarnessStatus,
+        source: &str,
+    ) {
         let target_id = self.target_id().await;
         let mut harness = Harness {
             id: Uuid::new_v4(),
             target_id,
             engine: EngineKind::LibFuzzer,
             source: source.to_owned(),
-            language: TargetLanguage::C,
+            language,
             build_cmd: BuildCommand {
                 compiler: "clang".to_owned(),
                 args: Vec::new(),
@@ -494,6 +504,38 @@ async fn a_draft_left_in_the_harness_file_is_not_instrumented_for_the_promoted_o
         harness_source(),
         "the build compiled the promoted source"
     );
+}
+
+/// The build compiles `harness.c`. A promoted C++ harness is another file,
+/// so a `harness.c` found beside it is not the promoted source, and nothing
+/// puts the promoted source there.
+#[tokio::test]
+async fn a_harness_c_beside_a_promoted_cpp_harness_is_not_instrumented() {
+    let fixture = Fixture::new("cpp_promoted", &[b"AAAA"]).await;
+    let source = harness_source();
+    std::fs::write(fixture.workspace.join("harness.source"), &source).unwrap();
+    std::fs::write(fixture.workspace.join("harness.cc"), &source).unwrap();
+    std::fs::write(
+        fixture.workspace.join("harness.c"),
+        "int nobody_promoted_this(void) { return 1; }\n",
+    )
+    .unwrap();
+    fixture
+        .persist_harness_in(TargetLanguage::Cpp, HarnessStatus::Promoted, &source)
+        .await;
+    let runtime = Arc::new(ScriptedRuntime::new());
+    let container = fixture.container(Arc::clone(&runtime) as Arc<dyn RuntimeAdapter>);
+
+    let error = container
+        .corpus_concolic(&fixture.project, "parse_packet")
+        .await
+        .expect_err("the file the build compiles is not the promoted source");
+
+    assert!(
+        matches!(&error, ClassifiedError::Validation(message) if message.contains("C harness")),
+        "the pass must say which harness it can instrument, got: {error}"
+    );
+    assert_eq!(runtime.explore_count(), 0);
 }
 
 /// The driver is written on the host into a workspace every sandbox build

@@ -70,6 +70,9 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- A concolic pass refuses a promoted harness that is not C. The build
+  compiles `harness.c`, so for a promoted C++ harness a `harness.c` left in
+  the workspace was instrumented and run in its place.
 - A concolic pass no longer writes its driver through a link. The driver
   source is written on the host into the target's workspace, which every
   sandbox build can write: a link a build left at the driver's name was

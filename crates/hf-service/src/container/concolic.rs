@@ -289,9 +289,18 @@ impl ServiceContainer {
                  the human approval that promotion records"
             )));
         };
-        // The build compiles `harness.c`; a promoted record whose C source is
-        // absent must be diagnosed here rather than surfacing as "instrumented
-        // build did not complete".
+        // The build compiles `harness.c`, and only a C harness is that file.
+        // A promoted harness in another language lives in a file of its own,
+        // so a `harness.c` found beside it is not what was promoted.
+        if promoted.language != hf_core::target::TargetLanguage::C {
+            return Err(ClassifiedError::Validation(format!(
+                "concolic enrichment instruments a C harness; the promoted harness of \
+                 '{target}' is {}, and a harness.c in its workspace is not that harness",
+                promoted.language.as_str()
+            )));
+        }
+        // A promoted record whose C source is absent must be diagnosed here
+        // rather than surfacing as "instrumented build did not complete".
         let harness_c = workspace.join("harness.c");
         if !is_regular_file(&harness_c) {
             return Err(ClassifiedError::Validation(format!(

@@ -55,7 +55,9 @@ host.
    the harness file in the workspace, which every compile attempt writes
    first, so the file is put back to the promoted record's source before the
    build: a draft left by an attempt that failed is never what is
-   instrumented. The pass writes its driver source into the workspace by
+   instrumented. The build compiles a C harness, so a promoted harness
+   in another language is refused: a `harness.c` beside it is not what was
+   promoted. The pass writes its driver source into the workspace by
    replacing the file, never through a link a sandbox build may have left
    at that name.
 2. **Explore.** Run each selected corpus input under that binary with
