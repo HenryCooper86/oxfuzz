@@ -214,6 +214,28 @@ async fn seed_survival_separates_deep_seeds_from_entry_deaths() {
     assert!((ratio - 0.5).abs() < f64::EPSILON, "{ratio}");
 }
 
+/// The empty baseline input is written into the workspace, which every
+/// sandbox build can write. A link a build left at its name is replaced:
+/// written through, it emptied the file the link named.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_baseline_is_not_written_through_a_link_a_build_left() {
+    let fixture = promoted_afl_harness("parse_link").await;
+    let workspace = hf_service::workspace_dir(&fixture.project, "parse_link");
+    std::fs::write(workspace.join("corpus").join("deep"), b"drives the target").unwrap();
+    let names = fixture.project.join("a-file-of-the-user");
+    std::fs::write(&names, "kept").unwrap();
+    std::os::unix::fs::symlink(&names, workspace.join(".seed-survival-baseline")).unwrap();
+
+    fixture
+        .container
+        .seed_survival(&fixture.project, "parse_link")
+        .await
+        .expect("survival measurement should run");
+
+    assert_eq!(std::fs::read_to_string(&names).unwrap(), "kept");
+}
+
 #[tokio::test]
 async fn seed_survival_on_an_empty_corpus_reports_nothing_measured() {
     let fixture = promoted_afl_harness("parse_empty").await;

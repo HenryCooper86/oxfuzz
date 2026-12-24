@@ -911,8 +911,16 @@ impl ServiceContainer {
             .await?;
         // The empty input is the baseline a seed must beat: a hidden file in
         // the workspace, never a corpus entry, removed after the measurement.
-        let baseline_path = workspace.join(".seed-survival-baseline");
-        std::fs::write(&baseline_path, b"").map_err(|error| {
+        // Every sandbox build can write the workspace, so the file replaces
+        // what holds its name: written in place, a link left there was
+        // followed and the file it named was emptied.
+        let baseline_path = super::workspace_file::replace_workspace_file(
+            &workspace,
+            Path::new(".seed-survival-baseline"),
+            std::io::empty(),
+            None,
+        )
+        .map_err(|error| {
             ClassifiedError::Internal(format!("cannot write the seed-survival baseline: {error}"))
         })?;
         let batch = ShowmapBatch {
