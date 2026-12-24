@@ -512,9 +512,11 @@ mod collection {
     }
 }
 
+#[cfg(all(feature = "proof-carrying", feature = "campaign-trust"))]
+pub(super) use collection::requested;
 #[cfg(feature = "proof-carrying")]
 pub(super) use collection::{
-    configure, prepare, relocate_profiles_to_run_output, requested, stage_input_workspace,
+    configure, prepare, relocate_profiles_to_run_output, stage_input_workspace,
 };
 #[cfg(feature = "proof-carrying")]
 pub(super) const PROFILE_FLAGS: [&str; 3] = collection::FLAGS;

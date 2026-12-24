@@ -12,9 +12,9 @@ use hf_crash::frames::{frame_origin, FrameOrigin, StackFrame};
 use uuid::Uuid;
 
 use super::coverage_cache::{source_function_name, SANDBOX_WORKSPACE_PREFIX};
-use super::function_coverage::{
-    counter_is_positive, requested, FunctionMeasurement, RunFunctionCoverage,
-};
+#[cfg(feature = "proof-carrying")]
+use super::function_coverage::requested;
+use super::function_coverage::{counter_is_positive, FunctionMeasurement, RunFunctionCoverage};
 use super::project_identity::stored_project_matches;
 use super::retained_inputs;
 use super::workspace::{resolve_workspace_directory, workspace_dir};
@@ -184,6 +184,13 @@ fn run_workspace(
 ) -> Option<PathBuf> {
     let selector = super::project_identity::retained_run_target_selector(run, target).ok()?;
     Some(workspace_dir(Path::new(&run.project_root), &selector))
+}
+
+/// Whether the run asked for function profiles. Collecting them is part of
+/// `proof-carrying`; a build without it never asks.
+#[cfg(not(feature = "proof-carrying"))]
+fn requested(_: &FuzzRunConfig) -> bool {
+    false
 }
 
 const NO_INPUT_MANIFEST: &str =
