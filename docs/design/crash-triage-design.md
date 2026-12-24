@@ -164,6 +164,17 @@ per-input timeouts. Sandbox image 0.2.2 patches gdb-command 0.7.8 to drain both 
 pipes while waiting, with bounded capture, and to reap GDB on timeout; otherwise
 a symbolized stack plus process mappings can fill a pipe and falsely time out.
 
+### Which image a scan replays in
+
+A run records the sandbox image it was fuzzed in. CASR and the scan's own
+replays run the run's binary in that image while it is still on the machine:
+the binary was built there, against its libraries, and the configured tag may
+name another image after an update. The image is looked up once per scan. One
+that has been removed is not named, because a sandbox command that cannot
+start is not a replay that found no fault; the scan then runs on the
+configured image, as it does for a run from before the image was recorded.
+Minimization and the confirming replays already ran in the recorded image.
+
 ### Re-triage when replays cannot run
 
 A replay that never started (the run's pinned sandbox image is gone, the daemon

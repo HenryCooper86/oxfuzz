@@ -409,6 +409,13 @@ impl ServiceContainer {
         .built_under(engine)
         .fuzzed_with(run.config.as_ref());
 
+        let run_image = self.present_run_image(&run).await;
+        let scanned = ScannedRun {
+            run_id,
+            target_id,
+            image: run_image.as_deref(),
+        };
+
         // Prefer CASR: it reproduces each crash, classifies exploitability and
         // severity, and clusters/deduplicates -- all in the sandbox. Fall back to
         // the built-in reproduce/classify/dedup path when CASR is unavailable (no
@@ -425,8 +432,7 @@ impl ServiceContainer {
                 &out_dir,
                 &run_binary,
                 engine,
-                run_id,
-                target_id,
+                scanned,
                 run_replay,
             )
             .await?
@@ -444,8 +450,7 @@ impl ServiceContainer {
                             &workspace,
                             &run_binary,
                             (engine, ScanScope::NeedingReplayFlags),
-                            run_id,
-                            target_id,
+                            scanned,
                             run_replay,
                         )
                         .await?;
@@ -469,8 +474,7 @@ impl ServiceContainer {
                     &workspace,
                     &run_binary,
                     (engine, ScanScope::Every),
-                    run_id,
-                    target_id,
+                    scanned,
                     run_replay,
                 )
                 .await?
@@ -1116,6 +1120,33 @@ impl ServiceContainer {
             .map_or(CoverageBuild::Unsupported, CoverageBuild::Recorded)
     }
 
+    /// The sandbox image `run` was fuzzed in, when the run recorded one and
+    /// it is still on this machine.
+    ///
+    /// A scan replays the run's own binary, which was built in that image
+    /// against its libraries; the configured tag may name another image by
+    /// now. An image that has been removed is not named: a sandbox command
+    /// that cannot start is not a replay that found no fault, so the scan
+    /// then runs on the configured image, as it does for a run from before
+    /// the image was recorded.
+    async fn present_run_image(&self, run: &RunRecord) -> Option<String> {
+        let digest = run
+            .sandbox_rev
+            .as_deref()?
+            .strip_prefix(super::EXACT_DOCKER_IMAGE_REV_PREFIX)?;
+        let image =
+            hf_core::runtime::ImmutableImageReference::from_sha256_id(format!("sha256:{digest}"))
+                .ok()?;
+        if self.runtime.image_present(image.reference()).await {
+            return Some(image.reference().to_owned());
+        }
+        tracing::info!(
+            run_id = %run.id,
+            "the sandbox image the run was fuzzed in is no longer here; scanning on the configured image"
+        );
+        None
+    }
+
     /// The stored record of the workspace's active harness revision.
     async fn active_harness_record(&self, workspace: &Path) -> Option<hf_core::harness::Harness> {
         let id = super::harness_workspace::read_current_harness_id(workspace)?;
@@ -1126,21 +1157,10 @@ impl ServiceContainer {
 
     /// Replay a single crash input through the compiled harness in the sandbox
     /// and return the combined stdout+stderr (the sanitizer trace). A forced
-    /// stop or runtime failure is inconclusive and returns `None`.
-    /// Reproduce one input while the caller owns the necessary workspace lease.
-    async fn reproduce_crash_locked(
-        &self,
-        workspace: &Path,
-        binary_host: &Path,
-        input_host_path: &Path,
-        replay: CrashReplay,
-    ) -> Option<String> {
-        self.reproduce_crash_on_image_locked(workspace, binary_host, input_host_path, replay, None)
-            .await
-    }
-
-    /// [`Self::reproduce_crash_locked`] on `image`, a resolved sandbox image,
-    /// or on the runtime's configured image when `None`.
+    /// stop or runtime failure is inconclusive and returns `None`. The replay
+    /// runs on `image`, a resolved sandbox image, or on the runtime's
+    /// configured image when `None`. The caller owns the necessary workspace
+    /// lease.
     async fn reproduce_crash_on_image_locked(
         &self,
         workspace: &Path,
@@ -1341,8 +1361,7 @@ impl ServiceContainer {
         out_dir: &Path,
         binary_host: &Path,
         engine: EngineKind,
-        run_id: Uuid,
-        target_id: Uuid,
+        scanned: ScannedRun<'_>,
         replay: CrashReplay,
     ) -> Result<
         Option<(
@@ -1351,6 +1370,11 @@ impl ServiceContainer {
         )>,
         ClassifiedError,
     > {
+        let ScannedRun {
+            run_id,
+            target_id,
+            image,
+        } = scanned;
         if !casr_replays(engine, replay) {
             return Ok(None);
         }
@@ -1441,6 +1465,7 @@ impl ServiceContainer {
             ptrace: true,
         };
         let sandbox = hf_core::runtime::SandboxOptions {
+            image: image.map(str::to_owned),
             workspace_read_only: true,
             extra_mounts: vec![hf_core::runtime::SandboxMount::writable(
                 casr_host.clone(),
@@ -1568,8 +1593,7 @@ impl ServiceContainer {
         workspace: &Path,
         binary_host: &Path,
         (engine, scope): (EngineKind, ScanScope),
-        run_id: Uuid,
-        target_id: Uuid,
+        scanned: ScannedRun<'_>,
         replay: CrashReplay,
     ) -> Result<
         (
@@ -1583,6 +1607,12 @@ impl ServiceContainer {
         /// Stop reproducing after this many consecutive crashes with no new
         /// stack signature (the distinct-bug set has saturated).
         const SIGNATURE_STAGNATION: usize = 40;
+
+        let ScannedRun {
+            run_id,
+            target_id,
+            image,
+        } = scanned;
 
         let ingested = hf_crash::ingest_for_engine(out_dir, engine, run_id, target_id)?;
         if ingested.is_truncated() {
@@ -1645,7 +1675,13 @@ impl ServiceContainer {
                 break;
             }
             let log = self
-                .reproduce_crash_locked(workspace, binary_host, &crash.input_path, replay)
+                .reproduce_crash_on_image_locked(
+                    workspace,
+                    binary_host,
+                    &crash.input_path,
+                    replay,
+                    image.map(str::to_owned),
+                )
                 .await;
             if self.scan_cancelled() {
                 break;
@@ -3348,6 +3384,16 @@ const COVERAGE_OUTPUT_DIR: &str = "coverage";
 
 /// Where the replay container sees [`COVERAGE_OUTPUT_DIR`].
 const COVERAGE_OUTPUT_MOUNT: &str = "/cov";
+
+/// The run a crash scan replays the evidence of.
+#[derive(Clone, Copy)]
+struct ScannedRun<'a> {
+    run_id: Uuid,
+    target_id: Uuid,
+    /// The image its replays run in ([`ServiceContainer::present_run_image`]),
+    /// or `None` for the configured one.
+    image: Option<&'a str>,
+}
 
 /// How the active harness revision of a workspace is built for coverage.
 enum CoverageBuild {

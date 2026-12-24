@@ -70,6 +70,11 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- A crash scan replays a run's binary in the sandbox image the run was fuzzed
+  in, while that image is still on the machine. CASR and the scan's own
+  replays used whatever the configured tag named at the time of the scan, so
+  after an image update a build made against one set of libraries was judged
+  in another, while minimization and the confirming replays used the run's.
 - The desktop app no longer reads `HF_AUTO_APPROVE` and `HF_GUARDRAILS`, as
   its documentation says. Started from a shell that exported either for the
   CLI, it approved gated actions without its dialogs, in the app, in its

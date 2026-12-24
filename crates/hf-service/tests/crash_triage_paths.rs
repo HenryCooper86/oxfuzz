@@ -110,6 +110,15 @@ async fn triage_fixture_for(
     triage_fixture_with(name, engine, crash_files, None).await
 }
 
+/// [`triage_fixture`] whose run was fuzzed in the sandbox image `digest`.
+async fn triage_fixture_in_image(
+    name: &str,
+    crash_files: &[String],
+    digest: &str,
+) -> TriageFixture {
+    triage_fixture_on(name, EngineKind::LibFuzzer, crash_files, None, Some(digest)).await
+}
+
 /// [`triage_fixture_for`] whose run retained `run_source` as its harness while
 /// the workspace's current harness has since become `workspace_source`.
 async fn triage_fixture_with(
@@ -117,6 +126,18 @@ async fn triage_fixture_with(
     engine: EngineKind,
     crash_files: &[String],
     sources: Option<(&str, &str)>,
+) -> TriageFixture {
+    triage_fixture_on(name, engine, crash_files, sources, None).await
+}
+
+/// [`triage_fixture_with`] whose run recorded the sandbox image `image`, a
+/// SHA-256 digest, as the one it was fuzzed in.
+async fn triage_fixture_on(
+    name: &str,
+    engine: EngineKind,
+    crash_files: &[String],
+    sources: Option<(&str, &str)>,
+    image: Option<&str>,
 ) -> TriageFixture {
     common::install_managed_workspace("oxfuzz_crash_triage_paths");
     let root = tempfile::tempdir().unwrap();
@@ -192,6 +213,12 @@ async fn triage_fixture_with(
     run.ended_at = Some(Utc::now());
     run.evidence_dir = Some(format!("runs/{}/out", run.id));
     run.binary_rev = Some(format!("{:x}", Sha256::digest(RUN_BINARY)));
+    run.sandbox_rev = image.map(|digest| {
+        format!(
+            "{}{digest}",
+            hf_core::runtime::EXACT_DOCKER_IMAGE_REV_PREFIX
+        )
+    });
 
     let workspace = hf_service::workspace_dir(&project, &symbol);
     let input_dir = workspace
@@ -244,6 +271,116 @@ fn casr_out_mount(opts: &SandboxOptions) -> &hf_core::runtime::SandboxMount {
         .iter()
         .find(|mount| !mount.read_only)
         .expect("CASR triage exposes a writable output mount")
+}
+
+/// Records the image of every sandbox command and answers whether an image
+/// is still on the machine.
+struct ImageRecorder {
+    present: std::sync::atomic::AtomicBool,
+    /// Each sandbox command with the image it ran in.
+    commands: std::sync::Mutex<Vec<(Vec<String>, Option<String>)>>,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+impl ImageRecorder {
+    /// The images CASR and the scan's own first replay ran in, and forgets
+    /// the commands seen so far.
+    fn scan_images(&self) -> [Option<String>; 2] {
+        let commands = std::mem::take(&mut *self.commands.lock().unwrap());
+        let image_of = |wanted: &dyn Fn(&[String]) -> bool| {
+            commands
+                .iter()
+                .find(|(cmd, _)| wanted(cmd))
+                .unwrap_or_else(|| panic!("the scan ran it: {commands:?}"))
+                .1
+                .clone()
+        };
+        [
+            image_of(&is_casr),
+            image_of(&|cmd| !is_casr(cmd) && !is_minimize(cmd)),
+        ]
+    }
+}
+
+#[async_trait]
+impl RuntimeAdapter for ImageRecorder {
+    async fn image_present(&self, image: &str) -> bool {
+        self.asked.lock().unwrap().push(image.to_owned());
+        self.present.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn run_command(
+        &self,
+        _cmd: &[String],
+        cwd: &Path,
+        _limits: &ResourceLimits,
+    ) -> Result<CommandResult, ClassifiedError> {
+        Ok(completed(0, "", "", cwd))
+    }
+
+    async fn run_command_opts(
+        &self,
+        cmd: &[String],
+        cwd: &Path,
+        _limits: &ResourceLimits,
+        opts: &SandboxOptions,
+    ) -> Result<CommandResult, ClassifiedError> {
+        self.commands
+            .lock()
+            .unwrap()
+            .push((cmd.to_vec(), opts.image.clone()));
+        Ok(completed(0, "", "", cwd))
+    }
+
+    async fn write_file(&self, _path: &Path, _content: &str) -> Result<(), ClassifiedError> {
+        Ok(())
+    }
+
+    async fn read_file(&self, _path: &Path) -> Result<String, ClassifiedError> {
+        Ok(String::new())
+    }
+}
+
+/// A run records the image it was fuzzed in. CASR and the scan's own replays
+/// ran its binary in whatever the configured tag named at the time of the
+/// scan: after an image update, a build made against one set of libraries
+/// was judged in another.
+#[tokio::test]
+async fn a_scan_replays_in_the_image_the_run_was_fuzzed_in_while_it_is_there() {
+    let digest = "b".repeat(64);
+    let fixture = triage_fixture_in_image("scan-image", &["crash-aaa".to_owned()], &digest).await;
+    let runtime = Arc::new(ImageRecorder {
+        present: std::sync::atomic::AtomicBool::new(true),
+        commands: std::sync::Mutex::default(),
+        asked: std::sync::Mutex::default(),
+    });
+    let container = ServiceContainer::new(Arc::clone(&runtime) as Arc<dyn RuntimeAdapter>, None)
+        .with_store(Arc::clone(&fixture.store));
+    let scan = || {
+        container.triage_run(
+            &fixture.project,
+            &fixture.symbol,
+            fixture.run_id,
+            hf_service::AiPolicy::Off,
+        )
+    };
+
+    scan().await.unwrap();
+
+    let pinned = format!("sha256:{digest}");
+    assert_eq!(
+        runtime.scan_images(),
+        [Some(pinned.clone()), Some(pinned.clone())]
+    );
+    assert!(runtime.asked.lock().unwrap().contains(&pinned));
+
+    // The image has since been removed: the scan runs on the configured one,
+    // not on an image that is not there.
+    runtime
+        .present
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    scan().await.unwrap();
+    assert_eq!(runtime.scan_images(), [None, None]);
 }
 
 // --- Test 1: CASR-clustered triage (the default strategy) ------------------
