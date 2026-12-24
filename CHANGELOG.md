@@ -70,6 +70,17 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- The generated headers and sources of a build are staged without following
+  links. They are copied into a target's workspace, which a sandbox build
+  can write, and into the project by a Build Doctor publication, where a
+  repository can carry a link in its build directory: a link at a file's
+  name, or in place of the build directory, sent the file to whatever the
+  link named on the host. The files are now replaced and a linked directory
+  is refused.
+- A binary-only session does not write a reduced message sequence through a
+  link. The minimizer runs the target with the session's `minimized`
+  directory writable; a target that left a link at the output name had a
+  file of the user's overwritten with the reduced input.
 - A plateau is not reported for a campaign that has stopped executing when
   `plateau_window` is as large as `max_live_samples`: the measurement kept
   from the start of the stretch counted as recent execution.

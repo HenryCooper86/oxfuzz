@@ -356,7 +356,11 @@ Publication writes the normalized database to the project, then publishes the
 build tree's generated inputs from the same staging copy: headers by suffix
 from the database's directory and the database-referenced generated sources
 (the same set `stage_generated_build_inputs` selects, including `/work`-rooted
-entries), at their project-relative layout. A publish failure fails the build
+entries), at their project-relative layout. Each file is written by replacing
+what holds its name, and its directories are opened without following links:
+the build directory of a project is skipped when the project is checked for
+links, so a link committed there would otherwise send a generated file to
+whatever it names on the host. A publish failure fails the build
 rather than leaving a database whose generated includes cannot resolve.
 The shared parser decodes command-form quotes and escapes without executing or
 expanding shell content, following the [JSON Compilation Database format](https://clang.llvm.org/docs/JSONCompilationDatabase.html).
