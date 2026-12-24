@@ -324,6 +324,15 @@ Userspace engines for `harness`, `run`, and `campaign`: `afl++`, `honggfuzz`,
 `libfuzzer`. `syzkaller` fuzzes kernel images through `oxfuzz kernel` or the
 desktop app; the harness and run commands do not accept it.
 
+The latest run of a target, which `triage`, `report`, `sarif`, `defectdojo`,
+`notify`, `repro` and the corpus commands read, is its newest run that ended
+(done, failed or cancelled) and is not a smoke qualification without a crash.
+Compiling a harness again ends with such a smoke run: it has nothing to
+report, so the campaign before it is still the latest run, and `sarif` after
+a rebuild does not export an empty document. A smoke run that kept a crash is
+read like a campaign, and a target that was only ever smoked has its smoke
+run.
+
 ### One-command onboarding (`oxfuzz fuzz`)
 
 ```bash

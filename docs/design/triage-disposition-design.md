@@ -243,6 +243,15 @@ filter includes every unresolved disposition and excludes `Resolved`. Report
 draft presence is not a disposition input and never removes an unresolved
 finding. An explicit all or resolved filter provides retained-history access.
 
+The latest run of a target is its newest terminal run that is not a smoke
+qualification without a crash (`is_clean_qualification`,
+`latest_run_records_for_targets`). A rebuild ends with such a smoke run; read
+as the latest run it emptied the SARIF export, made the campaign's findings
+historical and hid a campaign nobody had triaged. A smoke run that kept a
+crash has findings of its own and counts, and a target with no other run has
+its smoke run. The regression check has a narrower rule of its own, in
+`crash-triage-design.md`.
+
 Latest-run report and DefectDojo requests may carry the run identifier the
 operator selected. The service resolves the target's latest retained run once
 inside the operation and rejects the action when that run differs from the

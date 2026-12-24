@@ -357,6 +357,15 @@ fn resolve_internal_run(
         .map_err(|error| fuzzing_policy_error(&error))
 }
 
+/// Whether `run` is a smoke qualification that kept no crash. A rebuild ends
+/// with one, which is then the newest run of its target and has nothing to
+/// report, triage or export: what the target's findings are is still said by
+/// the campaign before it. A smoke run that kept a crash has findings of its
+/// own and is read like a campaign.
+fn is_clean_qualification(run: &RunRecord) -> bool {
+    run.kind == hf_storage::RunKind::Smoke && run.crash_count.unwrap_or(0) == 0
+}
+
 /// Runs that reached a terminal state may own crash artifacts. Failed and
 /// cancelled campaigns can produce valid partial evidence before stopping.
 fn run_has_crash_evidence(status: RunStatus) -> bool {
@@ -1696,6 +1705,10 @@ impl ServiceContainer {
 
     /// Most recent terminal persisted run in a project, optionally restricted to one
     /// target through `run.config.harness_id -> harness.target_id`.
+    ///
+    /// A smoke qualification that kept no crash is passed over while an
+    /// older run has more to say ([`is_clean_qualification`]): it is the
+    /// answer only for a project or target with no other terminal run.
     async fn latest_run_record(
         &self,
         project: &Path,
@@ -1707,12 +1720,19 @@ impl ServiceContainer {
             return Ok(None);
         };
         let Some(target) = target else {
-            return Ok(store
-                .list_runs(None)
-                .await?
-                .into_iter()
-                .filter(|run| stored_project_matches(Path::new(&run.project_root), project))
-                .find(|run| run_has_crash_evidence(run.status)));
+            let mut clean_qualification = None;
+            for run in store.list_runs(None).await? {
+                if !stored_project_matches(Path::new(&run.project_root), project)
+                    || !run_has_crash_evidence(run.status)
+                {
+                    continue;
+                }
+                if !is_clean_qualification(&run) {
+                    return Ok(Some(run));
+                }
+                clean_qualification.get_or_insert(run);
+            }
+            return Ok(clean_qualification);
         };
         let target_id = match self.resolve_target_id_any_language(project, target).await {
             Ok(id) => id,
@@ -1762,6 +1782,10 @@ impl ServiceContainer {
     }
 
     /// Resolve requested targets together, stopping before unrelated older evidence.
+    ///
+    /// The run of a target is its newest terminal run that is not a smoke
+    /// qualification without a crash, and that qualification only for a
+    /// target with no other ([`is_clean_qualification`]).
     async fn latest_run_records_for_targets(
         &self,
         project: &Path,
@@ -1769,6 +1793,7 @@ impl ServiceContainer {
         newest_first_runs: &[RunRecord],
     ) -> Result<std::collections::HashMap<Uuid, RunRecord>, ClassifiedError> {
         let mut latest = std::collections::HashMap::new();
+        let mut clean_qualifications = std::collections::HashMap::new();
         let Some(store) = self.store.as_ref() else {
             return Ok(latest);
         };
@@ -1782,11 +1807,23 @@ impl ServiceContainer {
             {
                 continue;
             }
-            if let Some(target_id) = self.run_target_id(store, run).await? {
-                if remaining.remove(&target_id) {
-                    latest.insert(target_id, run.clone());
-                }
+            let Some(target_id) = self.run_target_id(store, run).await? else {
+                continue;
+            };
+            if !remaining.contains(&target_id) {
+                continue;
             }
+            if is_clean_qualification(run) {
+                clean_qualifications
+                    .entry(target_id)
+                    .or_insert_with(|| run.clone());
+            } else {
+                remaining.remove(&target_id);
+                latest.insert(target_id, run.clone());
+            }
+        }
+        for (target_id, run) in clean_qualifications {
+            latest.entry(target_id).or_insert(run);
         }
         Ok(latest)
     }

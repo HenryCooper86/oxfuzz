@@ -70,6 +70,15 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- Reports, the SARIF export, the DefectDojo push, alerts, reproduction
+  bundles, `oxfuzz triage` and the corpus commands no longer read the smoke
+  run of a rebuilt harness as the latest run of its target. After compiling a
+  harness again, that clean smoke run was the newest run: `oxfuzz sarif`
+  exported an empty document, which code scanning reads as every finding
+  fixed, a campaign nobody had triaged was no longer refused, and the app
+  showed the campaign's findings as historical with their actions disabled.
+  The latest run is now the newest run that is not a smoke qualification
+  without a crash.
 - Fix verification no longer passes its follow-up fuzzing when AFL++ or
   honggfuzz found an input that hangs on the patched build. Both engines keep
   fuzzing after such an input and exit cleanly, AFL++ saving it under `hangs`
