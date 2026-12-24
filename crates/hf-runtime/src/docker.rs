@@ -776,8 +776,17 @@ impl DockerRuntime {
                 Ok(metadata) if metadata.file_type().is_dir() => {}
                 Ok(_) => return Err(refused("crosses a link or a file")),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    std::fs::create_dir(&directory)
-                        .map_err(|e| ClassifiedError::Sandbox(format!("mkdir: {e}")))?;
+                    match std::fs::create_dir(&directory) {
+                        Ok(()) => {}
+                        // Another write made it since the look above. It is
+                        // accepted only as what this would have made: a
+                        // directory, not a link to one.
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::AlreadyExists
+                                && std::fs::symlink_metadata(&directory)
+                                    .is_ok_and(|metadata| metadata.file_type().is_dir()) => {}
+                        Err(e) => return Err(ClassifiedError::Sandbox(format!("mkdir: {e}"))),
+                    }
                 }
                 Err(error) => {
                     return Err(ClassifiedError::Sandbox(format!(
