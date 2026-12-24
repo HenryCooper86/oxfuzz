@@ -5792,11 +5792,26 @@ struct AutomotiveApprovalMintRouteRequest {
 /// Mint keyed physical-bench approval evidence for one exact replay scope
 /// (the operator flow). The returned evidence feeds `/automotive/replay` as
 /// its `approval` field; replay verification is unchanged.
+///
+/// Refused on a server without a bearer token, as answering an approval
+/// prompt is: such a server cannot tell the operator from any other local
+/// process, and this evidence is an operator's approval.
 #[cfg(feature = "automotive-scapy")]
 async fn automotive_mint_approval(
     State(state): State<AppState>,
     Json(request): Json<AutomotiveApprovalMintRouteRequest>,
 ) -> ApiResult<hf_service::automotive::AutomotiveApprovalEvidence> {
+    if !interactive_approval_enabled(&state) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "physical-bench approval evidence is made only on a server with \
+                        HF_WEB_TOKEN set; an open-access server cannot tell the operator from \
+                        another local process"
+                    .to_owned(),
+            }),
+        ));
+    }
     state
         .container
         .mint_automotive_physical_bench_approval(

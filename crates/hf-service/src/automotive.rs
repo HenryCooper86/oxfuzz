@@ -394,7 +394,8 @@ impl ServiceContainer {
     }
 
     /// Mint keyed approval evidence for one exact physical-bench replay scope
-    /// (the operator flow; see [`AutomotiveApprovalMintRequest`]).
+    /// (the operator flow; see [`AutomotiveApprovalMintRequest`]). The mint
+    /// is written to the policy audit trail.
     ///
     /// # Errors
     /// Returns a validation error when the scope violates the persisted
@@ -462,6 +463,25 @@ impl ServiceContainer {
             &request.approved_by,
             approved_at,
         )?;
+        // The evidence is what lets frames reach real hardware, so who made
+        // it and for what is kept with every other approval. The replay that
+        // uses it is recorded when it is authorized.
+        let approved_by: String = request.approved_by.chars().take(128).collect();
+        self.record_guardrail_decision(hf_storage::GuardrailDecisionRecord {
+            id: Uuid::new_v4().to_string(),
+            decided_at: approved_at,
+            action: "automotive_physical_bench".to_owned(),
+            risk_tier: hf_guardrails::RiskTier::High.as_str().to_owned(),
+            decision: "approved".to_owned(),
+            origin: "automotive_approval_mint".to_owned(),
+            project: None,
+            detail: Some(format!(
+                "approval {approval_id} minted by {approved_by} for interface {} (scope \
+                 {scope_sha256})",
+                request.interface
+            )),
+        })
+        .await;
         Ok(AutomotiveApprovalEvidence {
             approval_id,
             approved_by: request.approved_by,

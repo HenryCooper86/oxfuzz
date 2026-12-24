@@ -1199,7 +1199,7 @@ impl ServiceContainer {
     /// Persist one guardrail decision, then prune the trail to its retention
     /// window. Failures are logged, never propagated: the audit write must not
     /// change the operation's outcome.
-    async fn record_guardrail_decision(&self, record: GuardrailDecisionRecord) {
+    pub(crate) async fn record_guardrail_decision(&self, record: GuardrailDecisionRecord) {
         let Some(store) = self.store.as_ref() else {
             return;
         };

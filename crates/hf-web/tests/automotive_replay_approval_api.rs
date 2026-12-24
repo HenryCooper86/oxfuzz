@@ -247,3 +247,52 @@ async fn a_physical_bench_replay_still_asks_the_servers_own_gate() {
         "the server's gate was not the one asked: {asked:?}"
     );
 }
+
+fn mint_request() -> Value {
+    json!({ "interface": "can0", "plan": plan("physical_bench"), "approved_by": "operator" })
+}
+
+/// Approval evidence for a physical bench is what lets frames reach real
+/// hardware. Who made it, for which interface and scope, is kept in the
+/// policy audit trail with every other approval.
+#[tokio::test]
+async fn a_minted_approval_is_kept_in_the_audit_trail() {
+    let (app, _gate, _directory, _project, container) = app_with(Some(TOKEN)).await;
+    let (status, evidence) = post(&app, "/automotive/approval/mint", mint_request()).await;
+    assert_eq!(status, StatusCode::OK, "{evidence}");
+
+    let decisions = container.policy_decisions(10).await.unwrap();
+    let record = decisions
+        .iter()
+        .find(|decision| decision.origin == "automotive_approval_mint")
+        .unwrap_or_else(|| panic!("the mint left no record: {decisions:?}"));
+    assert_eq!(record.action, "automotive_physical_bench");
+    assert_eq!(record.decision, "approved");
+    let detail = record.detail.as_deref().unwrap_or_default();
+    for part in [
+        evidence["approval_id"].as_str().unwrap(),
+        evidence["scope_sha256"].as_str().unwrap(),
+        "operator",
+        "can0",
+    ] {
+        assert!(detail.contains(part), "{detail} does not name {part}");
+    }
+}
+
+/// A server without a token cannot tell the operator from any other local
+/// process, which is why it answers no approval prompt. It makes no approval
+/// evidence either.
+#[tokio::test]
+async fn an_open_access_server_mints_no_approval() {
+    let (app, _gate, _directory, _project, container) = app_with(None).await;
+    let (status, answer) = post(&app, "/automotive/approval/mint", mint_request()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert!(
+        answer["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("HF_WEB_TOKEN"),
+        "{answer}"
+    );
+    assert!(container.policy_decisions(10).await.unwrap().is_empty());
+}
