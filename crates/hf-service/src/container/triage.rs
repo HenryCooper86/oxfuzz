@@ -4612,4 +4612,23 @@ mod regress_replay_root_tests {
         assert_eq!(first.parent(), Some(parent.as_path()));
         assert_eq!(second.parent(), Some(parent.as_path()));
     }
+
+    /// The replay stages an input under this directory and removes it after.
+    #[cfg(unix)]
+    #[test]
+    fn a_replay_is_not_staged_under_a_link() {
+        let directory = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let run = uuid::Uuid::nil();
+        let triage = directory
+            .path()
+            .join("runs")
+            .join(run.to_string())
+            .join("triage");
+        std::fs::create_dir_all(&triage).unwrap();
+        std::os::unix::fs::symlink(outside.path(), triage.join("regress_replay")).unwrap();
+
+        assert!(super::regress_replay_root(directory.path(), run).is_err());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
 }
