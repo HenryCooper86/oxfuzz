@@ -294,8 +294,13 @@ async fn a_rolled_back_revert_does_not_carry_a_linked_file_into_the_workspace() 
 
     assert!(result.is_err(), "the final verification must fail");
     assert_eq!(std::fs::read_to_string(&names).unwrap(), "private words");
+    // A linked marker was no value of the workspace's, so there is none to
+    // put back: the markers the failed restore wrote do not stay beside the
+    // binary that was put back.
     for marker in ["harness.source", "harness.active"] {
-        let held = std::fs::read_to_string(setup.workspace.join(marker)).unwrap_or_default();
-        assert_ne!(held, "private words", "{marker}");
+        assert!(
+            std::fs::symlink_metadata(setup.workspace.join(marker)).is_err(),
+            "{marker} must not outlive the restore that wrote it"
+        );
     }
 }
