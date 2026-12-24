@@ -1132,6 +1132,82 @@ async fn live_a_fix_behind_an_afl_loop_harness_of_a_leaking_target_is_verified()
 }
 
 /// The real sandbox, and the id of the image it runs.
+/// The fix of the overflow, with a loop of its own: an input that starts
+/// with `H` never returns.
+#[cfg(unix)]
+const BOUNDED_COPY_WITH_A_LOOP_PATCH: &str = "--- a/parser.c\n\
++++ b/parser.c\n\
+@@ -7,5 +7,6 @@\n\
+\x20  memset(kept, 1, 64);\n\
+\x20  kept = 0;\n\
+-  if (len > 0 && data[0] == 'X') memcpy(out, data, (unsigned long)len);\n\
++  if (len > 0 && len <= 8 && data[0] == 'X') memcpy(out, data, (unsigned long)len);\n\
++  while (len > 0 && data[0] == 'H') kept = 0;\n\
+\x20  return out == small;\n\
+\x20}\n";
+
+/// A change that fixes the crash and makes another input hang, verified
+/// against the real sandbox with honggfuzz. Both replays of the reproducer
+/// and the corpus replays are clean. honggfuzz finds the hanging input in
+/// the follow-up, stops it at the per-input timeout, counts it, saves no
+/// file and exits 0: the stage read as clean and the change ended verified.
+/// The count in honggfuzz's own summary now keeps the stage from passing.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires a local Docker daemon and the pinned sandbox image"]
+async fn live_a_fix_that_makes_another_input_hang_is_not_verified() {
+    let (runtime, image_sha256) = live_runtime().await;
+    let mut evidence = Evidence {
+        engine: EngineKind::Honggfuzz,
+        harness_source: ENTRY_POINT_HARNESS.to_owned(),
+        compiler: "hfuzz-clang",
+        build_args: ["-g", "-O0", "-fsanitize=address"]
+            .map(str::to_owned)
+            .to_vec(),
+        project_source: LEAKING_PARSER.as_bytes().to_vec(),
+        original_binary: Vec::new(),
+        reproducer: vec![b'X'; 64],
+        sandbox_image_sha256: image_sha256,
+        stdin_input: false,
+        minimized_from: None,
+        run_extra_args: Vec::new(),
+    };
+    live_build(&runtime, &mut evidence).await;
+
+    let (container, _project, run_id, finding_id) = fixture_of(&evidence, runtime).await;
+    // Long enough for honggfuzz to stop one input at the 30 s timeout of a
+    // verification replay.
+    let terminal = verify_patch(
+        &container,
+        (run_id, finding_id),
+        BOUNDED_COPY_WITH_A_LOOP_PATCH,
+        (45, std::time::Duration::from_secs(600)),
+    )
+    .await;
+    let stages = terminal
+        .verification
+        .clone()
+        .expect("terminal sandbox evidence");
+    assert_eq!(
+        stages.original_replay.detail_code, "original_reproduced",
+        "{terminal:?}"
+    );
+    assert_eq!(
+        stages.patched_replay.detail_code, "patched_replay_clean",
+        "{terminal:?}"
+    );
+    assert_eq!(stages.regression.failures, 0, "{terminal:?}");
+    assert_eq!(
+        stages.follow_up_fuzz.detail_code, "follow_up_hung",
+        "{terminal:?}"
+    );
+    assert_eq!(
+        terminal.status,
+        RemediationOperationStatus::Inconclusive,
+        "{terminal:?}"
+    );
+}
+
 #[cfg(unix)]
 async fn live_runtime() -> (Arc<hf_runtime::docker::DockerRuntime>, String) {
     let runtime = Arc::new(hf_runtime::docker::DockerRuntime::new(

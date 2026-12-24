@@ -1553,19 +1553,25 @@ async fn stage_follow_up_fuzz(
                 // afl-fuzz keeps fuzzing after a finding and saves it; its own
                 // failing status means it did not fuzz.
                 FollowUpFindings::AflCrashDirectory => {
-                    let saved = saved_afl_crashes(
-                        &context
-                            .follow_up_dir
-                            .join(FOLLOW_UP_OUTPUT)
-                            .join(AFL_FOLLOW_UP_INSTANCE)
-                            .join("crashes"),
-                    );
-                    saved_findings_verdict(saved, outcome)
+                    let instance = context
+                        .follow_up_dir
+                        .join(FOLLOW_UP_OUTPUT)
+                        .join(AFL_FOLLOW_UP_INSTANCE);
+                    saved_findings_verdict(
+                        saved_afl_inputs(&instance.join("crashes")),
+                        saved_afl_inputs(&instance.join("hangs"))
+                            .and_then(|hangs| u64::try_from(hangs).ok()),
+                        outcome,
+                    )
                 }
-                FollowUpFindings::SavedCrashes(engine) => saved_findings_verdict(
-                    saved_engine_crashes(engine, &context.follow_up_dir.join(FOLLOW_UP_OUTPUT)),
-                    outcome,
-                ),
+                FollowUpFindings::SavedCrashes(engine) => {
+                    let out = context.follow_up_dir.join(FOLLOW_UP_OUTPUT);
+                    saved_findings_verdict(
+                        saved_engine_crashes(engine, &out),
+                        honggfuzz_hangs(&result, &out),
+                        outcome,
+                    )
+                }
             }
         }
         Err(error) => {
@@ -1579,8 +1585,16 @@ async fn stage_follow_up_fuzz(
 /// saved finding of a run that ended on its own fails the stage; a pass also
 /// needs the engine's own clean exit, because a failing status means it did
 /// not fuzz. A run the deadline or the sandbox ended proves nothing.
+///
+/// `hung` is the engine's count of inputs that ran past the per-input
+/// timeout. Such a run exits cleanly and saves no crash, and the patched
+/// build is not proven by it; nothing says the change caused the hang
+/// either, so the stage is inconclusive, as it is for a libFuzzer follow-up
+/// a hanging input keeps from finishing. A run that gave no count did not
+/// say it ran every input to its end.
 fn saved_findings_verdict(
     saved: Option<usize>,
+    hung: Option<u64>,
     outcome: ReplayOutcome,
 ) -> VerificationStageEvidence {
     match (saved, outcome) {
@@ -1588,9 +1602,30 @@ fn saved_findings_verdict(
             inconclusive("follow_up_inconclusive", 1)
         }
         (Some(count), _) if count > 0 => failed("follow_up_crashed", 1, 1),
-        (Some(_), ReplayOutcome::Clean) => passed("follow_up_clean", 1),
+        (Some(_), ReplayOutcome::Clean) => match hung {
+            Some(0) => passed("follow_up_clean", 1),
+            Some(_) => inconclusive("follow_up_hung", 1),
+            None => inconclusive("follow_up_inconclusive", 1),
+        },
         _ => inconclusive("follow_up_inconclusive", 1),
     }
+}
+
+/// How many inputs a honggfuzz follow-up stopped at the per-input timeout:
+/// the count in the summary at the end of its log, and the one in the last
+/// row of its statistics, which stands when the log was cut before its end.
+/// The larger of the two, and `None` when the run left neither.
+fn honggfuzz_hangs(result: &CommandResult, out: &Path) -> Option<u64> {
+    let summary = hf_engine::honggfuzz::summary_timeouts(&result.stderr)
+        .or_else(|| hf_engine::honggfuzz::summary_timeouts(&result.stdout));
+    let statistics = match hf_engine::honggfuzz::read_stats(out) {
+        Ok(stats) => stats.and_then(|stats| stats.stats.hangs),
+        Err(error) => {
+            tracing::warn!(path = %out.display(), %error, "follow-up statistics unreadable");
+            None
+        }
+    };
+    summary.max(statistics)
 }
 
 /// The follow-up stage's fresh corpus directory, under its working directory.
@@ -1795,11 +1830,12 @@ fn saved_engine_crashes(engine: hf_core::engine::EngineKind, out: &Path) -> Opti
     }
 }
 
-/// Findings afl-fuzz saved in `crashes`: its `id:...` files, not its README.
-/// `None` when the directory cannot be read: afl-fuzz creates it when it
-/// starts fuzzing, so a run without it did not fuzz.
-fn saved_afl_crashes(crashes: &Path) -> Option<usize> {
-    match std::fs::read_dir(crashes) {
+/// Inputs afl-fuzz saved in `directory`, its `crashes` or its `hangs`: the
+/// `id:...` files, not its README. `None` when the directory cannot be read:
+/// afl-fuzz creates both when it starts fuzzing, so a run without one did
+/// not fuzz.
+fn saved_afl_inputs(directory: &Path) -> Option<usize> {
+    match std::fs::read_dir(directory) {
         Ok(entries) => Some(
             entries
                 .flatten()
@@ -1807,7 +1843,7 @@ fn saved_afl_crashes(crashes: &Path) -> Option<usize> {
                 .count(),
         ),
         Err(error) => {
-            tracing::warn!(path = %crashes.display(), %error, "follow-up crash directory unreadable");
+            tracing::warn!(path = %directory.display(), %error, "follow-up output directory unreadable");
             None
         }
     }
@@ -1959,20 +1995,20 @@ mod replay_outcome_tests {
     fn a_follow_up_the_sandbox_ended_does_not_count_its_saved_findings() {
         let sandbox = ReplayOutcome::Unproven(Unproven::SandboxFailure);
         assert_eq!(
-            saved_findings_verdict(Some(1), sandbox).status,
+            saved_findings_verdict(Some(1), Some(0), sandbox).status,
             VerificationStageStatus::Inconclusive
         );
         let unattributed = ReplayOutcome::Unproven(Unproven::Unattributed);
         assert_eq!(
-            saved_findings_verdict(Some(1), unattributed).status,
+            saved_findings_verdict(Some(1), Some(0), unattributed).status,
             VerificationStageStatus::Failed
         );
         assert_eq!(
-            saved_findings_verdict(Some(0), unattributed).status,
+            saved_findings_verdict(Some(0), Some(0), unattributed).status,
             VerificationStageStatus::Inconclusive
         );
         assert_eq!(
-            saved_findings_verdict(Some(0), ReplayOutcome::Clean).status,
+            saved_findings_verdict(Some(0), Some(0), ReplayOutcome::Clean).status,
             VerificationStageStatus::Passed
         );
     }
@@ -2484,9 +2520,61 @@ mod follow_up_tests {
     fn only_saved_afl_findings_count_as_crashes() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("README.txt"), "").unwrap();
-        assert_eq!(saved_afl_crashes(directory.path()), Some(0));
+        assert_eq!(saved_afl_inputs(directory.path()), Some(0));
         std::fs::write(directory.path().join("id:000000,sig:06,src:000001"), "x").unwrap();
-        assert_eq!(saved_afl_crashes(directory.path()), Some(1));
+        assert_eq!(saved_afl_inputs(directory.path()), Some(1));
+    }
+
+    /// AFL++ and honggfuzz keep fuzzing after an input that ran past the
+    /// per-input timeout and exit cleanly: afl-fuzz saves it under `hangs`,
+    /// honggfuzz only counts it (measured 2026-12-24, fuzz-sandbox 0.2.4). A
+    /// patched build that hangs is not proven, and nothing says the change
+    /// caused the hang, so the stage neither passes nor rejects.
+    #[test]
+    fn a_follow_up_that_recorded_a_hang_does_not_pass() {
+        let verdict = saved_findings_verdict(Some(0), Some(1), ReplayOutcome::Clean);
+        assert_eq!(verdict.status, VerificationStageStatus::Inconclusive);
+        assert_eq!(verdict.detail_code, "follow_up_hung");
+        // A saved crash still rejects the change, whatever else was seen.
+        let verdict = saved_findings_verdict(Some(1), Some(1), ReplayOutcome::Clean);
+        assert_eq!(verdict.status, VerificationStageStatus::Failed);
+        assert_eq!(verdict.detail_code, "follow_up_crashed");
+        // Without the engine's own count the run did not say it finished
+        // every input.
+        let verdict = saved_findings_verdict(Some(0), None, ReplayOutcome::Clean);
+        assert_eq!(verdict.status, VerificationStageStatus::Inconclusive);
+        assert_eq!(verdict.detail_code, "follow_up_inconclusive");
+        let verdict = saved_findings_verdict(Some(0), Some(0), ReplayOutcome::Clean);
+        assert_eq!(verdict.status, VerificationStageStatus::Passed);
+    }
+
+    #[test]
+    fn honggfuzz_hangs_are_read_from_its_summary_or_its_statistics() {
+        let out = tempfile::tempdir().unwrap();
+        let summary = |timeouts: u64| {
+            format!("Summary iterations:20 time:13 speed:1 crashes_count:0 timeout_count:{timeouts} new_units_added:1\n")
+        };
+        let result = |stderr: &str| CommandResult {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+            workspace: PathBuf::from("/work"),
+            termination: CommandTermination::Completed,
+        };
+        // Neither the summary nor a statistics row: the run did not say.
+        assert_eq!(honggfuzz_hangs(&result(""), out.path()), None);
+        assert_eq!(honggfuzz_hangs(&result(&summary(0)), out.path()), Some(0));
+        assert_eq!(honggfuzz_hangs(&result(&summary(6)), out.path()), Some(6));
+        // The statistics count stands when the log was cut before its end.
+        std::fs::write(
+            out.path().join(hf_core::engine::HONGGFUZZ_STATS_FILE),
+            "# unix_time, last_cov_update, total_exec, exec_per_sec, crashes, unique_crashes, hangs, edge_cov, block_cov\n\
+             1798092465, 1798092465, 20, 1, 0, 0, 5, 3, 0\n",
+        )
+        .unwrap();
+        assert_eq!(honggfuzz_hangs(&result(""), out.path()), Some(5));
+        assert_eq!(honggfuzz_hangs(&result(&summary(0)), out.path()), Some(5));
+        assert_eq!(honggfuzz_hangs(&result(&summary(6)), out.path()), Some(6));
     }
 
     /// afl-fuzz creates its crash directory when it starts fuzzing. Without
@@ -2494,9 +2582,9 @@ mod follow_up_tests {
     #[test]
     fn a_follow_up_without_an_afl_crash_directory_is_not_clean() {
         let directory = tempfile::tempdir().unwrap();
-        let missing = saved_afl_crashes(&directory.path().join("missing"));
+        let missing = saved_afl_inputs(&directory.path().join("missing"));
         assert_eq!(missing, None);
-        let verdict = saved_findings_verdict(missing, ReplayOutcome::Clean);
+        let verdict = saved_findings_verdict(missing, Some(0), ReplayOutcome::Clean);
         assert_eq!(verdict.status, VerificationStageStatus::Inconclusive);
     }
 }

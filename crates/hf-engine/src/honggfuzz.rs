@@ -293,6 +293,24 @@ pub const LOOP_REPLAY_NOT_RUN_EXIT: i32 = 125;
 pub const LOOP_REPLAY_SIGNAL_NOTE: &str =
     "honggfuzz recorded a crash without a sanitizer report (deadly signal); its report follows";
 
+/// How many inputs honggfuzz stopped at the per-input timeout, from the
+/// summary it prints as the last line of its log (`Summary iterations:...
+/// timeout_count:N ...`). `None` for a log without that line.
+///
+/// honggfuzz kills such an input, counts it, saves no file and writes no
+/// report, and still exits 0: the count is all that tells a run that hung
+/// from a clean one (measured 2026-12-24, fuzz-sandbox 0.2.4, honggfuzz 2.6).
+#[must_use]
+pub fn summary_timeouts(log: &str) -> Option<u64> {
+    log.lines()
+        .rev()
+        .find_map(|line| line.trim_start().strip_prefix("Summary "))?
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("timeout_count:"))?
+        .parse()
+        .ok()
+}
+
 /// The exit status of [`build_loop_replay_command`] when honggfuzz stopped the
 /// input at the per-input timeout and recorded no crash. The replay then
 /// shows neither a crash nor a clean run: honggfuzz kills such an input,
@@ -371,8 +389,8 @@ pub struct Honggfuzz;
 #[cfg(test)]
 mod replay_args_tests {
     use super::{
-        build_loop_replay_command, build_replay_args, replay_iterations, LOOP_REPLAY_NOT_RUN_EXIT,
-        LOOP_REPLAY_TIMED_OUT_EXIT,
+        build_loop_replay_command, build_replay_args, replay_iterations, summary_timeouts,
+        LOOP_REPLAY_NOT_RUN_EXIT, LOOP_REPLAY_TIMED_OUT_EXIT,
     };
 
     #[test]
@@ -403,6 +421,30 @@ mod replay_args_tests {
             args[at + 1].clone()
         };
         assert_eq!(timeout(&args), "5", "no recorded timeout keeps the default");
+    }
+
+    /// The summary honggfuzz 2.6 printed for a run of a target that spins on
+    /// one input (measured 2026-12-24, fuzz-sandbox 0.2.4): it exits 0 and
+    /// saves no file for such an input.
+    #[test]
+    fn the_summary_says_how_many_inputs_ran_past_the_timeout() {
+        let hung = "Summary iterations:20 time:13 speed:1 crashes_count:0 timeout_count:6 \
+                    new_units_added:13 slowest_unit_ms:2105 guard_nb:6 \
+                    branch_coverage_percent:50 peak_rss_mb:6";
+        assert_eq!(summary_timeouts(hung), Some(6));
+        let log = format!(
+            "Launching verifier for HASH\n{}\n",
+            hung.replace(":6 new", ":0 new")
+        );
+        assert_eq!(summary_timeouts(&log), Some(0));
+        // A log without the summary does not say, and a target's own output
+        // is not the summary.
+        assert_eq!(summary_timeouts(""), None);
+        assert_eq!(summary_timeouts("timeout_count:3"), None);
+        assert_eq!(
+            summary_timeouts("Summary iterations:1 timeout_count:x"),
+            None
+        );
     }
 
     #[test]

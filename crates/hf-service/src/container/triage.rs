@@ -1208,7 +1208,8 @@ impl ServiceContainer {
 
     /// Replay one input under honggfuzz, whose input buffer is what exposes a
     /// short over-read. Returns the fault report, an empty string when no
-    /// fault was reported, or `None` when the replay did not complete.
+    /// fault was reported, or `None` when the replay did not complete, which
+    /// includes an input honggfuzz stopped at the per-input timeout.
     async fn replay_through_honggfuzz_locked(
         &self,
         workspace: &Path,
@@ -1272,10 +1273,13 @@ impl ServiceContainer {
             )],
             ..hf_core::runtime::SandboxOptions::default()
         };
-        match self.scan_command(&cmd, workspace, &limits, &sandbox).await {
+        let log = match self.scan_command(&cmd, workspace, &limits, &sandbox).await {
             Ok(result)
                 if result.termination == hf_core::runtime::CommandTermination::Completed
-                    && result.exit_code == 0 => {}
+                    && result.exit_code == 0 =>
+            {
+                result.stderr
+            }
             Ok(result) => {
                 tracing::warn!(
                     termination = ?result.termination,
@@ -1288,7 +1292,7 @@ impl ServiceContainer {
                 tracing::warn!("honggfuzz replay failed: {error}");
                 return Ok(None);
             }
-        }
+        };
         // The replay could write anything into its output directory, so the
         // report is opened there without following a link and only as a
         // regular file, then read up to the sanitizer report cap.
@@ -1298,6 +1302,13 @@ impl ServiceContainer {
         ) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // honggfuzz stops an input at the per-input timeout, counts
+                // it and writes no report, and exits 0 as for a clean
+                // replay. Such an input was not run to its end.
+                if hf_engine::honggfuzz::summary_timeouts(&log).is_some_and(|count| count > 0) {
+                    tracing::warn!("honggfuzz stopped the input at the per-input timeout");
+                    return Ok(None);
+                }
                 return Ok(Some(String::new()));
             }
             Err(error) => return Err(error),

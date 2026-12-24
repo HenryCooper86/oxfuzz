@@ -70,6 +70,14 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- Fix verification no longer passes its follow-up fuzzing when AFL++ or
+  honggfuzz found an input that hangs on the patched build. Both engines keep
+  fuzzing after such an input and exit cleanly, AFL++ saving it under `hangs`
+  and honggfuzz only counting it, so the step read as clean and the change
+  could end verified. The step is now inconclusive (`follow_up_hung`).
+- A regression check through honggfuzz no longer reads an input that
+  honggfuzz stopped at the per-input timeout as a clean replay. It is
+  reported as a replay that did not complete.
 - `oxfuzz regress` and the app's regression check replay the stored crashes
   after a rebuild. The check read the crashes of the newest run, which after
   the rebuild is the smoke run that qualified the new build and saved none,

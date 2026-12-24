@@ -241,7 +241,10 @@ that count when no crash was recorded and exits 124 with a line that says so.
 The scan and the regression check treat it as a replay that did not complete,
 a bisection skips the commit, and fix verification ends the stage as a
 timeout, so a patch that turns the crash into a hang does not pass the
-patched replay.
+patched replay. The regression check of a build under honggfuzz that does not
+own its loop runs honggfuzz itself and reads the same count from the log
+(`hf_engine::honggfuzz::summary_timeouts`): without a report and with an
+input stopped at the timeout, the replay did not complete.
 
 A project's harness may carry both loops behind the preprocessor. The engine
 the binary was built under decides which one it runs

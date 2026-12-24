@@ -2094,12 +2094,21 @@ async fn casr_replays_a_persistent_harness_with_the_environment_of_a_plain_repla
     );
 }
 
+/// The last line of honggfuzz 2.6's log for a replay that ran its input to
+/// the end (measured 2026-12-24, fuzz-sandbox 0.2.4).
+const HONGGFUZZ_CLEAN_SUMMARY: &str = "Summary iterations:2 time:1 speed:2 crashes_count:0 \
+     timeout_count:0 new_units_added:0 slowest_unit_ms:3 guard_nb:6 branch_coverage_percent:33 \
+     peak_rss_mb:6\n";
+
 /// How a fake honggfuzz replay ends.
 #[derive(Clone, Copy)]
 enum HonggfuzzReplay {
     Faults,
     Clean,
     Fails,
+    /// honggfuzz stopped the input at the per-input timeout: it exits 0,
+    /// writes no report and counts the input in the summary of its log.
+    TimesOut,
     /// The replay leaves its report path as a link to a host file that holds
     /// a fault report.
     LinksReport,
@@ -2148,7 +2157,13 @@ impl RuntimeAdapter for HonggfuzzReplayRuntime {
         }
         match self.0 {
             HonggfuzzReplay::Fails => Ok(completed(1, "", "honggfuzz could not start", cwd)),
-            HonggfuzzReplay::Clean => Ok(completed(0, "", "", cwd)),
+            HonggfuzzReplay::Clean => Ok(completed(0, "", HONGGFUZZ_CLEAN_SUMMARY, cwd)),
+            HonggfuzzReplay::TimesOut => Ok(completed(
+                0,
+                "",
+                &HONGGFUZZ_CLEAN_SUMMARY.replace("timeout_count:0", "timeout_count:1"),
+                cwd,
+            )),
             HonggfuzzReplay::Faults => {
                 let at = cmd.iter().position(|arg| arg == "--report").unwrap();
                 let report = cmd[at + 1].strip_prefix("/work/").unwrap();
@@ -2205,6 +2220,21 @@ async fn a_honggfuzz_replay_without_a_report_is_clean() {
     let result = regress_honggfuzz(HonggfuzzReplay::Clean).await;
     assert!(result.verified);
     assert!(!result.still_crashes);
+}
+
+/// honggfuzz kills an input that runs past the per-input timeout, counts it
+/// and writes no report, and exits 0 as for a clean replay. A build that
+/// turned the crash into a hang must not read as one that no longer crashes.
+#[tokio::test]
+async fn a_honggfuzz_replay_stopped_at_the_timeout_is_not_a_clean_replay() {
+    let result = regress_honggfuzz(HonggfuzzReplay::TimesOut).await;
+    assert!(!result.still_crashes, "{}", result.summary);
+    assert!(!result.verified, "{}", result.summary);
+    assert!(
+        result.summary.contains("did not complete"),
+        "{}",
+        result.summary
+    );
 }
 
 #[tokio::test]
