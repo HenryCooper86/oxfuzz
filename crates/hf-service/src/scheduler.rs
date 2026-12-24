@@ -2122,11 +2122,10 @@ impl FuzzCampaignDispatcher {
                 // The run was stopped, and what it fuzzed until then is
                 // spent. Uncharged, the next fire had the whole allowance
                 // again and picked the same target, so a schedule cancelled
-                // every time never reached its budget. A fire stopped before
-                // it fuzzed anything spent nothing and keeps its target.
-                if outcome.iterations > 0 {
-                    self.record_failed_fire(&params.schedule_id, outcome.iterations, elapsed);
-                }
+                // every time never reached its budget. A campaign that
+                // returns cancelled has run at least one iteration: the stop
+                // is seen in the result of a fuzzing run.
+                self.record_failed_fire(&params.schedule_id, outcome.iterations, elapsed);
                 Ok(DispatchResult {
                     success: false,
                     skipped: false,
