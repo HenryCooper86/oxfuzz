@@ -111,6 +111,28 @@ pub fn list_report_drafts() -> Result<Vec<ReportDraft>, ClassifiedError> {
     Ok(drafts)
 }
 
+/// The drafts of `project`, and those no project owns, newest first.
+///
+/// A view of one project shows these: its own reports, and the manually
+/// authored drafts with no owner, which belong to no other project either.
+/// The saved owner is compared as a directory, so another spelling of the
+/// same project root is the same project.
+///
+/// # Errors
+/// As [`list_report_drafts`].
+pub fn list_project_report_drafts(
+    project: &std::path::Path,
+) -> Result<Vec<ReportDraft>, ClassifiedError> {
+    let project = crate::container::project_lookup_identity(project);
+    let mut drafts = list_report_drafts()?;
+    drafts.retain(|draft| {
+        draft.project.is_empty()
+            || crate::container::project_lookup_identity(std::path::Path::new(&draft.project))
+                == project
+    });
+    Ok(drafts)
+}
+
 /// Save a new or existing Markdown report draft.
 ///
 /// # Errors

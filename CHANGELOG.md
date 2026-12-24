@@ -70,6 +70,10 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- The Dashboard lists the report drafts of the open project, and the drafts
+  no project owns. It listed those of every project, opened the newest of
+  them in its editor, and counted them all as this project's reports awaiting
+  review. The Reports view still lists every project's.
 - The REST server lists only the report drafts of projects under its approved
   roots, and drafts no project owns. It returned every draft on the machine
   with the owner redacted, text and all.

@@ -3815,11 +3815,18 @@ async fn defectdojo_stop(State(_): State<AppState>) -> ApiResult<hf_service::Def
 /// whole text of the report, so the drafts of every other project on the
 /// machine are left out, as a list keyed by project leaves out other
 /// projects' records.
-async fn list_report_drafts(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
-    let mut reports = state
-        .container
-        .list_report_drafts()
-        .map_err(classified_api_error)?;
+///
+/// With `project`, an approved project, the list is that project's drafts
+/// and the unowned ones: what a view of one project shows.
+async fn list_report_drafts(
+    State(state): State<AppState>,
+    Query(query): Query<ReportListQuery>,
+) -> ApiResult<serde_json::Value> {
+    let mut reports = match approved_optional_project(&state, query.project.as_ref())? {
+        Some(project) => state.container.list_project_report_drafts(&project),
+        None => state.container.list_report_drafts(),
+    }
+    .map_err(classified_api_error)?;
     reports.retain(|draft| {
         draft.project.is_empty()
             || state
@@ -3828,6 +3835,13 @@ async fn list_report_drafts(State(state): State<AppState>) -> ApiResult<serde_js
                 .is_ok()
     });
     Ok(Json(public_value(reports)?))
+}
+
+#[derive(Debug, Deserialize)]
+struct ReportListQuery {
+    /// Limit the list to this project's drafts and the unowned ones.
+    #[serde(default)]
+    project: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

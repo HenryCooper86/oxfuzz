@@ -1314,15 +1314,20 @@ pub async fn push_report_to_defectdojo(
         .map_err(|e| e.to_string())
 }
 
-/// Saved editable report drafts.
+/// Saved editable report drafts: those of `project` and the unowned ones
+/// when a project is named, every draft otherwise.
 #[tauri::command]
 pub fn list_report_drafts(
     state: tauri::State<'_, crate::state::AppState>,
+    project: Option<String>,
 ) -> Result<Vec<hf_service::ReportDraft>, String> {
-    state
-        .container
-        .list_report_drafts()
-        .map_err(|e| e.to_string())
+    match project.as_deref().filter(|project| !project.is_empty()) {
+        Some(project) => state
+            .container
+            .list_project_report_drafts(std::path::Path::new(project)),
+        None => state.container.list_report_drafts(),
+    }
+    .map_err(|e| e.to_string())
 }
 
 /// Save or update one editable report draft.

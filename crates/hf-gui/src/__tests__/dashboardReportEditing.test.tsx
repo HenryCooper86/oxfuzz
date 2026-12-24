@@ -89,6 +89,13 @@ async function edit(label: string, value: string) {
   });
 }
 
+it("asks for the reports of the active project, not for those of every project", async () => {
+  await mount();
+  const listed = runtime.invoke.mock.calls.filter(([command]) => command === "list_report_drafts");
+  expect(listed.length).toBeGreaterThan(0);
+  for (const [, args] of listed) expect(args).toEqual({ project: ACTIVE });
+});
+
 it("preserves a redacted report's saved owner across repeated content edits in another project", async () => {
   await mount();
   for (const title of ["First edit", "Second edit"]) {

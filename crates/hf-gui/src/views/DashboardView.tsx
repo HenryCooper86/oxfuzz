@@ -219,9 +219,15 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
     }
   }, [activeProject, args, target, toast, t]);
 
+  // The workbench is one project's: its report list, the report it opens
+  // first and its count of reports awaiting review are that project's (and
+  // the drafts no project owns). The Reports view lists every project's.
   const reloadReports = useCallback(async () => {
     try {
-      const next = await getTransport().invoke<ReportDraft[]>("list_report_drafts");
+      const next = await getTransport().invoke<ReportDraft[]>(
+        "list_report_drafts",
+        activeProject ? { project: activeProject } : undefined,
+      );
       setReports(next);
       return next;
     } catch (e) {
@@ -229,7 +235,7 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
       toast({ title: t("dashboard.failedLoadReports"), description: String(e), variant: "error" });
       return [];
     }
-  }, [toast, t]);
+  }, [activeProject, toast, t]);
 
   const reload = useCallback(async () => {
     if (!activeProject) return;

@@ -892,3 +892,55 @@ async fn a_report_of_a_project_the_server_does_not_approve_cannot_be_deleted() {
     let (status, body) = delete(Uuid::new_v4().to_string()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+/// A list asked for one project is that project's drafts and the unowned
+/// ones; the project named has to be one this server approves.
+#[tokio::test]
+async fn the_report_list_of_a_project_is_limited_to_it() {
+    let _env = &*ENV;
+    let fixture = hf_service::test_support::change_aware_fixture()
+        .await
+        .expect("store-backed fixture");
+    let second = tempfile::tempdir().unwrap();
+    let second_root = second.path().canonicalize().unwrap();
+    let container = fixture.container();
+    let save = |title: &str, project: &str| {
+        container
+            .save_report_draft(None, title, project, None, "Draft", "# body")
+            .expect("save draft")
+            .id
+    };
+    let own = save("Own campaign", &fixture.project_root().to_string_lossy());
+    let other = save("Other approved campaign", &second_root.to_string_lossy());
+    let unowned = save("Unowned note", "");
+    // Both projects are approved: only the one asked for is listed.
+    let app = hf_web::build_with_state_and_security(
+        hf_web::router::AppState::new(fixture.container()),
+        hf_web::WebSecurityConfig::new(
+            None,
+            true,
+            Vec::new(),
+            vec![fixture.project_root().to_path_buf(), second_root.clone()],
+        )
+        .unwrap(),
+    );
+    // Temporary directory paths hold nothing a query string has to escape.
+    let query = |project: &std::path::Path| format!("/reports?project={}", project.display());
+
+    let (status, listed) = report_request(&app, "GET", &query(fixture.project_root()), None).await;
+
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let ids: Vec<&str> = listed
+        .as_array()
+        .expect("a list of drafts")
+        .iter()
+        .filter_map(|draft| draft["id"].as_str())
+        .collect();
+    assert!(ids.contains(&own.as_str()), "{ids:?}");
+    assert!(ids.contains(&unowned.as_str()), "{ids:?}");
+    assert!(!ids.contains(&other.as_str()), "{ids:?}");
+
+    let outside = tempfile::tempdir().unwrap();
+    let (status, error) = report_request(&app, "GET", &query(outside.path()), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+}
