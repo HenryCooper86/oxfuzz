@@ -207,12 +207,20 @@ toolchain and the public fuzzing package at the version the sandbox image pins:
 `python3 -I harness.py`, `javac` and the Jazzer launcher, the Jazzer.js
 launcher the harness starts, and a cargo-fuzz crate. It names what the reader
 supplies (the project checkout and its dependencies) and never a compiler line
-the language does not use.
+the language does not use. The Python, Java, JavaScript and Rust run lines
+carry the settings of the service's replay, as the C and C++ one does:
+Atheris, Jazzer and Jazzer.js hand their arguments to the libFuzzer inside
+them, and the service's launchers pass the flags on. For these three engines
+that is the allocation limit of an out-of-memory finding; the service sets no
+variable for their replays. The line states what the service runs. It does not make an out-of-memory finding of Atheris
+show: libFuzzer has no allocation hook without a sanitizer runtime, and a
+replay of a 1100 MiB allocation exits 0 with `-malloc_limit_mb` as without it
+(measured 2026-12-24, fuzz-sandbox 0.2.4).
 
 A harness that owns its honggfuzz loop cannot be started by itself: it stops
 in `HonggfuzzFetchData` with exit 1 before it reads an argument or standard
 input (measured 2026-12-22, fuzz-sandbox 0.2.4). The replays of its crashes
-(the triage scan, a bisection, a regression check without a honggfuzz run, and
+(the triage scan, a bisection, a regression check with no run to go by, and
 the original, patched and corpus replays of fix verification) are therefore
 one command, `hf_engine::honggfuzz::build_loop_replay_command`: it stages the
 input in a temporary directory inside the container, runs the dry run of a
@@ -323,7 +331,25 @@ takes the allocation limit away with it, and the minimizer of an
 out-of-memory input answers that the input "did not crash" (both measured
 2026-12-23, fuzz-sandbox 0.2.4).
 
-A regression check of a honggfuzz run replays through honggfuzz and reads the
+A regression check is run after a fix: compile, qualify the new build by a
+smoke run, then check. It replays the crashes of the newest campaign of the
+target that has any, persisted or staged under its output directory. The
+smoke qualification of the build under check is the newest run and saved
+none, so a check that read the newest run replayed nothing. A smoke run that
+crashed qualified nothing, and what it saved is as likely a fault of its
+draft as one of the target: its crashes are replayed only for a target no
+campaign found a crash in. The build is started the way the engine of the
+active harness revision starts it, whatever engine found the crashes: a
+build under AFL++ gets no libFuzzer flag, and only a build under honggfuzz
+is replayed through honggfuzz. An out-of-memory finding of libFuzzer
+therefore cannot show on a build under AFL++ or honggfuzz, which has no
+allocation limit to pass. The run that found the crashes still says where
+its inputs are and which leak setting, per-input timeout and allocation
+limit it fuzzed under: a replay looks for leaks only where that run did,
+whatever the build was made under. A target from before revisions were
+recorded has only the run to go by.
+
+A regression check of a honggfuzz build replays through honggfuzz and reads the
 report it writes. honggfuzz writes the report only for a crash; for a plain
 signal its one sign of the fault is the `SIGNAL:` line, so a report the fault
 check does not read gets the same line the loop replay prints above a report

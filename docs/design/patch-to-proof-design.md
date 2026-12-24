@@ -117,10 +117,8 @@ steps through `hf-runtime` with the pinned image and no network access:
    retained-corpus replays feed the patched binary the same way; the limit
    belongs to the reproducer and is not passed to a corpus replay. A patch
    that splits one allocation into several below the limit passes the patched
-   replay. No later step measures memory use as a whole: the libFuzzer
-   follow-up of step 5 is started without the run's `-rss_limit_mb`, so a
-   target that still uses too much memory there is killed at the sandbox
-   limit, which makes the step inconclusive and not a rejection. Only an
+   replay. Memory in use as a whole is measured by the libFuzzer follow-up of
+   step 5 alone, which runs under the memory limit of the run. Only an
    observed crash counts as
    reproduction: a sanitizer or engine fault report, or an exit by a fault
    signal (SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGTRAP). A SIGKILL
@@ -155,7 +153,24 @@ steps through `hf-runtime` with the pinned image and no network access:
    off themselves, and the libFuzzer follow-up of a run that fuzzed without
    it gets `-detect_leaks=0` and `ASAN_OPTIONS=detect_leaks=0`, because a
    leaking target ends a libFuzzer run with exit 77 under the flag alone
-   (measured 2026-12-23, fuzz-sandbox 0.2.4).
+   (measured 2026-12-23, fuzz-sandbox 0.2.4). The libFuzzer follow-up is one
+   process, held to the memory limit one process of the run's configuration
+   gets (`-rss_limit_mb`, `hf_engine::libfuzzer::memory_limit_mb`: the
+   caller's own flag, or the one derived from the run's whole sandbox), and
+   never to more than its own sandbox leaves room for. The share a run in
+   fork mode gave each of its children is not used: the follow-up loads the
+   whole retained corpus into one process that lives as long as the step,
+   and a child's share would end a correct change there. The follow-up gets
+   the run's own `-malloc_limit_mb` where the run applied one and the
+   follow-up, started with leak detection on, can. libFuzzer's default is
+   2048 MiB whatever the run was held to, so without the flag a patched
+   target that kept more memory in use than the run allowed passed, and one
+   above the sandbox limit was killed there with no report. A run without a
+   memory limit gets no flag, and libFuzzer's default applies as it did. A
+   change that bounded one
+   allocation but kept 512 MiB in use in pieces of 16 MiB, for a run held to
+   384 MiB, ended verified without the limit and is rejected with it
+   (measured 2026-12-24, fuzz-sandbox 0.2.4).
 
 Each command uses an operation-owned writable directory below the managed
 workspace. The original run inputs and corpus remain read-only. The service

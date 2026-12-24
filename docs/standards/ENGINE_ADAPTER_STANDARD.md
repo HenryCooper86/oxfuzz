@@ -170,7 +170,9 @@ allocation as well, unless the caller gave `-malloc_limit_mb`. A run without
 it (fork mode, `-detect_leaks=0`) checks no single allocation and applies no
 `-malloc_limit_mb`. `hf_engine::libfuzzer::allocation_limit_mb` answers the
 limit a run held its target to, which a replay of its `oom-` input must not
-exceed.
+exceed, and `hf_engine::libfuzzer::memory_limit_mb` the memory limit of each
+of its processes, which the follow-up fuzzing of fix verification runs
+under.
 
 Hang findings surface as `EngineStats.hangs` (AFL++ `saved_hangs` from
 `fuzzer_stats`, honggfuzz's `Timeouts` tick) and in the run summary's `hangs`
