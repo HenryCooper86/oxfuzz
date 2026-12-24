@@ -70,6 +70,23 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- `oxfuzz regress` and the app's regression check replay the stored crashes
+  after a rebuild. The check read the crashes of the newest run, which after
+  the rebuild is the smoke run that qualified the new build and saved none,
+  so it reported that there were no stored crashes. It now replays the
+  crashes of the newest campaign that has any, and those of a smoke run only
+  when no campaign has. It also starts the build the way
+  the engine of the active harness starts it, not the way the engine of that
+  run did: a build under AFL++ was given a libFuzzer flag as an input file,
+  and a build under libFuzzer was replayed through honggfuzz.
+- Fix verification rejects a change that leaves the target using more memory
+  than the run allowed. The libFuzzer follow-up fuzzing was started without
+  a memory limit, under libFuzzer's default of 2048 MiB: such a change
+  ended verified, and a target above the sandbox limit was killed with no
+  report. The follow-up now runs under the memory limit of the run.
+- The reproduction steps of a Python, Java or JavaScript bundle start the
+  harness with the flags of the service's replay, as the C, C++ and Rust
+  steps do.
 - An out-of-memory finding of libFuzzer can be minimized, confirmed and used
   to verify a fix. Its input shows the fault only under a per-allocation
   limit, which a replay passed only to a file still named `oom-`: the

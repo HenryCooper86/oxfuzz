@@ -46,12 +46,31 @@ pub(crate) struct BundleFiles<'a> {
     /// project had a readable manifest.
     pub(crate) rust_crate: Option<&'a str>,
     /// The variables the service's replay of the finding sets, in the order
-    /// they are printed. Only a recipe that runs a libFuzzer binary prints
-    /// them: the Rust one.
+    /// they are printed. A recipe prints them when its run line starts a
+    /// libFuzzer binary or a launcher that hands its arguments to one: all
+    /// but the Go recipe, which replays through `go test`.
     pub(crate) replay_environment: &'a [(String, String)],
     /// The libFuzzer flags the service's replay passes before the input,
-    /// printed by the same recipe.
+    /// printed by the same recipes.
     pub(crate) replay_flags: &'a [String],
+}
+
+impl BundleFiles<'_> {
+    /// The run line of a recipe: `program`, a shell command, under the
+    /// variables of the service's replay and with its flags before the
+    /// input. The service replays a finding of every libFuzzer-based engine
+    /// this way: without leak detection where the run had none, and under
+    /// the per-allocation limit of an out-of-memory finding.
+    fn run_line(&self, program: &str) -> String {
+        self.replay_environment
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .chain(std::iter::once(program.to_owned()))
+            .chain(self.replay_flags.iter().cloned())
+            .chain(std::iter::once(self.input_filename.to_owned()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 /// The recipe for `language`, or `None` for C and C++, whose bundle documents
@@ -178,10 +197,7 @@ fn python(files: &BundleFiles<'_>) -> Recipe {
     );
     Recipe {
         build,
-        replay: steps(format!(
-            "python3 -I {} {}",
-            files.harness_filename, files.input_filename
-        )),
+        replay: steps(files.run_line(&format!("python3 -I {}", files.harness_filename))),
     }
 }
 
@@ -206,11 +222,12 @@ fn java(files: &BundleFiles<'_>) -> Recipe {
     Recipe {
         build,
         replay: steps(format!(
-            "# Set PROJECT_CLASSES and JAZZER_DIR as in the Build section.\n\
-             \"$JAZZER_DIR/jazzer\" --cp=\"classes:$PROJECT_CLASSES\" \
-             --target_class={class} --reproducer_path=/tmp {input}",
-            class = hf_engine::jazzer::TARGET_CLASS,
-            input = files.input_filename
+            "# Set PROJECT_CLASSES and JAZZER_DIR as in the Build section.\n{}",
+            files.run_line(&format!(
+                "\"$JAZZER_DIR/jazzer\" --cp=\"classes:$PROJECT_CLASSES\" \
+                 --target_class={class} --reproducer_path=/tmp",
+                class = hf_engine::jazzer::TARGET_CLASS,
+            ))
         )),
     }
 }
@@ -237,10 +254,10 @@ fn javascript(files: &BundleFiles<'_>) -> Recipe {
     );
     Recipe {
         build,
-        replay: steps(format!(
-            "PATH=\"$PWD/.oxfuzz-bin:$PATH\" sh ./{} {}",
-            files.harness_filename, files.input_filename
-        )),
+        replay: steps(files.run_line(&format!(
+            "PATH=\"$PWD/.oxfuzz-bin:$PATH\" sh ./{}",
+            files.harness_filename
+        ))),
     }
 }
 
@@ -280,17 +297,8 @@ fn rust(files: &BundleFiles<'_>) -> Recipe {
     }
     let _ = writeln!(build, "cargo +nightly fuzz build {target}");
     // A cargo-fuzz binary is a libFuzzer binary, and the service replays it
-    // as one: without leak detection where the run had none, and under the
-    // per-allocation limit of an out-of-memory finding.
-    let run = files
-        .replay_environment
-        .iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .chain(std::iter::once(format!("./fuzz/target/*/release/{target}")))
-        .chain(files.replay_flags.iter().cloned())
-        .chain(std::iter::once(files.input_filename.to_owned()))
-        .collect::<Vec<_>>()
-        .join(" ");
+    // as one.
+    let run = files.run_line(&format!("./fuzz/target/*/release/{target}"));
     Recipe {
         build,
         replay: steps(run),
@@ -530,6 +538,38 @@ mod tests {
             steps(&recipe),
             "ASAN_OPTIONS=detect_leaks=0 ./fuzz/target/*/release/fuzz_bin \
              -malloc_limit_mb=1024 crash_input"
+        );
+    }
+
+    /// Atheris, Jazzer and Jazzer.js hand their arguments to the libFuzzer
+    /// inside them, and the service replays their findings as it replays a
+    /// libFuzzer binary: its launchers pass the flags on. The printed lines
+    /// ran the harness plainly.
+    #[test]
+    fn the_launcher_recipes_run_under_the_settings_of_the_service_replay() {
+        let environment = [("ASAN_OPTIONS".to_owned(), "detect_leaks=0".to_owned())];
+        let flags = ["-malloc_limit_mb=384".to_owned()];
+        let run_line = |language, harness| {
+            let mut bundle = files("", harness);
+            bundle.replay_environment = &environment;
+            bundle.replay_flags = &flags;
+            let recipe = managed_recipe(language, &bundle).unwrap();
+            steps(&recipe).lines().last().unwrap().to_owned()
+        };
+        assert_eq!(
+            run_line(TargetLanguage::Python, "harness.py"),
+            "ASAN_OPTIONS=detect_leaks=0 python3 -I harness.py -malloc_limit_mb=384 crash_input"
+        );
+        assert_eq!(
+            run_line(TargetLanguage::Java, "OxfuzzFuzzTarget.java"),
+            "ASAN_OPTIONS=detect_leaks=0 \"$JAZZER_DIR/jazzer\" --cp=\"classes:$PROJECT_CLASSES\" \
+             --target_class=OxfuzzFuzzTarget --reproducer_path=/tmp -malloc_limit_mb=384 \
+             crash_input"
+        );
+        assert_eq!(
+            run_line(TargetLanguage::JavaScript, "harness.mjs"),
+            "ASAN_OPTIONS=detect_leaks=0 PATH=\"$PWD/.oxfuzz-bin:$PATH\" sh ./harness.mjs \
+             -malloc_limit_mb=384 crash_input"
         );
     }
 

@@ -1519,6 +1519,30 @@ async fn a_python_bundle_runs_the_script_and_says_what_it_lacks() {
     }
 }
 
+/// Atheris hands its arguments to the libFuzzer inside it, and the service
+/// replays an out-of-memory finding of it under the limit the run held one
+/// process to: three quarters of the 512 MiB of the fixture's run, whatever
+/// its CPU allocation, since a launcher runs one process. The Python steps
+/// ran the harness plainly.
+#[cfg(feature = "python-atheris")]
+#[tokio::test]
+async fn a_python_bundle_runs_the_script_under_the_settings_of_the_service_replay() {
+    let (reproduce, _) = bundle_text_of_run(
+        TargetLanguage::Python,
+        EngineKind::Atheris,
+        "#!/usr/bin/python3 -I\n",
+        b"O\x40\x06",
+        &[],
+        (4, "oom-1a2b"),
+    )
+    .await;
+    assert!(
+        reproduce.contains("python3 -I harness.py -malloc_limit_mb=384 crash_input"),
+        "{reproduce}"
+    );
+    assert!(!reproduce.contains("ASAN_OPTIONS"), "{reproduce}");
+}
+
 #[cfg(feature = "jvm-jazzer")]
 #[tokio::test]
 async fn a_java_bundle_starts_jazzer_on_the_compiled_class() {

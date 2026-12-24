@@ -2057,12 +2057,14 @@ impl ServiceContainer {
     ///
     /// The workflow is: fix the bug, recompile the harness, smoke-qualify the
     /// new build (the approval every build needs before it first executes),
-    /// then run this to confirm the fix (and catch re-introductions). Prefers
-    /// the persisted crashes for the project's latest run; falls back to crash
-    /// inputs staged under the run output directory. Requires a compiled
-    /// harness binary, which must be the smoke-qualified build of the active
-    /// revision when one is recorded. A crash whose input is gone is in the
-    /// result as not checked.
+    /// then run this to confirm the fix (and catch re-introductions). The
+    /// crashes are those of the newest run of the target that has any: its
+    /// persisted ones, else the inputs staged under its output directory. The
+    /// smoke qualification of the build under check is the newest run and
+    /// saved none, so it is passed over. Requires a compiled harness binary,
+    /// which must be the smoke-qualified build of the active revision when
+    /// one is recorded; that revision's engine says how the binary is
+    /// started. A crash whose input is gone is in the result as not checked.
     ///
     /// # Errors
     /// Returns `ClassifiedError` if the harness is missing or the action is
@@ -2085,7 +2087,8 @@ impl ServiceContainer {
                 "Compiled harness '{binary_name}' not found -- compile the harness first."
             )));
         }
-        self.verify_regression_build(project, target, &workspace)
+        let build = self
+            .verify_regression_build(project, target, &workspace)
             .await?;
         // Every replay runs the image the runtime resolves now; a runtime with
         // no image concept (a test double) runs unpinned.
@@ -2100,20 +2103,15 @@ impl ServiceContainer {
         // The engine's own artifact of each minimized input.
         let mut artifacts: std::collections::HashMap<PathBuf, PathBuf> =
             std::collections::HashMap::new();
-        let latest_run = self.latest_run_record(project, Some(target)).await?;
-        if let Some(store) = &self.store {
-            if let Some(run) = &latest_run {
-                let crashes = store.list_crashes_by_run(run.id).await?;
-                for crash in crashes {
-                    // A minimized input no longer has the name the engine
-                    // gave the finding, which says how it is replayed.
-                    artifacts.insert(
-                        crash.input_path.clone(),
-                        engine_artifact(&crash).to_path_buf(),
-                    );
-                    inputs.push((crash.id.to_string(), crash.input_path));
-                }
-            }
+        let (latest_run, crashes) = self.run_with_findings(project, target, &workspace).await?;
+        for crash in crashes {
+            // A minimized input no longer has the name the engine gave the
+            // finding, which says how it is replayed.
+            artifacts.insert(
+                crash.input_path.clone(),
+                engine_artifact(&crash).to_path_buf(),
+            );
+            inputs.push((crash.id.to_string(), crash.input_path));
         }
         if inputs.is_empty() {
             let out_dir = match latest_run.as_ref() {
@@ -2131,15 +2129,29 @@ impl ServiceContainer {
                 .collect();
         }
 
+        // The build under check is started the way the engine it was built
+        // under starts it, whatever engine found the crashes. A target from
+        // before revisions were recorded has only the run to go by.
+        let build_engine = build
+            .as_ref()
+            .map(|harness| harness.engine)
+            .or(latest_run.as_ref().map(|run| run.engine));
         let honggfuzz_run = latest_run
             .as_ref()
-            .filter(|run| run.engine == EngineKind::Honggfuzz)
+            .filter(|_| build_engine == Some(EngineKind::Honggfuzz))
             .map(|run| {
                 (
                     run.id,
                     run.config.as_ref().and_then(|config| config.input_timeout),
                 )
             });
+        let replay = {
+            let of_build = CrashReplay::of_workspace(&workspace);
+            let of_build = build_engine.map_or(of_build, |engine| of_build.built_under(engine));
+            latest_run
+                .as_ref()
+                .map_or(of_build, |run| of_build.fuzzed_with(run.config.as_ref()))
+        };
         let mut results = Vec::with_capacity(inputs.len());
         for (crash_id, input) in inputs {
             // Named in the result rather than skipped: a check that replayed
@@ -2172,14 +2184,7 @@ impl ServiceContainer {
                         &workspace,
                         &binary,
                         &input,
-                        latest_run
-                            .as_ref()
-                            .map_or(CrashReplay::of_workspace(&workspace), |run| {
-                                CrashReplay::of_workspace(&workspace)
-                                    .built_under(run.engine)
-                                    .fuzzed_with(run.config.as_ref())
-                            })
-                            .reproducing_input(artifacts.get(&input).unwrap_or(&input)),
+                        replay.reproducing_input(artifacts.get(&input).unwrap_or(&input)),
                         image.clone(),
                     )
                     .await
@@ -2216,12 +2221,14 @@ impl ServiceContainer {
     /// its absence is trusted only for a target with no recorded revision,
     /// from before revisions were recorded: that one has nothing to check
     /// against and replays as before.
+    ///
+    /// Returns the active revision, or `None` for a target without one.
     async fn verify_regression_build(
         &self,
         project: &Path,
         target: &str,
         workspace: &Path,
-    ) -> Result<(), ClassifiedError> {
+    ) -> Result<Option<hf_core::harness::Harness>, ClassifiedError> {
         let refused = |reason: String| {
             ClassifiedError::Validation(format!(
                 "regression replay runs only the smoke-qualified build of the active harness: \
@@ -2236,7 +2243,7 @@ impl ServiceContainer {
                         .to_owned(),
                 ))
             } else {
-                Ok(())
+                Ok(None)
             };
         };
         let store = self.store.as_ref().ok_or_else(|| {
@@ -2248,7 +2255,60 @@ impl ServiceContainer {
             .ok_or_else(|| refused(format!("active harness revision {id} is not recorded")))?;
         self.verify_harness_qualification_files_locked(project, target, &harness)
             .await
-            .map_err(|error| refused(error.to_string()))
+            .map_err(|error| refused(error.to_string()))?;
+        Ok(Some(harness))
+    }
+
+    /// The run whose crashes a regression check of `target` replays, with
+    /// its persisted crashes: the newest terminal campaign of the target that
+    /// has any crash, persisted or staged under its output directory, and
+    /// without one the newest smoke run that has. A newer run that saved
+    /// none is passed over; the smoke qualification of the build under check
+    /// is one. Without any, the newest run and no crash.
+    async fn run_with_findings(
+        &self,
+        project: &Path,
+        target: &str,
+        workspace: &Path,
+    ) -> Result<(Option<RunRecord>, Vec<hf_core::crash::Crash>), ClassifiedError> {
+        let latest = self.latest_run_record(project, Some(target)).await?;
+        let (Some(store), Some(newest)) = (self.store.as_ref(), latest.as_ref()) else {
+            return Ok((latest, Vec::new()));
+        };
+        let Some(target_id) = self.run_target_id(store, newest).await? else {
+            let crashes = store.list_crashes_by_run(newest.id).await?;
+            return Ok((latest, crashes));
+        };
+        let project = canonical_project_root(project)?;
+        // A smoke run that crashed qualified nothing, and what it saved is
+        // as likely a fault of its draft as one of the target. Its crashes
+        // are replayed only when no campaign has any.
+        let mut of_smoke_run = None;
+        for run in store.list_runs(None).await? {
+            if !stored_project_matches(Path::new(&run.project_root), &project)
+                || !super::run_has_crash_evidence(run.status)
+                || self.run_target_id(store, &run).await? != Some(target_id)
+            {
+                continue;
+            }
+            let smoke = run.kind == hf_storage::RunKind::Smoke;
+            if smoke && of_smoke_run.is_some() {
+                continue;
+            }
+            let crashes = store.list_crashes_by_run(run.id).await?;
+            let staged = || {
+                run_output_dir(workspace, &run)
+                    .is_ok_and(|out_dir| !collect_crash_inputs(run.engine, &out_dir).is_empty())
+            };
+            if crashes.is_empty() && !staged() {
+                continue;
+            }
+            if !smoke {
+                return Ok((Some(run), crashes));
+            }
+            of_smoke_run = Some((Some(run), crashes));
+        }
+        Ok(of_smoke_run.unwrap_or((latest, Vec::new())))
     }
 
     /// Whether the store holds a harness revision of `target`. Reads stored
@@ -2845,9 +2905,10 @@ pub(crate) struct CrashReplay {
     /// The per-input timeout the run was fuzzed under, for a replay through
     /// honggfuzz. `None` away from a run, and for a run that recorded none.
     input_timeout: Option<std::time::Duration>,
-    /// The binary comes from a libFuzzer run that did not look for leaks
-    /// (`hf_engine::libfuzzer::detects_leaks`). `false` away from a run.
-    libfuzzer_run_without_leak_detection: bool,
+    /// Whether the run whose crashes are replayed looked for leaks while it
+    /// fuzzed ([`Self::fuzzed_with`]). `None` away from a run: the engine the
+    /// binary was built under then says.
+    run_looked_for_leaks: Option<bool>,
     /// The largest allocation, in MiB, the replayed input may make. Set for
     /// an out-of-memory finding of libFuzzer ([`Self::reproducing`]), which
     /// shows only under such a limit, whatever the replayed file is called.
@@ -2867,7 +2928,7 @@ impl CrashReplay {
             }),
             engine: None,
             input_timeout: None,
-            libfuzzer_run_without_leak_detection: false,
+            run_looked_for_leaks: None,
             allocation_limit_mb: None,
             run_allocation_limit_mb: None,
         }
@@ -2893,17 +2954,21 @@ impl CrashReplay {
         }
     }
 
-    /// The same replay for a binary that the run configured as `config`
-    /// fuzzed: under that run's per-input timeout, and without leak detection
-    /// when it was a libFuzzer run that did not look for leaks (fork mode, the
-    /// caller's own `-detect_leaks=0`, or the sanitizer told not to in the
-    /// run's environment). `None` is a binary with no recorded run.
+    /// The same replay for crashes that the run configured as `config`
+    /// found: under that run's per-input timeout, and without leak detection
+    /// when the run did not look for leaks. AFL++ and honggfuzz never do; a
+    /// libFuzzer run does unless it ran in fork mode, was given the caller's
+    /// own `-detect_leaks=0`, or the sanitizer was told not to in the run's
+    /// environment. The run decides, and not the engine the replayed binary
+    /// was built under: a regression check replays a later build, which can
+    /// be one for another engine. `None` is a binary with no recorded run.
     #[must_use]
     pub(crate) fn fuzzed_with(self, config: Option<&hf_core::engine::FuzzRunConfig>) -> Self {
         Self {
-            libfuzzer_run_without_leak_detection: config.is_some_and(|config| {
-                config.engine == EngineKind::LibFuzzer
-                    && !hf_engine::libfuzzer::detects_leaks(config)
+            run_looked_for_leaks: config.map(|config| match config.engine {
+                EngineKind::AflPlusPlus | EngineKind::Honggfuzz => false,
+                EngineKind::LibFuzzer => hf_engine::libfuzzer::detects_leaks(config),
+                _ => true,
             }),
             run_allocation_limit_mb: config.and_then(hf_engine::libfuzzer::allocation_limit_mb),
             ..self.with_input_timeout(config.and_then(|config| config.input_timeout))
@@ -3128,13 +3193,17 @@ impl CrashReplay {
         }
     }
 
-    /// Whether the run that produced the binary fuzzed without leak
-    /// detection, as far as the caller told this replay about it.
+    /// Whether the crashes were found without leak detection: by the run
+    /// that found them where the caller named it, and otherwise by the engine
+    /// the binary was built under, since AFL++ and honggfuzz fuzz without it.
     fn fuzzed_without_leak_detection(self) -> bool {
-        matches!(
-            self.engine,
-            Some(EngineKind::AflPlusPlus | EngineKind::Honggfuzz)
-        ) || self.libfuzzer_run_without_leak_detection
+        self.run_looked_for_leaks.map_or(
+            matches!(
+                self.engine,
+                Some(EngineKind::AflPlusPlus | EngineKind::Honggfuzz)
+            ),
+            |looked| !looked,
+        )
     }
 }
 

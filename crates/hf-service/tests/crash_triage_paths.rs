@@ -2430,6 +2430,8 @@ const FIXTURE_HARNESS_SOURCE: &str =
 struct RegressionReplays {
     images: std::sync::Mutex<Vec<Option<String>>>,
     commands: std::sync::Mutex<Vec<Vec<String>>>,
+    /// The environment of each replay.
+    environments: std::sync::Mutex<Vec<std::collections::HashMap<String, String>>>,
 }
 
 #[async_trait]
@@ -2454,11 +2456,12 @@ impl RuntimeAdapter for RegressionReplays {
         &self,
         cmd: &[String],
         cwd: &Path,
-        _limits: &ResourceLimits,
+        limits: &ResourceLimits,
         opts: &SandboxOptions,
     ) -> Result<CommandResult, ClassifiedError> {
         self.images.lock().unwrap().push(opts.image.clone());
         self.commands.lock().unwrap().push(cmd.to_vec());
+        self.environments.lock().unwrap().push(limits.env.clone());
         Ok(completed(0, "", "", cwd))
     }
 
@@ -2656,6 +2659,217 @@ async fn a_stored_crash_whose_input_is_gone_is_reported_as_not_checked() {
     assert!(runtime.images.lock().unwrap().is_empty());
 }
 
+/// Make the active harness revision of `fixture` a later one built under
+/// `engine` and smoke-qualified by a run of its own, as after a harness was
+/// drafted, compiled and qualified for another engine than the one the
+/// campaign with the findings fuzzed with. The qualification run is the
+/// newest run of the target and saved no crash.
+async fn rebuild_active_harness_under(fixture: &TriageFixture, engine: EngineKind) {
+    let campaign = fixture
+        .store
+        .get_run(fixture.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut harness = fixture
+        .store
+        .get_harness(campaign.config.as_ref().unwrap().harness_id)
+        .await
+        .unwrap()
+        .unwrap();
+    // The engine of a revision does not change: this is a later revision.
+    harness.id = Uuid::new_v4();
+    harness.engine = engine;
+    let mut config = campaign.config.clone().unwrap();
+    config.harness_id = harness.id;
+    config.engine = engine;
+    let mut smoke = hf_storage::RunRecord::new(
+        fixture.project.to_string_lossy(),
+        engine,
+        Some(config),
+        Utc::now() + chrono::Duration::seconds(5),
+    );
+    smoke.kind = hf_storage::RunKind::Smoke;
+    smoke.status = hf_storage::RunStatus::Done;
+    smoke.ended_at = Some(smoke.started_at);
+    smoke.evidence_dir = Some(format!("runs/{}/out", smoke.id));
+    smoke.harness_rev.clone_from(&campaign.harness_rev);
+    smoke.binary_rev.clone_from(&campaign.binary_rev);
+    harness.smoke_run = Some(hf_core::harness::SmokeRunSummary {
+        duration_secs: 1,
+        execs_per_sec: 1.0,
+        crashes: 0,
+        passed: true,
+        source_sha256: smoke.harness_rev.clone(),
+        binary_sha256: smoke.binary_rev.clone(),
+        run_id: Some(smoke.id),
+    });
+    fixture.store.upsert_harness(&harness).await.unwrap();
+    fixture.store.insert_run(&smoke).await.unwrap();
+    fixture
+        .store
+        .set_run_harness_source(smoke.id, FIXTURE_HARNESS_SOURCE)
+        .await
+        .unwrap();
+    let workspace = hf_service::workspace_dir(&fixture.project, &fixture.symbol);
+    let smoke_root = workspace.join("runs").join(smoke.id.to_string());
+    std::fs::create_dir_all(smoke_root.join("out")).unwrap();
+    std::fs::create_dir_all(smoke_root.join("input")).unwrap();
+    std::fs::write(smoke_root.join("input/harness"), RUN_BINARY).unwrap();
+    std::fs::write(
+        smoke_root.join("input/harness.source"),
+        FIXTURE_HARNESS_SOURCE,
+    )
+    .unwrap();
+    std::fs::write(workspace.join("harness.active"), harness.id.to_string()).unwrap();
+}
+
+/// A regression check replays the current build, so the engine that build
+/// was made under says how it is started. The check took the engine of the
+/// latest run: a build under AFL++ was given the libFuzzer flag of the run's
+/// out-of-memory finding, which the AFL++ driver reads as an input file.
+#[tokio::test]
+async fn a_regression_check_starts_the_current_build_as_its_own_engine_does() {
+    let fixture = regression_fixture_for(
+        "regress-rebuilt-afl",
+        EngineKind::LibFuzzer,
+        "oom-1a2b",
+        true,
+        RUN_BINARY,
+    )
+    .await;
+    rebuild_active_harness_under(&fixture, EngineKind::AflPlusPlus).await;
+    let runtime = Arc::new(RegressionReplays::default());
+
+    let results = regress(&fixture, &runtime).await.unwrap();
+
+    assert_eq!(results.len(), 1);
+    let commands = runtime.commands.lock().unwrap();
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    assert_eq!(commands[0].len(), 2, "binary and input: {commands:?}");
+    assert!(commands[0][1].ends_with("/oom-1a2b"), "{commands:?}");
+    // The libFuzzer run looked for leaks, so a leak is one of its findings
+    // and the replay looks for it, whatever the build was made under.
+    let environments = runtime.environments.lock().unwrap();
+    assert!(
+        !environments[0].contains_key("ASAN_OPTIONS"),
+        "{environments:?}"
+    );
+}
+
+/// The findings of a honggfuzz run are replayed through honggfuzz, which
+/// only a binary built for it can be. A current build under libFuzzer is
+/// started with the input as its argument.
+#[tokio::test]
+async fn a_regression_check_of_a_libfuzzer_build_does_not_go_through_honggfuzz() {
+    let fixture = regression_fixture_for(
+        "regress-rebuilt-libfuzzer",
+        EngineKind::Honggfuzz,
+        HONGGFUZZ_CRASH,
+        true,
+        RUN_BINARY,
+    )
+    .await;
+    rebuild_active_harness_under(&fixture, EngineKind::LibFuzzer).await;
+    let runtime = Arc::new(RegressionReplays::default());
+
+    let results = regress(&fixture, &runtime).await.unwrap();
+
+    assert_eq!(results.len(), 1);
+    let commands = runtime.commands.lock().unwrap();
+    assert!(
+        commands
+            .iter()
+            .all(|command| !command[0].contains("honggfuzz")),
+        "{commands:?}"
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|command| command.len() == 2 && command[1].ends_with(HONGGFUZZ_CRASH)),
+        "{commands:?}"
+    );
+    // honggfuzz fuzzed without leak detection. A leak the run never looked
+    // for would be reported for an input that no longer crashes, and read as
+    // its crash.
+    let environments = runtime.environments.lock().unwrap();
+    assert!(
+        environments.iter().all(|environment| {
+            environment.get("ASAN_OPTIONS").map(String::as_str) == Some("detect_leaks=0")
+        }),
+        "{environments:?}"
+    );
+}
+
+/// Record a smoke run of the fixture's harness that crashed and saved
+/// `crash-of-the-draft`, newer than the campaign.
+async fn insert_crashing_smoke(fixture: &TriageFixture) {
+    let campaign = fixture
+        .store
+        .get_run(fixture.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut smoke = hf_storage::RunRecord::new(
+        fixture.project.to_string_lossy(),
+        EngineKind::LibFuzzer,
+        campaign.config.clone(),
+        Utc::now() + chrono::Duration::seconds(2),
+    );
+    smoke.kind = hf_storage::RunKind::Smoke;
+    smoke.status = hf_storage::RunStatus::Done;
+    smoke.ended_at = Some(smoke.started_at);
+    smoke.evidence_dir = Some(format!("runs/{}/out", smoke.id));
+    fixture.store.insert_run(&smoke).await.unwrap();
+    let out = hf_service::workspace_dir(&fixture.project, &fixture.symbol)
+        .join("runs")
+        .join(smoke.id.to_string())
+        .join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("crash-of-the-draft"), b"x").unwrap();
+}
+
+/// A draft whose smoke run crashed was never qualified, and what it saved is
+/// a fault of that draft. With a later draft qualified, the check read that
+/// smoke run as the newest run with a crash and left the campaign's crashes
+/// unreplayed. A campaign's crashes come first; a smoke run's are replayed
+/// only for a target no campaign found a crash in.
+#[tokio::test]
+async fn a_regression_check_prefers_the_crashes_of_a_campaign_to_those_of_a_smoke_run() {
+    let fixture = regression_fixture("regress-crashing-smoke", true, RUN_BINARY).await;
+    insert_crashing_smoke(&fixture).await;
+    rebuild_active_harness_under(&fixture, EngineKind::LibFuzzer).await;
+    let runtime = Arc::new(RegressionReplays::default());
+
+    let results = regress(&fixture, &runtime).await.unwrap();
+
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(results[0].input.ends_with("crash-1"), "{results:?}");
+}
+
+/// A target no campaign found a crash in still has the crash its smoke run
+/// saved, and a check after the fix replays it.
+#[tokio::test]
+async fn a_regression_check_without_a_campaign_crash_replays_those_of_a_smoke_run() {
+    let fixture = regression_fixture("regress-smoke-only", true, RUN_BINARY).await;
+    let campaign_out = hf_service::workspace_dir(&fixture.project, &fixture.symbol)
+        .join("runs")
+        .join(fixture.run_id.to_string())
+        .join("out");
+    std::fs::remove_file(campaign_out.join("crash-1")).unwrap();
+    insert_crashing_smoke(&fixture).await;
+    rebuild_active_harness_under(&fixture, EngineKind::LibFuzzer).await;
+    let runtime = Arc::new(RegressionReplays::default());
+
+    let results = regress(&fixture, &runtime).await.unwrap();
+
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(
+        results[0].input.ends_with("crash-of-the-draft"),
+        "{results:?}"
+    );
+}
+
 /// A regression check replays the input a finding names, which for a
 /// minimized finding is `<crash id>.min`. An out-of-memory finding shows only
 /// under its allocation limit, so a check that went by the file name replayed
@@ -2725,18 +2939,35 @@ async fn a_regression_check_replays_a_minimized_out_of_memory_finding_under_its_
 
     assert_eq!(results.len(), 1);
     assert!(results[0].verified, "{}", results[0].summary);
+    {
+        let commands = runtime.commands.lock().unwrap();
+        let replay = commands
+            .iter()
+            .find(|command| {
+                command.last().is_some_and(|input| {
+                    Path::new(input).extension().is_some_and(|ext| ext == "min")
+                })
+            })
+            .unwrap_or_else(|| panic!("the minimized input was replayed: {commands:?}"));
+        // The limit of the run that saved it: three quarters of its 512 MiB.
+        assert!(
+            replay.contains(&"-malloc_limit_mb=384".to_owned()),
+            "{replay:?}"
+        );
+    }
+
+    // After a rebuild the newest run is the smoke qualification of the new
+    // build, which stored no crash. The stored finding of the campaign is
+    // still the one replayed, under the same id and the same limit.
+    rebuild_active_harness_under(&fixture, EngineKind::LibFuzzer).await;
+    let runtime = Arc::new(RegressionReplays::default());
+    let results = regress(&fixture, &runtime).await.unwrap();
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].crash_id, crash_id.to_string());
     let commands = runtime.commands.lock().unwrap();
-    let replay = commands
-        .iter()
-        .find(|command| {
-            command
-                .last()
-                .is_some_and(|input| Path::new(input).extension().is_some_and(|ext| ext == "min"))
-        })
-        .unwrap_or_else(|| panic!("the minimized input was replayed: {commands:?}"));
-    // The limit of the run that saved it: three quarters of its 512 MiB.
+    assert_eq!(commands.len(), 1, "{commands:?}");
     assert!(
-        replay.contains(&"-malloc_limit_mb=384".to_owned()),
-        "{replay:?}"
+        commands[0].contains(&"-malloc_limit_mb=384".to_owned()),
+        "{commands:?}"
     );
 }
