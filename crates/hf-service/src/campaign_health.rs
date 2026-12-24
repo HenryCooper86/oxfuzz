@@ -341,7 +341,9 @@ pub fn undelivered<S: std::hash::BuildHasher>(
 /// Keys on coverage rather than on throughput: a fuzzer executing
 /// millions of inputs per second against a harness that rejects all of them has
 /// positive throughput and is learning nothing. Execution is still evidence:
-/// a plateau requires at least one positive throughput sample in the window.
+/// a plateau requires at least one positive throughput sample among the
+/// newest `plateau_window` measurements, however long the edges were flat
+/// before them.
 fn evaluate_plateau(
     input: &CampaignHealthInput,
     settings: &CampaignHealthSettings,
@@ -370,15 +372,15 @@ fn evaluate_plateau(
         .take_while(|sample| sample.edges == edges)
         .count();
     let flat = &series[series.len() - held..];
-    let executing = flat.iter().any(|sample| sample.execs > 0.0);
+    let executing = flat[held.saturating_sub(window)..]
+        .iter()
+        .any(|sample| sample.execs > 0.0);
+    // The live series keeps the first measurement of a flat stretch when it
+    // trims, so a full series still spans the time the stretch has lasted.
     let held_secs = std::time::Duration::try_from_secs_f64(flat[held - 1].t - flat[0].t)
         .map_or(0, |span| span.as_secs());
-    // The retained series is bounded. One that is full and flat from end to
-    // end is as flat as can be observed, whatever time it spans.
-    let all_retained = held == series.len() && held >= settings.max_live_samples;
-    let long_enough = held_secs >= settings.plateau_min_secs || all_retained;
 
-    if held >= window && long_enough && executing {
+    if held >= window && held_secs >= settings.plateau_min_secs && executing {
         events.push(event(
             input,
             settings,

@@ -285,21 +285,42 @@ fn coverage_flat_for_the_window_but_not_for_the_time_is_not_yet_a_plateau() {
     assert!(detail.contains("4 measurements"), "{detail}");
 }
 
-/// The retained series is bounded, so a time floor above what it spans could
-/// never be met. A series that is full and flat from end to end is as flat
-/// as can be observed, and is a plateau.
+/// A full retained series is no exception to the time: a fast target fills
+/// it with status lines of one edge count within seconds. (The live series
+/// keeps the first measurement of a flat stretch when it trims, so a stretch
+/// that lasts is seen to last.)
 #[test]
-fn a_full_and_flat_retained_series_is_a_plateau_whatever_time_it_spans() {
+fn a_full_and_flat_series_that_spans_seconds_is_not_a_plateau() {
     let settings = CampaignHealthSettings {
-        plateau_min_secs: 3600,
+        plateau_min_secs: 60,
         max_live_samples: 4,
         ..settings()
     };
-    assert_eq!(plateau_of(flat_at(100, &[0.0, 2.0, 4.0]), &settings), None);
-    assert!(plateau_of(flat_at(100, &[0.0, 2.0, 4.0, 6.0]), &settings).is_some());
-    let mut grew = flat_at(99, &[0.0]);
-    grew.extend(flat_at(100, &[2.0, 4.0, 6.0]));
-    assert_eq!(plateau_of(grew, &settings), None);
+    assert_eq!(
+        plateau_of(flat_at(100, &[0.0, 1.0, 2.0, 3.0]), &settings),
+        None
+    );
+    assert!(plateau_of(flat_at(100, &[0.0, 58.0, 59.0, 60.0]), &settings).is_some());
+}
+
+/// "While execution continued" is said of the newest measurements. A target
+/// whose rate has dropped to nothing is not on a plateau, however long its
+/// edges were flat while it still ran.
+#[test]
+fn flat_coverage_of_a_campaign_that_stopped_executing_is_not_a_plateau() {
+    let settings = CampaignHealthSettings {
+        plateau_min_secs: 60,
+        ..settings()
+    };
+    let stopped: Vec<CoverageSample> = [0.0, 20.0, 40.0, 60.0, 80.0, 100.0]
+        .into_iter()
+        .map(|t| CoverageSample {
+            t,
+            edges: 100,
+            execs: if t < 50.0 { 800.0 } else { 0.0 },
+        })
+        .collect();
+    assert_eq!(plateau_of(stopped, &settings), None);
 }
 
 #[test]

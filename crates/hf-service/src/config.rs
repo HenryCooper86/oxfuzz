@@ -245,10 +245,10 @@ pub struct CampaignHealthSettings {
     pub plateau_window: usize,
     /// Seconds those measurements must span. An engine reports several
     /// measurements within seconds, so the count alone called every edge
-    /// level of a slow campaign a plateau. A retained series that is full
-    /// and flat from end to end is a plateau whatever time it spans, so no
-    /// value can keep one from ever being reported. `0` judges by the count
-    /// alone.
+    /// level of a slow campaign a plateau. The live series keeps the first
+    /// measurement of a flat stretch when it trims, so a stretch that lasts
+    /// this long is seen to, whatever `max_live_samples` is. `0` judges by
+    /// the count alone.
     pub plateau_min_secs: u64,
     /// Seconds an engine progress record may go unchanged while a run is
     /// active.
