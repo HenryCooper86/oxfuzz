@@ -5750,8 +5750,19 @@ async fn automotive_execute_replay(
     Json(request): Json<AutomotiveExecuteReplayRequest>,
 ) -> ApiResult<hf_service::automotive::AutomotiveOperationOutcome> {
     let project_root = approved_project(&state, &request.project_root)?;
-    state
-        .container
+    // A replay on a private virtual bus is the operator's decision, as a scan
+    // and a monitor of one are. Every other mode keeps the server's own
+    // gate: a request never approves a transmission on a physical bench,
+    // which also needs keyed single-use evidence.
+    let container = if matches!(
+        request.mode,
+        hf_service::automotive::ModeConfig::VirtualCan { .. }
+    ) {
+        workflow_container(&state, ExplicitAction::AutomotiveVirtualCan)
+    } else {
+        state.container.clone()
+    };
+    container
         .execute_automotive(hf_service::automotive::AutomotiveOperationRequest {
             project_root,
             command: hf_service::automotive::AutomotiveCommand::ExecuteReplay {
