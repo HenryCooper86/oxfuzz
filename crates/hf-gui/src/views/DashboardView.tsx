@@ -179,8 +179,13 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
   // Text in the editor that no saved report holds. It lives only in this
   // view: another report, a blank one, a generated one, another view or
   // another project would replace it, so each of them asks first.
-  const unsaved = editor.content !== "" && !editorIsAsOpened(editor);
+  const unsaved = editorHoldsUnsavedText(editor);
   useUnsavedWork(unsaved);
+  // The editor as it is now, for a decision taken after a request returns.
+  const latestEditor = useRef(editor);
+  useEffect(() => {
+    latestEditor.current = editor;
+  }, [editor]);
   // A report being written exists only in this request until it reaches the editor.
   useLeaveGuard(composingReport || unsaved);
   const [system, setSystem] = useState<SystemStatus | null>(null);
@@ -338,7 +343,7 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
 
   /** True when the editor holds nothing unsaved, or the user drops it. */
   async function mayReplaceEditor(): Promise<boolean> {
-    return !unsaved || confirm({
+    return !editorHoldsUnsavedText(latestEditor.current) || confirm({
       title: t("unsaved.discardTitle"),
       message: t("unsaved.discardMessage"),
       danger: true,
@@ -371,6 +376,7 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
       return;
     }
     if (!(await mayReplaceEditor())) return;
+    const asked = latestEditor.current;
     setComposingReport(true);
     try {
       const content = await getTransport().invoke<string>("generate_report", {
@@ -378,6 +384,9 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
         target,
         language: locale,
       });
+      // The editor stays usable while the report is written. Text typed in
+      // the meantime was not there when the question above was asked.
+      if (latestEditor.current !== asked && !(await mayReplaceEditor())) return;
       editorSession.current += 1;
       setEditor({
         id: null,
@@ -1526,6 +1535,11 @@ function editorFromReport(report: ReportDraft): ReportEditorState {
     content: report.content,
   };
   return { ...fields, id: report.id, projectEdited: false, opened: fields };
+}
+
+/** Whether the editor holds text that no saved report holds. */
+function editorHoldsUnsavedText(editor: ReportEditorState): boolean {
+  return editor.content !== "" && !editorIsAsOpened(editor);
 }
 
 function editorIsAsOpened(editor: ReportEditorState): boolean {

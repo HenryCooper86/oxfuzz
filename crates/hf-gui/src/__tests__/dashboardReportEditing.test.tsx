@@ -8,6 +8,7 @@ import { ProjectContext } from "../providers/project";
 import { ConfirmContext, type ConfirmOptions } from "../providers/confirm";
 import { UnsavedWorkProvider } from "../providers/UnsavedWorkContext";
 import { useConfirmLeave } from "../providers/unsavedWork";
+import { DEFAULT_TARGET_STATE, TargetContext, type TargetContextValue } from "../providers/target";
 import { ToastContext } from "../components/ui/toastContext";
 import type { ReportDraft } from "../types";
 import type * as LibModule from "../lib";
@@ -322,6 +323,20 @@ function LeaveProbe() {
   return null;
 }
 
+const TARGET: TargetContextValue = {
+  ...DEFAULT_TARGET_STATE,
+  target: "parse",
+  selectionRepair: null,
+  storageError: null,
+  setTarget: () => {},
+  setEngine: () => {},
+  setLang: () => {},
+  setCompiled: () => {},
+  canResetTargetSelections: false,
+  resetTargetSelections: () => {},
+  retryStorage: () => {},
+};
+
 async function mountWithTwoReports() {
   questions = [];
   agree = false;
@@ -343,7 +358,9 @@ async function mountWithTwoReports() {
       <ProjectContext.Provider value={{ activeProject: ACTIVE, recentProjects: [ACTIVE], setActiveProject: () => {}, addRecent: () => {}, removeRecent: () => {}, deleteProject: async () => {} } as never}>
         <ToastContext.Provider value={{ toast: () => {} }}>
           <ConfirmContext.Provider value={(options) => { questions.push(options); return Promise.resolve(agree); }}>
-            <UnsavedWorkProvider><DashboardView /><LeaveProbe /></UnsavedWorkProvider>
+            <TargetContext.Provider value={TARGET}>
+              <UnsavedWorkProvider><DashboardView /><LeaveProbe /></UnsavedWorkProvider>
+            </TargetContext.Provider>
           </ConfirmContext.Provider>
         </ToastContext.Provider>
       </ProjectContext.Provider>
@@ -415,4 +432,36 @@ it("tells the app that leaving the dashboard would drop unsaved edits", async ()
   questions = [];
   expect(await leaveDashboard()).toBe(true);
   expect(questions).toEqual([]);
+});
+
+it("asks before a generated report replaces text typed while it was being written", async () => {
+  await mountWithTwoReports();
+  const base = runtime.invoke.getMockImplementation()!;
+  let deliver!: (content: string) => void;
+  runtime.invoke.mockImplementation(async (command, args) => (
+    command === "generate_report" ? new Promise<string>(resolve => { deliver = resolve; }) : base(command, args)
+  ));
+
+  // Nothing is unsaved when the report is asked for, so nothing is asked.
+  await click("dashboard.draftReport");
+  expect(questions).toEqual([]);
+
+  await editBody("# Typed while the model wrote");
+  await act(async () => deliver("# Generated"));
+  expect(questions.map(question => question.title)).toEqual(["unsaved.discardTitle"]);
+  expect(body()).toBe("# Typed while the model wrote");
+});
+
+it("does not ask twice about edits the user already agreed to replace", async () => {
+  await mountWithTwoReports();
+  const base = runtime.invoke.getMockImplementation()!;
+  runtime.invoke.mockImplementation(async (command, args) => (
+    command === "generate_report" ? "# Generated" : base(command, args)
+  ));
+  await editBody("# Edited and not saved");
+  agree = true;
+
+  await click("dashboard.draftReport");
+  expect(questions.map(question => question.title)).toEqual(["unsaved.discardTitle"]);
+  expect(body()).toBe("# Generated");
 });
