@@ -330,8 +330,18 @@ fn schedule_list_line(view: &CampaignView) -> String {
         .first()
         .map(|at| format!(" next={at}"))
         .unwrap_or_default();
+    let mut settings = String::new();
+    if let Some(secs) = view.debounce_secs {
+        settings = format!(" debounce={secs}s");
+    }
+    if let Some(filter) = &view.filter {
+        settings = format!("{settings} filter={}:{}", filter.field, filter.pattern);
+    }
+    if let Some(limit) = view.max_executions_per_hour {
+        settings = format!("{settings} max/h={limit}");
+    }
     format!(
-        "{}  {}  [{}]  {}  target={target} engine={} {}s{budget}  last={last}{next}",
+        "{}  {}  [{}]  {}{settings}  target={target} engine={} {}s{budget}  last={last}{next}",
         view.id,
         view.name,
         if view.enabled { "enabled" } else { "disabled" },
@@ -411,6 +421,7 @@ pub(crate) async fn cmd_schedule(op: ScheduleOp) -> anyhow::Result<()> {
             duration,
             max_runs,
             max_total_secs,
+            settings,
         } => {
             let trigger = hf_service::scheduler::parse_trigger(&trigger_kind, &trigger_value)
                 .map_err(|e| anyhow::anyhow!(e))?;
@@ -425,9 +436,15 @@ pub(crate) async fn cmd_schedule(op: ScheduleOp) -> anyhow::Result<()> {
                 max_total_secs,
                 schedule_id: String::new(),
             };
+            let options = hf_service::scheduler::ScheduleOptions {
+                debounce_secs: settings.debounce_secs,
+                filter_field: settings.filter_field,
+                filter_pattern: settings.filter_pattern,
+                max_executions_per_hour: settings.max_executions_per_hour,
+            };
             schedule_editor()
                 .await?
-                .try_create(&name, &params, trigger)
+                .try_create_with_options(&name, &params, trigger, &options)
                 .await?;
             println!("Created schedule '{name}'.");
         }

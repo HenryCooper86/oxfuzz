@@ -1469,6 +1469,24 @@ pub(crate) enum KnowledgeOp {
     },
 }
 
+/// The optional settings of `schedule create`, boxed to keep the command small.
+#[derive(clap::Args)]
+pub(crate) struct ScheduleSettingsArgs {
+    /// Event triggers only: ignore events this many seconds after a fire.
+    #[arg(long)]
+    pub(crate) debounce_secs: Option<u64>,
+    /// Event triggers only: payload path to filter on, such as
+    /// payload.target (with --filter-pattern).
+    #[arg(long)]
+    pub(crate) filter_field: Option<String>,
+    /// Event triggers only: glob the filtered value must match.
+    #[arg(long)]
+    pub(crate) filter_pattern: Option<String>,
+    /// Maximum runs admitted per rolling hour (0 = unlimited).
+    #[arg(long)]
+    pub(crate) max_executions_per_hour: Option<u32>,
+}
+
 #[derive(Subcommand)]
 pub(crate) enum ScheduleOp {
     /// List scheduled campaigns.
@@ -1514,6 +1532,8 @@ pub(crate) enum ScheduleOp {
         /// Budget: stop after this much cumulative fuzz time (seconds).
         #[arg(long)]
         max_total_secs: Option<u64>,
+        #[command(flatten)]
+        settings: Box<ScheduleSettingsArgs>,
     },
     /// Delete a scheduled campaign by id.
     Delete { id: String },

@@ -1420,6 +1420,76 @@ async fn schedule_http_list_preserves_service_preview() {
 }
 
 #[tokio::test]
+async fn schedule_http_create_passes_event_and_rate_settings_to_the_service() {
+    let root = tempfile::tempdir().unwrap();
+    let scheduler = std::sync::Arc::new(
+        hf_service::scheduler::CampaignScheduler::try_start(
+            hf_service::ServiceContainer::stubbed(),
+            root.path().join("schedules.json"),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let app = hf_web::router::build_with_state_and_security(
+        hf_web::router::AppState::new(hf_service::ServiceContainer::stubbed())
+            .with_scheduler(scheduler.clone()),
+        hf_web::WebSecurityConfig::new(None, true, Vec::new(), vec![root.path().to_path_buf()])
+            .unwrap(),
+    );
+    let create = |body: serde_json::Value| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/schedule")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            (status, value)
+        }
+    };
+    let mut body = serde_json::json!({
+        "name": "on crash",
+        "trigger_kind": "event",
+        "trigger_value": "crash.found",
+        "project": root.path(),
+        "duration_secs": 60,
+        "debounce_secs": 30,
+        "filter_field": "payload.target",
+        "filter_pattern": "parse_*",
+        "max_executions_per_hour": 4,
+    });
+
+    let (status, views) = create(body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{views}");
+    assert_eq!(views[0]["debounce_secs"], 30);
+    assert_eq!(views[0]["filter"]["field"], "payload.target");
+    assert_eq!(views[0]["filter"]["pattern"], "parse_*");
+    assert_eq!(views[0]["max_executions_per_hour"], 4);
+
+    body["filter_pattern"] = serde_json::json!("[unclosed");
+    let (status, error) = create(body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert!(
+        error["error"].as_str().unwrap().contains("filter pattern"),
+        "{error}"
+    );
+    assert_eq!(scheduler.list_views().await.unwrap().len(), 1);
+    scheduler.stop().await;
+}
+
+#[tokio::test]
 async fn schedule_limits_without_scheduler_are_explicitly_unavailable() {
     allow_open_dev_mode();
     let app = hf_web::router::build();

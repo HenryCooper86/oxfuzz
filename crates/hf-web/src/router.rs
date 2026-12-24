@@ -4980,6 +4980,16 @@ struct ScheduleCreateRequest {
     /// Budget: stop after this much cumulative fuzz time (seconds).
     #[serde(default)]
     max_total_secs: Option<u64>,
+    /// Event triggers only; validated by the service.
+    #[serde(default)]
+    debounce_secs: Option<u64>,
+    #[serde(default)]
+    filter_field: Option<String>,
+    #[serde(default)]
+    filter_pattern: Option<String>,
+    /// Any trigger; absent or 0 = unlimited.
+    #[serde(default)]
+    max_executions_per_hour: Option<u32>,
 }
 
 fn default_campaign_lang() -> String {
@@ -5008,8 +5018,14 @@ async fn schedule_create(
         max_total_secs: req.max_total_secs,
         schedule_id: String::new(),
     };
+    let options = hf_service::scheduler::ScheduleOptions {
+        debounce_secs: req.debounce_secs,
+        filter_field: req.filter_field,
+        filter_pattern: req.filter_pattern,
+        max_executions_per_hour: req.max_executions_per_hour,
+    };
     scheduler
-        .try_create(&req.name, &params, trigger)
+        .try_create_with_options(&req.name, &params, trigger, &options)
         .await
         .map_err(scheduler_api_error)?;
     let views = scheduler
