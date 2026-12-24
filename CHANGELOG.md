@@ -70,6 +70,10 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- A scheduled campaign run that was cancelled is charged to its schedule's
+  run and time budget for the fuzzing it did. It was recorded nowhere, so the
+  next fire had the whole allowance again and picked the same target, and a
+  schedule cancelled every time never reached its budget.
 - Reports, the SARIF export, the DefectDojo push, alerts, reproduction
   bundles, `oxfuzz triage` and the corpus commands no longer read the smoke
   run of a rebuilt harness as the latest run of its target. After compiling a

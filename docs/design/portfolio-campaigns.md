@@ -43,10 +43,17 @@ archiving a user's database.
 
 `record_success` advances the target cursor once after a successful campaign
 outcome, adds every completed fuzz iteration to `runs_done`, and adds measured
-wall-clock campaign work to `secs_done`. Failed attempts and skipped fires do not
-consume the success budget. Deleting a schedule forgets its state; a run still
-in flight when its schedule is deleted keeps running (deletion does not cancel
-it), and its late result does not re-create the deleted schedule's state.
+wall-clock campaign work to `secs_done`. A fire that failed after it fuzzed, or
+that the user cancelled, is charged the same way for the iterations it started
+and the time it ran, and moves the cursor on (`record_failed_fire`): a
+schedule cancelled every time would otherwise never reach its budget. A fire
+that failed or was cancelled before it fuzzed, and a skipped fire, consume
+nothing. Deleting a schedule forgets its state. Deleting a recurring schedule
+cancels its run in flight; the run of a one-time occurrence finishes. Either
+way the late result does not re-create the deleted schedule's state, and its
+crashes get no report draft, DefectDojo push, alert or notice, because the
+schedule that would own them is gone: they stay stored and show in triage and
+in the findings list.
 A per-schedule dispatch permit covers reading this
 state, executing the campaign, and persisting its result; overlapping fires for
 that schedule skip rather than reuse an uncharged allowance. Different schedules
@@ -61,9 +68,10 @@ therefore permits a one-second run despite fractional setup time. Zero remaining
 seconds ends the loop. Qualification,
 triage, cancellation, and teardown may finish beyond the time allowance; this
 success budget is not a hard process deadline. Refinement is skipped once time
-is spent. Interrupted/failed work is not charged under the existing success
-accounting; a strict resource-spend budget would require durable reservations
-and separate attempt accounting.
+is spent. Work that ended without a record is not charged: a dispatch task
+aborted by a newer fire, by stopping the scheduler or by quitting the app
+drops its future before anything is written. A strict resource-spend budget
+would require durable reservations and separate attempt accounting.
 
 Both `campaign_state.json` and `schedules.json` use same-directory temporary
 files, file `fsync`, atomic replacement, and parent-directory `fsync`. A missing

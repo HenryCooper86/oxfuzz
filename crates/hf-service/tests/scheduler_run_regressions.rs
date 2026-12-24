@@ -137,6 +137,46 @@ async fn one_run_budget_completes_only_one_iteration() {
     assert_eq!(fixture.runtime.durations.lock().unwrap().len(), 1);
 }
 
+/// A scheduled run the user cancelled did fuzz. It was recorded nowhere, so
+/// the next fire had the whole allowance again and picked the same target:
+/// a schedule cancelled every time never reached its budget.
+#[tokio::test]
+async fn a_cancelled_fire_is_charged_to_the_budget() {
+    let fixture = Fixture::new(TestRuntime::new(Duration::ZERO, true)).await;
+    let scheduler = fixture.scheduler().await;
+    scheduler
+        .try_create(
+            "cancelled",
+            &fixture.params(),
+            hf_service::scheduler::parse_trigger("once", "2000-01-01T00:00:00Z").unwrap(),
+        )
+        .await
+        .unwrap();
+    scheduler.arm();
+    tokio::time::timeout(Duration::from_secs(45), async {
+        // The run is fuzzing once the runtime was handed its command.
+        while fixture.runtime.durations.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        loop {
+            fixture.service.cancel_all_runs();
+            let history = scheduler.recent_executions(10).await.unwrap();
+            if history
+                .iter()
+                .any(|entry| entry.summary.starts_with("campaign cancelled"))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the cancelled fire is recorded");
+    let views = scheduler.list_views().await.unwrap();
+    scheduler.stop().await;
+    assert_eq!(views[0].runs_done, 1, "{:?}", views[0]);
+}
+
 #[tokio::test]
 async fn overlapping_fires_cannot_spend_the_same_run_allowance() {
     let release = Arc::new(tokio::sync::Notify::new());
