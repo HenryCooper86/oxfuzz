@@ -74,6 +74,11 @@ api_key_env = "OPENAI_API_KEY"
 # tags = ["local", "fast", "free"]
 # max_concurrency = 3
 # context_window = 32768
+# # Context size the server is told to hold (`ollama` and `ollama-cloud` only).
+# # Without it the server uses its own default, often far smaller than
+# # context_window, and silently cuts longer prompts. It must be at least
+# # context_window; a larger value takes more memory on the server.
+# num_ctx = 32768
 # api_key = "not-needed"
 
 # Ollama Cloud -- the hosted Ollama service. Same native API as the local

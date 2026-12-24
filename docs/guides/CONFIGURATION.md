@@ -74,6 +74,7 @@ fails over between entries. Main keys (`crates/hf-provider/src/config.rs`):
 | `headers` | none | Extra HTTP headers |
 | `max_concurrency` | `5` | Concurrent requests to this entry |
 | `context_window` | `128000` | Tokens; also the input reservation for [spending limits](#spending-limits) |
+| `num_ctx` | none | `ollama` and `ollama-cloud` only: context size the server is told to hold; see [Local models](#local-models) |
 | `cost_per_1k_input`, `cost_per_1k_output` | `0` | US dollars per 1,000 tokens; `0` means unknown |
 | `tool_calling_mode` | per adapter | `native` or `prompt_based` |
 
@@ -128,6 +129,7 @@ provider_type = "ollama"
 model = "qwen2.5-coder:14b"
 tags = ["general", "reasoning", "code"]
 context_window = 32768
+num_ctx = 32768
 api_key = "not-needed"
 
 [[providers]]
@@ -139,8 +141,19 @@ tags = ["general", "reasoning", "code"]
 api_key = "not-needed"
 ```
 
-Set `context_window` to what the server actually serves. Small local models
-tend to need more repair rounds and fail review more often than hosted ones.
+Set `context_window` to what the server actually serves. oxfuzz uses it to
+budget prompts and does not send it to the server. An Ollama server therefore
+keeps its own default context, which is often much smaller, and silently cuts
+a longer prompt. Set `num_ctx` on an `ollama` or `ollama-cloud` entry to
+request the size with every chat request (`options.num_ctx`); without it
+nothing is sent. The server allocates memory for that many tokens, so choose a
+value the machine can hold. An entry is rejected when `num_ctx` is `0`, when
+`context_window` is larger than `num_ctx` (`context_window` defaults to
+`128000`, so set both), or when the provider type is not one of these two. For
+other local servers, set the context size where the server is started.
+
+Small local models tend to need more repair rounds and fail review more often
+than hosted ones.
 
 ### Checking what was loaded
 

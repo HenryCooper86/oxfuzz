@@ -11,6 +11,7 @@ export interface Provider {
   capabilities: string[];
   max_concurrency: number;
   context_window: number;
+  num_ctx: number | null;
   cost_per_1k_input: number;
   cost_per_1k_output: number;
   api_key: string | null;
@@ -33,6 +34,11 @@ export interface Provider {
   azure_auth_mode: string | null;
 }
 
+// The adapters that send num_ctx; the backend rejects it on any other type.
+export function usesNumCtx(providerType: string): boolean {
+  return providerType === "ollama" || providerType === "ollama-cloud";
+}
+
 // Fill defaults for any field the backend omitted (None -> null/empty), so the
 // controlled form never binds to `undefined`.
 export function normalizeProvider(p: Partial<Provider>): Provider {
@@ -45,6 +51,7 @@ export function normalizeProvider(p: Partial<Provider>): Provider {
     capabilities: p.capabilities ?? [],
     max_concurrency: p.max_concurrency ?? 3,
     context_window: p.context_window ?? 128000,
+    num_ctx: p.num_ctx ?? null,
     cost_per_1k_input: p.cost_per_1k_input ?? 0,
     cost_per_1k_output: p.cost_per_1k_output ?? 0,
     api_key: p.api_key ?? null,

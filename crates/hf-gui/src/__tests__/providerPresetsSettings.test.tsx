@@ -153,6 +153,25 @@ describe("ProvidersTab provider presets", () => {
     await unmount();
   });
 
+  it("keeps an Ollama context size through an edit and drops it when the type no longer reads it", async () => {
+    const local = normalizeProvider({ id: "local", provider_type: "ollama", model: "llama3", context_window: 32768, num_ctx: 40960 });
+    expect(local.num_ctx).toBe(40960);
+    expect(normalizeProvider({}).num_ctx).toBeNull();
+    const { container, holder, unmount } = await mount([local]);
+
+    const input = container.querySelector<HTMLInputElement>('input[aria-label="Server Context Size (num_ctx)"]')!;
+    expect(input.value).toBe("40960");
+
+    await selectProviderType(container, "Ollama Cloud");
+    expect(holder.current[0].num_ctx).toBe(40960);
+
+    await selectProviderType(container, "Anthropic");
+    expect(holder.current[0].num_ctx).toBeNull();
+    expect(container.querySelector('input[aria-label="Server Context Size (num_ctx)"]')).toBeNull();
+
+    await unmount();
+  });
+
   it("fills a GLM BigModel selection with the platform endpoint and native tool mode", async () => {
     const { container, holder, unmount } = await mount([
       normalizeProvider({ id: "p", provider_type: "openai", model: "gpt-4o" }),

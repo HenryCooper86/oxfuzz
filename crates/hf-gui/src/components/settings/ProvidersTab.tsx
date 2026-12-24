@@ -18,7 +18,7 @@ import { SettingsGroup, SettingsItem } from "../ui/SettingsGroup";
 import { getTransport } from "../../lib";
 import { useI18n } from "../../i18nContext";
 import { isSecretHeaderName } from "../../lib/secretFields";
-import { normalizeProvider, type Provider } from "./providerTypes";
+import { normalizeProvider, usesNumCtx, type Provider } from "./providerTypes";
 import { applyProviderPreset, providerPreset, providerPresetId, PROVIDER_OPTIONS } from "../../lib/providerPresets";
 
 export type { Provider } from "./providerTypes";
@@ -410,6 +410,11 @@ function ProviderForm({ provider, onChange }: { provider: Provider; onChange: (p
         <SettingsItem title={t("settings.providers.contextWindow")}>
           <Input className="w-[120px]" type="number" min={1} value={provider.context_window} onChange={(e) => onChange({ context_window: Number(e.target.value) || 128000 })} />
         </SettingsItem>
+        {usesNumCtx(provider.provider_type) && (
+          <SettingsItem title={t("settings.providers.numCtx")} description={t("settings.providers.numCtxDesc")}>
+            <Input aria-label={t("settings.providers.numCtx")} className="w-[120px]" type="number" min={1} value={provider.num_ctx ?? ""} onChange={(e) => onChange({ num_ctx: numOrNull(e.target.value) })} placeholder={t("settings.providers.default")} />
+          </SettingsItem>
+        )}
         <SettingsItem title={t("settings.providers.temperature")} description={t("settings.providers.temperatureDesc")}>
           <Input className="w-[100px]" type="number" value={provider.temperature ?? ""} onChange={(e) => onChange({ temperature: numOrNull(e.target.value) })} placeholder={t("settings.providers.default")} />
         </SettingsItem>

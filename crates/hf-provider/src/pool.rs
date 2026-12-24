@@ -283,7 +283,7 @@ pub fn build_providers(
 
         // Macro to reduce per-variant boilerplate.
         macro_rules! make_provider {
-            ($ty:ty, $base:expr) => {
+            ($ty:ty, $base:expr $(, $setter:ident($value:expr))?) => {
                 Arc::new(
                     <$ty>::with_headers(
                         &cfg.id,
@@ -300,7 +300,8 @@ pub fn build_providers(
                         cfg.http_protocol,
                     )?
                     .with_response_body_limits(response_body_limits)
-                    .with_response_stream_limits(response_stream_limits),
+                    .with_response_stream_limits(response_stream_limits)
+                    $(.$setter($value))?,
                 ) as Arc<dyn LlmProvider>
             };
         }
@@ -392,11 +393,13 @@ pub fn build_providers(
             )),
             "ollama" => Some(make_provider!(
                 crate::providers::ollama::OllamaProvider,
-                cfg.base_url.clone()
+                cfg.base_url.clone(),
+                with_num_ctx(cfg.num_ctx)
             )),
             "ollama-cloud" => Some(make_provider!(
                 crate::providers::ollama::OllamaProvider,
-                base_url_for_ollama_cloud()
+                base_url_for_ollama_cloud(),
+                with_num_ctx(cfg.num_ctx)
             )),
             "azure" => Some(make_azure()?),
             "deepseek" => Some(make_openai(base_url_for_deepseek())?),
@@ -1104,6 +1107,7 @@ mod tests {
                 capabilities: vec![],
                 max_concurrency: 5,
                 context_window: 128_000,
+                num_ctx: None,
                 cost_per_1k_input: 0.0,
                 cost_per_1k_output: 0.0,
                 api_key: None,
@@ -1835,6 +1839,7 @@ mod tests {
                     capabilities: vec![],
                     max_concurrency: 3,
                     context_window: 128_000,
+                    num_ctx: None,
                     cost_per_1k_input: 0.005,
                     cost_per_1k_output: 0.015,
                     api_key: Some("sk-test".into()),
@@ -1862,6 +1867,7 @@ mod tests {
                     capabilities: vec![],
                     max_concurrency: 3,
                     context_window: 200_000,
+                    num_ctx: None,
                     cost_per_1k_input: 0.015,
                     cost_per_1k_output: 0.075,
                     api_key: Some("sk-ant-test".into()),
@@ -1889,6 +1895,7 @@ mod tests {
                     capabilities: vec![],
                     max_concurrency: 5,
                     context_window: 1_000_000,
+                    num_ctx: None,
                     cost_per_1k_input: 0.0,
                     cost_per_1k_output: 0.0,
                     api_key: Some("AIza-test".into()),
@@ -1916,6 +1923,7 @@ mod tests {
                     capabilities: vec![],
                     max_concurrency: 3,
                     context_window: 32_768,
+                    num_ctx: None,
                     cost_per_1k_input: 0.0,
                     cost_per_1k_output: 0.0,
                     api_key: Some("ollama-key".into()),
@@ -1943,6 +1951,7 @@ mod tests {
                     capabilities: vec![],
                     max_concurrency: 5,
                     context_window: 128_000,
+                    num_ctx: None,
                     cost_per_1k_input: 0.005,
                     cost_per_1k_output: 0.015,
                     api_key: Some("azure-key".into()),
@@ -2034,6 +2043,7 @@ model = "fixture"
                 capabilities: vec![],
                 max_concurrency: 5,
                 context_window: 128_000,
+                num_ctx: None,
                 cost_per_1k_input: 0.0,
                 cost_per_1k_output: 0.0,
                 api_key: Some("fixture-key".to_owned()),

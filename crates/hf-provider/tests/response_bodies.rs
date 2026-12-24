@@ -80,6 +80,36 @@ async fn responses_without_usage_fail_the_parse_boundary() {
 }
 
 #[tokio::test]
+async fn a_configured_num_ctx_reaches_the_ollama_request() {
+    for backend in ["ollama", "ollama-cloud"] {
+        let fixture = server(200, vec![success_body("ollama").as_bytes().to_vec()]).await;
+        let mut settings = config(&fixture.url, backend, 1024, 64);
+        settings.providers[0].context_window = 32_768;
+        for num_ctx in [None, Some(40_960)] {
+            settings.providers[0].num_ctx = num_ctx;
+            let pool = ProviderPoolImpl::from_config(&settings).unwrap();
+            let plain = pool
+                .chat_completion(&request(), &RouteRequest::default())
+                .await
+                .unwrap()
+                .raw_request;
+            let streamed = pool
+                .chat_completion_stream(&request(), &RouteRequest::default())
+                .await
+                .unwrap()
+                .raw_request;
+            for sent in [plain, streamed] {
+                assert_eq!(
+                    sent.unwrap()["options"].get("num_ctx"),
+                    num_ctx.map(serde_json::Value::from).as_ref(),
+                    "{backend}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn pool_adapters_accept_exact_body_budget_and_reject_one_extra_byte() {
     for backend in ["openai", "anthropic", "azure", "gemini", "ollama"] {
         let body = success_body(backend).as_bytes();

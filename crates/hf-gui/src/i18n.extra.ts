@@ -1840,6 +1840,8 @@ export const [enExtra, zhExtra] = dictionaries({
   "settings.providers.moveUp": ["Move up","上移"],
   "settings.providers.native": ["Native","原生"],
   "settings.providers.noneSelected": ["No provider selected.","未选择提供方。"],
+  "settings.providers.numCtx": ["Server Context Size (num_ctx)","服务器上下文大小（num_ctx）"],
+  "settings.providers.numCtxDesc": ["Tokens the Ollama server is told to hold; at least the context window. Blank = the server's own default, which may cut long prompts.","要求 Ollama 服务器保留的 token 数；不得小于上下文窗口。留空 = 使用服务器自身的默认值，过长的提示词可能会被截断。"],
   "settings.providers.parameters": ["Parameters","参数"],
   "settings.providers.promptBased": ["Prompt-based","基于提示词"],
   "settings.providers.providerN": ["Provider {n}","提供方 {n}"],
