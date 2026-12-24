@@ -56,10 +56,33 @@ pub const LINK_UNITS_FILE: &str = "harness.units";
 ///
 /// # Errors
 /// Returns the I/O error of the write or removal.
+///
+/// The workspace is writable by every sandbox build, so the list replaces
+/// what holds its name: it is written to a new file beside it and renamed
+/// over it. Written in place, a link a build left there was followed and the
+/// file it named, anywhere on the host, was overwritten.
 pub fn write_link_units(workspace: &Path, units: Option<&[String]>) -> std::io::Result<()> {
+    use std::io::Write as _;
+
     let path = workspace.join(LINK_UNITS_FILE);
     match units {
-        Some(units) => std::fs::write(path, units.join("\n")),
+        Some(units) => {
+            let temporary =
+                workspace.join(format!(".{LINK_UNITS_FILE}.{}.tmp", uuid::Uuid::new_v4()));
+            // `create_new` refuses a name that exists, a link included.
+            let written = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .and_then(|mut file| file.write_all(units.join("\n").as_bytes()))
+                .and_then(|()| std::fs::rename(&temporary, &path));
+            if written.is_err() {
+                // The new file is disposable once the write or rename failed;
+                // the error returned is that failure's.
+                let _cleanup_failed = std::fs::remove_file(&temporary);
+            }
+            written
+        }
         None => match std::fs::remove_file(path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
@@ -761,6 +784,30 @@ mod tests {
         write_link_units(dir.path(), None).unwrap();
         assert_eq!(ProjectLinkInputs::collect(dir.path(), &["harness.c"]), all);
         write_link_units(dir.path(), None).unwrap();
+    }
+
+    /// The list is written into a workspace every sandbox build can write.
+    /// A link a build left at its name is replaced, not written through.
+    #[cfg(unix)]
+    #[test]
+    fn the_unit_list_is_not_written_through_a_link_a_build_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let names = outside.path().join("a-file-of-the-user");
+        std::fs::write(&names, "kept").unwrap();
+        let list = dir.path().join(super::LINK_UNITS_FILE);
+        std::os::unix::fs::symlink(&names, &list).unwrap();
+
+        write_link_units(dir.path(), Some(&["parser.c".to_owned()])).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&names).unwrap(), "kept");
+        assert!(std::fs::symlink_metadata(&list).unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), "parser.c");
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "no temporary file is left"
+        );
     }
 
     #[test]
