@@ -70,6 +70,20 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- A Java harness is compiled with annotation processing off. The project's
+  vendored jars are on the class path, and `javac` loads and runs an
+  annotation processor a jar names: project code ran during the build,
+  before the smoke approval. The reproduction bundle's compile line carries
+  `-proc:none` too.
+- The seed prompt does not sample a linked corpus entry. The first bytes of
+  up to eight corpus files go to the model provider; a link in the corpus,
+  or in its place, had files from elsewhere on the host read into the prompt.
+- A binary-only session does not take crash files or queue entries through a
+  linked output directory.
+- A failed harness revert removes a marker it wrote where there was none
+  before, so the restored revision is not named beside the binary that was
+  put back.
+- Two bisections of one finding no longer work in the same directory.
 - Host writes into a target's workspace no longer follow links. A harness
   build runs with the workspace writable and can leave a symbolic link at a
   name the service writes next; the write then landed on whatever the link
