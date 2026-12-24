@@ -12,12 +12,25 @@ retain only the current release; older entries remain here as the record.
 
 ### Added
 
+- An Ollama provider entry can set `num_ctx`, the context size the server
+  loads the model with. It is sent with every request; without it Ollama
+  keeps its own small default and cuts a long prompt without saying so.
+  `context_window` only budgets prompts and is not sent in its place. Set
+  both: an entry whose `num_ctx` is smaller than its `context_window` is
+  refused. Settings shows the field on Ollama entries.
 - A Go project's own fuzz tests (`func FuzzXxx(f *testing.F)`) are listed as
   targets and run as written, with their seeds and checks, when the fuzz
   callback takes one `[]byte` or `string`.
 
 ### Changed
 
+- A request to a model provider waits when every matching provider is at its
+  `max_concurrency`, and takes the first slot that frees. It used to fail at
+  once with "no provider available matching tags". The wait is limited by the
+  new `max_queue_wait_secs` in `providers.toml` (default 120, `0` for the old
+  behaviour); after it the error names the busy providers and the setting. A
+  request pinned to one provider and the wait for `max_global_concurrency`
+  have no limit, as before.
 - The dashboard asks before unsaved report edits are dropped: when another
   report, a blank one or a generated one would replace them, and when the
   dashboard or the open project is left. The browser asks before the page is
