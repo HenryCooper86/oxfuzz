@@ -104,10 +104,15 @@ impl ServiceContainer {
         };
 
         let corpus_evidence = match &target {
-            Some(target) => {
-                let workspace = workspace_dir(Path::new(&run.project_root), &target.symbol);
-                starting_corpus_evidence(workspace, run_id, run.config.clone()).await?
-            }
+            Some(target) => match run_workspace(&run, target) {
+                Some(workspace) => {
+                    starting_corpus_evidence(workspace, run_id, run.config.clone()).await?
+                }
+                None => CorpusEvidence::Unavailable {
+                    reason: "The run's workspace could not be identified from what it retained."
+                        .to_owned(),
+                },
+            },
             None => CorpusEvidence::Unavailable {
                 reason: NO_INPUT_MANIFEST.to_owned(),
             },
@@ -168,6 +173,17 @@ impl ServiceContainer {
             triage,
         }))
     }
+}
+
+/// The workspace the run lives in: named after the target's symbol, or after
+/// its file and symbol for a target that was selected with its file. Found
+/// from what the run retained; `None` when that names neither.
+fn run_workspace(
+    run: &hf_storage::RunRecord,
+    target: &hf_core::target::TargetCandidate,
+) -> Option<PathBuf> {
+    let selector = super::project_identity::retained_run_target_selector(run, target).ok()?;
+    Some(workspace_dir(Path::new(&run.project_root), &selector))
 }
 
 const NO_INPUT_MANIFEST: &str =
@@ -372,6 +388,49 @@ mod tests {
             CorpusEvidence::Unavailable { reason } => reason,
             CorpusEvidence::Retained { .. } => panic!("must not be retained: {evidence:?}"),
         }
+    }
+
+    /// A target selected with its file keeps its runs in the workspace named
+    /// after the file and the symbol. The audit looked under the symbol
+    /// alone, found no sealed inputs there and called the corpus unknown.
+    #[tokio::test]
+    async fn the_inputs_of_a_file_qualified_run_are_found_in_its_own_workspace() {
+        let _environment = ServiceContainer::workspace_environment_test_gate()
+            .lock()
+            .await;
+        let target = hf_core::target::TargetCandidate {
+            id: Uuid::new_v4(),
+            project_root: PathBuf::from("/proj"),
+            language: TargetLanguage::C,
+            symbol: "parse".to_owned(),
+            kind: hf_core::target::TargetKind::Parser,
+            location: hf_core::target::SourceLocation {
+                file: PathBuf::from("/proj/src/parser.c"),
+                line: 1,
+                col: 1,
+                end_line: None,
+                end_col: None,
+            },
+            signature: None,
+            input_surface: hf_core::target::InputSurface::Bytes,
+            complexity: 1,
+            fit_score: 1.0,
+            sanitizers: vec![hf_core::target::Sanitizer::Address],
+            rationale: "fixture".to_owned(),
+            reachable_functions: Vec::new(),
+            accumulated_complexity: 1,
+        };
+        let qualified = workspace_dir(Path::new("/proj"), "src/parser.c::parse");
+        let mut config = config();
+        config.seed_corpus = Some(qualified.join("corpus"));
+        let run = hf_storage::RunRecord::new(
+            "/proj",
+            hf_core::engine::EngineKind::LibFuzzer,
+            Some(config),
+            chrono::Utc::now(),
+        );
+
+        assert_eq!(run_workspace(&run, &target), Some(qualified));
     }
 
     #[tokio::test]
