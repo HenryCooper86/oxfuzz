@@ -70,6 +70,14 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- The REST server refuses a change to the DefectDojo compose project name, as
+  it does for the compose files. Start and stop act on the compose project of
+  that name and, with no compose files configured, take the files from its
+  containers: a browser request could point them at any compose project on
+  the machine. The browser GUI shows the name read-only.
+- Stopping DefectDojo refuses an instance that is not local, as starting does.
+  With a remote URL configured, stop still stopped the local compose project
+  of the configured name.
 - Source coverage is measured on the active harness revision. The coverage
   build compiled the harness file as it stood in the workspace, where a
   compile attempt that failed had left its draft: a source nobody reviewed was

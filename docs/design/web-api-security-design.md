@@ -190,7 +190,11 @@ a destructive write. The REST PATCH refuses any replacement or clearing
 of `lifecycle.compose_files`: `POST /defectdojo/start` hands those paths to
 `docker compose up` on the host, and a compose file can bind-mount the host or
 run privileged containers, so only the desktop app or the config file sets
-them. The browser GUI shows them read-only and never sends them.
+them. It refuses `lifecycle.compose_project` the same way: start and stop act
+on the compose project of that name, and with no compose files configured
+they take the files from the labels of its containers, so a client that could
+name the project could start and stop any compose project on the host. The
+browser GUI shows both read-only and never sends them.
 
 Potentially path-shaped Compose project and repository values use a public
 `configured`/optional-`value` state. Absolute legacy values produce no value and

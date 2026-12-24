@@ -38,8 +38,8 @@ project the operator already installed, in `hf-service/src/defectdojo_lifecycle.
 
 | Concern | Decision |
 |---|---|
-| Which instance | **Only a local one** (`localhost` / `127.0.0.1`). A remote DefectDojo is somebody else's server: probe it, never start or stop it. |
-| Where it is | Discovered from Docker itself: the compose project's containers carry `com.docker.compose.project.config_files` / `.working_dir` labels, so a standard upstream install needs zero configuration. `[lifecycle] compose_files` overrides for a non-standard layout. |
+| Which instance | **Only a local one** (`localhost` / `127.0.0.1`). A remote DefectDojo is somebody else's server: probe it, never start or stop it. Start and stop both refuse a URL that is not local, whatever compose project is configured. |
+| Where it is | Discovered from Docker itself: the compose project's containers carry `com.docker.compose.project.config_files` / `.working_dir` labels, so a standard upstream install needs zero configuration. `[lifecycle] compose_files` overrides for a non-standard layout. Both it and `[lifecycle] compose_project` decide what `docker compose` acts on, so they are set in the desktop app or the config file and refused over REST. |
 | Which port | **The app owns it.** Upstream's compose publishes `${DD_PORT:-8080}`, so the port is derived from the configured `url` and passed in as `DD_PORT` -- the server cannot come up somewhere the app is not looking. |
 | When | On launch, after Docker is up (it is a Docker stack too), if `[lifecycle] autostart` is set. Also on demand from the Health panel and the DefectDojo view. |
 | Readiness | An **HTTP** probe, not a TCP connect: nginx accepts connections immediately but returns 5xx for the ~minute uwsgi takes to boot. `Starting` and `Ready` are different states, and the webview only attaches on `Ready`. |

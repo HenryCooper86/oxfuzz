@@ -133,6 +133,7 @@ export function IntegrationsTab({ value, onChange }: { value: DefectDojoDraft; o
               lifecycle: { ...value.lifecycle, compose_project: composeProject },
             })}
             placeholder={t("settings.integrations.composeProject")}
+            readOnlyNote={isTauriEnvironment() ? undefined : t("settings.integrations.composeProjectDesktopOnly")}
           />
         </SettingsItem>
         <SettingsItem title={t("settings.integrations.composeFiles")} description={t("settings.integrations.composeFilesDesc")}>
