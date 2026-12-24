@@ -812,6 +812,9 @@ impl ServiceContainer {
             &prepare_configured_workspace_root()?,
             &bisection_root(project, id),
         )?;
+        // Removed however the bisection ends, also when it stops before its
+        // first build.
+        let _root = BisectionRoot(root.clone());
         // Stage the configured build's generated inputs once, outside the
         // per-commit directories, for every revision to fill its gaps from.
         let generated_dir = root.join(GENERATED_INPUTS_DIR);
@@ -841,12 +844,6 @@ impl ServiceContainer {
         };
         let mut steps = Vec::new();
         let outcome = run_bisection(project, &good, &bad, &commits, &mut tester, &mut steps).await;
-        if let Err(error) = std::fs::remove_dir_all(&root) {
-            tracing::warn!(%error, "could not remove the bisection root");
-        }
-        // Swallowed: the finding's directory goes with its last bisection;
-        // one another bisection still works in is not empty and stays.
-        let _ = root.parent().map(std::fs::remove_dir);
         Ok(BisectOutcome {
             good,
             bad,
@@ -902,6 +899,21 @@ impl ServiceContainer {
                 })?;
         }
         Ok((harness, input))
+    }
+}
+
+/// The directory one bisection stages and builds in, removed when the
+/// bisection ends, whichever way it ends.
+struct BisectionRoot(PathBuf);
+
+impl Drop for BisectionRoot {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            tracing::warn!(%error, "could not remove the bisection root");
+        }
+        // Swallowed: the finding's directory goes with its last bisection;
+        // one another bisection still works in is not empty and stays.
+        let _ = self.0.parent().map(std::fs::remove_dir);
     }
 }
 
@@ -1025,6 +1037,31 @@ mod tests {
     /// Two bisections of one finding ran in the same directories: the one
     /// that finished first removed the other's, and each now starts a
     /// revision by removing what stands at its name.
+    /// A bisection that stopped before its first build (a busy target, a
+    /// harness changed since it was checked, inputs that could not be
+    /// staged) left its directory behind, with the staged files in it.
+    #[test]
+    fn a_bisection_root_is_removed_however_the_bisection_ends() {
+        let workspace = tempfile::tempdir().unwrap();
+        let finding = workspace.path().join(".bisect").join("finding");
+        let root = finding.join("one");
+        std::fs::create_dir_all(root.join("generated")).unwrap();
+        std::fs::write(root.join("generated/units"), b"a.c").unwrap();
+        let other = finding.join("two");
+        std::fs::create_dir_all(&other).unwrap();
+
+        let stopped_early = || -> Result<(), ClassifiedError> {
+            let _root = super::BisectionRoot(root.clone());
+            Err(invalid("the target is busy"))
+        };
+        stopped_early().unwrap_err();
+        assert!(!root.exists(), "the root of a stopped bisection stayed");
+        assert!(other.exists(), "another bisection's root was removed");
+
+        drop(super::BisectionRoot(other));
+        assert!(!finding.exists(), "the finding's directory stayed empty");
+    }
+
     #[test]
     fn every_bisection_of_a_finding_has_a_root_of_its_own() {
         let project = std::path::Path::new("/projects/demo");
