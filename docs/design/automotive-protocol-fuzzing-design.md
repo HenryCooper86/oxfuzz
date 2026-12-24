@@ -268,6 +268,34 @@ insert before any bus access, so one approval authorizes exactly one physical
 transmission even within its freshness window and even under concurrent
 execution. A reused approval is rejected before the sidecar runs.
 
+The approval evidence is minted by the service for one exact interface, plan,
+budget set and sidecar image (`mint_automotive_physical_bench_approval`; the
+desktop command and `POST /automotive/approval/mint`). Each mint is written to
+the policy audit trail with its approval id, its attribution, the interface
+and the scope digest; the replay that consumes it is recorded when it is
+authorized. A web server without a bearer token refuses the mint: it cannot
+tell the operator from another local process, which is the reason it answers
+no approval prompt either.
+
+Who decides, by mode, on the REST surface:
+
+| Operation | Token-authenticated server | Open-access server |
+| --- | --- | --- |
+| Virtual CAN scan, live monitor, replay | The request is the operator's decision for that one operation | Server's own gate |
+| Offline analysis and planning | Server's own gate, when the policy asks | Server's own gate |
+| Physical-bench replay | Server's own gate and keyed single-use evidence | Server's own gate; no evidence can be minted |
+
+A request never approves a physical transmission. The desktop asks for the
+same evidence and treats the operator's click as the approval.
+
+A live monitor of a physical bench stays refused
+(`validate_live_monitor_policy`). Listening sends nothing, but it opens a real
+interface inside the sandbox, and none of the approval scopes above describes
+that: the evidence is bound to a replay plan, which a monitor does not have.
+Allowing it needs a scope of its own (interface, window, frame budget) and a
+decision whether one approval covers one window; until that is designed and
+approved by the project owner, nothing is implemented.
+
 ## 7. Campaign Synthesis, Reporting, and AI Assistance
 
 Automotive reporting is a service-owned campaign operation over durable

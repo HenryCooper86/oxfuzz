@@ -31,6 +31,16 @@ retain only the current release; older entries remain here as the record.
   oxfuzz process holds the target, the operation is refused with a message
   that says so.
 
+- On a web server with a token, filing a binary finding and replaying on a
+  private virtual CAN bus are the operator's decision for that one request,
+  as the matching desktop buttons, `/issues/file` and the virtual CAN scan
+  already were. They used to be refused unless the whole server ran with
+  `HF_AUTO_APPROVE`. A physical-bench replay is unchanged: it still needs the
+  server's own gate and keyed single-use evidence.
+- `POST /automotive/approval/mint` is refused with `403` on a web server
+  without a token, and every mint of physical-bench approval evidence is
+  written to the policy audit trail.
+
 - A network capture for the automotive section may be as large as
   `automotive.limits.max_input_bytes`. It used to be held to
   `max_payload_bytes` (1 MiB by default), which is the budget for what a
