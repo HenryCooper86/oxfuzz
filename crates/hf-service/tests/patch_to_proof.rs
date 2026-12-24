@@ -1131,7 +1131,6 @@ async fn live_a_fix_behind_an_afl_loop_harness_of_a_leaking_target_is_verified()
     assert_verified(&terminal);
 }
 
-/// The real sandbox, and the id of the image it runs.
 /// The fix of the overflow, with a loop of its own: an input that starts
 /// with `H` never returns.
 #[cfg(unix)]
@@ -1208,6 +1207,7 @@ async fn live_a_fix_that_makes_another_input_hang_is_not_verified() {
     );
 }
 
+/// The real sandbox, and the id of the image it runs.
 #[cfg(unix)]
 async fn live_runtime() -> (Arc<hf_runtime::docker::DockerRuntime>, String) {
     let runtime = Arc::new(hf_runtime::docker::DockerRuntime::new(

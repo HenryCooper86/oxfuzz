@@ -174,6 +174,9 @@ that has been removed is not named, because a sandbox command that cannot
 start is not a replay that found no fault; the scan then runs on the
 configured image, as it does for a run from before the image was recorded.
 Minimization and the confirming replays already ran in the recorded image.
+The tools of that image are the ones that run, its CASR included: an image
+from before a CASR fix behaves as it did then, and where its CASR gives no
+result the scan falls back to its own replay, in the same image.
 
 ### Re-triage when replays cannot run
 
