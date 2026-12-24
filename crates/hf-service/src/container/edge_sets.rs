@@ -485,8 +485,16 @@ impl ServiceContainer {
             )
             .await
         {
+            // Failed, not skipped: the set is still owed, and a closeout that
+            // is allowed measures it. The text says how, since a server with
+            // no token and a run with no terminal refuse every time.
             return StepOutcome::Failed {
-                error: error.to_string(),
+                error: format!(
+                    "the edge set was not measured, because replaying the run's corpus was not \
+                     approved ({error}); close the run out again where the approval can be \
+                     given (the desktop app, a token-authenticated server, or a terminal), or \
+                     capture the set with `oxfuzz runs capture-edges`"
+                ),
             };
         }
         let _workspace_operation = match self.acquire_workspace_operation().await {

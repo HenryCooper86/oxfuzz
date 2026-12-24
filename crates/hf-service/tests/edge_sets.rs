@@ -585,6 +585,12 @@ async fn closeout_does_not_measure_an_edge_set_the_approval_gate_refuses() {
     );
     assert_eq!(runtime.showmap_calls.load(Ordering::SeqCst), 0);
     assert!(store.run_edge_set(run.run_id).await.unwrap().is_none());
+    assert!(
+        matches!(&record.outcome, StepOutcome::Failed { error }
+            if error.contains("not approved") && error.contains("runs capture-edges")),
+        "the failure says what was refused and how to get the set: {:?}",
+        record.outcome
+    );
 
     // A later closeout that is allowed measures it.
     let allowed = ServiceContainer::new(runtime.clone(), None).with_store(store.clone());
