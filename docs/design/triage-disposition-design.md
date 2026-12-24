@@ -45,15 +45,22 @@ One ordered enum. Ordering is by descending operator attention: the first
 variant is what to open first. Completed work sorts last and is excluded from
 the default queue; an operator can include it explicitly.
 
-- **`ReportReady`** -- fault origin is `Target`, the input is minimized, and
-  external reachability is `Demonstrated`. Everything a report needs is
-  retained.
+- **`ReportReady`** -- fault origin is `Target`, the input is minimized or
+  cannot be, and external reachability is `Demonstrated`. Everything a report
+  needs is retained.
 - **`ReachabilityUnproven`** -- fault origin is `Target` and the input is
-  minimized, but no retained evidence connects an external input to the fault.
-  The bug is real; its security relevance is not established.
-- **`MinimizationPending`** -- fault origin is `Target` and the input is not
-  minimized. Minimization is the cheapest next step and every downstream
-  analysis is worth more after it.
+  minimized or cannot be, but no retained evidence connects an external input
+  to the fault. The bug is real; its security relevance is not established.
+- **`MinimizationPending`** -- fault origin is `Target`, the input is not
+  minimized, and the engine that found it has a crash minimizer. Minimization
+  is the cheapest next step and every downstream analysis is worth more after
+  it. Only AFL++ and libFuzzer have one
+  (`EngineCapabilities.artifacts.supports_crash_minimization`): an input of
+  honggfuzz, syzkaller, Go, Atheris, Jazzer or Jazzer.js stays as recorded,
+  so its finding is not queued here, where it waited for a step no triage
+  could take, and goes on to the two dispositions above. The engine is that
+  of the run that found the crash; a finding whose run is not known is
+  treated as reducible.
 - **`InputIndependentFault`** -- fault origin is `Target`, minimized or not, but
   the proof card's
   `input_dependence` claim is a supported `InputIndependent`: the same failure
@@ -210,14 +217,17 @@ Ceilings, ordered:
   a fault attributed to the target *and* a minimized input. CASR run against an
   unminimized input does not raise the ceiling: the ladder is ordered, and a
   claim above `TargetFaultMinimized` on an input that was never minimized would
-  assert more than the rung below it.
+  assert more than the rung below it. That holds for a finding of an engine
+  with no minimizer too: it is past `MinimizationPending` without a minimized
+  input, and its ceiling stays `TargetFaultObserved`.
 - **`RemediationVerified`** -- `Resolved`.
 
 The paired `claim_limit` sentence states what is not supported. For every
 ceiling below `ExploitabilityClassified` on a target fault it states that
 the finding must not be described as exploitable. An unminimized input may
 already have a CASR classification; its limit names missing minimization without
-claiming that classification is absent. This is the discipline the ladder exists to enforce: an
+claiming that classification is absent. For an engine with no minimizer the
+limit says that the input is as the engine recorded it. This is the discipline the ladder exists to enforce: an
 out-of-bounds read with no exploitability evidence is a read primitive and a
 denial of service, and calling it anything stronger is a claim without a record
 behind it.
@@ -310,6 +320,8 @@ workspace.
   exact evidence is recorded, and returns to being held when it is withdrawn.
 - An unminimized target fault yields `MinimizationPending`; the same crash
   minimized yields `ReachabilityUnproven`.
+- An unminimized target fault of an engine with no minimizer yields
+  `ReachabilityUnproven` with the `TargetFaultObserved` ceiling.
 - A verified remediation yields `Resolved` and `RemediationVerified`, sorts
   after every unresolved crash, and is excluded from the default queue.
 - A rejected or inconclusive remediation does not yield `Resolved`.

@@ -124,7 +124,12 @@ impl ServiceContainer {
 
         let bug_key_by_crash = bug_keys_by_target(&crashes);
         let mut verdicts = self.crash_verdicts(&crashes).await;
-        let reviews = crash_review_items(crashes.clone(), &targets, &remediation_by_crash);
+        let reviews = crash_review_items(
+            crashes.clone(),
+            &targets,
+            &remediation_by_crash,
+            &crate::workbench::engine_by_run(&newest_first_runs),
+        );
         let crash_by_id = crashes
             .into_iter()
             .map(|crash| (crash.id, crash))

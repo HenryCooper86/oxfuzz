@@ -345,7 +345,7 @@ async fn a_fault_that_survives_every_control_needs_a_usage_review() {
         InputDependenceDetermination::InputIndependent
     );
     assert_eq!(card.input_dependence.status, FindingProofStatus::Supported);
-    let view = triage_disposition(&crash, &card);
+    let view = triage_disposition(&crash, &card, None);
     assert_eq!(view.disposition, Disposition::InputIndependentFault);
     assert_eq!(view.action, DispositionAction::ReviewHarnessUsage);
     assert_eq!(view.claim_ceiling, ClaimCeiling::TargetFramesFault);
@@ -408,7 +408,7 @@ async fn only_a_fault_surviving_every_control_changes_the_disposition() {
         assert_eq!(card.input_dependence.determination, determination);
         assert_eq!(card.input_dependence.status, status);
         assert_eq!(
-            triage_disposition(&crash, &card).disposition,
+            triage_disposition(&crash, &card, None).disposition,
             Disposition::ReachabilityUnproven
         );
     }
@@ -447,7 +447,10 @@ async fn an_empty_crashing_input_is_tested_with_controls() {
         drop(observed);
         let card = finding_proof_card(&crash);
         assert_eq!(card.input_dependence.determination, determination);
-        assert_eq!(triage_disposition(&crash, &card).disposition, disposition);
+        assert_eq!(
+            triage_disposition(&crash, &card, None).disposition,
+            disposition
+        );
     }
 }
 
@@ -465,7 +468,7 @@ async fn a_control_identical_to_the_candidate_proves_nothing() {
         InputDependenceDetermination::Inconclusive
     );
     assert_eq!(
-        triage_disposition(&crash, &card).disposition,
+        triage_disposition(&crash, &card, None).disposition,
         Disposition::ReachabilityUnproven
     );
 }
@@ -487,7 +490,7 @@ async fn a_fault_that_minimizes_to_nothing_is_still_tested_on_its_original_input
         InputDependenceDetermination::InputIndependent
     );
     assert_eq!(
-        triage_disposition(&crash, &card).disposition,
+        triage_disposition(&crash, &card, None).disposition,
         Disposition::InputIndependentFault
     );
 }
@@ -509,7 +512,7 @@ async fn a_crash_that_stops_reproducing_runs_no_controls() {
         InputDependenceDetermination::Inconclusive
     );
     assert_eq!(
-        triage_disposition(&crash, &card).disposition,
+        triage_disposition(&crash, &card, None).disposition,
         Disposition::ReachabilityUnproven
     );
 }
@@ -543,7 +546,7 @@ async fn retained_control_evidence_is_recomputed_not_trusted() {
             InputDependenceDetermination::Inconclusive
         );
         assert_eq!(
-            triage_disposition(&forged, &card).disposition,
+            triage_disposition(&forged, &card, None).disposition,
             Disposition::ReachabilityUnproven
         );
     }
@@ -581,7 +584,7 @@ async fn control_staging_failure_keeps_the_minimized_crash() {
         InputDependenceDetermination::NotVerified
     );
     assert_eq!(
-        triage_disposition(&crash, &card).disposition,
+        triage_disposition(&crash, &card, None).disposition,
         Disposition::ReachabilityUnproven
     );
 }
@@ -603,7 +606,7 @@ async fn evidence_persisted_before_controls_existed_still_decodes() {
         InputDependenceDetermination::NotVerified
     );
     assert_eq!(
-        triage_disposition(&legacy, &card).disposition,
+        triage_disposition(&legacy, &card, None).disposition,
         Disposition::ReachabilityUnproven
     );
 }

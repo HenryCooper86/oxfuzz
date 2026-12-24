@@ -70,6 +70,12 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- A finding of honggfuzz, Go, Atheris, Jazzer, Jazzer.js or syzkaller is no
+  longer queued as "Minimization pending". Only AFL++ and libFuzzer inputs
+  are minimized, so such a finding waited for a step no triage could take.
+  It now moves on to "Reachability unproven" (or "Report ready"), keeps the
+  claim ceiling of an unminimized input, and its limit says that the engine
+  has no minimizer.
 - A scheduled campaign run that was cancelled is charged to its schedule's
   run and time budget for the fuzzing it did. It was recorded nowhere, so the
   next fire had the whole allowance again and picked the same target, and a

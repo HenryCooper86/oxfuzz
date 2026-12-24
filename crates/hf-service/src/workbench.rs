@@ -385,6 +385,7 @@ pub async fn dashboard<S: std::hash::BuildHasher>(
         one_finding_per_bug(newest_first),
         &target_by_id,
         &remediation_by_crash,
+        &engine_by_run(&filtered_runs),
     );
     // A project is always selected past the early return above, so scope the
     // corpus count to this project's targets rather than loading every row.
@@ -1044,13 +1045,22 @@ fn one_finding_per_bug(crashes: Vec<Crash>) -> Vec<Crash> {
         .collect()
 }
 
+/// The engine of each run, which says whether a finding of that run can be
+/// minimized.
+pub(crate) fn engine_by_run(runs: &[RunRecord]) -> HashMap<Uuid, hf_core::engine::EngineKind> {
+    runs.iter().map(|run| (run.id, run.engine)).collect()
+}
+
 pub(crate) fn crash_review_items(
     crashes: Vec<Crash>,
     target_by_id: &HashMap<Uuid, TargetCandidate>,
     remediation_by_crash: &HashMap<Uuid, RemediationOperationRecord>,
+    engine_by_run: &HashMap<Uuid, hf_core::engine::EngineKind>,
 ) -> Vec<CrashReviewItem> {
     #[cfg(not(feature = "patch-to-proof"))]
     let _ = remediation_by_crash;
+    #[cfg(not(feature = "triage-disposition"))]
+    let _ = engine_by_run;
     let items: Vec<_> = crashes
         .into_iter()
         .map(|c| {
@@ -1069,9 +1079,11 @@ pub(crate) fn crash_review_items(
                 |r| format!("{:?}", r.severity),
             );
             #[cfg(feature = "triage-disposition")]
-            let disposition = crate::triage_disposition::triage_disposition(&c, &proof);
+            let engine = engine_by_run.get(&c.run_id).copied();
             #[cfg(feature = "triage-disposition")]
-            let order = crate::triage_disposition::triage_order_key(&c, &proof);
+            let disposition = crate::triage_disposition::triage_disposition(&c, &proof, engine);
+            #[cfg(feature = "triage-disposition")]
+            let order = crate::triage_disposition::triage_order_key(&c, &proof, engine);
 
             let item = CrashReviewItem {
                 crash_id: c.id.to_string(),

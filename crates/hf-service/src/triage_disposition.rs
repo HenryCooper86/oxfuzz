@@ -15,6 +15,7 @@
 //! reads the card it came from (Engineering Protocol 2.18).
 
 use hf_core::crash::{Crash, CrashKind, CrashOrigin};
+use hf_core::engine::EngineKind;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -160,29 +161,51 @@ pub struct TriageOrderKey {
 }
 
 /// Derive the triage view for one crash from its proof card.
+///
+/// `engine` is the engine of the run that found the crash, `None` when that
+/// run is not known. Only an engine with a crash minimizer can take the
+/// "minimize the input" step ([`can_minimize`]).
 #[must_use]
-pub fn triage_disposition(crash: &Crash, card: &FindingProofCard) -> TriageDisposition {
-    let disposition = disposition_of(crash, card);
-    let claim_ceiling = claim_ceiling(disposition, card);
+pub fn triage_disposition(
+    crash: &Crash,
+    card: &FindingProofCard,
+    engine: Option<EngineKind>,
+) -> TriageDisposition {
+    let can_minimize = can_minimize(engine);
+    let disposition = disposition_of(crash, card, can_minimize);
+    let claim_ceiling = claim_ceiling(disposition, crash, card);
     TriageDisposition {
         schema_version: TRIAGE_DISPOSITION_SCHEMA_VERSION,
         disposition,
         action: action_for(disposition),
         action_detail: action_detail(disposition, crash.kind).to_owned(),
         claim_ceiling,
-        claim_limit: claim_limit(claim_ceiling).to_owned(),
+        claim_limit: claim_limit(claim_ceiling, can_minimize).to_owned(),
         evidence: evidence_for(disposition, claim_ceiling, card),
     }
 }
 
-/// Derive the queue sort key for one crash.
+/// Derive the queue sort key for one crash. `engine` is as in
+/// [`triage_disposition`].
 #[must_use]
-pub fn triage_order_key(crash: &Crash, card: &FindingProofCard) -> TriageOrderKey {
+pub fn triage_order_key(
+    crash: &Crash,
+    card: &FindingProofCard,
+    engine: Option<EngineKind>,
+) -> TriageOrderKey {
     TriageOrderKey {
-        disposition: disposition_of(crash, card),
+        disposition: disposition_of(crash, card, can_minimize(engine)),
         exploitability: card.casr_exploitability.determination,
         crash_id: crash.id,
     }
+}
+
+/// Whether triage can reduce an input `engine` found. Only AFL++ and
+/// libFuzzer have a crash minimizer; an input of another engine stays as
+/// recorded. A finding whose run is not known is treated as reducible, which
+/// is what it was before the engine was asked.
+fn can_minimize(engine: Option<EngineKind>) -> bool {
+    engine.is_none_or(|engine| engine.capabilities().artifacts.supports_crash_minimization)
 }
 
 /// Whether a claim rests on evidence rather than on its absence.
@@ -190,7 +213,7 @@ fn is_supported(status: FindingProofStatus) -> bool {
     status == FindingProofStatus::Supported
 }
 
-fn disposition_of(crash: &Crash, card: &FindingProofCard) -> Disposition {
+fn disposition_of(crash: &Crash, card: &FindingProofCard, can_minimize: bool) -> Disposition {
     if is_supported(card.fix_verification.status)
         && card.fix_verification.determination == FixVerificationDetermination::Verified
     {
@@ -201,7 +224,10 @@ fn disposition_of(crash: &Crash, card: &FindingProofCard) -> Disposition {
         CrashOrigin::Runtime => Disposition::RuntimeArtifact,
         CrashOrigin::Unknown => Disposition::SymbolizationPending,
         CrashOrigin::Target if held_for_usage_review(crash) => Disposition::InputIndependentFault,
-        CrashOrigin::Target if !crash.minimized => Disposition::MinimizationPending,
+        // "Minimize the input" is a next step only where triage can take
+        // it. A finding of an engine with no minimizer waited there for
+        // good; it moves on with its input as recorded.
+        CrashOrigin::Target if !crash.minimized && can_minimize => Disposition::MinimizationPending,
         CrashOrigin::Target
             if is_supported(card.external_reachability.status)
                 && card.external_reachability.determination
@@ -215,17 +241,22 @@ fn disposition_of(crash: &Crash, card: &FindingProofCard) -> Disposition {
 
 /// The ceiling for a disposition.
 ///
-/// `MinimizationPending` stops at `TargetFaultObserved` even when CASR
-/// classified the fault: `ExploitabilityClassified` sits above
-/// `TargetFaultMinimized`, and granting it for an input that was never
-/// minimized would assert more than the rung below it.
-fn claim_ceiling(disposition: Disposition, card: &FindingProofCard) -> ClaimCeiling {
+/// An input that was never minimized stops at `TargetFaultObserved` even
+/// when CASR classified the fault: `ExploitabilityClassified` sits above
+/// `TargetFaultMinimized`, and granting it for such an input would assert
+/// more than the rung below it. That holds for `MinimizationPending` and for
+/// a finding of an engine with no minimizer, which is past that step without
+/// having taken it.
+fn claim_ceiling(disposition: Disposition, crash: &Crash, card: &FindingProofCard) -> ClaimCeiling {
     match disposition {
         Disposition::Resolved => ClaimCeiling::RemediationVerified,
         Disposition::HarnessDefect | Disposition::RuntimeArtifact => ClaimCeiling::NoTargetClaim,
         Disposition::SymbolizationPending => ClaimCeiling::FaultObserved,
         Disposition::InputIndependentFault => ClaimCeiling::TargetFramesFault,
         Disposition::MinimizationPending => ClaimCeiling::TargetFaultObserved,
+        Disposition::ReachabilityUnproven | Disposition::ReportReady if !crash.minimized => {
+            ClaimCeiling::TargetFaultObserved
+        }
         Disposition::ReachabilityUnproven | Disposition::ReportReady => {
             if is_supported(card.casr_exploitability.status) {
                 ClaimCeiling::ExploitabilityClassified
@@ -292,7 +323,7 @@ fn action_detail(disposition: Disposition, kind: CrashKind) -> &'static str {
     }
 }
 
-fn claim_limit(ceiling: ClaimCeiling) -> &'static str {
+fn claim_limit(ceiling: ClaimCeiling, can_minimize: bool) -> &'static str {
     match ceiling {
         ClaimCeiling::NoTargetClaim => {
             "The fault is not in the project under test, so no claim about the target is \
@@ -306,9 +337,13 @@ fn claim_limit(ceiling: ClaimCeiling) -> &'static str {
             "Benign control inputs reproduce this fault, so valid API usage is not established; \
              do not describe it as a target defect until the harness usage is reviewed."
         }
-        ClaimCeiling::TargetFaultObserved => {
+        ClaimCeiling::TargetFaultObserved if can_minimize => {
             "The input is not minimized; do not describe \
              this finding as exploitable."
+        }
+        ClaimCeiling::TargetFaultObserved => {
+            "The input is as the engine recorded it: this engine has no minimizer. Do not \
+             describe this finding as exploitable."
         }
         ClaimCeiling::TargetFaultMinimized => {
             "Exploitability is unclassified; do not describe this finding as exploitable."

@@ -76,7 +76,7 @@ fn a_harness_fault_is_a_harness_defect_whatever_else_is_known() {
     );
     let card = finding_proof_card(&crash);
 
-    let view = triage_disposition(&crash, &card);
+    let view = triage_disposition(&crash, &card, None);
 
     assert_eq!(view.disposition, Disposition::HarnessDefect);
     assert_eq!(view.action, DispositionAction::RepairHarness);
@@ -88,7 +88,7 @@ fn a_runtime_fault_supports_no_claim_about_the_target() {
     let crash = crash(CrashOrigin::Runtime, true);
     let card = finding_proof_card(&crash);
 
-    let view = triage_disposition(&crash, &card);
+    let view = triage_disposition(&crash, &card, None);
 
     assert_eq!(view.disposition, Disposition::RuntimeArtifact);
     assert_eq!(view.action, DispositionAction::ReviewEngineConfiguration);
@@ -100,7 +100,7 @@ fn an_unattributed_fault_is_never_attributed_to_the_target() {
     let crash = crash(CrashOrigin::Unknown, true);
     let card = finding_proof_card(&crash);
 
-    let view = triage_disposition(&crash, &card);
+    let view = triage_disposition(&crash, &card, None);
 
     assert_eq!(view.disposition, Disposition::SymbolizationPending);
     assert_eq!(view.action, DispositionAction::RebuildWithSymbols);
@@ -112,8 +112,8 @@ fn minimization_is_what_separates_the_two_unresolved_target_dispositions() {
     let unminimized = crash(CrashOrigin::Target, false);
     let minimized = crash(CrashOrigin::Target, true);
 
-    let pending = triage_disposition(&unminimized, &finding_proof_card(&unminimized));
-    let done = triage_disposition(&minimized, &finding_proof_card(&minimized));
+    let pending = triage_disposition(&unminimized, &finding_proof_card(&unminimized), None);
+    let done = triage_disposition(&minimized, &finding_proof_card(&minimized), None);
 
     assert_eq!(pending.disposition, Disposition::MinimizationPending);
     assert_eq!(pending.action, DispositionAction::MinimizeInput);
@@ -124,12 +124,78 @@ fn minimization_is_what_separates_the_two_unresolved_target_dispositions() {
     assert_eq!(done.claim_ceiling, ClaimCeiling::TargetFaultMinimized);
 }
 
+/// Only AFL++ and libFuzzer inputs are minimized. A finding of any other
+/// engine was queued as "Minimization pending" with a next step that could
+/// never complete (the 2026-12-15 walk, H2). It moves on to the next step
+/// that can, and keeps the claim an unminimized input supports.
+#[test]
+fn a_finding_of_an_engine_with_no_minimizer_is_not_left_pending() {
+    use hf_core::engine::EngineKind;
+    let unminimized = crash(CrashOrigin::Target, false);
+    let card = finding_proof_card(&unminimized);
+    for engine in [
+        EngineKind::Honggfuzz,
+        EngineKind::GoNative,
+        EngineKind::Atheris,
+        EngineKind::Jazzer,
+        EngineKind::JazzerJs,
+        EngineKind::Syzkaller,
+    ] {
+        let view = triage_disposition(&unminimized, &card, Some(engine));
+        assert_eq!(
+            view.disposition,
+            Disposition::ReachabilityUnproven,
+            "{engine:?}"
+        );
+        assert_eq!(view.action, DispositionAction::DemonstrateReachability);
+        // The rung of a minimized input is not granted for one that is not.
+        assert_eq!(
+            view.claim_ceiling,
+            ClaimCeiling::TargetFaultObserved,
+            "{engine:?}"
+        );
+        assert!(
+            view.claim_limit.contains("no minimizer"),
+            "{}",
+            view.claim_limit
+        );
+        assert!(
+            !view.action_detail.contains("Minimize"),
+            "{}",
+            view.action_detail
+        );
+        assert_eq!(
+            triage_order_key(&unminimized, &card, Some(engine)).disposition,
+            Disposition::ReachabilityUnproven
+        );
+    }
+    // The two engines that minimize, and a finding whose run is not known,
+    // stay pending until triage reduces the input.
+    for engine in [
+        Some(EngineKind::AflPlusPlus),
+        Some(EngineKind::LibFuzzer),
+        None,
+    ] {
+        let view = triage_disposition(&unminimized, &card, engine);
+        assert_eq!(
+            view.disposition,
+            Disposition::MinimizationPending,
+            "{engine:?}"
+        );
+        assert!(
+            view.claim_limit.contains("not minimized"),
+            "{}",
+            view.claim_limit
+        );
+    }
+}
+
 #[test]
 fn a_pending_minimization_names_the_operation_that_performs_it() {
     // "Minimize the input" alone names no command or button: triage is the
     // operation that minimizes, and only for the engines that have a minimizer.
     let pending = crash(CrashOrigin::Target, false);
-    let view = triage_disposition(&pending, &finding_proof_card(&pending));
+    let view = triage_disposition(&pending, &finding_proof_card(&pending), None);
     assert_eq!(view.disposition, Disposition::MinimizationPending);
     assert!(
         view.action_detail.contains("triage"),
@@ -153,7 +219,7 @@ fn demonstrated_reachability_is_what_makes_a_finding_report_ready() {
     let crash = crash(CrashOrigin::Target, true);
     let card = card_with_reachability(&crash);
 
-    let view = triage_disposition(&crash, &card);
+    let view = triage_disposition(&crash, &card, None);
 
     assert_eq!(view.disposition, Disposition::ReportReady);
     assert_eq!(view.action, DispositionAction::WriteReport);
@@ -164,7 +230,7 @@ fn a_verified_remediation_resolves_a_crash_and_sorts_after_open_work() {
     let crash = crash(CrashOrigin::Target, true);
     let card = card_with_fix(&crash, FixVerificationDetermination::Verified);
 
-    let view = triage_disposition(&crash, &card);
+    let view = triage_disposition(&crash, &card, None);
 
     assert_eq!(view.disposition, Disposition::Resolved);
     assert_eq!(view.action, DispositionAction::NoAction);
@@ -182,7 +248,7 @@ fn a_remediation_that_did_not_verify_leaves_the_crash_open() {
         FixVerificationDetermination::NotVerified,
     ] {
         let card = card_with_fix(&crash, determination);
-        let view = triage_disposition(&crash, &card);
+        let view = triage_disposition(&crash, &card, None);
         assert_ne!(
             view.disposition,
             Disposition::Resolved,
@@ -196,8 +262,8 @@ fn casr_evidence_raises_the_claim_ceiling_without_moving_the_disposition() {
     let plain = crash(CrashOrigin::Target, true);
     let classified = with_casr(plain.clone(), CrashSeverity::Exploitable);
 
-    let without = triage_disposition(&plain, &finding_proof_card(&plain));
-    let with = triage_disposition(&classified, &finding_proof_card(&classified));
+    let without = triage_disposition(&plain, &finding_proof_card(&plain), None);
+    let with = triage_disposition(&classified, &finding_proof_card(&classified), None);
 
     assert_eq!(without.claim_ceiling, ClaimCeiling::TargetFaultMinimized);
     assert_eq!(with.claim_ceiling, ClaimCeiling::ExploitabilityClassified);
@@ -216,7 +282,7 @@ fn casr_on_an_unminimized_input_does_not_raise_the_ceiling() {
         CrashSeverity::Exploitable,
     );
 
-    let view = triage_disposition(&crash, &finding_proof_card(&crash));
+    let view = triage_disposition(&crash, &finding_proof_card(&crash), None);
 
     assert_eq!(view.claim_ceiling, ClaimCeiling::TargetFaultObserved);
 }
@@ -228,7 +294,7 @@ fn casr_never_grants_a_target_ceiling_to_a_harness_fault() {
         CrashSeverity::Exploitable,
     );
 
-    let view = triage_disposition(&crash, &finding_proof_card(&crash));
+    let view = triage_disposition(&crash, &finding_proof_card(&crash), None);
 
     assert_eq!(view.claim_ceiling, ClaimCeiling::NoTargetClaim);
 }
@@ -237,7 +303,7 @@ fn casr_never_grants_a_target_ceiling_to_a_harness_fault() {
 fn an_unclassified_target_fault_is_stated_as_not_shown_to_be_exploitable() {
     for minimized in [false, true] {
         let crash = crash(CrashOrigin::Target, minimized);
-        let view = triage_disposition(&crash, &finding_proof_card(&crash));
+        let view = triage_disposition(&crash, &finding_proof_card(&crash), None);
         let limit = view.claim_limit.to_lowercase();
         assert!(
             limit.contains("exploitab"),
@@ -256,7 +322,7 @@ fn every_disposition_states_something_the_evidence_does_not_support() {
         CrashOrigin::Unknown,
     ] {
         let crash = crash(origin, true);
-        let view = triage_disposition(&crash, &finding_proof_card(&crash));
+        let view = triage_disposition(&crash, &finding_proof_card(&crash), None);
         assert!(
             !view.claim_limit.trim().is_empty(),
             "{origin:?} must state a claim limit"
@@ -271,7 +337,7 @@ fn every_disposition_states_something_the_evidence_does_not_support() {
 #[test]
 fn every_disposition_cites_the_evidence_it_was_derived_from() {
     let crash = crash(CrashOrigin::Target, true);
-    let view = triage_disposition(&crash, &finding_proof_card(&crash));
+    let view = triage_disposition(&crash, &finding_proof_card(&crash), None);
 
     assert!(
         !view.evidence.is_empty(),
@@ -289,7 +355,7 @@ fn the_queue_orders_by_disposition_then_exploitability_then_identity() {
     exploitable.id = Uuid::from_u128(20);
 
     let mut entries = [harness, open_target, exploitable];
-    entries.sort_by_key(|entry| triage_order_key(entry, &finding_proof_card(entry)));
+    entries.sort_by_key(|entry| triage_order_key(entry, &finding_proof_card(entry), None));
 
     let order: Vec<u128> = entries.iter().map(|entry| entry.id.as_u128()).collect();
     // Both target faults precede the harness defect; between them, the one
@@ -305,7 +371,7 @@ fn queue_order_does_not_depend_on_input_order() {
         item
     };
     let sorted = |mut items: Vec<Crash>| {
-        items.sort_by_key(|entry| triage_order_key(entry, &finding_proof_card(entry)));
+        items.sort_by_key(|entry| triage_order_key(entry, &finding_proof_card(entry), None));
         items.iter().map(|e| e.id.as_u128()).collect::<Vec<_>>()
     };
 
@@ -323,7 +389,7 @@ fn queue_order_does_not_depend_on_input_order() {
 fn minimization_limit_does_not_deny_retained_casr_classification() {
     for severity in [CrashSeverity::Exploitable, CrashSeverity::NotExploitable] {
         let crash = with_casr(crash(CrashOrigin::Target, false), severity);
-        let view = triage_disposition(&crash, &finding_proof_card(&crash));
+        let view = triage_disposition(&crash, &finding_proof_card(&crash), None);
         assert_eq!(view.claim_ceiling, ClaimCeiling::TargetFaultObserved);
         assert!(view.claim_limit.contains("not minimized"));
         assert!(!view.claim_limit.contains("unclassified"));
@@ -341,7 +407,7 @@ fn a_managed_exception_is_not_sent_to_a_symbol_rebuild() {
     };
     let native = crash(CrashOrigin::Unknown, false);
     let detail =
-        |crash: &Crash| triage_disposition(crash, &finding_proof_card(crash)).action_detail;
+        |crash: &Crash| triage_disposition(crash, &finding_proof_card(crash), None).action_detail;
     assert!(detail(&native).contains("Rebuild the target with symbols"));
     assert!(detail(&managed).contains("stack trace"));
     assert!(!detail(&managed).contains("Rebuild the target"));
@@ -362,7 +428,7 @@ fn a_managed_trace_with_project_frames_is_attributed_to_the_target() {
             kind: CrashKind::Panic,
             ..crash(hf_crash::crash_origin(log), false)
         };
-        let view = triage_disposition(&finding, &finding_proof_card(&finding));
+        let view = triage_disposition(&finding, &finding_proof_card(&finding), None);
         assert_eq!(view.disposition, Disposition::MinimizationPending);
         assert_eq!(view.claim_ceiling, ClaimCeiling::TargetFaultObserved);
     }
@@ -372,7 +438,7 @@ fn a_managed_trace_with_project_frames_is_attributed_to_the_target() {
         kind: CrashKind::Panic,
         ..crash(CrashOrigin::Unknown, false)
     };
-    let view = triage_disposition(&unattributed, &finding_proof_card(&unattributed));
+    let view = triage_disposition(&unattributed, &finding_proof_card(&unattributed), None);
     assert_eq!(view.disposition, Disposition::SymbolizationPending);
     assert!(
         view.action_detail
