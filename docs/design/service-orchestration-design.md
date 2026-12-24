@@ -266,6 +266,11 @@ exclusive lease. Cleanup fails busy if an operation is
 already active, including the pre-registration window before a run appears in
 the cancellation registry; an operation arriving after cleanup began cannot
 enter and either waits on the process-local gate or fails busy on the file gate.
+A target's revision lease is exclusive per target and is taken after the
+workspace lease and before the lock of a run. Builds, smoke runs, campaigns,
+crash scans, fix verifications and the reading step of a bisection hold it;
+within one process a second holder waits, and across processes it is refused
+as busy.
 Combined workspace and target revision leases explicitly unlock the advisory
 file before releasing the process guard on completion or cancellation. Releasing the process
 guard wakes queued local callers, so the file lock must already be available

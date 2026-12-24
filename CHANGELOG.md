@@ -24,6 +24,13 @@ retain only the current release; older entries remain here as the record.
   closed or reloaded. Deleting a report no longer replaces a different report
   that is open in the editor.
 
+- A crash scan, a fix verification and a bisection no longer work on a target
+  while a build or a campaign of that target is running: they wait for it,
+  and go on when it has finished. The wait does not use up the time a scan or
+  a triage pass is allowed, and a waiting scan can be stopped. When another
+  oxfuzz process holds the target, the operation is refused with a message
+  that says so.
+
 - The guardrails layer no longer carries its deny guards, advisors and
   callback gate. Nothing installed them, so every action was already decided
   by the policy and the approval gate alone, and that is unchanged. Work
@@ -76,6 +83,10 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- A fix for a finding of a target that was selected with its file
+  (`parser.c::parse`) is verified. Verification looked for the run in the
+  workspace named after the symbol alone and ended inconclusive before it
+  had replayed anything.
 - A Java harness is compiled with annotation processing off. The project's
   vendored jars are on the class path, and `javac` loads and runs an
   annotation processor a jar names: project code ran during the build,

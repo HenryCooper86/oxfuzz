@@ -326,12 +326,20 @@ target's workspace to another's resolves inside it. A marker, list, seed or
 dictionary read back from a workspace is read only when it is a regular
 file.
 
-Two limits remain. A directory is checked when it is resolved, not held
-open: an operation that does not hold the target's revision lease (a crash
-scan, a fix verification) can lose a race against a build of the same target
-that swaps a link in after the check. And a few writes still go by path, on
-files the same operation has just replaced under that lease (the staged
-marker of a build context, the restored binary of a revert).
+A directory is checked when it is resolved, not held open, so the check
+holds only while no build of the same target runs. Every operation that
+writes into a target's workspace therefore holds the target's revision
+lease, the one a build holds while it has the workspace mounted writable: a
+crash scan and a fix verification for their whole work, a bisection while it
+reads the harness, the crash input and the recorded link units. A campaign
+holds the lease for its run, so in one process such an operation waits for
+the campaign; from another process it is refused at once with a message that
+the target is busy. The wait is not counted against the time budget of a
+triage pass or a scan, and a queued scan can be stopped.
+
+One limit remains: a few writes still go by path, on files the same
+operation has just replaced under that lease (the staged marker of a build
+context, the restored binary of a revert).
 
 Fuzzer profiles set a per-file `RLIMIT_FSIZE` through
 `SandboxOptions.max_file_size_bytes`. The service combines this with an
