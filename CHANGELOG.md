@@ -12,6 +12,14 @@ retain only the current release; older entries remain here as the record.
 
 ### Added
 
+- A schedule can be created with three settings the scheduler already
+  honoured but nothing could set: a debounce for an event trigger (at most
+  one day), an event filter (a field below `payload.` and a glob pattern),
+  and a limit on runs per hour. They are on `POST /schedules`, the desktop
+  form, and `oxfuzz schedule create` (`--debounce-secs`, `--filter-field`,
+  `--filter-pattern`, `--max-executions-per-hour`), and are shown with the
+  schedule. A filter that could never match, a malformed pattern, and a
+  debounce or filter on a cron or interval trigger are refused.
 - An Ollama provider entry can set `num_ctx`, the context size the server
   loads the model with. It is sent with every request; without it Ollama
   keeps its own small default and cuts a long prompt without saying so.
