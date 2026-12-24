@@ -942,6 +942,14 @@ impl ServiceContainer {
         if !has_measurable_harness(&workspace) {
             return None;
         }
+        // Before the signature is taken, so the measurement is cached under
+        // the source it measured.
+        if let Some(harness) = self.active_harness_record(&workspace).await {
+            if let Err(error) = restore_active_harness_file(&workspace, &harness) {
+                tracing::warn!(%error, "the active harness source could not be restored; coverage is not measured");
+                return None;
+            }
+        }
         let cache_key = format!("{}::{target}", project.display());
         let signature = coverage_signature(&workspace);
         if let Some((cached_sig, cached)) = export_cache()
@@ -3350,6 +3358,45 @@ enum CoverageBuild {
     /// The recorded revision has no coverage build (a language without one,
     /// or a harness that owns its input loop).
     Unsupported,
+}
+
+/// Put the source of `harness`, the workspace's active revision, back in the
+/// harness file a C or C++ coverage build compiles, when the file holds
+/// anything else.
+///
+/// Every compile attempt writes its source to that file before it compiles,
+/// and every build in the sandbox can write it. An attempt that failed
+/// leaves its draft there while the build before it stays active, and the
+/// coverage build compiled the file as it found it: a draft nobody reviewed
+/// was built and run, and its result reported as the active revision's. The
+/// stored record is what was reviewed and qualified, so that is what is
+/// measured. A language with no coverage build has no such file.
+fn restore_active_harness_file(
+    workspace: &Path,
+    harness: &hf_core::harness::Harness,
+) -> std::io::Result<()> {
+    use hf_core::target::TargetLanguage;
+    if !matches!(harness.language, TargetLanguage::C | TargetLanguage::Cpp) {
+        return Ok(());
+    }
+    let name = harness.language.harness_filename();
+    let file = workspace.join(name);
+    if is_regular_file(&file)
+        && std::fs::read_to_string(&file).is_ok_and(|source| source == harness.source)
+    {
+        return Ok(());
+    }
+    tracing::info!(
+        file = %file.display(),
+        "the harness file was not the active revision's source; restored before the coverage build"
+    );
+    super::workspace_file::replace_workspace_file(
+        workspace,
+        Path::new(name),
+        std::io::Cursor::new(harness.source.as_bytes()),
+        None,
+    )
+    .map(|_| ())
 }
 
 /// Whether a sandbox step of the coverage measurement ran to a clean end. A

@@ -70,6 +70,11 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- Source coverage is measured on the active harness revision. The coverage
+  build compiled the harness file as it stood in the workspace, where a
+  compile attempt that failed had left its draft: a source nobody reviewed was
+  built and run, and its coverage reported as the active revision's. The file
+  is put back to the recorded source before the build.
 - A regression check of a target named by its file-qualified selector
   (`src/parser.c::parse`) refuses a workspace whose active-harness marker is
   gone, as it does for a bare symbol. The check for a recorded revision

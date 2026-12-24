@@ -363,6 +363,19 @@ is clang with the libFuzzer driver, which cannot link a harness that owns
 `main` (`coverage_build_script` returns `None` for an AFL++ loop and for an
 `HF_ITER` loop alike).
 
+The source-coverage build compiles the source of the active harness revision
+as the store recorded it. The harness file in the workspace is not that: every
+compile attempt writes its source there before it compiles, so an attempt
+that failed leaves its draft in the file while the build before it stays
+active, and any build in the sandbox can write the file. Before a measurement
+the file is put back to the recorded source when it holds anything else
+(replaced, never written through a link). A workspace with no recorded
+revision is measured as it stands.
+
+Rejected alternative: refuse the measurement when the file differs. Reverting
+to an earlier revision leaves the newer source in the file as well, and
+neither case gives the operator anything to do but compile again.
+
 Rejected alternative: a separate `advisory` command. The bundle is what a
 maintainer is sent, and the advisory's commands need the bundle's files.
 
