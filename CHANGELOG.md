@@ -54,6 +54,11 @@ retain only the current release; older entries remain here as the record.
   without a token, and every mint of physical-bench approval evidence is
   written to the policy audit trail.
 
+- A fuzz harness the project ships, used unchanged, is no longer advised to
+  add `__AFL_FUZZ_INIT()` when it owns an `__AFL_LOOP` loop that reads its
+  input its own way, and the note about its file-scope state says what that
+  means for reproducing a finding instead of asking for a rewrite.
+
 - A network capture for the automotive section may be as large as
   `automotive.limits.max_input_bytes`. It used to be held to
   `max_payload_bytes` (1 MiB by default), which is the budget for what a

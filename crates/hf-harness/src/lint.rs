@@ -354,13 +354,32 @@ fn compiled_rules() -> &'static Vec<Regex> {
 /// often the bug its author planted or is looking for.
 const MEASUREMENT_RULES: [&str; 3] = ["no-process-exit", "no-sleep", "no-unterminated-fuzz-string"];
 
+/// What a shipped persistent harness is told about its file-scope state: the
+/// consequence for its findings, and nothing about rewriting a file that is
+/// not ours.
+const SHIPPED_MUTABLE_GLOBAL_MESSAGE: &str =
+    "this file-scope variable keeps its value from one input to the next in the persistent \
+     loop of the harness the project ships, so a crash that depends on earlier inputs may \
+     not reproduce from its own input alone";
+
 /// The findings of a harness the project ships, with the measurement rules
 /// advisory. Rules about processes and sockets keep blocking.
+///
+/// Two findings about a persistent loop are written for a harness that can
+/// be drafted again, and are adjusted here. A shipped loop without
+/// `__AFL_FUZZ_INIT()` reads its input its own way (standard input, a file),
+/// so the advice to add the macro, "or it runs empty iterations", is untrue
+/// of it and is left out. Its file-scope state is still named, as what it
+/// means for the findings.
 #[must_use]
 pub fn shipped_harness_findings(mut findings: Vec<LintFinding>) -> Vec<LintFinding> {
+    findings.retain(|finding| finding.rule != "persistent-loop-without-shm-init");
     for finding in &mut findings {
         if MEASUREMENT_RULES.contains(&finding.rule.as_str()) {
             finding.severity = LintSeverity::Warning;
+        }
+        if finding.rule == "persistent-mutable-global" {
+            SHIPPED_MUTABLE_GLOBAL_MESSAGE.clone_into(&mut finding.message);
         }
     }
     findings
@@ -1029,13 +1048,59 @@ mod tests {
         let findings = lint_harness_source(source, TargetLanguage::C);
         assert!(has_blocking_finding(&findings), "a drafted one is blocked");
         let shipped = shipped_harness_findings(findings.clone());
-        assert_eq!(shipped.len(), findings.len(), "nothing is hidden");
+        assert_eq!(
+            shipped.len(),
+            findings.len(),
+            "no measurement finding is hidden"
+        );
         assert!(!has_blocking_finding(&shipped), "{shipped:?}");
 
         for access in ["system(\"id\");", "socket(2, 1, 0);"] {
             let source = format!("int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {{\n{access}\nreturn 0;\n}}\n");
             let shipped = shipped_harness_findings(lint_harness_source(&source, TargetLanguage::C));
             assert!(has_blocking_finding(&shipped), "{access}");
+        }
+    }
+
+    /// A harness the project ships may own an `__AFL_LOOP` loop that reads
+    /// standard input, with no shared-memory test case at all. It was told to
+    /// add `__AFL_FUZZ_INIT()` because it would otherwise "run empty
+    /// iterations", which is untrue of it, and to rewrite its file-scope
+    /// state, which is not ours to rewrite.
+    #[test]
+    fn a_shipped_persistent_harness_is_not_told_to_be_rewritten() {
+        let source = "static int calls;\n\
+                      int main(void) {\n\
+                      char buffer[64];\n\
+                      while (__AFL_LOOP(1000)) {\n\
+                      calls++;\n\
+                      if (!fgets(buffer, sizeof buffer, stdin)) continue;\n\
+                      parse(buffer);\n\
+                      }\n\
+                      return 0;\n}\n";
+        let drafted = lint_harness_source(source, TargetLanguage::C);
+        let rules = |findings: &[LintFinding]| -> Vec<String> {
+            findings.iter().map(|f| f.rule.clone()).collect()
+        };
+        assert!(
+            rules(&drafted).contains(&"persistent-loop-without-shm-init".to_owned()),
+            "{drafted:?}"
+        );
+
+        let shipped = shipped_harness_findings(drafted.clone());
+        assert!(
+            !rules(&shipped).contains(&"persistent-loop-without-shm-init".to_owned()),
+            "{shipped:?}"
+        );
+        let state = shipped
+            .iter()
+            .find(|finding| finding.rule == "persistent-mutable-global")
+            .expect("the state that outlives an input is still named");
+        assert_eq!(state.severity, LintSeverity::Warning);
+        assert_eq!(state.line, 1);
+        assert!(state.message.contains("may not reproduce"), "{state:?}");
+        for advice in ["Make it const", "re-initialize", "reset it"] {
+            assert!(!state.message.contains(advice), "{state:?}");
         }
     }
 

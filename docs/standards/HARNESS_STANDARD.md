@@ -62,6 +62,20 @@ recorded on the compile outcome and surfaced to the operator without blocking.
 | `persistent-shm-init-without-loop` | Warning | C, C++ | `__AFL_FUZZ_INIT()` without `__AFL_LOOP(N)` serves one input per forked child; the persistent-mode reuse never happens. |
 | `persistent-mutable-global` | Warning | C, C++ | A persistent harness reuses one process for many inputs: mutable file-scope state that the per-iteration reset does not re-initialize leaks between inputs, and findings stop reproducing. |
 
+A fuzz harness the project ships, used unchanged, is not ours to rewrite, and
+the exit or over-read a rule names is often the bug its author planted or is
+looking for. For such a file the measurement rules (`no-process-exit`,
+`no-sleep`, `no-unterminated-fuzz-string`) are warnings instead of errors;
+`persistent-loop-without-shm-init` is not reported, since a shipped loop
+without `__AFL_FUZZ_INIT()` reads its input its own way; and
+`persistent-mutable-global` says what the state means for its findings
+without asking for a rewrite. Rules about processes and sockets block a
+shipped harness like any other, and an edited copy is linted as a drafted
+harness. The independent review (requirement 5) is told the same thing: that
+the source is the project's own harness, unchanged, that it may contain the
+code under test itself, and that an `abort` or a fault a crafted input
+reaches is a finding and not a defect of the harness.
+
 Go reuses `no-process-exit` (`os.Exit`, `log.Fatal`) and `no-sleep`
 (`time.Sleep`) for its own calls, and adds `no-environment-input`. The
 language-prefixed rules are all `Error`:
