@@ -31,6 +31,15 @@ retain only the current release; older entries remain here as the record.
   oxfuzz process holds the target, the operation is refused with a message
   that says so.
 
+- A network capture for the automotive section may be as large as
+  `automotive.limits.max_input_bytes`. It used to be held to
+  `max_payload_bytes` (1 MiB by default), which is the budget for what a
+  replay or a scan may send and says nothing about a recording. The capture
+  is hashed and staged in pieces and is refused if the staged copy differs.
+  A capture with more packets than `max_packets` is still refused. The Scapy
+  sidecar image has to be rebuilt (`./scripts/build-scapy-sidecar.sh`): an
+  image built earlier refuses a capture over `max_payload_bytes`.
+
 - The guardrails layer no longer carries its deny guards, advisors and
   callback gate. Nothing installed them, so every action was already decided
   by the policy and the approval gate alone, and that is unchanged. Work
