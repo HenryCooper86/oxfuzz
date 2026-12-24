@@ -2642,6 +2642,45 @@ async fn a_regression_replay_refuses_a_recorded_target_whose_active_marker_is_go
     );
 }
 
+/// A target named by its file-qualified selector has its workspace under
+/// that name. The check for a recorded revision compared the selector with
+/// the bare symbol, found none, and took the target for one from before
+/// revisions were recorded: without the marker its binary was replayed
+/// unchecked.
+#[tokio::test]
+async fn a_regression_replay_refuses_a_file_qualified_target_whose_active_marker_is_gone() {
+    let fixture = regression_fixture("regress-qualified-no-marker", true, RUN_BINARY).await;
+    let selector = format!("parse.c::{}", fixture.symbol);
+    let plain = hf_service::workspace_dir(&fixture.project, &fixture.symbol);
+    let qualified = hf_service::workspace_dir(&fixture.project, &selector);
+    assert_ne!(plain, qualified);
+    std::fs::rename(&plain, &qualified).unwrap();
+    std::fs::remove_file(qualified.join("harness.active")).unwrap();
+    let runtime = Arc::new(RegressionReplays::default());
+    let container = ServiceContainer::new(Arc::clone(&runtime) as Arc<dyn RuntimeAdapter>, None)
+        .with_store(Arc::clone(&fixture.store));
+    // The build of a qualified target has a name of its own, which the
+    // service says when it is missing.
+    let missing = container
+        .verify_regressions(&fixture.project, &selector)
+        .await
+        .expect_err("the build is under the bare symbol's name")
+        .to_string();
+    let binary = missing.split('\'').nth(1).expect("the build's name");
+    std::fs::write(qualified.join(binary), RUN_BINARY).unwrap();
+
+    let error = container
+        .verify_regressions(&fixture.project, &selector)
+        .await
+        .expect_err("a recorded target without its marker is refused");
+
+    assert!(error.to_string().contains("active harness"), "{error}");
+    assert!(
+        runtime.images.lock().unwrap().is_empty(),
+        "nothing replayed"
+    );
+}
+
 #[tokio::test]
 async fn a_stored_crash_whose_input_is_gone_is_reported_as_not_checked() {
     // "0 still crashing" must not be what a check that replayed nothing says.

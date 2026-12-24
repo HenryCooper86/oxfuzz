@@ -2322,8 +2322,14 @@ impl ServiceContainer {
         Ok(of_smoke_run.unwrap_or((latest, Vec::new())))
     }
 
-    /// Whether the store holds a harness revision of `target`. Reads stored
-    /// discovery only: a target the store does not know has no revision.
+    /// Whether the store holds a harness revision of `target`, a bare symbol
+    /// or a file-qualified selector as the workspace is named by. Reads
+    /// stored discovery only: a target the store does not know has no
+    /// revision.
+    ///
+    /// A symbol several files define counts when any of them has a revision:
+    /// the answer decides whether a missing marker is trusted, and an
+    /// ambiguous name must not be the way around that.
     async fn target_has_recorded_harness(
         &self,
         project: &Path,
@@ -2334,7 +2340,8 @@ impl ServiceContainer {
         };
         let project = canonical_project_root(project)?;
         for candidate in store.list_all_targets().await? {
-            if candidate.symbol == target
+            if (candidate.symbol == target
+                || super::qualified_target_selector(&candidate) == target)
                 && stored_project_matches(&candidate.project_root, &project)
                 && !store.list_harnesses(candidate.id).await?.is_empty()
             {

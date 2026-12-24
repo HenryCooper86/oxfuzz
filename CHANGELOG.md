@@ -70,6 +70,11 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- A regression check of a target named by its file-qualified selector
+  (`src/parser.c::parse`) refuses a workspace whose active-harness marker is
+  gone, as it does for a bare symbol. The check for a recorded revision
+  compared the selector with the bare symbol, found none, and replayed the
+  workspace binary unchecked.
 - A slow campaign no longer gets a coverage plateau warning for every edge
   level. The plateau window counted measurements, and an engine reports
   several within seconds, so three status lines with the same edge count were
