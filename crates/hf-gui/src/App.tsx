@@ -6,6 +6,8 @@ import { StatusBar } from "./components/StatusBar";
 import { RecoveryBanner } from "./components/RecoveryBanner";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ConfirmProvider } from "./providers/ConfirmContext";
+import { UnsavedWorkProvider } from "./providers/UnsavedWorkContext";
+import { useConfirmLeave } from "./providers/unsavedWork";
 import { TooltipProvider } from "./components/ui/Tooltip";
 import { ToastProvider } from "./components/ui/Toast";
 import { useToast } from "./components/ui/toastContext";
@@ -115,12 +117,26 @@ function AppInner() {
 
   // Settings is a full-window editor. Preserve the originating workspace so
   // closing it never unexpectedly drops an operator into the chat surface.
-  const navigate = (view: ViewType) => {
+  const showView = (view: ViewType) => {
     if (view === "triage") setFindingRun(null);
     if (view === "settings") {
       setSettingsReturnView(activeView === "settings" ? settingsReturnView : activeView);
     }
     setActiveView(view);
+  };
+
+  // A view may hold work that exists only in its own state (report text not
+  // yet saved). Leaving the view, or the project it shows, drops that work,
+  // so both ask first.
+  const confirmLeave = useConfirmLeave();
+  const navigate = (view: ViewType) => {
+    if (view === activeView) {
+      showView(view);
+      return;
+    }
+    void confirmLeave().then((leave) => {
+      if (leave) showView(view);
+    });
   };
 
   // "New fuzzing target": pick a project folder, make it active, and land on
@@ -129,6 +145,7 @@ function AppInner() {
   const startNewTarget = async () => {
     const path = await pickFolder();
     if (!path) return;
+    if (!(await confirmLeave())) return;
     setActiveProject(path);
     setChatResetKey((k) => k + 1);
     setActiveView("workflow");
@@ -137,8 +154,11 @@ function AppInner() {
   // Switch the active fuzzing target to an existing project. Its per-target
   // pipeline/run state is retained, so its progress reappears as it was left.
   const selectTarget = (path: string) => {
-    setActiveProject(path);
-    setActiveView("workflow");
+    void confirmLeave().then((leave) => {
+      if (!leave) return;
+      setActiveProject(path);
+      setActiveView("workflow");
+    });
   };
   const [observationPanel, setObservationPanel] = useState<"diagnostics" | "providers" | "info" | null>(null);
   const showDiag = observationPanel === "diagnostics";
@@ -447,7 +467,9 @@ export default function App() {
                 <ToastProvider>
                   <RunOutputProvider>
                     <ConfirmProvider>
-                      <AppInner />
+                      <UnsavedWorkProvider>
+                        <AppInner />
+                      </UnsavedWorkProvider>
                     </ConfirmProvider>
                   </RunOutputProvider>
                 </ToastProvider>

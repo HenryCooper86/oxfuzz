@@ -18,6 +18,12 @@ retain only the current release; older entries remain here as the record.
 
 ### Changed
 
+- The dashboard asks before unsaved report edits are dropped: when another
+  report, a blank one or a generated one would replace them, and when the
+  dashboard or the open project is left. The browser asks before the page is
+  closed or reloaded. Deleting a report no longer replaces a different report
+  that is open in the editor.
+
 - The guardrails layer no longer carries its deny guards, advisors and
   callback gate. Nothing installed them, so every action was already decided
   by the policy and the approval gate alone, and that is unchanged. Work

@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DashboardView } from "../views/DashboardView";
 import { I18nContext } from "../i18nContext";
 import { ProjectContext } from "../providers/project";
+import { ConfirmContext, type ConfirmOptions } from "../providers/confirm";
+import { UnsavedWorkProvider } from "../providers/UnsavedWorkContext";
+import { useConfirmLeave } from "../providers/unsavedWork";
 import { ToastContext } from "../components/ui/toastContext";
 import type { ReportDraft } from "../types";
 import type * as LibModule from "../lib";
@@ -302,4 +305,114 @@ it("does not put the workbench of the project that was left on screen after a re
 
   expect(host.textContent).toContain("Headline of /projects/b");
   expect(host.textContent).not.toContain("Headline of /projects/a");
+});
+
+// Unsaved edits live only in the editor: whatever would replace them asks first.
+
+const OTHER: ReportDraft = { id: "other-report", title: "Other title", project: "<redacted-path>", target: "parse", status: "Draft", content: "# Other report", updated_at: "2026-10-02T00:00:00Z", created_at: "2026-10-02T00:00:00Z" } as ReportDraft;
+let questions: ConfirmOptions[];
+let agree: boolean;
+let leaveDashboard: () => Promise<boolean>;
+
+function LeaveProbe() {
+  const confirmLeave = useConfirmLeave();
+  useEffect(() => {
+    leaveDashboard = confirmLeave;
+  }, [confirmLeave]);
+  return null;
+}
+
+async function mountWithTwoReports() {
+  questions = [];
+  agree = false;
+  const base = runtime.invoke.getMockImplementation()!;
+  let listed: ReportDraft[] | null = null;
+  runtime.invoke.mockImplementation(async (command, args) => {
+    if (command === "list_report_drafts") {
+      listed ??= [(await base(command, args))[0], OTHER];
+      return listed;
+    }
+    if (command === "delete_report_draft") {
+      listed = (listed ?? []).filter(report => report.id !== args.id);
+      return null;
+    }
+    return base(command, args);
+  });
+  await act(async () => root.render(
+    <I18nContext.Provider value={{ locale: "en", setLocale: () => {}, t: key => key }}>
+      <ProjectContext.Provider value={{ activeProject: ACTIVE, recentProjects: [ACTIVE], setActiveProject: () => {}, addRecent: () => {}, removeRecent: () => {}, deleteProject: async () => {} } as never}>
+        <ToastContext.Provider value={{ toast: () => {} }}>
+          <ConfirmContext.Provider value={(options) => { questions.push(options); return Promise.resolve(agree); }}>
+            <UnsavedWorkProvider><DashboardView /><LeaveProbe /></UnsavedWorkProvider>
+          </ConfirmContext.Provider>
+        </ToastContext.Provider>
+      </ProjectContext.Provider>
+    </I18nContext.Provider>,
+  ));
+  await click("dashboard.tabReports");
+}
+
+function body(): string {
+  return host.querySelector("textarea")!.value;
+}
+
+async function editBody(value: string) {
+  const area = host.querySelector("textarea")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(area, value);
+    area.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+it("asks before another saved report replaces unsaved edits", async () => {
+  await mountWithTwoReports();
+  await editBody("# Edited and not saved");
+
+  await click("Other title");
+  expect(questions.map(question => question.title)).toEqual(["unsaved.discardTitle"]);
+  expect(body()).toBe("# Edited and not saved");
+
+  agree = true;
+  await click("Other title");
+  expect(body()).toBe("# Other report");
+});
+
+it("opens another saved report without a question when nothing was edited", async () => {
+  await mountWithTwoReports();
+  await click("Other title");
+  expect(questions).toEqual([]);
+  expect(body()).toBe("# Other report");
+});
+
+it("asks before a blank report replaces unsaved edits", async () => {
+  await mountWithTwoReports();
+  await editBody("# Edited and not saved");
+  await click("common.new");
+  expect(questions.map(question => question.title)).toEqual(["unsaved.discardTitle"]);
+  expect(body()).toBe("# Edited and not saved");
+});
+
+it("keeps unsaved edits of the open report when another report is deleted", async () => {
+  await mountWithTwoReports();
+  await editBody("# Edited and not saved");
+  agree = true;
+  const remove = [...host.querySelectorAll("button")].filter(item => item.textContent?.startsWith("common.delete"))[1];
+  await act(async () => remove.click());
+  expect(questions.map(question => question.title)).toEqual(["dashboard.deleteReportTitle"]);
+  expect(body()).toBe("# Edited and not saved");
+});
+
+it("tells the app that leaving the dashboard would drop unsaved edits", async () => {
+  await mountWithTwoReports();
+  expect(await leaveDashboard()).toBe(true);
+  expect(questions).toEqual([]);
+
+  await editBody("# Edited and not saved");
+  expect(await leaveDashboard()).toBe(false);
+  expect(questions.map(question => question.title)).toEqual(["unsaved.discardTitle"]);
+
+  await click("common.saveDraft");
+  questions = [];
+  expect(await leaveDashboard()).toBe(true);
+  expect(questions).toEqual([]);
 });
