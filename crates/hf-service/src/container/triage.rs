@@ -1248,7 +1248,13 @@ impl ServiceContainer {
         input_timeout: Option<std::time::Duration>,
         image: Option<&str>,
     ) -> Option<String> {
-        let root = regress_replay_root(workspace, run_id);
+        let root = match regress_replay_root(workspace, run_id) {
+            Ok(root) => root,
+            Err(error) => {
+                tracing::warn!("honggfuzz replay could not be staged: {error}");
+                return None;
+            }
+        };
         let trace = self
             .run_honggfuzz_replay(workspace, binary_host, input, &root, input_timeout, image)
             .await;
@@ -1392,14 +1398,11 @@ impl ServiceContainer {
         // real crash inputs into a clean dir, since engines like honggfuzz mix
         // coverage maps and logs into `out` that CASR would otherwise replay.
         let mut held_back = 0;
+        let triage_dir = run_triage_dir(workspace, run_id, None)?;
         let crash_dir = if engine == EngineKind::AflPlusPlus {
             container_input_path(workspace, out_dir)
         } else {
-            let staging = workspace
-                .join("runs")
-                .join(run_id.to_string())
-                .join("triage")
-                .join("casr_in");
+            let staging = triage_dir.join("casr_in");
             let _ = std::fs::remove_dir_all(&staging);
             let staged = stage_crash_inputs(engine, out_dir, &staging)?;
             if staged.staged == 0 && staged.skipped == 0 {
@@ -1427,11 +1430,7 @@ impl ServiceContainer {
             container_input_path(workspace, &staging)
         };
         // Fresh CASR output directory each pass.
-        let casr_host = workspace
-            .join("runs")
-            .join(run_id.to_string())
-            .join("triage")
-            .join("casr_out");
+        let casr_host = triage_dir.join("casr_out");
         let _ = std::fs::remove_dir_all(&casr_host);
         std::fs::create_dir_all(&casr_host).map_err(|error| {
             ClassifiedError::Internal(format!(
@@ -3308,13 +3307,39 @@ fn reattribute_to_target(crashes: &mut [hf_core::crash::Crash]) {
 /// Docker Desktop and `OrbStack` can serve a deleted directory for a few seconds
 /// after a new one takes its path; reusing one path, the replay of the next
 /// crash read the previous crash's input.
-fn regress_replay_root(workspace: &Path, run_id: Uuid) -> PathBuf {
-    workspace
-        .join("runs")
-        .join(run_id.to_string())
-        .join("triage")
-        .join("regress_replay")
-        .join(Uuid::new_v4().to_string())
+///
+/// # Errors
+/// As [`run_triage_dir`]: a link stands where a directory above it belongs.
+fn regress_replay_root(workspace: &Path, run_id: Uuid) -> Result<PathBuf, ClassifiedError> {
+    Ok(run_triage_dir(workspace, run_id, Some("regress_replay"))?.join(Uuid::new_v4().to_string()))
+}
+
+/// The triage directory of `run_id` in `workspace`, or its child `below`,
+/// made where it is missing.
+///
+/// The workspace is writable by every later sandbox build of the target, so
+/// a link can stand where `runs`, the run, `triage` or `below` belongs. The
+/// scan deletes, recreates and fills directories under there: through a
+/// link it did that in whatever directory the link named. Each of those
+/// components must be a directory.
+///
+/// The path returned is spelled from `workspace` as given, so paths derived
+/// from it still map onto the sandbox mount.
+///
+/// # Errors
+/// Returns `ClassifiedError::Validation` when a component is a link or a
+/// file, or cannot be made.
+fn run_triage_dir(
+    workspace: &Path,
+    run_id: Uuid,
+    below: Option<&str>,
+) -> Result<PathBuf, ClassifiedError> {
+    let mut relative = Path::new("runs").join(run_id.to_string()).join("triage");
+    if let Some(below) = below {
+        relative.push(below);
+    }
+    super::workspace::ensure_workspace_directory(workspace, &relative)?;
+    Ok(workspace.join(relative))
 }
 
 /// The line a still-crashing replay is summarized by, at most 200 characters.
@@ -4573,10 +4598,11 @@ mod regress_replay_root_tests {
     /// stages under a path no earlier replay used.
     #[test]
     fn every_replay_stages_under_its_own_directory() {
-        let workspace = std::path::Path::new("/ws");
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
         let run = uuid::Uuid::nil();
-        let first = super::regress_replay_root(workspace, run);
-        let second = super::regress_replay_root(workspace, run);
+        let first = super::regress_replay_root(workspace, run).unwrap();
+        let second = super::regress_replay_root(workspace, run).unwrap();
         assert_ne!(first, second);
         let parent = workspace
             .join("runs")

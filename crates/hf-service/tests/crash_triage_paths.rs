@@ -383,6 +383,50 @@ async fn a_scan_replays_in_the_image_the_run_was_fuzzed_in_while_it_is_there() {
     assert_eq!(runtime.scan_images(), [None, None]);
 }
 
+/// A run's `triage` directory sits in the target's workspace, which a later
+/// sandbox build can write. A link in its place sent the scan's own
+/// directories to wherever it named: what was there under their names was
+/// deleted, and the run's crash inputs were copied in.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_scan_does_not_work_in_a_directory_a_linked_triage_directory_names() {
+    let fixture = triage_fixture("linked-triage", &["crash-aaa".to_owned()]).await;
+    let run_root = hf_service::workspace_dir(&fixture.project, &fixture.symbol)
+        .join("runs")
+        .join(fixture.run_id.to_string());
+    let elsewhere = fixture.project.join("a-directory-of-the-user");
+    for kept in ["casr_in", "casr_out", "regress_replay"] {
+        std::fs::create_dir_all(elsewhere.join(kept)).unwrap();
+        std::fs::write(elsewhere.join(kept).join("kept.txt"), "kept").unwrap();
+    }
+    let triage = run_root.join("triage");
+    if triage.exists() {
+        std::fs::remove_dir_all(&triage).unwrap();
+    }
+    std::os::unix::fs::symlink(&elsewhere, &triage).unwrap();
+    let container = ServiceContainer::new(Arc::new(CasrClusterRuntime), None)
+        .with_store(Arc::clone(&fixture.store));
+
+    // Whether the scan fails or falls back is not the point here.
+    let _outcome = container
+        .triage_run(
+            &fixture.project,
+            &fixture.symbol,
+            fixture.run_id,
+            hf_service::AiPolicy::Off,
+        )
+        .await;
+
+    for kept in ["casr_in", "casr_out", "regress_replay"] {
+        let names: Vec<_> = std::fs::read_dir(elsewhere.join(kept))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(names, ["kept.txt"], "{kept}");
+    }
+}
+
 // --- Test 1: CASR-clustered triage (the default strategy) ------------------
 
 /// CASR is AVAILABLE and writes `.casrep` reports across cluster dirs: two in
