@@ -312,6 +312,20 @@ directory redirected through a symlink. This prevents an untrusted engine from
 rewriting its approved executable, source, configuration, or evidence belonging
 to another run.
 
+A harness build mounts the target's workspace writable, so anything a build
+can leave there is untrusted when the host next writes into it: a symbolic
+link at a file's name, or in place of a directory, would send a host write to
+whatever the link names. Host code therefore never writes into a
+sandbox-writable directory by path alone. A file is written by replacing what
+holds its name (a new file beside it, renamed over it), a directory is
+resolved one component at a time and must be a directory at each, and a
+directory an earlier sandbox command used is removed and made again rather
+than reused. `DockerRuntime::write_file` follows the same rule below the
+approved root, which holds the workspaces of all targets: resolving inside
+the root is not enough, since a link from one target's workspace to another's
+resolves inside it. A marker or list read back from a workspace is read only
+when it is a regular file.
+
 Fuzzer profiles set a per-file `RLIMIT_FSIZE` through
 `SandboxOptions.max_file_size_bytes`. The service combines this with an
 aggregate run-directory budget; either limit stops the run before oversized

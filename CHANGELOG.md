@@ -70,6 +70,18 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- Host writes into a target's workspace no longer follow links. A harness
+  build runs with the workspace writable and can leave a symbolic link at a
+  name the service writes next; the write then landed on whatever the link
+  named. Besides the generated build inputs and the concolic driver (below),
+  this closes: the recorded unit list (`harness.units`), the seed-survival
+  baseline, the markers a failed harness revert puts back, a run's `triage`
+  directory (a scan deleted and filled directories under it), the directories
+  of a bisection, and the build tree of a fix verification.
+- The sandbox runtime's own file write does not follow a link that stays
+  inside the workspace root. The root holds every target's workspace, so a
+  link from one to another passed the check, and the next harness source or
+  manifest for one target was written over another's files.
 - The generated headers and sources of a build are staged without following
   links. They are copied into a target's workspace, which a sandbox build
   can write, and into the project by a Build Doctor publication, where a
