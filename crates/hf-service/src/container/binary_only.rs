@@ -944,16 +944,39 @@ fn stage_session(
     Ok(true)
 }
 
+/// `output/default/<leaf>` of a session's output tree, when `default` and
+/// the leaf are directories.
+///
+/// The fuzzed binary runs with the output tree writable, so it can put a
+/// link where either belongs. Read through one, the files of some other
+/// tree on the host became this session's findings, or the next session's
+/// seeds.
+fn output_directory(output: &Path, leaf: &str) -> std::io::Result<PathBuf> {
+    let mut directory = output.to_path_buf();
+    for part in ["default", leaf] {
+        directory.push(part);
+        if !std::fs::symlink_metadata(&directory)?.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a directory",
+            ));
+        }
+    }
+    Ok(directory)
+}
+
 /// The queue entries an earlier session's AFL++ kept, as host paths in name
 /// order, bounded like operator seeds.
 fn previous_queue(previous: &Path) -> Result<Vec<PathBuf>, ClassifiedError> {
     let queue = previous.join(OUTPUT_DIR).join("default").join("queue");
-    let entries = std::fs::read_dir(&queue).map_err(|error| {
-        invalid(format!(
-            "the earlier session kept no queue to continue from ({}): {error}",
-            queue.display()
-        ))
-    })?;
+    let entries = output_directory(&previous.join(OUTPUT_DIR), "queue")
+        .and_then(std::fs::read_dir)
+        .map_err(|error| {
+            invalid(format!(
+                "the earlier session kept no queue to continue from ({}): {error}",
+                queue.display()
+            ))
+        })?;
     let mut files: Vec<PathBuf> = entries
         // An entry that cannot be read is not carried; the rest still are.
         .filter_map(Result::ok)
@@ -975,8 +998,7 @@ fn previous_queue(previous: &Path) -> Result<Vec<PathBuf>, ClassifiedError> {
 /// The crash files AFL++ saved in a session's output tree, as
 /// `(host path, recorded signal)`, sorted by name.
 fn saved_crashes(output: &Path) -> Vec<(PathBuf, Option<u32>)> {
-    let directory = output.join("default").join("crashes");
-    let Ok(entries) = std::fs::read_dir(&directory) else {
+    let Ok(entries) = output_directory(output, "crashes").and_then(std::fs::read_dir) else {
         return Vec::new();
     };
     let mut crashes: Vec<(PathBuf, Option<u32>)> = entries
@@ -2639,6 +2661,42 @@ mod tests {
     // AFL++ names its crash files with colons, which a Windows file system
     // does not accept in a host-written fixture.
     #[cfg(unix)]
+    /// The fuzzed binary runs with the output tree writable, so it can put a
+    /// link where `default`, `crashes` or `queue` belongs. Files of another
+    /// tree on the host are then neither findings nor the next session's
+    /// seeds.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_output_directory_is_not_read() {
+        let elsewhere = tempfile::tempdir().unwrap();
+        for kept in ["crashes", "queue"] {
+            std::fs::create_dir_all(elsewhere.path().join(kept)).unwrap();
+            std::fs::write(elsewhere.path().join(kept).join("id:000000,sig:11"), b"x").unwrap();
+        }
+
+        // `default` itself is the link.
+        let session = tempfile::tempdir().unwrap();
+        let output = session.path().join(OUTPUT_DIR);
+        std::fs::create_dir_all(&output).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), output.join("default")).unwrap();
+        assert!(saved_crashes(&output).is_empty());
+        assert!(previous_queue(session.path()).is_err());
+
+        // The leaf directories are the links.
+        let session = tempfile::tempdir().unwrap();
+        let output = session.path().join(OUTPUT_DIR);
+        std::fs::create_dir_all(output.join("default")).unwrap();
+        for kept in ["crashes", "queue"] {
+            std::os::unix::fs::symlink(
+                elsewhere.path().join(kept),
+                output.join("default").join(kept),
+            )
+            .unwrap();
+        }
+        assert!(saved_crashes(&output).is_empty());
+        assert!(previous_queue(session.path()).is_err());
+    }
+
     #[test]
     fn saved_crashes_are_afl_crash_files_only() {
         let root = tempfile::tempdir().unwrap();
