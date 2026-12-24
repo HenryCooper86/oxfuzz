@@ -503,6 +503,54 @@ pub(super) fn write_current_harness_source(
     Ok(())
 }
 
+/// Put the source of `harness`, a recorded revision of the workspace's
+/// target, back in the harness file a C or C++ build compiles, when the file
+/// holds anything else.
+///
+/// Every compile attempt writes its source to that file before it compiles,
+/// and every build in the sandbox can write it. An attempt that failed
+/// leaves its draft there while the build before it stays active, and a
+/// later build that compiled the file as it found it (source coverage, the
+/// concolic build) built and ran that draft on an approval, or a promotion,
+/// of another source. The stored record is the source the caller means: the
+/// last one that compiled and became active, or the one a person promoted.
+/// The file is replaced, never written through a link a build may have left.
+/// A language whose builds compile no such file has nothing to restore.
+///
+/// The caller holds the target's revision lease, so no compile is writing
+/// the file.
+///
+/// # Errors
+/// Returns the I/O error of a replacement that failed; the caller does not
+/// build.
+pub(super) fn restore_harness_file(
+    workspace: &Path,
+    harness: &hf_core::harness::Harness,
+) -> std::io::Result<()> {
+    use hf_core::target::TargetLanguage;
+    if !matches!(harness.language, TargetLanguage::C | TargetLanguage::Cpp) {
+        return Ok(());
+    }
+    let name = harness.language.harness_filename();
+    let file = workspace.join(name);
+    if is_regular_file(&file)
+        && std::fs::read_to_string(&file).is_ok_and(|source| source == harness.source)
+    {
+        return Ok(());
+    }
+    tracing::info!(
+        file = %file.display(),
+        "the harness file was not the recorded revision's source; restored before the build"
+    );
+    replace_workspace_file(
+        workspace,
+        Path::new(name),
+        std::io::Cursor::new(harness.source.as_bytes()),
+        None,
+    )
+    .map(|_| ())
+}
+
 /// Link the active binary/source pair to its persisted qualification record.
 pub(super) fn write_current_harness_id(workspace: &Path, id: Uuid) -> Result<(), ClassifiedError> {
     replace_workspace_file(

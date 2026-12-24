@@ -329,7 +329,7 @@ async fn a_harness_with_no_coverage_build_is_not_put_to_the_approval_gate() {
 /// The harness file in the workspace is what a compile attempt wrote last. A
 /// compile that failed leaves its draft there while the build before it stays
 /// active, and the coverage build compiled that file: it built and ran a
-/// draft nobody reviewed and reported the result as the active revision's.
+/// draft that never compiled and reported the result as the active revision's.
 /// The stored record of the active revision is what is measured.
 #[tokio::test]
 async fn coverage_is_measured_on_the_active_revision_not_on_a_draft_left_by_a_failed_compile() {

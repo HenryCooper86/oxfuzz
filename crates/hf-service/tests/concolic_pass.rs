@@ -466,6 +466,36 @@ async fn a_draft_harness_is_not_instrumented_in_place_of_a_promoted_one() {
     );
 }
 
+/// The promotion check reads the committed source of the active build; the
+/// instrumented build compiles `harness.c`, which every compile attempt
+/// writes first. A draft left there by an attempt that failed was
+/// instrumented and executed on the promotion of another source.
+#[tokio::test]
+async fn a_draft_left_in_the_harness_file_is_not_instrumented_for_the_promoted_one() {
+    let fixture = Fixture::new("stale_draft", &[b"AAAA"])
+        .await
+        .with_promoted_harness()
+        .await;
+    let draft = format!(
+        "{}\nint an_unreviewed_draft(void) {{ return 1; }}\n",
+        harness_source()
+    );
+    std::fs::write(fixture.workspace.join("harness.c"), &draft).unwrap();
+    let runtime = Arc::new(ScriptedRuntime::new());
+    let container = fixture.container(Arc::clone(&runtime) as Arc<dyn RuntimeAdapter>);
+
+    container
+        .corpus_concolic(&fixture.project, "parse_packet")
+        .await
+        .expect("the promoted harness is instrumented");
+
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("harness.c")).unwrap(),
+        harness_source(),
+        "the build compiled the promoted source"
+    );
+}
+
 #[tokio::test]
 async fn an_unharnessed_target_is_diagnosed_rather_than_read_as_a_failed_build() {
     // Promotion is persisted state; the C source the build compiles is a

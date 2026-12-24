@@ -292,6 +292,14 @@ impl ServiceContainer {
                 harness_c.display()
             )));
         }
+        // The check above read the committed source of the active build; the
+        // build compiles `harness.c`, which a later compile attempt may have
+        // overwritten with a draft. The promoted source is what is built.
+        super::harness_workspace::restore_harness_file(workspace, &promoted).map_err(|error| {
+            ClassifiedError::Internal(format!(
+                "restore the promoted harness source for '{target}': {error}"
+            ))
+        })?;
         Ok(promoted)
     }
 

@@ -70,6 +70,12 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- A concolic pass instruments the promoted harness source. It checked the
+  promotion against the committed source of the active build and then
+  compiled the harness file as it stood in the workspace, where a compile
+  attempt that failed had left its draft: the draft was instrumented and run
+  on the promotion of another source. The file is put back to the promoted
+  source before the build.
 - The Dashboard lists the report drafts of the open project, and the drafts
   no project owns. It listed those of every project, opened the newest of
   them in its editor, and counted them all as this project's reports awaiting
@@ -105,9 +111,10 @@ retain only the current release; older entries remain here as the record.
   of the configured name.
 - Source coverage is measured on the active harness revision. The coverage
   build compiled the harness file as it stood in the workspace, where a
-  compile attempt that failed had left its draft: a source nobody reviewed was
-  built and run, and its coverage reported as the active revision's. The file
-  is put back to the recorded source before the build.
+  compile attempt that failed had left its draft: a source that never
+  compiled was built and run, and its coverage reported as the active
+  revision's. The file is put back to the active revision's source (the last
+  one that compiled and became active) before the build.
 - A regression check of a target named by its file-qualified selector
   (`src/parser.c::parse`) refuses a workspace whose active-harness marker is
   gone, as it does for a bare symbol. The check for a recorded revision
