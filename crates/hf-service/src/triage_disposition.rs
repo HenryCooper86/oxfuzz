@@ -284,7 +284,8 @@ fn action_detail(disposition: Disposition, kind: CrashKind) -> &'static str {
     match disposition {
         Disposition::Resolved => "A patch was verified against this input; no triage work remains.",
         Disposition::ReportReady => {
-            "Draft the finding: attribution, minimization, and reachability are all retained."
+            "Draft the finding: attribution and reachability are retained, and the input is \
+             minimized where its engine has a minimizer."
         }
         Disposition::ReachabilityUnproven => {
             "Establish a path from an external input to this fault before treating it as a \
