@@ -408,6 +408,12 @@ impl ServiceContainer {
     /// exists, otherwise measure and retain it. A run whose staged corpus or
     /// binary is gone skips (the evidence is permanently unavailable); a
     /// measurement failure is recorded failed and retried by a later closeout.
+    ///
+    /// The measurement replays the run's corpus through its harness in the
+    /// sandbox, so it is put to the approval gate as the on-demand capture
+    /// is ([`Self::capture_run_edge_set`]), once it is known that there is
+    /// something to measure. A refusal is a failed step: a later closeout
+    /// that is allowed measures it.
     pub(in crate::container) async fn closeout_edge_set(
         &self,
         run_id: Uuid,
@@ -468,6 +474,30 @@ impl ServiceContainer {
                     };
                 }
             };
+        if let Err(error) = self
+            .authorize_recorded(
+                Action::RunFuzzer {
+                    engine: "AFL++ showmap".to_owned(),
+                    duration_secs: resolved.duration_secs,
+                },
+                "closeout_edge_set",
+                Some(Path::new(&run.project_root)),
+            )
+            .await
+        {
+            // Failed, not skipped: the set is still owed, and a closeout that
+            // is allowed measures it. The text says how, since a server with
+            // no token and a run with no terminal refuse every time.
+            return StepOutcome::Failed {
+                error: format!(
+                    "the edge set was not measured, because replaying the run's corpus was not \
+                     approved ({error}); close the run out again where the approval can be \
+                     given (the desktop app, a token-authenticated server, or a terminal), or \
+                     capture the set with `oxfuzz runs capture-edges` and then close the run \
+                     out again, which finds the set and asks for nothing"
+                ),
+            };
+        }
         let _workspace_operation = match self.acquire_workspace_operation().await {
             Ok(lease) => lease,
             Err(error) => {

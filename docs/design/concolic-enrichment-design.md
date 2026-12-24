@@ -51,7 +51,15 @@ host.
    build path; only the compiler and its flags differ. A target with no promoted
    harness has nothing to instrument, and the pass reports that rather than
    instrumenting a draft: human promotion stays bound to the exact harness
-   revision, and a concolic pass is not a way around it.
+   revision, and a concolic pass is not a way around it. The build compiles
+   the harness file in the workspace, which every compile attempt writes
+   first, so the file is put back to the promoted record's source before the
+   build: a draft left by an attempt that failed is never what is
+   instrumented. The build compiles a C harness, so a promoted harness
+   in another language is refused: a `harness.c` beside it is not what was
+   promoted. The pass writes its driver source into the workspace by
+   replacing the file, never through a link a sandbox build may have left
+   at that name.
 2. **Explore.** Run each selected corpus input under that binary with
    `SYMCC_OUTPUT_DIR` naming a staged output directory, and with
    `SYMCC_INPUT_FILE` naming the input. The runtime writes solved inputs to the

@@ -828,6 +828,18 @@ impl ServiceContainer {
         crate::report_store::list_report_drafts()
     }
 
+    /// The saved report drafts of `project` and those no project owns
+    /// ([`crate::report_store::list_project_report_drafts`]).
+    ///
+    /// # Errors
+    /// Returns a storage error when the report directory cannot be read.
+    pub fn list_project_report_drafts(
+        &self,
+        project: &Path,
+    ) -> Result<Vec<crate::report_store::ReportDraft>, ClassifiedError> {
+        crate::report_store::list_project_report_drafts(project)
+    }
+
     /// Save or update one editable report draft.
     ///
     /// # Errors

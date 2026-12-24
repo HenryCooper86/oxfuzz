@@ -61,6 +61,8 @@ fn retained_event(
 fn settings() -> CampaignHealthSettings {
     CampaignHealthSettings {
         plateau_window: 3,
+        // `series` spaces its samples ten seconds apart.
+        plateau_min_secs: 20,
         stale_progress_secs: 180,
         disk_floor_bytes: 3 * 1024 * 1024 * 1024,
         assessment_interval_secs: 30,
@@ -232,6 +234,116 @@ fn coverage_flat_for_less_than_the_window_is_not_yet_a_plateau() {
     input.coverage_series = series(&[10, 20, 20]);
 
     assert!(!conditions(&input).contains(&HealthCondition::CoveragePlateau));
+}
+
+/// Flat edges timed `at` seconds after the start of the run, with execution
+/// always moving.
+fn flat_at(edges: u64, at: &[f64]) -> Vec<CoverageSample> {
+    at.iter()
+        .map(|t| CoverageSample {
+            t: *t,
+            edges,
+            execs: 1.0,
+        })
+        .collect()
+}
+
+fn plateau_of(series: Vec<CoverageSample>, settings: &CampaignHealthSettings) -> Option<String> {
+    let mut input = healthy();
+    input.coverage_series = series;
+    assess_campaign_health(&input, settings)
+        .events
+        .into_iter()
+        .find(|event| event.condition == HealthCondition::CoveragePlateau)
+        .map(|event| event.detail)
+}
+
+/// The window counts measurements, and an engine reports several within
+/// seconds: three status lines with the same edge count are not a campaign
+/// that stopped learning. On a slow target every edge level sat for a few
+/// measurements and each was reported as a plateau of its own.
+#[test]
+fn coverage_flat_for_the_window_but_not_for_the_time_is_not_yet_a_plateau() {
+    let settings = CampaignHealthSettings {
+        plateau_min_secs: 60,
+        ..settings()
+    };
+    assert_eq!(plateau_of(flat_at(100, &[0.0, 2.0, 4.0]), &settings), None);
+    // A slow climb: each level holds for three measurements and six seconds.
+    let mut climb = flat_at(100, &[0.0, 2.0, 4.0]);
+    climb.extend(flat_at(101, &[6.0, 8.0, 10.0]));
+    climb.extend(flat_at(102, &[12.0, 14.0, 16.0]));
+    assert_eq!(plateau_of(climb, &settings), None);
+
+    // Held for the time: reported, with how long and over how many
+    // measurements, which may be more than the window.
+    let mut held = flat_at(90, &[0.0]);
+    held.extend(flat_at(100, &[10.0, 40.0, 70.0, 100.0]));
+    let detail = plateau_of(held, &settings).expect("a plateau");
+    assert!(detail.contains("100 edges"), "{detail}");
+    assert!(detail.contains("90 s"), "{detail}");
+    assert!(detail.contains("4 measurements"), "{detail}");
+}
+
+/// A full retained series is no exception to the time: a fast target fills
+/// it with status lines of one edge count within seconds. (The live series
+/// keeps the first measurement of a flat stretch when it trims, so a stretch
+/// that lasts is seen to last.)
+#[test]
+fn a_full_and_flat_series_that_spans_seconds_is_not_a_plateau() {
+    let settings = CampaignHealthSettings {
+        plateau_min_secs: 60,
+        max_live_samples: 4,
+        ..settings()
+    };
+    assert_eq!(
+        plateau_of(flat_at(100, &[0.0, 1.0, 2.0, 3.0]), &settings),
+        None
+    );
+    assert!(plateau_of(flat_at(100, &[0.0, 58.0, 59.0, 60.0]), &settings).is_some());
+}
+
+/// "While execution continued" is said of the newest measurements. A target
+/// whose rate has dropped to nothing is not on a plateau, however long its
+/// edges were flat while it still ran.
+#[test]
+fn flat_coverage_of_a_campaign_that_stopped_executing_is_not_a_plateau() {
+    let settings = CampaignHealthSettings {
+        plateau_min_secs: 60,
+        ..settings()
+    };
+    let stopped: Vec<CoverageSample> = [0.0, 20.0, 40.0, 60.0, 80.0, 100.0]
+        .into_iter()
+        .map(|t| CoverageSample {
+            t,
+            edges: 100,
+            execs: if t < 50.0 { 800.0 } else { 0.0 },
+        })
+        .collect();
+    assert_eq!(plateau_of(stopped, &settings), None);
+}
+
+/// A full series may begin with the measurement its flat stretch began
+/// with, kept when the series was trimmed. That one says when the count was
+/// reached and nothing about now, so with a window as large as the series it
+/// is not the evidence that execution continues.
+#[test]
+fn the_kept_start_of_a_stretch_is_not_evidence_that_execution_continues() {
+    let settings = CampaignHealthSettings {
+        plateau_window: 3,
+        plateau_min_secs: 60,
+        max_live_samples: 3,
+        ..settings()
+    };
+    let sample = |t: f64, execs: f64| CoverageSample {
+        t,
+        edges: 100,
+        execs,
+    };
+    let stopped = vec![sample(0.0, 800.0), sample(118.0, 0.0), sample(120.0, 0.0)];
+    assert_eq!(plateau_of(stopped, &settings), None);
+    let running = vec![sample(0.0, 800.0), sample(118.0, 0.0), sample(120.0, 700.0)];
+    assert!(plateau_of(running, &settings).is_some());
 }
 
 #[test]
@@ -639,12 +751,12 @@ async fn service_retains_and_deduplicates_events_and_rejects_an_older_assessment
             execs: 50.0,
         },
         hf_storage::RetainedHealthSample {
-            elapsed_secs: 1.0,
+            elapsed_secs: 60.0,
             edges: 7,
             execs: 50.0,
         },
         hf_storage::RetainedHealthSample {
-            elapsed_secs: 2.0,
+            elapsed_secs: 120.0,
             edges: 7,
             execs: 50.0,
         },

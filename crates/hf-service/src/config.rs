@@ -243,6 +243,13 @@ pub struct CampaignHealthSettings {
     /// Consecutive coverage measurements that must show no growth before a
     /// plateau is reported.
     pub plateau_window: usize,
+    /// Seconds those measurements must span. An engine reports several
+    /// measurements within seconds, so the count alone called every edge
+    /// level of a slow campaign a plateau. The live series keeps the first
+    /// measurement of a flat stretch when it trims, so a stretch that lasts
+    /// this long is seen to, whatever `max_live_samples` is. `0` judges by
+    /// the count alone.
+    pub plateau_min_secs: u64,
     /// Seconds an engine progress record may go unchanged while a run is
     /// active.
     pub stale_progress_secs: u64,
@@ -263,6 +270,7 @@ impl Default for CampaignHealthSettings {
     fn default() -> Self {
         Self {
             plateau_window: 3,
+            plateau_min_secs: 60,
             stale_progress_secs: 180,
             disk_floor_bytes: 3 * 1024 * 1024 * 1024,
             assessment_interval_secs: 30,
@@ -1807,6 +1815,11 @@ pub const DEFECTDOJO_COMPOSE_FILES_LOCAL_ONLY: &str =
     "lifecycle.compose_files names files that docker compose runs on this machine; \
      set it in the desktop app or in the defectdojo config file";
 
+/// Why a remote client may not change `lifecycle.compose_project`.
+pub const DEFECTDOJO_COMPOSE_PROJECT_LOCAL_ONLY: &str =
+    "lifecycle.compose_project names the compose project that starting and stopping DefectDojo \
+     acts on, on this machine; set it in the desktop app or in the defectdojo config file";
+
 /// Typed `DefectDojo` lifecycle patch accepted at the browser boundary.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -2143,19 +2156,27 @@ impl IntegrationConfigStore {
     /// (the desktop app) or the config file may set it, so a remote patch that
     /// replaces or clears it is refused before anything is written.
     ///
+    /// `lifecycle.compose_project` is refused the same way. It names the
+    /// compose project that start and stop act on, and with no compose files
+    /// configured those are read from the labels of the containers that carry
+    /// the name: a remote client that could set it could start and stop any
+    /// compose project on this machine.
+    ///
     /// # Errors
-    /// Returns an error without writing when the patch names compose files, or
-    /// for any reason [`Self::patch_defectdojo`] gives.
+    /// Returns an error without writing when the patch names compose files or
+    /// the compose project, or for any reason [`Self::patch_defectdojo`]
+    /// gives.
     pub fn patch_defectdojo_remote(
         &self,
         patch: DefectDojoConfigPatch,
     ) -> Result<DefectDojoPublicConfig, String> {
-        if patch
-            .lifecycle
-            .as_ref()
-            .is_some_and(|lifecycle| lifecycle.compose_files.is_some())
-        {
-            return Err(DEFECTDOJO_COMPOSE_FILES_LOCAL_ONLY.to_owned());
+        if let Some(lifecycle) = patch.lifecycle.as_ref() {
+            if lifecycle.compose_files.is_some() {
+                return Err(DEFECTDOJO_COMPOSE_FILES_LOCAL_ONLY.to_owned());
+            }
+            if lifecycle.compose_project.is_some() {
+                return Err(DEFECTDOJO_COMPOSE_PROJECT_LOCAL_ONLY.to_owned());
+            }
         }
         self.patch_defectdojo(patch)
     }
@@ -3844,6 +3865,63 @@ compose_files = ["/synthetic/private/compose.yml"]
         assert!(std::fs::read_to_string(&path)
             .unwrap()
             .contains("/synthetic/private/compose.yml"));
+    }
+
+    /// The project name selects which compose project start and stop act
+    /// on: with no compose files configured, the files are read from the
+    /// labels of whatever containers carry that name. A remote client that
+    /// could set it could start and stop any compose project on the machine.
+    #[test]
+    fn a_remote_defectdojo_patch_may_not_name_the_compose_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("defectdojo.toml");
+        std::fs::write(
+            &path,
+            r#"
+url = "http://localhost:8081"
+api_token = "synthetic-dojo-token"
+
+[lifecycle]
+compose_project = "dojo-main"
+"#,
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let store = IntegrationConfigStore::new(dir.path());
+
+        for compose_project in [
+            ConfigValuePatch::Replace {
+                value: "another-stack".to_owned(),
+            },
+            ConfigValuePatch::Clear,
+        ] {
+            let error = store
+                .patch_defectdojo_remote(DefectDojoConfigPatch {
+                    lifecycle: Some(DefectDojoLifecyclePatch {
+                        compose_project: Some(compose_project),
+                        ..DefectDojoLifecyclePatch::default()
+                    }),
+                    ..DefectDojoConfigPatch::default()
+                })
+                .unwrap_err();
+            assert_eq!(error, DEFECTDOJO_COMPOSE_PROJECT_LOCAL_ONLY);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+
+        let dojo = store
+            .patch_defectdojo_remote(DefectDojoConfigPatch {
+                lifecycle: Some(DefectDojoLifecyclePatch {
+                    autostart: Some(true),
+                    ..DefectDojoLifecyclePatch::default()
+                }),
+                ..DefectDojoConfigPatch::default()
+            })
+            .expect("a remote patch that keeps the compose project");
+        assert!(dojo.lifecycle.autostart);
+        assert_eq!(
+            dojo.lifecycle.compose_project.value.as_deref(),
+            Some("dojo-main")
+        );
     }
 
     #[test]

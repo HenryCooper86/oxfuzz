@@ -59,6 +59,68 @@ async fn host_io_rejects_symlink_escape_from_the_workspace() {
     assert!(!dangling_target.exists());
 }
 
+/// The approved root holds the workspaces of every target. A build in one of
+/// them can leave a link that stays inside the root, so "resolves inside the
+/// root" does not make a write safe: followed, the next harness source or
+/// manifest landed on another target's files.
+#[cfg(unix)]
+#[tokio::test]
+async fn host_writes_do_not_follow_a_link_that_stays_inside_the_workspace() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().expect("temp root");
+    let workspace = temp.path().join("workspace");
+    let (mine, theirs) = (workspace.join("mine"), workspace.join("theirs"));
+    std::fs::create_dir_all(&mine).expect("mine");
+    std::fs::create_dir_all(&theirs).expect("theirs");
+    std::fs::write(theirs.join("harness.c"), "kept").expect("their file");
+    let runtime: Arc<dyn RuntimeAdapter> =
+        Arc::new(DockerRuntime::new(RuntimeConfig::default(), &workspace));
+
+    // A link at the file's own name is replaced by the file.
+    symlink(theirs.join("harness.c"), mine.join("harness.c")).expect("file link");
+    runtime
+        .write_file(&mine.join("harness.c"), "mine")
+        .await
+        .expect("the file replaces the link");
+    assert_eq!(
+        std::fs::read_to_string(theirs.join("harness.c")).unwrap(),
+        "kept"
+    );
+    assert!(std::fs::symlink_metadata(mine.join("harness.c"))
+        .unwrap()
+        .is_file());
+    assert_eq!(
+        std::fs::read_to_string(mine.join("harness.c")).unwrap(),
+        "mine"
+    );
+
+    // A link in place of a directory on the way is refused.
+    symlink(&theirs, mine.join("fuzz")).expect("directory link");
+    assert!(runtime
+        .write_file(&mine.join("fuzz").join("Cargo.toml"), "bad")
+        .await
+        .is_err());
+    assert!(!theirs.join("Cargo.toml").exists());
+
+    // Directories that do not exist yet are still made.
+    runtime
+        .write_file(&mine.join("new").join("deep").join("file.rs"), "made")
+        .await
+        .expect("missing directories are created");
+    assert_eq!(
+        std::fs::read_to_string(mine.join("new/deep/file.rs")).unwrap(),
+        "made"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(&mine)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn sandbox_mounts_reject_symlink_escape_from_the_workspace() {

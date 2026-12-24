@@ -103,3 +103,40 @@ fn successful_save_leaves_no_temporary_staging_files() {
         "a successful save must leave only the stored draft"
     );
 }
+
+/// The dashboard of a project listed the drafts of every project, opened the
+/// newest of them in its editor, and counted them all as this project's
+/// reports awaiting review.
+#[test]
+fn the_drafts_of_a_project_are_its_own_and_those_no_project_owns() {
+    let _env = &*ENV;
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let other = root.path().join("other");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let save = |title: &str, owner: &str| {
+        save_report_draft(None, title, owner, None, "Draft", "body")
+            .expect("save draft")
+            .id
+    };
+    let own = save("own", &project.to_string_lossy());
+    let foreign = save("foreign", &other.to_string_lossy());
+    let unowned = save("unowned", "");
+    // The same directory under another spelling is the same project.
+    let aliased = save(
+        "aliased",
+        &format!("{}/../project", other.to_string_lossy()),
+    );
+
+    let listed: Vec<String> = hf_service::report_store::list_project_report_drafts(&project)
+        .expect("list the project's drafts")
+        .into_iter()
+        .map(|draft| draft.id)
+        .collect();
+
+    assert!(listed.contains(&own), "{listed:?}");
+    assert!(listed.contains(&aliased), "{listed:?}");
+    assert!(listed.contains(&unowned), "{listed:?}");
+    assert!(!listed.contains(&foreign), "{listed:?}");
+}

@@ -164,6 +164,20 @@ per-input timeouts. Sandbox image 0.2.2 patches gdb-command 0.7.8 to drain both 
 pipes while waiting, with bounded capture, and to reap GDB on timeout; otherwise
 a symbolized stack plus process mappings can fill a pipe and falsely time out.
 
+### Which image a scan replays in
+
+A run records the sandbox image it was fuzzed in. CASR and the scan's own
+replays run the run's binary in that image while it is still on the machine:
+the binary was built there, against its libraries, and the configured tag may
+name another image after an update. The image is looked up once per scan. One
+that has been removed is not named, because a sandbox command that cannot
+start is not a replay that found no fault; the scan then runs on the
+configured image, as it does for a run from before the image was recorded.
+Minimization and the confirming replays already ran in the recorded image.
+The tools of that image are the ones that run, its CASR included: an image
+from before a CASR fix behaves as it did then, and where its CASR gives no
+result the scan falls back to its own replay, in the same image.
+
 ### Re-triage when replays cannot run
 
 A replay that never started (the run's pinned sandbox image is gone, the daemon
@@ -217,6 +231,22 @@ show: libFuzzer has no allocation hook without a sanitizer runtime, and a
 replay of a 1100 MiB allocation exits 0 with `-malloc_limit_mb` as without it
 (measured 2026-12-24, fuzz-sandbox 0.2.4).
 
+The same holds for Jazzer and Jazzer.js, measured the same day in the same
+image with a harness that allocates 1100 MiB on one input: the replay exits 0
+with `-malloc_limit_mb=1024`, with `-rss_limit_mb=1024` and with neither.
+What these two engines do report about memory is not libFuzzer's:
+
+- Jazzer starts the JVM with a heap of its own size (1600 MiB, in a 2 GiB and
+  in a 4 GiB container alike). An input that exhausts it is a finding of the
+  ordinary kind: `FuzzerSecurityIssueLow: Out of memory`, exit 77 and a
+  `crash-` artifact, never an `oom-` one. Its replay shows the same exception
+  with or without the flag, so it is confirmed as any other Jazzer finding.
+- Jazzer.js has no such report. An input that exhausts the V8 heap aborts
+  Node (`FATAL ERROR: Reached heap limit`, exit 134) and no artifact is
+  written, in a replay and in a fuzz run alike. The run ends as a failed run
+  whose log holds that line; no finding is recorded, because no input is
+  named.
+
 A harness that owns its honggfuzz loop cannot be started by itself: it stops
 in `HonggfuzzFetchData` with exit 1 before it reads an argument or standard
 input (measured 2026-12-22, fuzz-sandbox 0.2.4). The replays of its crashes
@@ -241,7 +271,10 @@ that count when no crash was recorded and exits 124 with a line that says so.
 The scan and the regression check treat it as a replay that did not complete,
 a bisection skips the commit, and fix verification ends the stage as a
 timeout, so a patch that turns the crash into a hang does not pass the
-patched replay.
+patched replay. The regression check of a build under honggfuzz that does not
+own its loop runs honggfuzz itself and reads the same count from the log
+(`hf_engine::honggfuzz::summary_timeouts`): without a report and with an
+input stopped at the timeout, the replay did not complete.
 
 A project's harness may carry both loops behind the preprocessor. The engine
 the binary was built under decides which one it runs
@@ -359,6 +392,19 @@ A harness that owns its input loop has no source-coverage build: that build
 is clang with the libFuzzer driver, which cannot link a harness that owns
 `main` (`coverage_build_script` returns `None` for an AFL++ loop and for an
 `HF_ITER` loop alike).
+
+The source-coverage build compiles the source of the active harness revision
+as the store recorded it. The harness file in the workspace is not that: every
+compile attempt writes its source there before it compiles, so an attempt
+that failed leaves its draft in the file while the build before it stays
+active, and any build in the sandbox can write the file. Before a measurement
+the file is put back to the recorded source when it holds anything else
+(replaced, never written through a link). A workspace with no recorded
+revision is measured as it stands.
+
+Rejected alternative: refuse the measurement when the file differs. Reverting
+to an earlier revision leaves the newer source in the file as well, and
+neither case gives the operator anything to do but compile again.
 
 Rejected alternative: a separate `advisory` command. The bundle is what a
 maintainer is sent, and the advisory's commands need the bundle's files.

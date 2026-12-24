@@ -341,7 +341,9 @@ pub fn undelivered<S: std::hash::BuildHasher>(
 /// Keys on coverage rather than on throughput: a fuzzer executing
 /// millions of inputs per second against a harness that rejects all of them has
 /// positive throughput and is learning nothing. Execution is still evidence:
-/// a plateau requires at least one positive throughput sample in the window.
+/// a plateau requires at least one positive throughput sample among the
+/// newest `plateau_window` measurements, however long the edges were flat
+/// before them. The oldest measurement of a full series is not among them.
 fn evaluate_plateau(
     input: &CampaignHealthInput,
     settings: &CampaignHealthSettings,
@@ -358,21 +360,45 @@ fn evaluate_plateau(
         };
     }
 
-    let tail = &input.coverage_series[input.coverage_series.len() - window..];
-    let edges_flat = tail.iter().all(|sample| sample.edges == tail[0].edges);
-    let executing = tail.iter().any(|sample| sample.execs > 0.0);
+    // The measurements at the end of the series that share its last edge
+    // count. The window counts measurements, and an engine reports several
+    // within seconds, so they must also span `plateau_min_secs`: without
+    // that, every edge level of a slow campaign was a plateau of its own.
+    let series = &input.coverage_series;
+    let edges = series[series.len() - 1].edges;
+    let held = series
+        .iter()
+        .rev()
+        .take_while(|sample| sample.edges == edges)
+        .count();
+    let flat = &series[series.len() - held..];
+    // The live series keeps the first measurement of a flat stretch when it
+    // trims, so a full series still spans the time the stretch has lasted.
+    // That measurement says when the count was reached and nothing about
+    // now: with a window as large as the series it is left out of the
+    // evidence that execution continues.
+    let recent = &flat[held.saturating_sub(window)..];
+    let begins_with_kept_start =
+        held == series.len() && held >= settings.max_live_samples && recent.len() == held;
+    let recent = if begins_with_kept_start && held > 1 {
+        &recent[1..]
+    } else {
+        recent
+    };
+    let executing = recent.iter().any(|sample| sample.execs > 0.0);
+    let held_secs = std::time::Duration::try_from_secs_f64(flat[held - 1].t - flat[0].t)
+        .map_or(0, |span| span.as_secs());
 
-    if edges_flat && executing {
+    if held >= window && held_secs >= settings.plateau_min_secs && executing {
         events.push(event(
             input,
             settings,
             HealthCondition::CoveragePlateau,
             HealthSeverity::Warning,
-            &format!("{}edges{window}", tail[0].edges),
+            &format!("{edges}edges{window}"),
             &format!(
-                "Coverage held at {} edges across the last {window} measurements while \
-                 execution continued.",
-                tail[0].edges
+                "Coverage held at {edges} edges for {held_secs} s, across the last {held} \
+                 measurements, while execution continued."
             ),
         ));
     }

@@ -78,6 +78,18 @@ describe("DefectDojo compose files in the settings tab", () => {
     expect(item.querySelectorAll("button")).toHaveLength(0);
   });
 
+  it("shows the compose project read-only in the browser as well", () => {
+    mocks.desktop = false;
+    render();
+    const item = Array.from(container.querySelectorAll(".settings-item")).find(
+      (element) => element.textContent?.startsWith("settings.integrations.composeProject"),
+    );
+    expect(item).toBeTruthy();
+    expect(item!.textContent).toContain("settings.integrations.composeProjectDesktopOnly");
+    expect(item!.querySelectorAll("button")).toHaveLength(0);
+    expect(item!.querySelectorAll("input")).toHaveLength(0);
+  });
+
   it("keeps them editable in the desktop app", () => {
     mocks.desktop = true;
     render();

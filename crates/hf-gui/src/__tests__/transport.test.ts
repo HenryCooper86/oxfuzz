@@ -1111,6 +1111,25 @@ describe("transport", () => {
     }
   });
 
+  it("asks for one project's report drafts with the project as a query param", async () => {
+    const calls: string[] = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: RequestInfo | URL) => {
+      calls.push(String(url));
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      await createHttpTransport().invoke("list_report_drafts", { project: "/projects/a b" });
+      expect(calls).toEqual(["http://localhost:8081/reports?project=%2Fprojects%2Fa+b"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("maps knowledge_stats to a GET with the project as a query param", async () => {
     const calls: Array<{ url: string; init: RequestInit }> = [];
     const originalFetch = globalThis.fetch;

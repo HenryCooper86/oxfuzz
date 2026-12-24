@@ -147,6 +147,50 @@ fn crash(run: &RunRecord, target: &TargetCandidate, origin: CrashOrigin) -> Cras
     }
 }
 
+/// A honggfuzz input is never minimized: no step of triage reduces it. Its
+/// finding was queued as "Minimization pending" for good. The queue reads
+/// the engine of the run that found it.
+#[tokio::test]
+async fn a_finding_of_an_engine_with_no_minimizer_is_not_queued_for_minimization() {
+    use hf_service::triage_disposition::{ClaimCeiling, Disposition};
+    let (container, _directory, target, harness) = fixture().await;
+    let store = container.store().unwrap();
+    let by_honggfuzz = run("/project-a", harness.id, EngineKind::Honggfuzz, -5);
+    let by_libfuzzer = run("/project-a", harness.id, EngineKind::LibFuzzer, 0);
+    store.insert_run(&by_honggfuzz).await.unwrap();
+    store.insert_run(&by_libfuzzer).await.unwrap();
+    let unminimized = |run: &RunRecord| Crash {
+        minimized: false,
+        ..crash(run, &target, CrashOrigin::Target)
+    };
+    let recorded = unminimized(&by_honggfuzz);
+    let reducible = unminimized(&by_libfuzzer);
+    store.upsert_crash(&recorded).await.unwrap();
+    store.upsert_crash(&reducible).await.unwrap();
+
+    let item = container
+        .finding_review_for_project(Path::new("/project-a"), recorded.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        item.disposition.disposition,
+        Disposition::ReachabilityUnproven
+    );
+    assert_eq!(
+        item.disposition.claim_ceiling,
+        ClaimCeiling::TargetFaultObserved
+    );
+
+    let item = container
+        .finding_review_for_project(Path::new("/project-a"), reducible.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        item.disposition.disposition,
+        Disposition::MinimizationPending
+    );
+}
+
 #[tokio::test]
 async fn historical_detail_resolves_the_crash_original_run_and_action_scope() {
     let (container, _directory, target, harness) = fixture().await;
@@ -1558,9 +1602,12 @@ async fn a_java_bundle_starts_jazzer_on_the_compiled_class() {
         reproduce.contains("--target_class=OxfuzzFuzzTarget"),
         "{reproduce}"
     );
-    assert!(reproduce.contains("javac -nowarn"), "{reproduce}");
     assert!(
-        !reproduce.contains("javac -nowarn -encoding UTF-8 OxfuzzFuzzTarget.java"),
+        reproduce.contains("javac -proc:none -nowarn"),
+        "{reproduce}"
+    );
+    assert!(
+        !reproduce.contains("javac -proc:none -nowarn -encoding UTF-8 OxfuzzFuzzTarget.java"),
         "{reproduce}"
     );
     assert!(reproduce.contains("not the project"), "{reproduce}");

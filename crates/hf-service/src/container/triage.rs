@@ -409,6 +409,13 @@ impl ServiceContainer {
         .built_under(engine)
         .fuzzed_with(run.config.as_ref());
 
+        let run_image = self.present_run_image(&run).await;
+        let scanned = ScannedRun {
+            run_id,
+            target_id,
+            image: run_image.as_deref(),
+        };
+
         // Prefer CASR: it reproduces each crash, classifies exploitability and
         // severity, and clusters/deduplicates -- all in the sandbox. Fall back to
         // the built-in reproduce/classify/dedup path when CASR is unavailable (no
@@ -425,8 +432,7 @@ impl ServiceContainer {
                 &out_dir,
                 &run_binary,
                 engine,
-                run_id,
-                target_id,
+                scanned,
                 run_replay,
             )
             .await?
@@ -444,8 +450,7 @@ impl ServiceContainer {
                             &workspace,
                             &run_binary,
                             (engine, ScanScope::NeedingReplayFlags),
-                            run_id,
-                            target_id,
+                            scanned,
                             run_replay,
                         )
                         .await?;
@@ -469,8 +474,7 @@ impl ServiceContainer {
                     &workspace,
                     &run_binary,
                     (engine, ScanScope::Every),
-                    run_id,
-                    target_id,
+                    scanned,
                     run_replay,
                 )
                 .await?
@@ -942,6 +946,15 @@ impl ServiceContainer {
         if !has_measurable_harness(&workspace) {
             return None;
         }
+        // Before the signature is taken, so the measurement is cached under
+        // the source it measured.
+        if let Some(harness) = self.active_harness_record(&workspace).await {
+            if let Err(error) = super::harness_workspace::restore_harness_file(&workspace, &harness)
+            {
+                tracing::warn!(%error, "the active harness source could not be restored; coverage is not measured");
+                return None;
+            }
+        }
         let cache_key = format!("{}::{target}", project.display());
         let signature = coverage_signature(&workspace);
         if let Some((cached_sig, cached)) = export_cache()
@@ -1108,6 +1121,33 @@ impl ServiceContainer {
             .map_or(CoverageBuild::Unsupported, CoverageBuild::Recorded)
     }
 
+    /// The sandbox image `run` was fuzzed in, when the run recorded one and
+    /// it is still on this machine.
+    ///
+    /// A scan replays the run's own binary, which was built in that image
+    /// against its libraries; the configured tag may name another image by
+    /// now. An image that has been removed is not named: a sandbox command
+    /// that cannot start is not a replay that found no fault, so the scan
+    /// then runs on the configured image, as it does for a run from before
+    /// the image was recorded.
+    async fn present_run_image(&self, run: &RunRecord) -> Option<String> {
+        let digest = run
+            .sandbox_rev
+            .as_deref()?
+            .strip_prefix(super::EXACT_DOCKER_IMAGE_REV_PREFIX)?;
+        let image =
+            hf_core::runtime::ImmutableImageReference::from_sha256_id(format!("sha256:{digest}"))
+                .ok()?;
+        if self.runtime.image_present(image.reference()).await {
+            return Some(image.reference().to_owned());
+        }
+        tracing::info!(
+            run_id = %run.id,
+            "the sandbox image the run was fuzzed in is no longer here; scanning on the configured image"
+        );
+        None
+    }
+
     /// The stored record of the workspace's active harness revision.
     async fn active_harness_record(&self, workspace: &Path) -> Option<hf_core::harness::Harness> {
         let id = super::harness_workspace::read_current_harness_id(workspace)?;
@@ -1118,21 +1158,10 @@ impl ServiceContainer {
 
     /// Replay a single crash input through the compiled harness in the sandbox
     /// and return the combined stdout+stderr (the sanitizer trace). A forced
-    /// stop or runtime failure is inconclusive and returns `None`.
-    /// Reproduce one input while the caller owns the necessary workspace lease.
-    async fn reproduce_crash_locked(
-        &self,
-        workspace: &Path,
-        binary_host: &Path,
-        input_host_path: &Path,
-        replay: CrashReplay,
-    ) -> Option<String> {
-        self.reproduce_crash_on_image_locked(workspace, binary_host, input_host_path, replay, None)
-            .await
-    }
-
-    /// [`Self::reproduce_crash_locked`] on `image`, a resolved sandbox image,
-    /// or on the runtime's configured image when `None`.
+    /// stop or runtime failure is inconclusive and returns `None`. The replay
+    /// runs on `image`, a resolved sandbox image, or on the runtime's
+    /// configured image when `None`. The caller owns the necessary workspace
+    /// lease.
     async fn reproduce_crash_on_image_locked(
         &self,
         workspace: &Path,
@@ -1208,7 +1237,8 @@ impl ServiceContainer {
 
     /// Replay one input under honggfuzz, whose input buffer is what exposes a
     /// short over-read. Returns the fault report, an empty string when no
-    /// fault was reported, or `None` when the replay did not complete.
+    /// fault was reported, or `None` when the replay did not complete, which
+    /// includes an input honggfuzz stopped at the per-input timeout.
     async fn replay_through_honggfuzz_locked(
         &self,
         workspace: &Path,
@@ -1218,7 +1248,13 @@ impl ServiceContainer {
         input_timeout: Option<std::time::Duration>,
         image: Option<&str>,
     ) -> Option<String> {
-        let root = regress_replay_root(workspace, run_id);
+        let root = match regress_replay_root(workspace, run_id) {
+            Ok(root) => root,
+            Err(error) => {
+                tracing::warn!("honggfuzz replay could not be staged: {error}");
+                return None;
+            }
+        };
         let trace = self
             .run_honggfuzz_replay(workspace, binary_host, input, &root, input_timeout, image)
             .await;
@@ -1272,10 +1308,13 @@ impl ServiceContainer {
             )],
             ..hf_core::runtime::SandboxOptions::default()
         };
-        match self.scan_command(&cmd, workspace, &limits, &sandbox).await {
+        let log = match self.scan_command(&cmd, workspace, &limits, &sandbox).await {
             Ok(result)
                 if result.termination == hf_core::runtime::CommandTermination::Completed
-                    && result.exit_code == 0 => {}
+                    && result.exit_code == 0 =>
+            {
+                result.stderr
+            }
             Ok(result) => {
                 tracing::warn!(
                     termination = ?result.termination,
@@ -1288,7 +1327,7 @@ impl ServiceContainer {
                 tracing::warn!("honggfuzz replay failed: {error}");
                 return Ok(None);
             }
-        }
+        };
         // The replay could write anything into its output directory, so the
         // report is opened there without following a link and only as a
         // regular file, then read up to the sanitizer report cap.
@@ -1298,6 +1337,13 @@ impl ServiceContainer {
         ) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // honggfuzz stops an input at the per-input timeout, counts
+                // it and writes no report, and exits 0 as for a clean
+                // replay. Such an input was not run to its end.
+                if hf_engine::honggfuzz::summary_timeouts(&log).is_some_and(|count| count > 0) {
+                    tracing::warn!("honggfuzz stopped the input at the per-input timeout");
+                    return Ok(None);
+                }
                 return Ok(Some(String::new()));
             }
             Err(error) => return Err(error),
@@ -1322,8 +1368,7 @@ impl ServiceContainer {
         out_dir: &Path,
         binary_host: &Path,
         engine: EngineKind,
-        run_id: Uuid,
-        target_id: Uuid,
+        scanned: ScannedRun<'_>,
         replay: CrashReplay,
     ) -> Result<
         Option<(
@@ -1332,6 +1377,11 @@ impl ServiceContainer {
         )>,
         ClassifiedError,
     > {
+        let ScannedRun {
+            run_id,
+            target_id,
+            image,
+        } = scanned;
         if !casr_replays(engine, replay) {
             return Ok(None);
         }
@@ -1348,14 +1398,11 @@ impl ServiceContainer {
         // real crash inputs into a clean dir, since engines like honggfuzz mix
         // coverage maps and logs into `out` that CASR would otherwise replay.
         let mut held_back = 0;
+        let triage_dir = run_triage_dir(workspace, run_id, None)?;
         let crash_dir = if engine == EngineKind::AflPlusPlus {
             container_input_path(workspace, out_dir)
         } else {
-            let staging = workspace
-                .join("runs")
-                .join(run_id.to_string())
-                .join("triage")
-                .join("casr_in");
+            let staging = triage_dir.join("casr_in");
             let _ = std::fs::remove_dir_all(&staging);
             let staged = stage_crash_inputs(engine, out_dir, &staging)?;
             if staged.staged == 0 && staged.skipped == 0 {
@@ -1383,11 +1430,7 @@ impl ServiceContainer {
             container_input_path(workspace, &staging)
         };
         // Fresh CASR output directory each pass.
-        let casr_host = workspace
-            .join("runs")
-            .join(run_id.to_string())
-            .join("triage")
-            .join("casr_out");
+        let casr_host = triage_dir.join("casr_out");
         let _ = std::fs::remove_dir_all(&casr_host);
         std::fs::create_dir_all(&casr_host).map_err(|error| {
             ClassifiedError::Internal(format!(
@@ -1422,6 +1465,7 @@ impl ServiceContainer {
             ptrace: true,
         };
         let sandbox = hf_core::runtime::SandboxOptions {
+            image: image.map(str::to_owned),
             workspace_read_only: true,
             extra_mounts: vec![hf_core::runtime::SandboxMount::writable(
                 casr_host.clone(),
@@ -1549,8 +1593,7 @@ impl ServiceContainer {
         workspace: &Path,
         binary_host: &Path,
         (engine, scope): (EngineKind, ScanScope),
-        run_id: Uuid,
-        target_id: Uuid,
+        scanned: ScannedRun<'_>,
         replay: CrashReplay,
     ) -> Result<
         (
@@ -1564,6 +1607,12 @@ impl ServiceContainer {
         /// Stop reproducing after this many consecutive crashes with no new
         /// stack signature (the distinct-bug set has saturated).
         const SIGNATURE_STAGNATION: usize = 40;
+
+        let ScannedRun {
+            run_id,
+            target_id,
+            image,
+        } = scanned;
 
         let ingested = hf_crash::ingest_for_engine(out_dir, engine, run_id, target_id)?;
         if ingested.is_truncated() {
@@ -1626,7 +1675,13 @@ impl ServiceContainer {
                 break;
             }
             let log = self
-                .reproduce_crash_locked(workspace, binary_host, &crash.input_path, replay)
+                .reproduce_crash_on_image_locked(
+                    workspace,
+                    binary_host,
+                    &crash.input_path,
+                    replay,
+                    image.map(str::to_owned),
+                )
                 .await;
             if self.scan_cancelled() {
                 break;
@@ -2311,8 +2366,14 @@ impl ServiceContainer {
         Ok(of_smoke_run.unwrap_or((latest, Vec::new())))
     }
 
-    /// Whether the store holds a harness revision of `target`. Reads stored
-    /// discovery only: a target the store does not know has no revision.
+    /// Whether the store holds a harness revision of `target`, a bare symbol
+    /// or a file-qualified selector as the workspace is named by. Reads
+    /// stored discovery only: a target the store does not know has no
+    /// revision.
+    ///
+    /// A symbol several files define counts when any of them has a revision:
+    /// the answer decides whether a missing marker is trusted, and an
+    /// ambiguous name must not be the way around that.
     async fn target_has_recorded_harness(
         &self,
         project: &Path,
@@ -2323,7 +2384,8 @@ impl ServiceContainer {
         };
         let project = canonical_project_root(project)?;
         for candidate in store.list_all_targets().await? {
-            if candidate.symbol == target
+            if (candidate.symbol == target
+                || super::qualified_target_selector(&candidate) == target)
                 && stored_project_matches(&candidate.project_root, &project)
                 && !store.list_harnesses(candidate.id).await?.is_empty()
             {
@@ -3245,13 +3307,39 @@ fn reattribute_to_target(crashes: &mut [hf_core::crash::Crash]) {
 /// Docker Desktop and `OrbStack` can serve a deleted directory for a few seconds
 /// after a new one takes its path; reusing one path, the replay of the next
 /// crash read the previous crash's input.
-fn regress_replay_root(workspace: &Path, run_id: Uuid) -> PathBuf {
-    workspace
-        .join("runs")
-        .join(run_id.to_string())
-        .join("triage")
-        .join("regress_replay")
-        .join(Uuid::new_v4().to_string())
+///
+/// # Errors
+/// As [`run_triage_dir`]: a link stands where a directory above it belongs.
+fn regress_replay_root(workspace: &Path, run_id: Uuid) -> Result<PathBuf, ClassifiedError> {
+    Ok(run_triage_dir(workspace, run_id, Some("regress_replay"))?.join(Uuid::new_v4().to_string()))
+}
+
+/// The triage directory of `run_id` in `workspace`, or its child `below`,
+/// made where it is missing.
+///
+/// The workspace is writable by every later sandbox build of the target, so
+/// a link can stand where `runs`, the run, `triage` or `below` belongs. The
+/// scan deletes, recreates and fills directories under there: through a
+/// link it did that in whatever directory the link named. Each of those
+/// components must be a directory.
+///
+/// The path returned is spelled from `workspace` as given, so paths derived
+/// from it still map onto the sandbox mount.
+///
+/// # Errors
+/// Returns `ClassifiedError::Validation` when a component is a link or a
+/// file, or cannot be made.
+fn run_triage_dir(
+    workspace: &Path,
+    run_id: Uuid,
+    below: Option<&str>,
+) -> Result<PathBuf, ClassifiedError> {
+    let mut relative = Path::new("runs").join(run_id.to_string()).join("triage");
+    if let Some(below) = below {
+        relative.push(below);
+    }
+    super::workspace::ensure_workspace_directory(workspace, &relative)?;
+    Ok(workspace.join(relative))
 }
 
 /// The line a still-crashing replay is summarized by, at most 200 characters.
@@ -3322,6 +3410,16 @@ const COVERAGE_OUTPUT_DIR: &str = "coverage";
 
 /// Where the replay container sees [`COVERAGE_OUTPUT_DIR`].
 const COVERAGE_OUTPUT_MOUNT: &str = "/cov";
+
+/// The run a crash scan replays the evidence of.
+#[derive(Clone, Copy)]
+struct ScannedRun<'a> {
+    run_id: Uuid,
+    target_id: Uuid,
+    /// The image its replays run in ([`ServiceContainer::present_run_image`]),
+    /// or `None` for the configured one.
+    image: Option<&'a str>,
+}
 
 /// How the active harness revision of a workspace is built for coverage.
 enum CoverageBuild {
@@ -4500,10 +4598,11 @@ mod regress_replay_root_tests {
     /// stages under a path no earlier replay used.
     #[test]
     fn every_replay_stages_under_its_own_directory() {
-        let workspace = std::path::Path::new("/ws");
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
         let run = uuid::Uuid::nil();
-        let first = super::regress_replay_root(workspace, run);
-        let second = super::regress_replay_root(workspace, run);
+        let first = super::regress_replay_root(workspace, run).unwrap();
+        let second = super::regress_replay_root(workspace, run).unwrap();
         assert_ne!(first, second);
         let parent = workspace
             .join("runs")
@@ -4512,5 +4611,24 @@ mod regress_replay_root_tests {
             .join("regress_replay");
         assert_eq!(first.parent(), Some(parent.as_path()));
         assert_eq!(second.parent(), Some(parent.as_path()));
+    }
+
+    /// The replay stages an input under this directory and removes it after.
+    #[cfg(unix)]
+    #[test]
+    fn a_replay_is_not_staged_under_a_link() {
+        let directory = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let run = uuid::Uuid::nil();
+        let triage = directory
+            .path()
+            .join("runs")
+            .join(run.to_string())
+            .join("triage");
+        std::fs::create_dir_all(&triage).unwrap();
+        std::os::unix::fs::symlink(outside.path(), triage.join("regress_replay")).unwrap();
+
+        assert!(super::regress_replay_root(directory.path(), run).is_err());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 }

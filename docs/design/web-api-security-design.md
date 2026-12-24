@@ -120,6 +120,18 @@ replacement against its configured project roots. A browser editor does not
 resubmit an unchanged project value from the redacted DTO. Explicit replacement
 uses an actual approved project path, never a public redaction marker.
 
+The report list and report deletion follow the same ownership. `GET /reports`
+returns the drafts of projects under the approved roots and the drafts no
+project owns: a draft is its title, target and whole text, so redacting the
+owner of another project's draft does not make it this server's to show.
+`POST /reports/delete` resolves the saved owner by id and authorizes it
+before deleting; an id with no draft stays a success, and a stored draft that
+cannot be decoded is refused, since its owner cannot be checked. A draft
+whose project directory is gone cannot be checked either (approval resolves
+a directory that exists), so the server neither lists nor deletes it. The
+desktop app, a local client, lists and deletes the drafts of every project,
+those included.
+
 Schedule definition lists and create/update/delete responses include only projects
 under the router's approved roots. Exact schedule deletion and enable/disable use
 service methods that check stored project ownership under the scheduler mutation
@@ -190,7 +202,11 @@ a destructive write. The REST PATCH refuses any replacement or clearing
 of `lifecycle.compose_files`: `POST /defectdojo/start` hands those paths to
 `docker compose up` on the host, and a compose file can bind-mount the host or
 run privileged containers, so only the desktop app or the config file sets
-them. The browser GUI shows them read-only and never sends them.
+them. It refuses `lifecycle.compose_project` the same way: start and stop act
+on the compose project of that name, and with no compose files configured
+they take the files from the labels of its containers, so a client that could
+name the project could start and stop any compose project on the host. The
+browser GUI shows both read-only and never sends them.
 
 Potentially path-shaped Compose project and repository values use a public
 `configured`/optional-`value` state. Absolute legacy values produce no value and

@@ -105,6 +105,25 @@ pub struct RunTelemetryRegistry {
     runs: Mutex<HashMap<Uuid, LiveRunTelemetry>>,
 }
 
+/// Make room in a full coverage series.
+///
+/// The oldest measurement goes, unless every retained one has the same edge
+/// count. Then the oldest is the only record of when that count was reached,
+/// and the one after it goes: a fast target reports many measurements of one
+/// count within seconds, and dropping the oldest each time left a series
+/// that spanned only those seconds, so the plateau check could not tell a
+/// stretch that had lasted from one that had just begun.
+fn drop_one_sample(series: &mut VecDeque<CoverageSample>) {
+    let flat = series
+        .back()
+        .is_some_and(|newest| series.iter().all(|sample| sample.edges == newest.edges));
+    if flat && series.len() > 2 {
+        series.remove(1);
+    } else {
+        series.pop_front();
+    }
+}
+
 impl RunTelemetryRegistry {
     /// Create a registry with the validated maximum retained sample count.
     #[must_use]
@@ -223,7 +242,7 @@ impl RunTelemetryRegistry {
                         execs: *execs,
                     });
                     while run.coverage_series.len() > run.max_live_samples {
-                        run.coverage_series.pop_front();
+                        drop_one_sample(&mut run.coverage_series);
                     }
                 }
             }
@@ -444,6 +463,52 @@ mod tests {
         }
     }
 
+    /// The series is bounded, and a fast target reports many measurements of
+    /// one edge count within seconds. Dropping the oldest each time left a
+    /// series that spanned only those seconds, so a stretch that had lasted
+    /// minutes could not be told from one that had just begun.
+    #[test]
+    fn a_flat_series_keeps_the_measurement_its_stretch_began_with() {
+        let run_id = Uuid::from_u128(36);
+        let registry = RunTelemetryRegistry::new(4);
+        let start = DateTime::parse_from_rfc3339("2026-09-07T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(registry.prepare_with_limit(run_id, 4));
+        let observe = |edges: u64, second: i64| {
+            let at = start + chrono::Duration::seconds(second);
+            registry.observe_progress(run_id, &FuzzProgress::EdgesCovered(edges), at);
+            registry.observe_progress(run_id, &FuzzProgress::ExecsPerSec(50.0), at);
+        };
+        let times = |registry: &RunTelemetryRegistry| -> Vec<(u64, f64)> {
+            registry
+                .snapshot(run_id)
+                .unwrap()
+                .coverage_series
+                .iter()
+                .map(|sample| (sample.edges, sample.t))
+                .collect()
+        };
+
+        for second in 0..90 {
+            observe(7, second);
+        }
+        assert_eq!(
+            times(&registry),
+            [(7, 0.0), (7, 87.0), (7, 88.0), (7, 89.0)],
+            "the first of the stretch and the newest"
+        );
+
+        // Coverage grew: the old stretch leaves the series oldest first.
+        for second in 90..93 {
+            observe(8, second);
+        }
+        assert_eq!(
+            times(&registry),
+            [(7, 89.0), (8, 90.0), (8, 91.0), (8, 92.0)]
+        );
+    }
+
     #[test]
     fn finite_throughput_that_overflows_the_sum_is_rejected_atomically() {
         let run_id = Uuid::from_u128(35);
@@ -661,7 +726,7 @@ mod tests {
         assert!(registry.prepare_with_limit(run_id, 3));
         let started_at = Utc::now();
         for offset in 0..3 {
-            let observed_at = started_at + chrono::Duration::seconds(offset);
+            let observed_at = started_at + chrono::Duration::seconds(offset * 60);
             registry.observe_progress(run_id, &FuzzProgress::EdgesCovered(7), observed_at);
             registry.observe_progress(run_id, &FuzzProgress::ExecsPerSec(50.0), observed_at);
         }

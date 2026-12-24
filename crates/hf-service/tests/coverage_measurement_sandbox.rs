@@ -326,6 +326,68 @@ async fn a_harness_with_no_coverage_build_is_not_put_to_the_approval_gate() {
     assert!(error.to_string().contains("owns its input loop"), "{error}");
 }
 
+/// The harness file in the workspace is what a compile attempt wrote last. A
+/// compile that failed leaves its draft there while the build before it stays
+/// active, and the coverage build compiled that file: it built and ran a
+/// draft that never compiled and reported the result as the active revision's.
+/// The stored record of the active revision is what is measured.
+#[tokio::test]
+async fn coverage_is_measured_on_the_active_revision_not_on_a_draft_left_by_a_failed_compile() {
+    let (project, workspace) = staged(HARNESS);
+    let store = Arc::new(
+        hf_storage::Store::connect(project.path().join("coverage.db"))
+            .await
+            .unwrap(),
+    );
+    let target = target(project.path());
+    store
+        .upsert_target(&target, chrono::Utc::now())
+        .await
+        .unwrap();
+    let harness = Harness {
+        id: Uuid::new_v4(),
+        target_id: target.id,
+        engine: EngineKind::LibFuzzer,
+        source: HARNESS.to_owned(),
+        language: TargetLanguage::C,
+        build_cmd: BuildCommand {
+            compiler: "clang".to_owned(),
+            args: Vec::new(),
+            output: PathBuf::from("fuzz_parse_entry"),
+            extra_flags: Vec::new(),
+        },
+        sanitizer: Sanitizer::Address,
+        status: HarnessStatus::Promoted,
+        smoke_run: None,
+        cmplog: None,
+        custom_mutator: None,
+    };
+    store.upsert_harness(&harness).await.unwrap();
+    std::fs::write(workspace.join("harness.active"), harness.id.to_string()).unwrap();
+    let gate = Arc::new(CountingApprove::default());
+
+    // A later compile attempt wrote its draft over the harness file.
+    std::fs::write(
+        workspace.join("harness.c"),
+        format!("{HARNESS}\nint a_draft_that_did_not_compile(void) {{ return 1 }}\n"),
+    )
+    .unwrap();
+    let runtime = Recording::new(0);
+    let container = container(Arc::clone(&runtime), &gate, Some(store));
+
+    let covered = container
+        .coverage_functions(project.path(), "parse_entry")
+        .await;
+
+    assert_eq!(covered, ["parse_entry"]);
+    assert_eq!(gate.run_harness.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("harness.c")).unwrap(),
+        HARNESS,
+        "the build compiled the active revision's source"
+    );
+}
+
 /// The measurement against the real sandbox: a corpus that holds an input
 /// the harness crashes on and an input it hangs on still measures the
 /// functions the other inputs, and those two, reached.

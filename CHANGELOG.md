@@ -70,6 +70,150 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- A Java harness is compiled with annotation processing off. The project's
+  vendored jars are on the class path, and `javac` loads and runs an
+  annotation processor a jar names: project code ran during the build,
+  before the smoke approval. The reproduction bundle's compile line carries
+  `-proc:none` too.
+- The seed prompt does not sample a linked corpus entry. The first bytes of
+  up to eight corpus files go to the model provider; a link in the corpus,
+  or in its place, had files from elsewhere on the host read into the prompt.
+- A binary-only session does not take crash files or queue entries through a
+  linked output directory.
+- A failed harness revert removes a marker it wrote where there was none
+  before, so the restored revision is not named beside the binary that was
+  put back.
+- Two bisections of one finding no longer work in the same directory.
+- Host writes into a target's workspace no longer follow links. A harness
+  build runs with the workspace writable and can leave a symbolic link at a
+  name the service writes next; the write then landed on whatever the link
+  named. Besides the generated build inputs and the concolic driver (below),
+  this closes: the recorded unit list (`harness.units`), the seed-survival
+  baseline, the markers a failed harness revert puts back, a run's `triage`
+  directory (a scan deleted and filled directories under it), the directories
+  of a bisection, and the build tree of a fix verification.
+- The sandbox runtime's own file write does not follow a link that stays
+  inside the workspace root. The root holds every target's workspace, so a
+  link from one to another passed the check, and the next harness source or
+  manifest for one target was written over another's files.
+- The generated headers and sources of a build are staged without following
+  links. They are copied into a target's workspace, which a sandbox build
+  can write, and into the project by a Build Doctor publication, where a
+  repository can carry a link in its build directory: a link at a file's
+  name, or in place of the build directory, sent the file to whatever the
+  link named on the host. The files are now replaced and a linked directory
+  is refused.
+- A binary-only session does not write a reduced message sequence through a
+  link. The minimizer runs the target with the session's `minimized`
+  directory writable; a target that left a link at the output name had a
+  file of the user's overwritten with the reduced input.
+- A plateau is not reported for a campaign that has stopped executing when
+  `plateau_window` is as large as `max_live_samples`: the measurement kept
+  from the start of the stretch counted as recent execution.
+- A concolic pass refuses a promoted harness that is not C. The build
+  compiles `harness.c`, so for a promoted C++ harness a `harness.c` left in
+  the workspace was instrumented and run in its place.
+- A concolic pass no longer writes its driver through a link. The driver
+  source is written on the host into the target's workspace, which every
+  sandbox build can write: a link a build left at the driver's name was
+  followed, and the file it named, anywhere the user can write, was
+  overwritten with the driver source. The file is now replaced.
+- The Dashboard's report list does not show the reports of a project that was
+  just left. A slower answer for the earlier project, or the reload after a
+  save that finished there, replaced the open project's list, and a reload
+  or a delete that answered late put the earlier project's workbench or
+  report on screen. After a switch the editor opens the first report of the
+  new project, or a blank draft of it; it keeps what was open only when that
+  has text that differs from what it was opened with.
+- The Dashboard still asks for a scan of a campaign's crashes after a clean
+  rebuild. Its count of crashes waiting for a scan read the smoke run of the
+  rebuild as the target's newest run, found nothing in it, and dropped the
+  request while the campaign's crashes were still unclassified.
+- A concolic pass instruments the promoted harness source. It checked the
+  promotion against the committed source of the active build and then
+  compiled the harness file as it stood in the workspace, where a compile
+  attempt that failed had left its draft: the draft was instrumented and run
+  on the promotion of another source. The file is put back to the promoted
+  source before the build.
+- The Dashboard lists the report drafts of the open project, and the drafts
+  no project owns. It listed those of every project, opened the newest of
+  them in its editor, and counted them all as this project's reports awaiting
+  review. The Reports view still lists every project's.
+- The REST server lists only the report drafts of projects under its approved
+  roots, and drafts no project owns. It returned every draft on the machine
+  with the owner redacted, text and all.
+- The REST server checks the owner of a report draft before deleting it, as
+  it does before saving one. A request could delete the draft of any project
+  by id.
+- A crash scan replays a run's binary in the sandbox image the run was fuzzed
+  in, while that image is still on the machine. CASR and the scan's own
+  replays used whatever the configured tag named at the time of the scan, so
+  after an image update a build made against one set of libraries was judged
+  in another, while minimization and the confirming replays used the run's.
+- The desktop app no longer reads `HF_AUTO_APPROVE` and `HF_GUARDRAILS`, as
+  its documentation says. Started from a shell that exported either for the
+  CLI, it approved gated actions without its dialogs, in the app, in its
+  scheduler and in its embedded REST server. It removes both from its own
+  environment at startup and says so on standard error.
+- The edge set step of a closeout asks for approval before it replays the
+  run's corpus through its harness, as `runs capture-edges` does. It ran that
+  replay without asking anything. A refused step is recorded as failed and is
+  retried by the next closeout; in the desktop app and on a token-authenticated
+  server the request to close the run out is the approval.
+- The REST server refuses a change to the DefectDojo compose project name, as
+  it does for the compose files. Start and stop act on the compose project of
+  that name and, with no compose files configured, take the files from its
+  containers: a browser request could point them at any compose project on
+  the machine. The browser GUI shows the name read-only.
+- Stopping DefectDojo refuses an instance that is not local, as starting does.
+  With a remote URL configured, stop still stopped the local compose project
+  of the configured name.
+- Source coverage is measured on the active harness revision. The coverage
+  build compiled the harness file as it stood in the workspace, where a
+  compile attempt that failed had left its draft: a source that never
+  compiled was built and run, and its coverage reported as the active
+  revision's. The file is put back to the active revision's source (the last
+  one that compiled and became active) before the build.
+- A regression check of a target named by its file-qualified selector
+  (`src/parser.c::parse`) refuses a workspace whose active-harness marker is
+  gone, as it does for a bare symbol. The check for a recorded revision
+  compared the selector with the bare symbol, found none, and replayed the
+  workspace binary unchecked.
+- A slow campaign no longer gets a coverage plateau warning for every edge
+  level. The plateau window counted measurements, and an engine reports
+  several within seconds, so three status lines with the same edge count were
+  a plateau. The measurements must now also span `plateau_min_secs` (new in
+  `[campaign_health]`, 60 by default; `0` keeps the old rule). The live
+  series keeps the first measurement of a flat stretch when it trims, so a
+  fast target that fills it within seconds neither hides a plateau that
+  lasts nor reports one that has just begun.
+- A finding of honggfuzz, Go, Atheris, Jazzer, Jazzer.js or syzkaller is no
+  longer queued as "Minimization pending". Only AFL++ and libFuzzer inputs
+  are minimized, so such a finding waited for a step no triage could take.
+  It now moves on to "Reachability unproven" (or "Report ready"), keeps the
+  claim ceiling of an unminimized input, and its limit says that the engine
+  has no minimizer.
+- A scheduled campaign run that was cancelled is charged to its schedule's
+  run and time budget for the fuzzing it did. It was recorded nowhere, so the
+  next fire had the whole allowance again and picked the same target, and a
+  schedule cancelled every time never reached its budget.
+- Reports, the SARIF export, the DefectDojo push, alerts, reproduction
+  bundles, `oxfuzz triage` and the corpus commands no longer read the smoke
+  run of a rebuilt harness as the latest run of its target. After compiling a
+  harness again, that clean smoke run was the newest run: `oxfuzz sarif`
+  exported an empty document, which code scanning reads as every finding
+  fixed, a campaign nobody had triaged was no longer refused, and the app
+  showed the campaign's findings as historical with their actions disabled.
+  The latest run is now the newest run that is not a smoke qualification
+  without a crash.
+- Fix verification no longer passes its follow-up fuzzing when AFL++ or
+  honggfuzz found an input that hangs on the patched build. Both engines keep
+  fuzzing after such an input and exit cleanly, AFL++ saving it under `hangs`
+  and honggfuzz only counting it, so the step read as clean and the change
+  could end verified. The step is now inconclusive (`follow_up_hung`).
+- A regression check through honggfuzz no longer reads an input that
+  honggfuzz stopped at the per-input timeout as a clean replay. It is
+  reported as a replay that did not complete.
 - `oxfuzz regress` and the app's regression check replay the stored crashes
   after a rebuild. The check read the crashes of the newest run, which after
   the rebuild is the smoke run that qualified the new build and saved none,

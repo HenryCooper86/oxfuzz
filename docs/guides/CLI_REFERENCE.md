@@ -135,7 +135,9 @@ export HF_AUTO_APPROVE=1
 trail; reserve it for trusted local loops. `oxfuzz serve` always uses the
 environment policy: a server's approvals cannot come from its own terminal.
 The desktop app asks for approval through an interactive dialog and does not
-read these variables. See `.env.example` for the full variable reference and
+read these variables: it removes both from its own environment at startup, so
+neither its scheduler nor its embedded REST server sees a value exported in
+the shell it was started from. See `.env.example` for the full variable reference and
 the [Safety Model](SAFETY_MODEL.md) for the reasoning.
 
 ### 4. Qualify and review a retained harness
@@ -323,6 +325,15 @@ measured no aggregate coverage gain. See
 Userspace engines for `harness`, `run`, and `campaign`: `afl++`, `honggfuzz`,
 `libfuzzer`. `syzkaller` fuzzes kernel images through `oxfuzz kernel` or the
 desktop app; the harness and run commands do not accept it.
+
+The latest run of a target, which `triage`, `report`, `sarif`, `defectdojo`,
+`notify`, `repro` and the corpus commands read, is its newest run that ended
+(done, failed or cancelled) and is not a smoke qualification without a crash.
+Compiling a harness again ends with such a smoke run: it has nothing to
+report, so the campaign before it is still the latest run, and `sarif` after
+a rebuild does not export an empty document. A smoke run that kept a crash is
+read like a campaign, and a target that was only ever smoked has its smoke
+run.
 
 ### One-command onboarding (`oxfuzz fuzz`)
 
@@ -708,6 +719,17 @@ minimize, corpus absorb, edge set, disposition, and trust report. Closeout no
 longer has coverage or blockers steps: exact run-bound source coverage is not
 available at closeout, so coverage and blocker analysis stay separate
 operations on the current workspace.
+The edge set step replays the run's corpus through its harness in the sandbox
+when no set is retained yet, and asks for approval as `runs capture-edges`
+does; the other steps ask as their own commands do. A step that is refused is
+recorded as failed and runs at the next closeout that is allowed. In the
+desktop app and on a token-authenticated server the request to close the run
+out is that approval. A server with no token and a command with no terminal
+(and no `HF_AUTO_APPROVE`) refuse it every time: the edge set step stays
+failed, the other steps complete, and the run stays listed as not closed out
+until a closeout that can be approved measures the set, or until
+`runs capture-edges` has measured it and the run is closed out once more: that
+closeout finds the retained set and asks for nothing.
 Opening Run History in the desktop app is read-only; the CLI command itself is
 the explicit execution request.
 
@@ -934,7 +956,7 @@ errors only).
 | `HF_WORKSPACE_DIR` | Root of the managed per-project workspaces (harness builds, corpora, crash artifacts, run output). | `<per-user app dir>/workspaces`. |
 | `HF_REPORTS_DIR` | Directory for saved reports. | `<per-user app dir>/reports`. |
 | `HF_USE_DOCKER` | `0` or `false` forces the non-executing stub runtime, so every build and fuzz run fails closed. No value runs a harness on the host. | Docker sandbox when the daemon is reachable. |
-| `HF_GUARDRAILS` | `permissive` auto-approves every action with an audit trail; any other value (including `strict`) selects the default approval-required policy. | Approval required. |
+| `HF_GUARDRAILS` | `permissive` auto-approves every action with an audit trail; any other value (including `strict`) selects the default approval-required policy (CLI and `serve`; the desktop app does not read it). | Approval required. |
 | `HF_AUTO_APPROVE` | `1`, `true`, `yes`, or `on` approves high-risk actions without prompting (CLI and `serve`; the desktop app does not read it). | Unset: a terminal prompts, a headless run denies. |
 | `HF_PROVIDER_API_KEY` | API key for the single-provider, OpenAI-compatible fallback, used only when `providers.toml` yields no usable provider. | Unset. |
 | `HF_PROVIDER_MODEL` | Model for that fallback provider. | `gpt-4o`. |

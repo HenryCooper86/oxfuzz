@@ -118,8 +118,15 @@ but is not the lifecycle lock. An absent root is a successful no-op.
   provider is called.
 - Fuzzer run: the same hardened profile with cooperative cancellation and a
   unique container name for reliable teardown.
-- Crash triage: the hardened profile plus the minimum ptrace capability needed
-  by CASR.
+- Crash triage: the hardened profile with `SYS_PTRACE` added back and the
+  seccomp filter off (`seccomp=unconfined`), for the CASR command only. CASR
+  calls `personality(ADDR_NO_RANDOMIZE)` before each input, which Docker's
+  default seccomp profile refuses, and under that profile it writes no report
+  (measured 2026-12-21, Docker 29.8.2, sandbox image 0.2.4). Every other
+  capability stays dropped, networking stays off and the workspace is
+  read-only. The narrower grant, Docker's default profile plus that one
+  personality value, is not shipped: it has to be measured on both
+  architectures, and a profile that is wrong fails without a sign.
 - Patch verification: fixed patch application, harness compilation, original
   and patched replay, bounded corpus regression, and bounded follow-up fuzzing
   in operation-owned directories. Networking is disabled; original run inputs
@@ -304,6 +311,27 @@ source and rejects anything outside its approved workspace root, including a
 directory redirected through a symlink. This prevents an untrusted engine from
 rewriting its approved executable, source, configuration, or evidence belonging
 to another run.
+
+A harness build mounts the target's workspace writable, so anything a build
+can leave there is untrusted when the host next writes into it: a symbolic
+link at a file's name, or in place of a directory, would send a host write to
+whatever the link names. Where the host writes into a directory a sandbox
+command has had writable, it writes a file by replacing what holds its name
+(a new file beside it, renamed over it), resolves a directory one component
+at a time and requires a directory at each, and starts from a directory
+nothing was left in rather than reuse one. `DockerRuntime::write_file`
+follows the same rule below the approved root, which holds the workspaces of
+all targets: resolving inside the root is not enough, since a link from one
+target's workspace to another's resolves inside it. A marker, list, seed or
+dictionary read back from a workspace is read only when it is a regular
+file.
+
+Two limits remain. A directory is checked when it is resolved, not held
+open: an operation that does not hold the target's revision lease (a crash
+scan, a fix verification) can lose a race against a build of the same target
+that swaps a link in after the check. And a few writes still go by path, on
+files the same operation has just replaced under that lease (the staged
+marker of a build context, the restored binary of a revert).
 
 Fuzzer profiles set a per-file `RLIMIT_FSIZE` through
 `SandboxOptions.max_file_size_bytes`. The service combines this with an

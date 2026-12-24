@@ -503,6 +503,54 @@ pub(super) fn write_current_harness_source(
     Ok(())
 }
 
+/// Put the source of `harness`, a recorded revision of the workspace's
+/// target, back in the harness file a C or C++ build compiles, when the file
+/// holds anything else.
+///
+/// Every compile attempt writes its source to that file before it compiles,
+/// and every build in the sandbox can write it. An attempt that failed
+/// leaves its draft there while the build before it stays active, and a
+/// later build that compiled the file as it found it (source coverage, the
+/// concolic build) built and ran that draft on an approval, or a promotion,
+/// of another source. The stored record is the source the caller means: the
+/// last one that compiled and became active, or the one a person promoted.
+/// The file is replaced, never written through a link a build may have left.
+/// A language whose builds compile no such file has nothing to restore.
+///
+/// The caller holds the target's revision lease, so no compile is writing
+/// the file.
+///
+/// # Errors
+/// Returns the I/O error of a replacement that failed; the caller does not
+/// build.
+pub(super) fn restore_harness_file(
+    workspace: &Path,
+    harness: &hf_core::harness::Harness,
+) -> std::io::Result<()> {
+    use hf_core::target::TargetLanguage;
+    if !matches!(harness.language, TargetLanguage::C | TargetLanguage::Cpp) {
+        return Ok(());
+    }
+    let name = harness.language.harness_filename();
+    let file = workspace.join(name);
+    if is_regular_file(&file)
+        && std::fs::read_to_string(&file).is_ok_and(|source| source == harness.source)
+    {
+        return Ok(());
+    }
+    tracing::info!(
+        file = %file.display(),
+        "the harness file was not the recorded revision's source; restored before the build"
+    );
+    replace_workspace_file(
+        workspace,
+        Path::new(name),
+        std::io::Cursor::new(harness.source.as_bytes()),
+        None,
+    )
+    .map(|_| ())
+}
+
 /// Link the active binary/source pair to its persisted qualification record.
 pub(super) fn write_current_harness_id(workspace: &Path, id: Uuid) -> Result<(), ClassifiedError> {
     replace_workspace_file(
@@ -656,18 +704,18 @@ pub fn stage_generated_build_inputs(
         .map_err(|error| ClassifiedError::Validation(error.to_string()))?;
 
     // Project staging skips the build directory by name, so its workspace
-    // counterpart does not exist yet; the staged-file writer requires it.
-    std::fs::create_dir_all(workspace.join(build_rel)).map_err(|error| {
-        ClassifiedError::Internal(format!(
-            "create staged build directory {}: {error}",
-            workspace.join(build_rel).display()
-        ))
-    })?;
+    // counterpart may not exist yet. The destination is a workspace a
+    // sandbox build can write, or a project with links of its own: the
+    // directory is made, and every file below is written, without following
+    // a link at any component under `workspace`.
+    if !build_rel.as_os_str().is_empty() {
+        super::workspace::ensure_workspace_directory(workspace, build_rel)?;
+    }
     let mut tree = Staged::default();
     stage_tree(
+        project,
         build_dir,
-        build_dir,
-        &workspace.join(build_rel),
+        workspace,
         &|path| {
             path.extension()
                 .and_then(|extension| extension.to_str())
@@ -692,7 +740,7 @@ pub fn stage_generated_build_inputs(
         {
             continue;
         }
-        stage_one_generated_source(build_dir, &file, &workspace.join(relative), &mut staged)?;
+        stage_one_generated_source(build_dir, &file, workspace, relative, &mut staged)?;
     }
     Ok(staged)
 }
@@ -719,10 +767,14 @@ fn database_file_in_project(file: &Path, project: &Path) -> Option<PathBuf> {
 /// workspace. Canonicalizing source and root and comparing component-wise
 /// (`Path::starts_with`) resolves every intermediate link, so only links that
 /// stay within the build directory survive.
+///
+/// The destination is `relative` under `workspace`, written by replacing the
+/// file: a link at its name, or at a directory above it, is not followed.
 fn stage_one_generated_source(
     root: &Path,
     source: &Path,
-    destination: &Path,
+    workspace: &Path,
+    relative: &Path,
     staged: &mut usize,
 ) -> Result<(), ClassifiedError> {
     let metadata = std::fs::symlink_metadata(source).map_err(|error| {
@@ -755,17 +807,15 @@ fn stage_one_generated_source(
             source.display()
         )));
     }
-    if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| {
-            ClassifiedError::Internal(format!("mkdir generated source parent: {error}"))
-        })?;
-    }
-    std::fs::copy(source, destination).map_err(|error| {
+    let stage_error = |error: std::io::Error| {
         ClassifiedError::Internal(format!(
             "stage generated source {}: {error}",
             source.display()
         ))
-    })?;
+    };
+    let file = std::fs::File::open(source).map_err(stage_error)?;
+    let permissions = file.metadata().map_err(stage_error)?.permissions();
+    replace_workspace_file(workspace, relative, file, Some(permissions)).map_err(stage_error)?;
     *staged += 1;
     Ok(())
 }
@@ -2260,6 +2310,82 @@ mod sandbox_link_tests {
 
         assert!(workspace.path().join("build/gen.c").is_file());
         assert_eq!(staged, 1);
+    }
+
+    /// A project with a database, a generated header and a generated source
+    /// the database names, all in `build/`.
+    #[cfg(unix)]
+    fn project_with_generated_inputs() -> (tempfile::TempDir, std::path::PathBuf) {
+        let project = tempfile::tempdir().unwrap();
+        let build = project.path().join("build");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(build.join("gen.c"), "int generated(void) { return 0; }\n").unwrap();
+        std::fs::write(build.join("gen.h"), "int generated(void);\n").unwrap();
+        let database = build.join("compile_commands.json");
+        std::fs::write(
+            &database,
+            serde_json::json!([{
+                "directory": "/work",
+                "file": "/work/build/gen.c",
+                "arguments": ["cc", "-I/work/build", "-c", "/work/build/gen.c"]
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        (project, database)
+    }
+
+    /// The destination is a workspace a sandbox build can write, or, for a
+    /// Build Doctor publication, a project that may carry links of its own.
+    /// A link at a staged file's name is replaced, never written through.
+    #[cfg(unix)]
+    #[test]
+    fn generated_inputs_are_not_written_through_links_at_their_names() {
+        let (project, database) = project_with_generated_inputs();
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(workspace.path().join("build")).unwrap();
+        for name in ["gen.c", "gen.h"] {
+            let names = outside.path().join(name);
+            std::fs::write(&names, "kept").unwrap();
+            std::os::unix::fs::symlink(&names, workspace.path().join("build").join(name)).unwrap();
+        }
+
+        stage_generated_build_inputs(project.path(), &database, workspace.path())
+            .expect("stage generated build inputs");
+
+        for name in ["gen.c", "gen.h"] {
+            assert_eq!(
+                std::fs::read_to_string(outside.path().join(name)).unwrap(),
+                "kept",
+                "{name}"
+            );
+            let staged = workspace.path().join("build").join(name);
+            assert!(
+                std::fs::symlink_metadata(&staged).unwrap().is_file(),
+                "{name}"
+            );
+        }
+    }
+
+    /// A link in place of the build directory would put the staged files in
+    /// the directory it names.
+    #[cfg(unix)]
+    #[test]
+    fn generated_inputs_are_not_staged_into_a_linked_build_directory() {
+        let (project, database) = project_with_generated_inputs();
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), workspace.path().join("build")).unwrap();
+
+        let outcome = stage_generated_build_inputs(project.path(), &database, workspace.path());
+
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert_eq!(
+            std::fs::read_dir(outside.path()).unwrap().count(),
+            0,
+            "nothing is created in the directory the link names"
+        );
     }
 
     #[test]

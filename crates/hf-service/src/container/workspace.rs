@@ -771,12 +771,22 @@ pub(crate) fn ensure_workspace_directory(
                 )));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&current).map_err(|e| {
-                    ClassifiedError::Internal(format!(
-                        "create workspace directory {}: {e}",
-                        current.display()
-                    ))
-                })?;
+                match std::fs::create_dir(&current) {
+                    Ok(()) => {}
+                    // Another operation made it since the look above. It is
+                    // accepted only as what this would have made: a
+                    // directory, not a link to one.
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::AlreadyExists
+                            && std::fs::symlink_metadata(&current)
+                                .is_ok_and(|metadata| metadata.file_type().is_dir()) => {}
+                    Err(e) => {
+                        return Err(ClassifiedError::Internal(format!(
+                            "create workspace directory {}: {e}",
+                            current.display()
+                        )));
+                    }
+                }
             }
             Err(error) => {
                 return Err(ClassifiedError::Validation(format!(

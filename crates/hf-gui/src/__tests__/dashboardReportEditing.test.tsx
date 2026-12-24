@@ -8,6 +8,7 @@ import { ProjectContext } from "../providers/project";
 import { ToastContext } from "../components/ui/toastContext";
 import type { ReportDraft } from "../types";
 import type * as LibModule from "../lib";
+import { emitDataChanged } from "../lib";
 
 const runtime = vi.hoisted(() => ({ invoke: vi.fn(), desktop: false, httpOverride: false, saveDelay: null as Promise<void> | null }));
 vi.mock("../lib", async () => ({
@@ -88,6 +89,13 @@ async function edit(label: string, value: string) {
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
 }
+
+it("asks for the reports of the active project, not for those of every project", async () => {
+  await mount();
+  const listed = runtime.invoke.mock.calls.filter(([command]) => command === "list_report_drafts");
+  expect(listed.length).toBeGreaterThan(0);
+  for (const [, args] of listed) expect(args).toEqual({ project: ACTIVE });
+});
 
 it("preserves a redacted report's saved owner across repeated content edits in another project", async () => {
   await mount();
@@ -199,4 +207,99 @@ it("does not assign an earlier save ID to an automatically selected report", asy
   await click("common.saveDraft");
   expect(stored.id).toBe(other.id);
   expect(stored.content).toBe(other.content);
+});
+
+function reportsByProject(lists: Record<string, ReportDraft[]>, slow?: { project: string; until: Promise<void> }) {
+  const original = runtime.invoke.getMockImplementation()!;
+  runtime.invoke.mockImplementation(async (command, args) => {
+    if (command !== "list_report_drafts") return original(command, args);
+    if (slow && args?.project === slow.project) await slow.until;
+    return lists[args?.project] ?? [];
+  });
+}
+
+const titleField = () => host.querySelector<HTMLInputElement>("label input")?.value;
+
+it("does not show a slower answer for the project that was left", async () => {
+  const ofA = { ...stored, id: "a-report", title: "Report of A", content: "# A", project: "<redacted-path>" };
+  const ofB = { ...stored, id: "b-report", title: "Report of B", content: "# B", project: "<redacted-path>" };
+  let release!: () => void;
+  const until = new Promise<void>(resolve => { release = resolve; });
+  reportsByProject({ "/projects/a": [ofA], "/projects/b": [ofB] }, { project: "/projects/a", until });
+
+  await mount("/projects/a");
+  await mount("/projects/b");
+  await act(async () => release());
+
+  expect(host.textContent).toContain("Report of B");
+  expect(host.textContent).not.toContain("Report of A");
+});
+
+it("opens a report of the project switched to, unless the open one has unsaved edits", async () => {
+  const ofA = { ...stored, id: "a-report", title: "Report of A", content: "# A", project: "<redacted-path>" };
+  const ofB = { ...stored, id: "b-report", title: "Report of B", content: "# B", project: "<redacted-path>" };
+  reportsByProject({ "/projects/a": [ofA], "/projects/b": [ofB] });
+
+  await mount("/projects/a");
+  expect(titleField()).toBe("Report of A");
+  await mount("/projects/b");
+  expect(titleField()).toBe("Report of B");
+
+  await edit("dashboard.labelTitle", "Words not saved yet");
+  await mount("/projects/a");
+  expect(titleField()).toBe("Words not saved yet");
+});
+
+const projectField = () => [...host.querySelectorAll("label")]
+  .find(item => item.querySelector("span")?.textContent === "dashboard.labelProject")
+  ?.querySelector("input")?.value;
+
+it("lets go of a report once it is saved, when the project changes again", async () => {
+  const ofA = { ...stored, id: "a-report", title: "Report of A", content: "# A", project: "<redacted-path>" };
+  const ofC = { ...stored, id: "c-report", title: "Report of C", content: "# C", project: "<redacted-path>" };
+  reportsByProject({ "/projects/a": [ofA], "/projects/b": [], "/projects/c": [ofC] });
+
+  await mount("/projects/a");
+  await edit("dashboard.labelTitle", "Words not saved yet");
+  await mount("/projects/b");
+  expect(titleField()).toBe("Words not saved yet");
+  await click("common.saveDraft");
+  await mount("/projects/c");
+  expect(titleField()).toBe("Report of C");
+});
+
+it("starts the blank draft of the project switched to, not of the one that was left", async () => {
+  runtime.desktop = true;
+  reportsByProject({});
+
+  await mount("/projects/a");
+  expect(projectField()).toBe("/projects/a");
+  await mount("/projects/b");
+  expect(projectField()).toBe("/projects/b");
+});
+
+it("does not put the workbench of the project that was left on screen after a reload", async () => {
+  const base = runtime.invoke.getMockImplementation()!;
+  let slow: Promise<void> | null = null;
+  let release!: () => void;
+  runtime.invoke.mockImplementation(async (command, args) => {
+    if (command === "list_report_drafts") return [];
+    if (command !== "workbench_dashboard") return base(command, args);
+    const answer = {
+      ...(await base(command, args)),
+      readiness: { state: "unlisted", score: 0, headline: `Headline of ${args.project}`, detail: "", blockers: [], blocker_items: [] },
+    };
+    if (slow && args.project === "/projects/a") await slow;
+    return answer;
+  });
+  await mount("/projects/a");
+  // The reload a data change starts in A answers after the switch to B.
+  slow = new Promise<void>(resolve => { release = resolve; });
+  await act(async () => { emitDataChanged(); });
+  await mount("/projects/b");
+  await act(async () => release());
+  await click("dashboard.tabOverview");
+
+  expect(host.textContent).toContain("Headline of /projects/b");
+  expect(host.textContent).not.toContain("Headline of /projects/a");
 });

@@ -1869,10 +1869,11 @@ impl FuzzCampaignDispatcher {
         })
     }
 
-    /// Record a failed fire, best-effort: charge the fuzzing it did before it
-    /// failed to the schedule's budget, and move the rotation on so the next
-    /// fire tries another target. A campaign that fuzzed for hours before its
-    /// triage failed would otherwise cost the budget nothing and fire forever.
+    /// Record a fire that failed or was cancelled, best-effort: charge the
+    /// fuzzing it did until then to the schedule's budget, and move the
+    /// rotation on so the next fire tries another target. A campaign that
+    /// fuzzed for hours before its triage failed, or before it was stopped,
+    /// would otherwise cost the budget nothing and fire forever.
     ///
     /// A persistence failure here is logged rather than masking the original
     /// campaign failure.
@@ -2118,6 +2119,13 @@ impl FuzzCampaignDispatcher {
             Ok(outcome)
                 if outcome.termination == hf_core::runtime::CommandTermination::Cancelled =>
             {
+                // The run was stopped, and what it fuzzed until then is
+                // spent. Uncharged, the next fire had the whole allowance
+                // again and picked the same target, so a schedule cancelled
+                // every time never reached its budget. A campaign that
+                // returns cancelled has run at least one iteration: the stop
+                // is seen in the result of a fuzzing run.
+                self.record_failed_fire(&params.schedule_id, outcome.iterations, elapsed);
                 Ok(DispatchResult {
                     success: false,
                     skipped: false,

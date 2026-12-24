@@ -1236,8 +1236,9 @@ async fn try_check_javascript_module(
 
 /// Build a Java harness: write the class at the workspace root, then run the
 /// fixed script that compiles it with every staged project source and writes
-/// the self-starting jar. `javac` runs no project code, so nothing from the
-/// project executes before the smoke approval.
+/// the self-starting jar. The script compiles with annotation processing
+/// off, so `javac` runs no project code and nothing from the project
+/// executes before the smoke approval.
 ///
 /// Like the Go and Python paths, the command is derived again from the
 /// source being built.

@@ -122,13 +122,23 @@ impl Fixture {
     }
 
     async fn persist_harness(&self, status: HarnessStatus, source: &str) {
+        self.persist_harness_in(TargetLanguage::C, status, source)
+            .await;
+    }
+
+    async fn persist_harness_in(
+        &self,
+        language: TargetLanguage,
+        status: HarnessStatus,
+        source: &str,
+    ) {
         let target_id = self.target_id().await;
         let mut harness = Harness {
             id: Uuid::new_v4(),
             target_id,
             engine: EngineKind::LibFuzzer,
             source: source.to_owned(),
-            language: TargetLanguage::C,
+            language,
             build_cmd: BuildCommand {
                 compiler: "clang".to_owned(),
                 args: Vec::new(),
@@ -464,6 +474,94 @@ async fn a_draft_harness_is_not_instrumented_in_place_of_a_promoted_one() {
         0,
         "a concolic pass is not a way around human promotion"
     );
+}
+
+/// The promotion check reads the committed source of the active build; the
+/// instrumented build compiles `harness.c`, which every compile attempt
+/// writes first. A draft left there by an attempt that failed was
+/// instrumented and executed on the promotion of another source.
+#[tokio::test]
+async fn a_draft_left_in_the_harness_file_is_not_instrumented_for_the_promoted_one() {
+    let fixture = Fixture::new("stale_draft", &[b"AAAA"])
+        .await
+        .with_promoted_harness()
+        .await;
+    let draft = format!(
+        "{}\nint an_unreviewed_draft(void) {{ return 1; }}\n",
+        harness_source()
+    );
+    std::fs::write(fixture.workspace.join("harness.c"), &draft).unwrap();
+    let runtime = Arc::new(ScriptedRuntime::new());
+    let container = fixture.container(Arc::clone(&runtime) as Arc<dyn RuntimeAdapter>);
+
+    container
+        .corpus_concolic(&fixture.project, "parse_packet")
+        .await
+        .expect("the promoted harness is instrumented");
+
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("harness.c")).unwrap(),
+        harness_source(),
+        "the build compiled the promoted source"
+    );
+}
+
+/// The build compiles `harness.c`. A promoted C++ harness is another file,
+/// so a `harness.c` found beside it is not the promoted source, and nothing
+/// puts the promoted source there.
+#[tokio::test]
+async fn a_harness_c_beside_a_promoted_cpp_harness_is_not_instrumented() {
+    let fixture = Fixture::new("cpp_promoted", &[b"AAAA"]).await;
+    let source = harness_source();
+    std::fs::write(fixture.workspace.join("harness.source"), &source).unwrap();
+    std::fs::write(fixture.workspace.join("harness.cc"), &source).unwrap();
+    std::fs::write(
+        fixture.workspace.join("harness.c"),
+        "int nobody_promoted_this(void) { return 1; }\n",
+    )
+    .unwrap();
+    fixture
+        .persist_harness_in(TargetLanguage::Cpp, HarnessStatus::Promoted, &source)
+        .await;
+    let runtime = Arc::new(ScriptedRuntime::new());
+    let container = fixture.container(Arc::clone(&runtime) as Arc<dyn RuntimeAdapter>);
+
+    let error = container
+        .corpus_concolic(&fixture.project, "parse_packet")
+        .await
+        .expect_err("the file the build compiles is not the promoted source");
+
+    assert!(
+        matches!(&error, ClassifiedError::Validation(message) if message.contains("C harness")),
+        "the pass must say which harness it can instrument, got: {error}"
+    );
+    assert_eq!(runtime.explore_count(), 0);
+}
+
+/// The driver is written on the host into a workspace every sandbox build
+/// can write. A link planted at its name must be replaced, not written
+/// through to whatever it names.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_driver_is_not_written_through_a_link_a_build_left() {
+    let fixture = Fixture::new("driver_link", &[b"AAAA"])
+        .await
+        .with_promoted_harness()
+        .await;
+    let outside = fixture.project.join("outside-the-workspace.txt");
+    std::fs::write(&outside, "kept").unwrap();
+    let driver = fixture.workspace.join("symcc_driver.c");
+    std::os::unix::fs::symlink(&outside, &driver).unwrap();
+    let runtime = Arc::new(ScriptedRuntime::new());
+    let container = fixture.container(Arc::clone(&runtime) as Arc<dyn RuntimeAdapter>);
+
+    container
+        .corpus_concolic(&fixture.project, "parse_packet")
+        .await
+        .expect("the pass stages its own driver");
+
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept");
+    assert!(std::fs::symlink_metadata(&driver).unwrap().is_file());
 }
 
 #[tokio::test]

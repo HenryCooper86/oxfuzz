@@ -409,10 +409,23 @@ pub async fn autostart(
 /// is a restart rather than a fresh install.
 ///
 /// # Errors
-/// Returns [`ClassifiedError::Validation`] when there is no local install to stop.
+/// Returns [`ClassifiedError::Validation`] when the configured instance is
+/// remote or there is no local install to stop.
 pub async fn stop() -> Result<DefectDojoStatus, ClassifiedError> {
-    let cfg = defectdojo::load_config()?;
-    let spec = discover_compose(&cfg).ok_or_else(|| {
+    stop_of(&defectdojo::load_config()?).await
+}
+
+/// [`stop`] for a specific config.
+async fn stop_of(cfg: &DefectDojoConfig) -> Result<DefectDojoStatus, ClassifiedError> {
+    // Somebody else's server is never touched, as on start: without this a
+    // remote URL still stopped the compose project of the configured name.
+    if !is_local(&cfg.url) {
+        return Err(ClassifiedError::Validation(format!(
+            "DefectDojo at {} is not a local instance; oxfuzz does not stop it",
+            cfg.url
+        )));
+    }
+    let spec = discover_compose(cfg).ok_or_else(|| {
         ClassifiedError::Validation("no local DefectDojo compose project found".to_owned())
     })?;
     let args = compose_args(&spec, &["stop"]);
@@ -434,7 +447,7 @@ pub async fn stop() -> Result<DefectDojoStatus, ClassifiedError> {
             err.trim()
         )));
     }
-    Ok(status_of(&cfg).await)
+    Ok(status_of(cfg).await)
 }
 
 /// `docker compose -p <project> --project-directory <dir> -f <file>... <tail>`
@@ -502,6 +515,19 @@ mod tests {
             "url = \"{url}\"\napi_token = \"t\"\napi_token_env = \"HF_DEFECTDOJO_TOKEN\"\n"
         );
         defectdojo::resolve_config(&toml).expect("valid config")
+    }
+
+    /// Start refuses a remote instance; stop went on to the compose project
+    /// of the configured name and stopped it, whatever the URL pointed at.
+    #[tokio::test]
+    async fn a_remote_instance_is_not_stopped() {
+        let error = stop_of(&cfg_with("https://defectdojo.example.com"))
+            .await
+            .expect_err("a remote instance is not ours to stop");
+        assert!(
+            matches!(&error, ClassifiedError::Validation(message) if message.contains("not a local instance")),
+            "{error}"
+        );
     }
 
     #[test]

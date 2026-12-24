@@ -215,7 +215,7 @@ fn java(files: &BundleFiles<'_>) -> Recipe {
          # (the jazzer-linux-* archive for this machine) and name its directory here.\n\
          JAZZER_DIR=/path/to/unpacked/jazzer\n\
          mkdir -p classes\n\
-         javac -nowarn -encoding UTF-8 -cp \"$PROJECT_CLASSES:$JAZZER_DIR/jazzer_standalone.jar\" \
+         javac -proc:none -nowarn -encoding UTF-8 -cp \"$PROJECT_CLASSES:$JAZZER_DIR/jazzer_standalone.jar\" \
          -d classes {harness}\n",
         harness = files.harness_filename
     );
@@ -444,7 +444,7 @@ mod tests {
         assert!(recipe.build.contains("not the project"), "{}", recipe.build);
         assert!(
             recipe.build.contains(
-                "javac -nowarn -encoding UTF-8 -cp \"$PROJECT_CLASSES:$JAZZER_DIR/jazzer_standalone.jar\" \
+                "javac -proc:none -nowarn -encoding UTF-8 -cp \"$PROJECT_CLASSES:$JAZZER_DIR/jazzer_standalone.jar\" \
                  -d classes OxfuzzFuzzTarget.java"
             ),
             "{}",

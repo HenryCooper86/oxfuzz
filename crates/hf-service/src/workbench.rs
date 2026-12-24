@@ -385,6 +385,7 @@ pub async fn dashboard<S: std::hash::BuildHasher>(
         one_finding_per_bug(newest_first),
         &target_by_id,
         &remediation_by_crash,
+        &engine_by_run(&filtered_runs),
     );
     // A project is always selected past the early return above, so scope the
     // corpus count to this project's targets rather than loading every row.
@@ -828,6 +829,10 @@ fn project_matches(project: &Path, filter: Option<&str>) -> bool {
 /// run stay retained but no scan reaches them, so counting them left "Scan 4
 /// retained crash artifacts" on the Dashboard after every scan. A run with no
 /// harness (a kernel campaign) is its own unit and always counts.
+///
+/// The smoke qualification of a rebuild that kept no crash is not that run,
+/// here as for the scan itself ([`crate::container::is_clean_qualification`]):
+/// read as the newest, it hid the campaign whose crashes still wait.
 fn scannable_unscanned_crashes(
     runs: &[RunRecord],
     harness_to_target: &HashMap<Uuid, Uuid>,
@@ -847,7 +852,11 @@ fn scannable_unscanned_crashes(
     };
     let mut newest: HashMap<Uuid, &RunRecord> = HashMap::new();
     let mut total = 0;
-    for run in runs.iter().filter(finished) {
+    for run in runs
+        .iter()
+        .filter(finished)
+        .filter(|run| !crate::container::is_clean_qualification(run))
+    {
         match target_of(run) {
             Some(target) => {
                 let current = newest.entry(target).or_insert(run);
@@ -1044,13 +1053,22 @@ fn one_finding_per_bug(crashes: Vec<Crash>) -> Vec<Crash> {
         .collect()
 }
 
+/// The engine of each run, which says whether a finding of that run can be
+/// minimized.
+pub(crate) fn engine_by_run(runs: &[RunRecord]) -> HashMap<Uuid, hf_core::engine::EngineKind> {
+    runs.iter().map(|run| (run.id, run.engine)).collect()
+}
+
 pub(crate) fn crash_review_items(
     crashes: Vec<Crash>,
     target_by_id: &HashMap<Uuid, TargetCandidate>,
     remediation_by_crash: &HashMap<Uuid, RemediationOperationRecord>,
+    engine_by_run: &HashMap<Uuid, hf_core::engine::EngineKind>,
 ) -> Vec<CrashReviewItem> {
     #[cfg(not(feature = "patch-to-proof"))]
     let _ = remediation_by_crash;
+    #[cfg(not(feature = "triage-disposition"))]
+    let _ = engine_by_run;
     let items: Vec<_> = crashes
         .into_iter()
         .map(|c| {
@@ -1069,9 +1087,11 @@ pub(crate) fn crash_review_items(
                 |r| format!("{:?}", r.severity),
             );
             #[cfg(feature = "triage-disposition")]
-            let disposition = crate::triage_disposition::triage_disposition(&c, &proof);
+            let engine = engine_by_run.get(&c.run_id).copied();
             #[cfg(feature = "triage-disposition")]
-            let order = crate::triage_disposition::triage_order_key(&c, &proof);
+            let disposition = crate::triage_disposition::triage_disposition(&c, &proof, engine);
+            #[cfg(feature = "triage-disposition")]
+            let order = crate::triage_disposition::triage_order_key(&c, &proof, engine);
 
             let item = CrashReviewItem {
                 crash_id: c.id.to_string(),

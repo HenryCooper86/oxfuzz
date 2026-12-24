@@ -3278,14 +3278,20 @@ impl SeedPromptSections {
     }
 }
 
-/// The first [`hf_prompt::MAX_SEED_SAMPLE_BYTES`] bytes of one seed file.
-/// `None` when the entry cannot be read (a concurrent removal, a
-/// subdirectory): the sample skips it rather than failing the prompt.
-fn read_seed_prefix(path: &Path) -> Option<Vec<u8>> {
+/// The first [`hf_prompt::MAX_SEED_SAMPLE_BYTES`] bytes of the seed file
+/// `name` in `corpus_dir`. `None` when the entry cannot be read (a
+/// concurrent removal, a subdirectory): the sample skips it rather than
+/// failing the prompt.
+///
+/// The bytes go into the prompt sent to the model provider, and the corpus
+/// sits in a workspace every sandbox build can write. The file is opened
+/// without following a link, at its own name or in place of the corpus, so
+/// a file elsewhere on the host is never what is sampled.
+fn read_seed_prefix(corpus_dir: &Path, name: &std::ffi::OsStr) -> Option<Vec<u8>> {
     use std::io::Read as _;
     let limit = u64::try_from(hf_prompt::MAX_SEED_SAMPLE_BYTES).ok()?;
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
+    super::workspace_file::open_workspace_file(corpus_dir, Path::new(name))
         .ok()?
         .take(limit)
         .read_to_end(&mut bytes)
@@ -3297,20 +3303,21 @@ fn read_seed_prefix(path: &Path) -> Option<Vec<u8>> {
 /// corpus always produces one prompt. An absent or unreadable directory
 /// yields an empty sample: the section is context, not evidence.
 fn sample_corpus_seeds(corpus_dir: &Path) -> Vec<Vec<u8>> {
-    let mut paths: Vec<PathBuf> = match std::fs::read_dir(corpus_dir) {
+    let mut names: Vec<std::ffi::OsString> = match std::fs::read_dir(corpus_dir) {
         Ok(entries) => entries
             .filter_map(|entry| {
-                let path = entry.ok()?.path();
-                path.is_file().then_some(path)
+                let entry = entry.ok()?;
+                // The entry's own type: a link is not a file here.
+                entry.file_type().ok()?.is_file().then(|| entry.file_name())
             })
             .collect(),
         Err(_) => return Vec::new(),
     };
-    paths.sort();
-    paths
+    names.sort();
+    names
         .iter()
         .take(hf_prompt::MAX_SEED_SAMPLE_COUNT)
-        .filter_map(|path| read_seed_prefix(path))
+        .filter_map(|name| read_seed_prefix(corpus_dir, name))
         .collect()
 }
 
@@ -3321,8 +3328,47 @@ fn sample_named_seeds(corpus_dir: &Path, names: &[String]) -> Vec<Vec<u8>> {
     names
         .iter()
         .take(hf_prompt::MAX_SEED_SAMPLE_COUNT)
-        .filter_map(|name| read_seed_prefix(&corpus_dir.join(name)))
+        .filter_map(|name| read_seed_prefix(corpus_dir, std::ffi::OsStr::new(name)))
         .collect()
+}
+
+/// The seed samples go into the prompt sent to the model provider. The
+/// corpus sits in the target's workspace, which every sandbox build can
+/// write, so a link there, in place of an entry or of the corpus itself,
+/// must not have the file it names read into the prompt.
+#[cfg(all(test, unix))]
+mod seed_sample_link_tests {
+    use super::{sample_corpus_seeds, sample_named_seeds};
+
+    #[test]
+    fn a_linked_corpus_entry_is_not_sampled() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let private = outside.path().join("private");
+        std::fs::write(&private, b"private words").unwrap();
+        let corpus = workspace.path().join("corpus");
+        std::fs::create_dir_all(&corpus).unwrap();
+        std::fs::write(corpus.join("b-seed"), b"a seed").unwrap();
+        std::os::unix::fs::symlink(&private, corpus.join("a-link")).unwrap();
+
+        assert_eq!(sample_corpus_seeds(&corpus), [b"a seed".to_vec()]);
+        assert_eq!(
+            sample_named_seeds(&corpus, &["a-link".to_owned(), "b-seed".to_owned()]),
+            [b"a seed".to_vec()]
+        );
+    }
+
+    #[test]
+    fn a_linked_corpus_is_not_sampled() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("private"), b"private words").unwrap();
+        let corpus = workspace.path().join("corpus");
+        std::os::unix::fs::symlink(outside.path(), &corpus).unwrap();
+
+        assert!(sample_corpus_seeds(&corpus).is_empty());
+        assert!(sample_named_seeds(&corpus, &["private".to_owned()]).is_empty());
+    }
 }
 
 impl ServiceContainer {

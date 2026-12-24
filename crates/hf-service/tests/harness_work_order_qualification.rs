@@ -3,6 +3,8 @@
 #![cfg(feature = "harness-work-order")]
 
 mod common;
+#[path = "common/process_config.rs"]
+mod process_config;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -243,6 +245,13 @@ impl QualificationFixture {
         candidate_specs: Vec<(&str, &str)>,
     ) -> Self {
         common::install_managed_workspace("oxfuzz_work_order_qualification_it");
+        // The fake campaign reports its flat coverage lines at once. A plateau
+        // must by default also last a minute, so this suite judges by the
+        // sample count alone, which the setting documents for `0`.
+        process_config::install(
+            "oxfuzz_work_order_qualification_it",
+            "[campaign_health]\nplateau_min_secs = 0\n",
+        );
         let root = tempfile::tempdir().expect("create qualification root");
         let project = root.path().join("project");
         std::fs::create_dir_all(&project).expect("create qualification project");

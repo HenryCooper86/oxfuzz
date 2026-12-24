@@ -321,7 +321,7 @@ export function SettingsView({ onBack, onRunWizard }: { onBack?: () => void; onR
         await T.invoke("set_providers", { providers: (list as Provider[]) ?? [] });
       } else if (targetSection.id === "integrations") {
         await T.invoke("patch_defectdojo_config", {
-          patch: defectDojoPatchFromDraft(targetValue as DefectDojoDraft, { composeFiles: isTauriEnvironment() }),
+          patch: defectDojoPatchFromDraft(targetValue as DefectDojoDraft, { composeSettings: isTauriEnvironment() }),
         });
       } else if (targetSection.id === "issuetracker") {
         await T.invoke("patch_issue_tracker_config", {

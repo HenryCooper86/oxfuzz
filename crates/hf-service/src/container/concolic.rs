@@ -157,8 +157,16 @@ impl ServiceContainer {
         let corpus_size_before = hf_corpus::list(&corpus_dir)?.entries.len();
 
         let (selected, skipped_by_cap) = select_inputs(&inputs, &settings);
-        std::fs::write(workspace.join("symcc_driver.c"), DRIVER_SOURCE)
-            .map_err(|e| ClassifiedError::Validation(format!("stage driver: {e}")))?;
+        // Every sandbox build can write the workspace, so the driver replaces
+        // whatever holds its name: written through a link a build left there,
+        // it overwrote the file the link named, on the host.
+        super::workspace_file::replace_workspace_file(
+            &workspace,
+            Path::new("symcc_driver.c"),
+            std::io::Cursor::new(DRIVER_SOURCE.as_bytes()),
+            None,
+        )
+        .map_err(|e| ClassifiedError::Validation(format!("stage driver: {e}")))?;
 
         self.authorize_recorded(
             Action::RunConcolic {
@@ -281,9 +289,18 @@ impl ServiceContainer {
                  the human approval that promotion records"
             )));
         };
-        // The build compiles `harness.c`; a promoted record whose C source is
-        // absent must be diagnosed here rather than surfacing as "instrumented
-        // build did not complete".
+        // The build compiles `harness.c`, and only a C harness is that file.
+        // A promoted harness in another language lives in a file of its own,
+        // so a `harness.c` found beside it is not what was promoted.
+        if promoted.language != hf_core::target::TargetLanguage::C {
+            return Err(ClassifiedError::Validation(format!(
+                "concolic enrichment instruments a C harness; the promoted harness of \
+                 '{target}' is {}, and a harness.c in its workspace is not that harness",
+                promoted.language.as_str()
+            )));
+        }
+        // A promoted record whose C source is absent must be diagnosed here
+        // rather than surfacing as "instrumented build did not complete".
         let harness_c = workspace.join("harness.c");
         if !is_regular_file(&harness_c) {
             return Err(ClassifiedError::Validation(format!(
@@ -292,6 +309,14 @@ impl ServiceContainer {
                 harness_c.display()
             )));
         }
+        // The check above read the committed source of the active build; the
+        // build compiles `harness.c`, which a later compile attempt may have
+        // overwritten with a draft. The promoted source is what is built.
+        super::harness_workspace::restore_harness_file(workspace, &promoted).map_err(|error| {
+            ClassifiedError::Internal(format!(
+                "restore the promoted harness source for '{target}': {error}"
+            ))
+        })?;
         Ok(promoted)
     }
 

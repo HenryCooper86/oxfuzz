@@ -55,9 +55,19 @@ safe crate API. Failure is logged and retained as unknown.
 Each condition carries a stable code, severity, exact assessment evidence,
 deduplication key, observation time, and one next action.
 
-- **`CoveragePlateau`**: the configured tail of live samples has flat edges
-  while at least one valid positive throughput sample shows continued
-  execution. A steady positive rate is sufficient; the rate need not rise.
+- **`CoveragePlateau`**: the live samples at the end of the series that share
+  its last edge count number at least `plateau_window` and span at least
+  `plateau_min_secs`, while at least one valid positive throughput sample
+  among the newest `plateau_window` of them shows continued execution. A
+  steady positive rate is sufficient; the rate need not rise. The window counts measurements, and an engine
+  reports several within seconds (every libFuzzer status line, every two
+  second poll of AFL++ and honggfuzz): judged by the count alone, each edge
+  level of a slow campaign was a plateau of its own, with an event per level.
+  The live series is bounded, and a fast target fills it with measurements
+  of one count within seconds, so when it trims a series that is flat from
+  end to end it keeps the first measurement and drops the one after it: the
+  series then spans the time the stretch has lasted, and a full series is
+  no exception to the time.
 - **`ManagedInvocationMissing`**: explicit service evidence says an awaited
   managed invocation was expected but its guard is absent. Normal invocation
   entry and exit update expected/alive together and must not manufacture this
@@ -81,6 +91,8 @@ The `[campaign_health]` section in both shipped global configuration templates
 defines and validates:
 
 - `plateau_window` (at least two samples);
+- `plateau_min_secs` (the seconds those samples must span; `0` judges by the
+  count alone);
 - `stale_progress_secs` (greater than zero);
 - `disk_floor_bytes` (greater than zero);
 - `assessment_interval_secs` (greater than zero);
@@ -94,7 +106,10 @@ existing monitor.
 
 `max_live_samples` must be at least `plateau_window`, and a plateau becomes
 evaluable when exactly `plateau_window` valid samples are present. Configuration
-cannot make every live plateau assessment permanently unavailable.
+cannot make every live plateau assessment permanently unavailable, nor keep a
+plateau from ever being reported: a flat series keeps the measurement its
+stretch began with, so a stretch that lasts `plateau_min_secs` is seen to
+last that long with any `max_live_samples`.
 
 ## 6. Durable events and duplicate admission
 
@@ -237,6 +252,13 @@ executor is not. Unknown closeout rows remain errors. A standalone
 
 - Flat live edges plus steady positive throughput emits a plateau before
   terminal `runs.samples_json`; all-zero or unknown throughput does not.
+- Edges flat for the window but for less than `plateau_min_secs` emit no
+  plateau, a slow climb emits none per level, and a full series that spans
+  seconds emits none; a full live series of one count keeps its first
+  measurement.
+- Flat edges whose newest window shows no throughput emit no plateau; the
+  oldest measurement of a full series, which may be the kept start of the
+  stretch, is not counted as evidence of execution.
 - Samples `100` then `25` report current `25`, whole-run arithmetic mean `62.5`,
   and peak `100`, even after deque eviction.
 - Identical concurrent and restarted assessments insert and deliver once;

@@ -148,7 +148,16 @@ steps through `hf-runtime` with the pinned image and no network access:
    against the retained corpus (read-only) for the approved duration and seed,
    writing into a disposable directory. A new crash rejects the candidate:
    libFuzzer reports it by its exit status, AFL++ and honggfuzz by the crash
-   files they save. Missing completion is inconclusive. The follow-up looks
+   files they save. Missing completion is inconclusive. An input that ran
+   past the per-input timeout is no pass either (`follow_up_hung`,
+   inconclusive): AFL++ and honggfuzz keep fuzzing after one and exit 0,
+   afl-fuzz saving it under `hangs` and honggfuzz only counting it in the
+   summary of its log and in its statistics, so the service reads both
+   counts, and a honggfuzz run that left neither did not say it ran every
+   input to its end (measured 2026-12-24, fuzz-sandbox 0.2.4). Nothing says
+   the change caused the hang, so it does not reject the candidate; a
+   libFuzzer follow-up a hanging input keeps from finishing ends at the
+   sandbox deadline, which is inconclusive too. The follow-up looks
    for leaks only where the run did: AFL++ and honggfuzz turn leak detection
    off themselves, and the libFuzzer follow-up of a run that fuzzed without
    it gets `-detect_leaks=0` and `ASAN_OPTIONS=detect_leaks=0`, because a

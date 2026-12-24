@@ -261,8 +261,13 @@ crash and run identifiers, so an older crash keeps its original input path,
 target language, and engine even after a newer run completes. Opening the queue
 or a finding is read-only; Scan and report creation remain explicit actions.
 
+The Dashboard's Reports tab lists the saved report drafts of the open project
+and the drafts no project owns; the Reports view lists those of every project.
+
 Current report, reproduction, and DefectDojo actions operate on the latest run
-for a target. They are disabled with an explanation when the selected finding
+for a target. The smoke run that qualifies a rebuilt harness is not that run
+unless it kept a crash, so the findings of the campaign before a rebuild keep
+these actions. They are disabled with an explanation when the selected finding
 belongs to an older run, instead of substituting newer evidence. The agent can
 Report and DefectDojo requests from a selected finding also carry its run
 identifier, so the service refuses the action if a newer run completed after

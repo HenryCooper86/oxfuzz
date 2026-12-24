@@ -516,7 +516,8 @@ struct SandboxTester<'a> {
     /// The input as the engine saved it, whose name says what the finding is.
     artifact: &'a Path,
     input: &'a [u8],
-    /// `<workspace_root>/<project>/.bisect/<crash id>`.
+    /// This bisection's own directory, [`bisection_root`] under the
+    /// workspace root.
     root: PathBuf,
     /// The configured build's generated inputs (`config.h` and the like),
     /// staged once. A revision is materialized from git, which holds none
@@ -697,9 +698,52 @@ fn replay_verdict(
     (verdict, String::new())
 }
 
+/// Where one bisection of finding `id` works, below the workspace root:
+/// `<project>/.bisect/<finding id>/<a name of its own>`.
+///
+/// Two bisections of one finding shared a directory: the first to finish
+/// removed it under the other, and each starts a revision by removing what
+/// stands at its name.
+fn bisection_root(project: &Path, id: Uuid) -> PathBuf {
+    PathBuf::from(project_slug(project))
+        .join(".bisect")
+        .join(id.to_string())
+        .join(Uuid::new_v4().to_string())
+}
+
+/// An empty directory for one revision under the bisection's `root`.
+///
+/// A revision's directory holds an executed build of that revision and is
+/// removed after its test. When that removal failed, a later bisection of
+/// the same finding found the directory again, with whatever links the build
+/// left in it, and staged the revision's sources and the crash input through
+/// them. One that is still there is removed first, and a directory that
+/// cannot be removed is not used.
+///
+/// # Errors
+/// Returns `ClassifiedError::Internal` when what an earlier bisection left
+/// cannot be removed, and the error of [`ensure_workspace_directory`].
+fn fresh_revision_directory(root: &Path, commit: &str) -> Result<PathBuf, ClassifiedError> {
+    let left = root.join(commit);
+    match std::fs::symlink_metadata(&left) {
+        // `remove_dir_all` removes a link, never what it names.
+        Ok(metadata) if metadata.file_type().is_dir() => std::fs::remove_dir_all(&left),
+        Ok(_) => std::fs::remove_file(&left),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+    .map_err(|error| {
+        ClassifiedError::Internal(format!(
+            "remove what an earlier bisection left at {}: {error}",
+            left.display()
+        ))
+    })?;
+    ensure_workspace_directory(root, Path::new(commit))
+}
+
 impl CommitTester for SandboxTester<'_> {
     async fn test(&mut self, commit: &str) -> Result<(BisectVerdict, String), ClassifiedError> {
-        let directory = ensure_workspace_directory(&self.root, Path::new(commit))?;
+        let directory = fresh_revision_directory(&self.root, commit)?;
         let outcome = self.test_in(commit, &directory).await;
         // The directory holds another revision's sources and an executed
         // binary; nothing later reads it.
@@ -765,9 +809,7 @@ impl ServiceContainer {
 
         let root = ensure_workspace_directory(
             &prepare_configured_workspace_root()?,
-            &PathBuf::from(project_slug(project))
-                .join(".bisect")
-                .join(id.to_string()),
+            &bisection_root(project, id),
         )?;
         // Stage the configured build's generated inputs once, outside the
         // per-commit directories, for every revision to fill its gaps from.
@@ -781,16 +823,20 @@ impl ServiceContainer {
         // recorded them from the compile database. Without the list every
         // `.c` file of a revision is linked, including units the configured
         // build never compiles (c-ares then failed in its own headers).
-        let units = super::workspace::workspace_dir(project, target)
-            .join(hf_harness::project_sources::LINK_UNITS_FILE);
-        if units.is_file() {
-            std::fs::copy(
-                &units,
-                generated_dir.join(hf_harness::project_sources::LINK_UNITS_FILE),
-            )
-            .map_err(|error| {
-                ClassifiedError::Internal(format!("stage the recorded link units: {error}"))
-            })?;
+        // A regular file only: the workspace is writable by every sandbox
+        // build, and a link there would have the file it names copied into a
+        // directory the bisection's builds read.
+        // The file is opened without following a link and copied from that
+        // handle, so what is copied is what was checked.
+        if let Ok(mut recorded) = super::workspace_file::open_workspace_file(
+            &super::workspace::workspace_dir(project, target),
+            Path::new(hf_harness::project_sources::LINK_UNITS_FILE),
+        ) {
+            std::fs::File::create(generated_dir.join(hf_harness::project_sources::LINK_UNITS_FILE))
+                .and_then(|mut staged| std::io::copy(&mut recorded, &mut staged))
+                .map_err(|error| {
+                    ClassifiedError::Internal(format!("stage the recorded link units: {error}"))
+                })?;
         }
         let mut tester = SandboxTester {
             runtime: self.runtime.as_ref(),
@@ -807,6 +853,9 @@ impl ServiceContainer {
         if let Err(error) = std::fs::remove_dir_all(&root) {
             tracing::warn!(%error, "could not remove the bisection root");
         }
+        // Swallowed: the finding's directory goes with its last bisection;
+        // one another bisection still works in is not empty and stays.
+        let _ = root.parent().map(std::fs::remove_dir);
         Ok(BisectOutcome {
             good,
             bad,
@@ -906,6 +955,42 @@ fn read_crash_input(path: &Path) -> Result<Vec<u8>, ClassifiedError> {
 
 #[cfg(test)]
 mod tests {
+    /// A revision's directory held an executed build of that revision. When
+    /// its removal failed, the next bisection of the finding found it again,
+    /// with whatever links the build left, and staged the sources and the
+    /// crash input through them.
+    #[cfg(unix)]
+    #[test]
+    fn a_revision_directory_left_by_an_earlier_bisection_is_not_reused() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let names = outside.path().join("a-file-of-the-user");
+        std::fs::write(&names, "kept").unwrap();
+        let left = root.path().join("0123abcd");
+        std::fs::create_dir_all(left.join("src")).unwrap();
+        std::os::unix::fs::symlink(&names, left.join(super::INPUT_NAME)).unwrap();
+        std::os::unix::fs::symlink(outside.path(), left.join("src").join("lib")).unwrap();
+
+        let directory = super::fresh_revision_directory(root.path(), "0123abcd").unwrap();
+
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+        assert_eq!(std::fs::read_to_string(&names).unwrap(), "kept");
+    }
+
+    /// Two bisections of one finding ran in the same directories: the one
+    /// that finished first removed the other's, and each now starts a
+    /// revision by removing what stands at its name.
+    #[test]
+    fn every_bisection_of_a_finding_has_a_root_of_its_own() {
+        let project = std::path::Path::new("/projects/demo");
+        let finding = uuid::Uuid::nil();
+        let first = super::bisection_root(project, finding);
+        let second = super::bisection_root(project, finding);
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), second.parent());
+        assert!(first.parent().unwrap().ends_with(finding.to_string()));
+    }
+
     #[test]
     fn a_revision_gets_only_the_generated_files_it_lacks() {
         // c-ares: every revision failed on the missing ares_config.h that

@@ -112,16 +112,25 @@ describe("typed integration settings", () => {
     });
   });
 
-  it("never sends compose files from the browser, where the server refuses them", () => {
+  it("never sends the compose settings from the browser, where the server refuses them", () => {
     const dojo = defectDojoDraftFromPublic(dojoPublic);
     dojo.lifecycle.compose_files = {
       ...dojo.lifecycle.compose_files,
       change: "replace",
       replacement: "/safe/compose.yml",
     };
+    dojo.lifecycle.compose_project = {
+      ...dojo.lifecycle.compose_project,
+      change: "replace",
+      replacement: "another-stack",
+    };
 
-    expect(defectDojoPatchFromDraft(dojo, { composeFiles: false }).lifecycle).not.toHaveProperty("compose_files");
-    expect(defectDojoPatchFromDraft(dojo, { composeFiles: true }).lifecycle).toHaveProperty("compose_files");
+    const fromBrowser = defectDojoPatchFromDraft(dojo, { composeSettings: false }).lifecycle;
+    expect(fromBrowser).not.toHaveProperty("compose_files");
+    expect(fromBrowser).not.toHaveProperty("compose_project");
+    const fromDesktop = defectDojoPatchFromDraft(dojo, { composeSettings: true }).lifecycle;
+    expect(fromDesktop).toHaveProperty("compose_files");
+    expect(fromDesktop).toHaveProperty("compose_project");
   });
 
   it("keeps hidden legacy paths opaque and never sends a redaction marker", () => {

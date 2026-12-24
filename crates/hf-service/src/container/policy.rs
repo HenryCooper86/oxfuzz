@@ -270,9 +270,28 @@ impl ServiceContainer {
         }
         // Swallowed: the marker files are optional bookkeeping -- an absent
         // and an unreadable marker both mean "no prior value to restore",
-        // and nothing else reaches these reads.
-        let old_source = std::fs::read(workspace.join("harness.source")).ok();
-        let old_id = std::fs::read(workspace.join("harness.active")).ok();
+        // and nothing else reaches these reads. A marker that is a link is
+        // unreadable too: the workspace is writable by every sandbox build,
+        // and read through, the file a link named would be put back below as
+        // the workspace's own marker.
+        let old_marker = |name: &str| -> Option<Vec<u8>> {
+            use std::io::Read as _;
+            let mut file =
+                super::workspace_file::open_workspace_file(&workspace, Path::new(name)).ok()?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).ok()?;
+            Some(bytes)
+        };
+        let restore_marker = |name: &str, bytes: Vec<u8>| {
+            super::workspace_file::replace_workspace_file(
+                &workspace,
+                Path::new(name),
+                std::io::Cursor::new(bytes),
+                None,
+            )
+        };
+        let old_source = old_marker("harness.source");
+        let old_id = old_marker("harness.active");
 
         let activate = (|| -> Result<(), ClassifiedError> {
             let restored = write_current_harness_binary(&workspace, &selector, &binary_path)?;
@@ -305,15 +324,18 @@ impl ServiceContainer {
                 // best-effort inverse of the failed activation above.
                 let _ = std::fs::remove_file(&active_binary);
             }
-            if let Some(bytes) = old_source {
-                // Swallowed: a marker rewrite failure cannot preempt the
-                // activation error; the workspace then simply has no
-                // `harness.source` marker until the next promotion.
-                let _ = std::fs::write(workspace.join("harness.source"), bytes);
-            }
-            if let Some(bytes) = old_id {
-                // Swallowed: same best-effort marker rule as `harness.source`.
-                let _ = std::fs::write(workspace.join("harness.active"), bytes);
+            // Each marker goes back to what it was. One that had no value
+            // (absent, unreadable, or a link) is removed: the activation
+            // above may have written the restored revision's, and left
+            // there it would name that revision beside the binary that was
+            // just put back.
+            for (name, old) in [("harness.source", old_source), ("harness.active", old_id)] {
+                // Swallowed: a marker that cannot be rewritten or removed
+                // cannot preempt the activation error returned below.
+                let _ = match old {
+                    Some(bytes) => restore_marker(name, bytes).map(|_| ()),
+                    None => std::fs::remove_file(workspace.join(name)),
+                };
             }
             // Swallowed: the backup is single-use; a failed removal leaves
             // one unreferenced file beside the workspace.

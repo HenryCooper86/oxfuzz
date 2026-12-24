@@ -3484,6 +3484,96 @@ async fn exports_of_an_untriaged_crashing_run_refuse_and_name_triage() {
     assert!(sarif.contains("\"results\": []"), "{sarif}");
 }
 
+/// A rebuild ends with the smoke run that qualifies the new build, which is
+/// then the newest run of the target and saved no crash. The exports read
+/// "the latest run": after a rebuild that was the smoke run, so the SARIF
+/// document was empty, which code scanning reads as every finding fixed, and
+/// a campaign nobody had triaged was no longer refused.
+#[tokio::test]
+async fn exports_after_a_rebuild_still_read_the_campaign_that_found_the_crashes() {
+    isolate_workspace();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("rebuilt_project");
+    std::fs::create_dir_all(&project).unwrap();
+    let store = Arc::new(
+        hf_storage::Store::connect(dir.path().join("runs.db"))
+            .await
+            .unwrap(),
+    );
+    let container = ServiceContainer::new(Arc::new(hf_runtime::StubRuntime), None)
+        .with_store(Arc::clone(&store));
+    let started = chrono::Utc::now();
+    let smoke_run = |harness_id, minutes, crashes| {
+        let mut run = stored_run(
+            &project,
+            harness_id,
+            started + chrono::Duration::minutes(minutes),
+        );
+        run.kind = hf_storage::RunKind::Smoke;
+        run.crash_count = Some(crashes);
+        run
+    };
+
+    // A triaged campaign, then the smoke qualification of a rebuild.
+    let target = stored_target(&project, "parse");
+    let harness = stored_harness(target.id, &target.symbol);
+    let mut campaign = stored_run(&project, harness.id, started);
+    campaign.crash_count = Some(1);
+    let mut crash = stored_crash(campaign.id, target.id, "campaign");
+    crash.origin = hf_core::crash::CrashOrigin::Target;
+    store.upsert_target(&target, started).await.unwrap();
+    store.upsert_harness(&harness).await.unwrap();
+    store.insert_run(&campaign).await.unwrap();
+    store.upsert_crash(&crash).await.unwrap();
+    store
+        .insert_run(&smoke_run(harness.id, 1, 0))
+        .await
+        .unwrap();
+    let sarif = container.export_sarif(&project, "parse").await.unwrap();
+    assert!(sarif.contains("campaign crash summary"), "{sarif}");
+
+    // A smoke run that kept a crash is the latest run with findings.
+    let crashed = smoke_run(harness.id, 2, 1);
+    let mut of_smoke = stored_crash(crashed.id, target.id, "smoke");
+    of_smoke.origin = hf_core::crash::CrashOrigin::Target;
+    store.insert_run(&crashed).await.unwrap();
+    store.upsert_crash(&of_smoke).await.unwrap();
+    let sarif = container.export_sarif(&project, "parse").await.unwrap();
+    assert!(sarif.contains("smoke crash summary"), "{sarif}");
+    assert!(!sarif.contains("campaign crash summary"), "{sarif}");
+
+    // A campaign nobody triaged is still refused after a rebuild.
+    let untriaged = stored_target(&project, "decode");
+    let untriaged_harness = stored_harness(untriaged.id, &untriaged.symbol);
+    let mut kept = stored_run(&project, untriaged_harness.id, started);
+    kept.crash_count = Some(325);
+    store.upsert_target(&untriaged, started).await.unwrap();
+    store.upsert_harness(&untriaged_harness).await.unwrap();
+    store.insert_run(&kept).await.unwrap();
+    store
+        .insert_run(&smoke_run(untriaged_harness.id, 1, 0))
+        .await
+        .unwrap();
+    let error = container
+        .export_sarif(&project, "decode")
+        .await
+        .expect_err("the campaign's crashes were never triaged")
+        .to_string();
+    assert!(error.contains("325") && error.contains("triage"), "{error}");
+
+    // A target that was only ever smoked has its smoke run to read.
+    let smoked = stored_target(&project, "scan");
+    let smoked_harness = stored_harness(smoked.id, &smoked.symbol);
+    store.upsert_target(&smoked, started).await.unwrap();
+    store.upsert_harness(&smoked_harness).await.unwrap();
+    store
+        .insert_run(&smoke_run(smoked_harness.id, 1, 0))
+        .await
+        .unwrap();
+    let sarif = container.export_sarif(&project, "scan").await.unwrap();
+    assert!(sarif.contains("\"results\": []"), "{sarif}");
+}
+
 /// A latest run whose only crash is a defect of the generated harness has no
 /// finding to alert on: the webhook is neither configured nor called.
 #[cfg(feature = "crash-alerts")]

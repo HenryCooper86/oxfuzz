@@ -1300,6 +1300,65 @@ compose_files = ["/synthetic/private/compose.yml"]
 }
 
 #[tokio::test]
+async fn typed_defectdojo_patch_refuses_the_compose_project_from_the_browser() {
+    // `POST /defectdojo/start` and `/stop` act on the compose project of this
+    // name, and with no compose files configured they take the files from the
+    // labels of its containers: a browser that could name the project could
+    // start and stop any compose project on the host.
+    let root = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let path = config.path().join("defectdojo.toml");
+    std::fs::write(
+        &path,
+        r#"
+url = "http://localhost:8081"
+api_token = "synthetic-dojo-token"
+
+[lifecycle]
+compose_project = "dojo-main"
+"#,
+    )
+    .unwrap();
+    let before = std::fs::read_to_string(&path).unwrap();
+    let app = build_with_state_and_security(
+        AppState::new(hf_service::ServiceContainer::stubbed())
+            .with_integration_config_dir(config.path()),
+        open_local_security(root.path()),
+    );
+
+    for compose_project in [
+        serde_json::json!({"operation": "replace", "value": "another-stack"}),
+        serde_json::json!({"operation": "clear"}),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/config/defectdojo")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "product_name": {"operation": "replace", "value": "new-product"},
+                            "lifecycle": {"compose_project": compose_project}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("desktop app"), "{text}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+}
+
+#[tokio::test]
 async fn generic_browser_config_write_rejects_integration_sections() {
     let root = tempfile::tempdir().unwrap();
     let app = build_with_state_and_security(
