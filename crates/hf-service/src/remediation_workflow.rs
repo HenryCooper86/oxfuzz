@@ -406,6 +406,15 @@ impl ServiceContainer {
         // whole-root cleanup must not delete that tree mid-verification.
         let _workspace_operation = self.acquire_workspace_operation().await?;
         let context = load_verification_context(&store, operation_id).await?;
+        // And the target's revision, for as long: every stage checks the
+        // directories it then writes into, and a harness build of the target
+        // has the same workspace mounted writable. Holding what a build
+        // holds keeps one from putting a link in between the look and the
+        // write. A campaign of the target holds it too, so a verification
+        // started meanwhile waits for the campaign.
+        let _target_revision = self
+            .acquire_target_revision(&context.project_root, &context.target_selector)
+            .await?;
 
         // Pre-flight: stage the patched build tree and revalidate every
         // immutable binding digest. Any mismatch fails closed before a single
@@ -1033,6 +1042,9 @@ struct VerificationContext {
     original_binary: PathBuf,
     reproducer: PathBuf,
     corpus_dir: PathBuf,
+    /// The name of the workspace the run lives in: the target's symbol, or
+    /// its file and symbol for a target that was selected with its file.
+    target_selector: String,
     /// The target's workspace, which holds the operation's artifacts.
     target_workspace: PathBuf,
     build_dir: PathBuf,
@@ -1145,6 +1157,7 @@ async fn load_verification_context(
         reproducer: crash.input_path,
         corpus_dir: run_root.join("corpus"),
         build_dir: artifact_root.join("build"),
+        target_selector,
         target_workspace,
         follow_up_dir: artifact_root.join("follow_up"),
         run_root,

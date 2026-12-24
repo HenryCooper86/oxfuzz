@@ -34,7 +34,15 @@ struct VerificationRuntime {
     /// The patched replay overwrites the patched binary in its writable
     /// working directory, as an input-driven program can.
     patched_replay_rewrites_binary: bool,
+    /// The first command reports that it has started and then waits to be
+    /// let go.
+    pause: Mutex<Option<Pause>>,
 }
+
+type Pause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 #[derive(Clone, Copy, Debug)]
 enum Unfinished {
@@ -66,6 +74,11 @@ impl RuntimeAdapter for VerificationRuntime {
         _limits: &ResourceLimits,
     ) -> Result<CommandResult, ClassifiedError> {
         self.calls.lock().unwrap().push(cmd.to_vec());
+        let pause = self.pause.lock().unwrap().take();
+        if let Some((started, release)) = pause {
+            started.send(()).unwrap();
+            release.await.unwrap();
+        }
         if let Some((program, unfinished)) = self.unfinished {
             if cmd.first().is_some_and(|first| first == program) {
                 let (exit_code, termination) = match unfinished {
@@ -710,6 +723,55 @@ async fn a_fix_for_a_file_qualified_target_is_verified_in_that_targets_workspace
         !hf_service::workspace_dir(project.path(), "parse_packet").exists(),
         "nothing is made in a workspace named after the symbol alone"
     );
+}
+
+/// Verification builds and replays in the target's workspace, where it has
+/// checked each directory it then writes into. A harness build of the target
+/// has that workspace mounted writable, so nothing else may work on the
+/// target while a verification does: it holds the target's revision from its
+/// first stage to its last.
+#[cfg(unix)]
+#[tokio::test]
+async fn verification_holds_the_targets_revision_while_its_stages_run() {
+    let (started, has_started) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let (container, _runtime, project, run_id, finding_id) = fixture_with(VerificationRuntime {
+        pause: Mutex::new(Some((started, released))),
+        ..VerificationRuntime::default()
+    })
+    .await;
+    let verifying = container.clone();
+    let verification =
+        tokio::spawn(async move { verify_to_completion(&verifying, run_id, finding_id).await });
+    has_started.await.unwrap();
+
+    // Anything that needs the target's revision will do: this check takes it
+    // before it looks at the harness.
+    let other = container.clone();
+    let project_path = project.path().to_path_buf();
+    let mut other_operation = tokio::spawn(async move {
+        let _ = other
+            .check_run_harness(&project_path, "parse_packet", EngineKind::LibFuzzer)
+            .await;
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut other_operation)
+            .await
+            .is_err(),
+        "another operation on the target ran during a verification stage"
+    );
+
+    release.send(()).unwrap();
+    let terminal = verification.await.unwrap();
+    assert_eq!(
+        terminal.status,
+        RemediationOperationStatus::Verified,
+        "{terminal:?}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), other_operation)
+        .await
+        .expect("the other operation goes on once the verification has finished")
+        .unwrap();
 }
 
 #[tokio::test]
