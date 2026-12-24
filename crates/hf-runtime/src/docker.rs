@@ -734,6 +734,62 @@ impl DockerRuntime {
         }
     }
 
+    /// The directory a confined write path's file goes in, made where it is
+    /// missing, reached without following a link below the approved root.
+    ///
+    /// The root holds the workspace of every target, and a sandbox command
+    /// can leave a link in the one it had writable. A link that stays inside
+    /// the root passes [`Self::confined_write_path`], and followed it sent
+    /// the next harness source or manifest onto another target's files. So
+    /// every directory between the root and the file must be a directory.
+    ///
+    /// The result is spelled from the canonical root, so links above the
+    /// root (a temporary directory behind one, say) do not count.
+    fn linkless_parent(&self, absolute: &Path) -> Result<PathBuf, ClassifiedError> {
+        let root = self.canonical_workspace_root()?;
+        let refused = |what: &str| {
+            ClassifiedError::Sandbox(format!(
+                "workspace path {} {what} below approved root {}",
+                absolute.display(),
+                root.display()
+            ))
+        };
+        // The outermost ancestor that is the root: what follows it is the
+        // path below the root as the caller spelled it.
+        let mut ancestors: Vec<&Path> = absolute.ancestors().collect();
+        ancestors.reverse();
+        let below = ancestors
+            .into_iter()
+            .find(|ancestor| std::fs::canonicalize(ancestor).is_ok_and(|resolved| resolved == root))
+            .and_then(|ancestor| absolute.strip_prefix(ancestor).ok())
+            .ok_or_else(|| refused("is reached only through a link"))?;
+        let mut directory = root.clone();
+        let Some(parents) = below.parent() else {
+            return Err(refused("names no file"));
+        };
+        for part in parents.components() {
+            let Component::Normal(name) = part else {
+                return Err(refused("is not a plain path"));
+            };
+            directory.push(name);
+            match std::fs::symlink_metadata(&directory) {
+                Ok(metadata) if metadata.file_type().is_dir() => {}
+                Ok(_) => return Err(refused("crosses a link or a file")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&directory)
+                        .map_err(|e| ClassifiedError::Sandbox(format!("mkdir: {e}")))?;
+                }
+                Err(error) => {
+                    return Err(ClassifiedError::Sandbox(format!(
+                        "inspect workspace directory {}: {error}",
+                        directory.display()
+                    )));
+                }
+            }
+        }
+        Ok(directory)
+    }
+
     /// Canonicalize and validate every extra bind mount before Docker sees it.
     ///
     /// # Errors
@@ -1227,14 +1283,32 @@ impl RuntimeAdapter for DockerRuntime {
     async fn write_file(&self, path: &Path, content: &str) -> Result<(), ClassifiedError> {
         // Write on the host within the workspace; the container mounts it.
         let path = self.confined_write_path(path)?;
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| ClassifiedError::Sandbox(format!("mkdir: {e}")))?;
+        let directory = self.linkless_parent(&path)?;
+        let name = path.file_name().ok_or_else(|| {
+            ClassifiedError::Sandbox(format!("workspace path names no file: {}", path.display()))
+        })?;
+        // The file replaces what holds its name: a link a sandbox command
+        // left there is not written through.
+        let temporary = directory.join(format!(".oxfuzz-write-{}.tmp", uuid::Uuid::new_v4()));
+        let written = async {
+            // `create_new` refuses a name that exists, a link included.
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .await?;
+            tokio::io::AsyncWriteExt::write_all(&mut file, content.as_bytes()).await?;
+            tokio::io::AsyncWriteExt::flush(&mut file).await?;
+            drop(file);
+            tokio::fs::rename(&temporary, directory.join(name)).await
         }
-        tokio::fs::write(path, content)
-            .await
-            .map_err(|e| ClassifiedError::Sandbox(format!("write: {e}")))?;
+        .await;
+        if let Err(error) = written {
+            // The new file is disposable once the write or rename failed; the
+            // error returned is that failure's.
+            let _cleanup_failed = tokio::fs::remove_file(&temporary).await;
+            return Err(ClassifiedError::Sandbox(format!("write: {error}")));
+        }
         Ok(())
     }
 
