@@ -366,13 +366,17 @@ async fn assert_trust_report_reads_the_run(
 
     let report = container.campaign_trust_report(run.id).await.unwrap();
     let manifest = run.config.as_ref().unwrap().input_manifest_sha256.clone();
-    let gate = report
-        .gates
-        .iter()
-        .find(|gate| gate.claim == TrustClaim::FuzzerHadInputs)
-        .unwrap();
-    assert_eq!(gate.verdict, GateVerdict::Supported, "{}", gate.detail);
-    assert_eq!(gate.evidence[0].record_id, manifest.unwrap());
+    let run_id = run.id.to_string();
+    for (claim, record_id) in [
+        (TrustClaim::FuzzerHadInputs, manifest.unwrap()),
+        (TrustClaim::CoverageMeasured, run_id.clone()),
+        (TrustClaim::CoverageReachedTargetCode, run_id),
+    ] {
+        let gate = report.gates.iter().find(|gate| gate.claim == claim);
+        let gate = gate.unwrap();
+        assert_eq!(gate.verdict, GateVerdict::Supported, "{}", gate.detail);
+        assert_eq!(gate.evidence[0].record_id, record_id);
+    }
 }
 
 #[tokio::test]

@@ -7,8 +7,14 @@
 use std::path::{Path, PathBuf};
 
 use hf_core::engine::FuzzRunConfig;
+use hf_core::target::TargetLanguage;
+use hf_crash::frames::{frame_origin, FrameOrigin, StackFrame};
 use uuid::Uuid;
 
+use super::coverage_cache::{source_function_name, SANDBOX_WORKSPACE_PREFIX};
+use super::function_coverage::{
+    counter_is_positive, requested, FunctionMeasurement, RunFunctionCoverage,
+};
 use super::project_identity::stored_project_matches;
 use super::retained_inputs;
 use super::workspace::{resolve_workspace_directory, workspace_dir};
@@ -108,12 +114,14 @@ impl ServiceContainer {
         };
 
         // Aggregate run edges do not identify covered project functions, and
-        // the current workspace cache is not evidence for this exact run.
-        // Until source coverage is retained with the run, the audit must stay
-        // unavailable and must not build or replay anything on demand.
-        let coverage_evidence = CoverageEvidence::Unavailable {
-            reason: "No coverage measurement completed for this harness and corpus.".to_owned(),
-        };
+        // the current workspace cache is not evidence for this exact run. Only
+        // the export retained with the run is read; nothing is built or
+        // replayed to produce one.
+        let coverage_evidence = coverage_evidence(
+            &self.run_function_coverage(run_id).await?,
+            harness.as_ref().map(|harness| harness.language),
+            run.config.as_ref(),
+        );
 
         let closeout = store
             .closeout_steps(run_id)
@@ -208,6 +216,65 @@ async fn starting_corpus_evidence(
     })
     .await
     .map_err(|error| ClassifiedError::Internal(format!("verify sealed run inputs: {error}")))
+}
+
+/// Read the run's retained function measurement as gate evidence.
+fn coverage_evidence(
+    measurement: &RunFunctionCoverage,
+    language: Option<TargetLanguage>,
+    config: Option<&FuzzRunConfig>,
+) -> CoverageEvidence {
+    let reason = match measurement {
+        RunFunctionCoverage::Available {
+            run_id,
+            functions,
+            observed_functions,
+            ..
+        } => {
+            return CoverageEvidence::Retained {
+                record_id: *run_id,
+                covered_functions: *observed_functions,
+                target_attributed_functions: functions
+                    .iter()
+                    .filter(|function| counter_is_positive(&function.count))
+                    .filter(|function| is_project_function(function))
+                    .count(),
+            };
+        }
+        RunFunctionCoverage::Unavailable { .. } => {
+            if language.is_some_and(|language| {
+                !matches!(language, TargetLanguage::C | TargetLanguage::Cpp)
+            }) {
+                "Function coverage is measured only for C and C++ harnesses, and this run used another language."
+            } else if config.is_some_and(requested) {
+                "The run's harness was instrumented for function coverage, but no measurement was retained."
+            } else {
+                "The run was not instrumented for function coverage."
+            }
+        }
+    };
+    CoverageEvidence::Unavailable {
+        reason: reason.to_owned(),
+    }
+}
+
+/// Whether a measured function is defined in a project source.
+///
+/// Project sources are compiled from the sandbox workspace, next to the
+/// generated harness, which crash triage already knows how to tell apart. LLVM
+/// lists the defining file first and the headers of expanded macros after it,
+/// so a harness function that uses a project macro stays a harness function.
+fn is_project_function(function: &FunctionMeasurement) -> bool {
+    let Some(file) = function.files.first() else {
+        return false;
+    };
+    file.starts_with(SANDBOX_WORKSPACE_PREFIX)
+        && frame_origin(&StackFrame {
+            index: 0,
+            function: source_function_name(&function.name).to_owned(),
+            file: Some(file.clone()),
+            line: None,
+        }) == FrameOrigin::Target
 }
 
 fn triage_evidence(
@@ -382,5 +449,102 @@ mod tests {
 
         let reason = unavailable_reason(corpus(workspace.path(), run_id, &config).await);
         assert!(reason.contains("not found"), "{reason}");
+    }
+
+    fn measured(functions: &[(&str, u64, &[&str])]) -> RunFunctionCoverage {
+        RunFunctionCoverage::Available {
+            run_id: Uuid::from_u128(7),
+            binary_sha256: "b".repeat(64),
+            export_sha256: "e".repeat(64),
+            functions: functions
+                .iter()
+                .map(|(name, count, files)| FunctionMeasurement {
+                    name: (*name).to_owned(),
+                    count: count.to_string(),
+                    files: files.iter().map(|file| (*file).to_owned()).collect(),
+                })
+                .collect(),
+            observed_functions: functions.iter().filter(|(_, count, _)| *count > 0).count(),
+            limitation: "",
+        }
+    }
+
+    #[test]
+    fn covered_functions_are_attributed_to_the_file_that_defines_them() {
+        let evidence = coverage_evidence(
+            &measured(&[
+                ("parse", 9, &["/work/src/parse.c"]),
+                ("inline_helper", 2, &["/work/include/parse.h"]),
+                ("never_entered", 0, &["/work/src/parse.c"]),
+                // A harness function that expands a project macro lists the
+                // project header after its own file.
+                (
+                    "LLVMFuzzerTestOneInput",
+                    9,
+                    &["/work/harness.c", "/work/include/parse.h"],
+                ),
+                ("harness.c:build_input", 9, &["/work/harness.c"]),
+                ("_ZNSt6vectorE", 4, &["/usr/include/c++/13/vector"]),
+                ("elsewhere", 4, &["/opt/lib/other.c"]),
+            ]),
+            Some(TargetLanguage::C),
+            Some(&config()),
+        );
+
+        assert_eq!(
+            evidence,
+            CoverageEvidence::Retained {
+                record_id: Uuid::from_u128(7),
+                covered_functions: 6,
+                target_attributed_functions: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn a_profile_of_the_harness_alone_attributes_nothing_to_the_project() {
+        let evidence = coverage_evidence(
+            &measured(&[
+                ("LLVMFuzzerTestOneInput", 9, &["/work/harness.cc"]),
+                ("parse", 0, &["/work/parse.cc"]),
+            ]),
+            Some(TargetLanguage::Cpp),
+            Some(&config()),
+        );
+
+        assert_eq!(
+            evidence,
+            CoverageEvidence::Retained {
+                record_id: Uuid::from_u128(7),
+                covered_functions: 1,
+                target_attributed_functions: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn an_absent_measurement_says_which_condition_was_missing() {
+        let absent = RunFunctionCoverage::Unavailable {
+            run_id: Uuid::from_u128(7),
+            reason: "",
+        };
+        let reason = |language, config: &FuzzRunConfig| match coverage_evidence(
+            &absent,
+            Some(language),
+            Some(config),
+        ) {
+            CoverageEvidence::Unavailable { reason } => reason,
+            CoverageEvidence::Retained { .. } => panic!("nothing was measured"),
+        };
+        let plain = config();
+        let mut instrumented = config();
+        instrumented.env.push((
+            "LLVM_PROFILE_FILE".to_owned(),
+            "/work/function-coverage/%m.profraw".to_owned(),
+        ));
+
+        assert!(reason(TargetLanguage::Go, &plain).contains("only for C and C++"));
+        assert!(reason(TargetLanguage::C, &plain).contains("not instrumented"));
+        assert!(reason(TargetLanguage::C, &instrumented).contains("no measurement was retained"));
     }
 }

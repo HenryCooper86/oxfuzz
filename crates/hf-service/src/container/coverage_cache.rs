@@ -123,7 +123,7 @@ pub struct CoverageLineReport {
 
 /// Where the sandbox mounts the harness workspace; every staged source the
 /// coverage build compiles is recorded under it.
-const SANDBOX_WORKSPACE_PREFIX: &str = "/work/";
+pub(super) const SANDBOX_WORKSPACE_PREFIX: &str = "/work/";
 
 /// Source text shown for one file of a coverage report.
 const MAX_REPORT_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
