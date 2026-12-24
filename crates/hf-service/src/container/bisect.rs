@@ -793,9 +793,10 @@ impl ServiceContainer {
                 "finding {id} does not belong to target '{target}'"
             )));
         }
-        let harness = self.active_harness(project, target, run.engine).await?;
-        require_bisectable(&harness)?;
-        let input = read_crash_input(&crash.input_path)?;
+        // Refuse what cannot be bisected before anyone is asked to approve
+        // it. What the bisection works with is read again below, once.
+        require_bisectable(&self.active_harness(project, target, run.engine).await?)?;
+        check_crash_input(&crash.input_path)?;
 
         let good = resolve_commit(project, good).await?;
         let bad = resolve_commit(project, bad.unwrap_or("HEAD")).await?;
@@ -819,25 +820,15 @@ impl ServiceContainer {
         })?;
         self.stage_generated_build_inputs_for_project(project, &generated_dir)
             .await?;
-        // The units the promoted build linked, as the harness workspace
-        // recorded them from the compile database. Without the list every
-        // `.c` file of a revision is linked, including units the configured
-        // build never compiles (c-ares then failed in its own headers).
-        // A regular file only: the workspace is writable by every sandbox
-        // build, and a link there would have the file it names copied into a
-        // directory the bisection's builds read.
-        // The file is opened without following a link and copied from that
-        // handle, so what is copied is what was checked.
-        if let Ok(mut recorded) = super::workspace_file::open_workspace_file(
-            &super::workspace::workspace_dir(project, target),
-            Path::new(hf_harness::project_sources::LINK_UNITS_FILE),
-        ) {
-            std::fs::File::create(generated_dir.join(hf_harness::project_sources::LINK_UNITS_FILE))
-                .and_then(|mut staged| std::io::copy(&mut recorded, &mut staged))
-                .map_err(|error| {
-                    ClassifiedError::Internal(format!("stage the recorded link units: {error}"))
-                })?;
-        }
+        let (harness, input) = self
+            .bisection_evidence(
+                project,
+                target,
+                run.engine,
+                &crash.input_path,
+                &generated_dir,
+            )
+            .await?;
         let mut tester = SandboxTester {
             runtime: self.runtime.as_ref(),
             project,
@@ -863,6 +854,54 @@ impl ServiceContainer {
             result: outcome?,
             steps,
         })
+    }
+}
+
+impl ServiceContainer {
+    /// What a bisection takes from the target's workspace: the promoted
+    /// harness, the crash input, and the list of units the promoted build
+    /// linked, which is copied into `generated_dir`.
+    ///
+    /// All three are read under one hold of the target's revision, the lease
+    /// a harness build holds while it has the workspace mounted writable, so
+    /// they belong to one state of the workspace. The lease is given back
+    /// before the first revision is built: the builds work in a root of
+    /// their own and read nothing more from the target, and a bisection can
+    /// take long enough that a campaign should not have to wait for it.
+    ///
+    /// The caller holds the workspace operation lease.
+    pub(super) async fn bisection_evidence(
+        &self,
+        project: &Path,
+        target: &str,
+        engine: hf_core::engine::EngineKind,
+        crash_input: &Path,
+        generated_dir: &Path,
+    ) -> Result<(Harness, Vec<u8>), ClassifiedError> {
+        let _target_revision = self.acquire_target_revision(project, target).await?;
+        let harness = self.active_harness_locked(project, target, engine).await?;
+        require_bisectable(&harness)?;
+        let input = read_crash_input(crash_input)?;
+        // The units the promoted build linked, as the harness workspace
+        // recorded them from the compile database. Without the list every
+        // `.c` file of a revision is linked, including units the configured
+        // build never compiles (c-ares then failed in its own headers).
+        // A regular file only: the workspace is writable by every sandbox
+        // build, and a link there would have the file it names copied into a
+        // directory the bisection's builds read.
+        // The file is opened without following a link and copied from that
+        // handle, so what is copied is what was checked.
+        if let Ok(mut recorded) = super::workspace_file::open_workspace_file(
+            &super::workspace::workspace_dir(project, target),
+            Path::new(hf_harness::project_sources::LINK_UNITS_FILE),
+        ) {
+            std::fs::File::create(generated_dir.join(hf_harness::project_sources::LINK_UNITS_FILE))
+                .and_then(|mut staged| std::io::copy(&mut recorded, &mut staged))
+                .map_err(|error| {
+                    ClassifiedError::Internal(format!("stage the recorded link units: {error}"))
+                })?;
+        }
+        Ok((harness, input))
     }
 }
 
@@ -939,7 +978,8 @@ fn require_bisectable(harness: &Harness) -> Result<(), ClassifiedError> {
     Ok(())
 }
 
-fn read_crash_input(path: &Path) -> Result<Vec<u8>, ClassifiedError> {
+/// Whether the crash input is a regular file a bisection can afford to read.
+fn check_crash_input(path: &Path) -> Result<(), ClassifiedError> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| invalid(format!("the crash input is not available: {error}")))?;
     if !metadata.is_file() {
@@ -950,6 +990,11 @@ fn read_crash_input(path: &Path) -> Result<Vec<u8>, ClassifiedError> {
             "the crash input is larger than the 64 MiB bisection limit",
         ));
     }
+    Ok(())
+}
+
+fn read_crash_input(path: &Path) -> Result<Vec<u8>, ClassifiedError> {
+    check_crash_input(path)?;
     std::fs::read(path).map_err(|error| invalid(format!("cannot read the crash input: {error}")))
 }
 

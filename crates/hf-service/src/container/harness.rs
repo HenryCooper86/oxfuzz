@@ -5543,6 +5543,52 @@ mod exact_qualification_tests {
             .unwrap();
     }
 
+    /// A bisection replays the promoted harness on a crash input, and takes
+    /// both from the target's workspace along with the list of units the
+    /// build linked. It asked for the harness under the target's revision
+    /// and then read the rest with nothing held, so a build of the target
+    /// could change the workspace in between. All of it is read under one
+    /// hold of the revision.
+    #[tokio::test]
+    async fn bisection_takes_its_evidence_under_the_revision_lease() {
+        let _gate = qualification_test_gate().lock().await;
+        let (project, _store, container, _runtime, promoted) = promoted_fixture().await;
+        let workspace = workspace_dir(project.path(), TARGET);
+        let input = workspace.join("crash-input");
+        std::fs::write(&input, b"input").unwrap();
+        let generated = tempfile::tempdir().unwrap();
+
+        let _workspace_operation = container.acquire_workspace_operation().await.unwrap();
+        let revision = container
+            .acquire_target_revision(project.path(), TARGET)
+            .await
+            .unwrap();
+        let worker = container.clone();
+        let project_path = project.path().to_path_buf();
+        let generated_dir = generated.path().to_path_buf();
+        let engine = promoted.engine;
+        let mut evidence = tokio::spawn(async move {
+            worker
+                .bisection_evidence(&project_path, TARGET, engine, &input, &generated_dir)
+                .await
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut evidence)
+                .await
+                .is_err(),
+            "the bisection read the workspace while the revision was held"
+        );
+
+        drop(revision);
+        let (harness, input) = tokio::time::timeout(std::time::Duration::from_secs(5), evidence)
+            .await
+            .expect("the bisection goes on once the revision is free")
+            .unwrap()
+            .unwrap();
+        assert_eq!(harness.id, promoted.id);
+        assert_eq!(input, b"input");
+    }
+
     #[tokio::test]
     async fn regression_replay_holds_the_revision_lease_through_adapter_dispatch() {
         let _gate = qualification_test_gate().lock().await;
