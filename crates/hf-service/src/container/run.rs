@@ -1048,7 +1048,21 @@ impl ServiceContainer {
             }
             return Ok(());
         };
-        let Ok(static_text) = std::fs::read_to_string(dict_path) else {
+        // The dictionary sits in the target's workspace, which a build of the
+        // target can write while the model is asked below: it is read here,
+        // and replaced after, without following a link at its name.
+        let staged = dict_path.parent().zip(dict_path.file_name());
+        let read_staged = || -> Option<String> {
+            use std::io::Read as _;
+            let (workspace, name) = staged?;
+            let mut text = String::new();
+            super::workspace_file::open_workspace_file(workspace, Path::new(name))
+                .ok()?
+                .read_to_string(&mut text)
+                .ok()?;
+            Some(text)
+        };
+        let Some(static_text) = read_staged() else {
             if policy == AiPolicy::Require {
                 return Err(ClassifiedError::Storage(format!(
                     "dictionary augmentation was required but the staged dictionary at \
@@ -1198,7 +1212,21 @@ impl ServiceContainer {
         if added == 0 {
             return Ok(());
         }
-        match std::fs::write(dict_path, hf_engine::dict::render_dict(&tokens)) {
+        let merged = hf_engine::dict::render_dict(&tokens);
+        let written = match staged {
+            Some((workspace, name)) => super::workspace_file::replace_workspace_file(
+                workspace,
+                Path::new(name),
+                std::io::Cursor::new(merged.into_bytes()),
+                None,
+            )
+            .map(|_| ()),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the staged dictionary has no file name",
+            )),
+        };
+        match written {
             Ok(()) => {
                 tracing::info!("merged {added} LLM-proposed dictionary token(s) for '{target}'");
             }
