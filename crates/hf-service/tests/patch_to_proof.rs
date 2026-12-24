@@ -204,6 +204,10 @@ struct Evidence {
     minimized_from: Option<&'static str>,
     /// The engine arguments the run was started with besides the service's.
     run_extra_args: Vec<String>,
+    /// The workspace the run lives in is named after the file and the
+    /// symbol (`parser.c::parse_packet`), as it is for a target selected
+    /// with its file, and not after the symbol alone.
+    file_qualified: bool,
 }
 
 impl Evidence {
@@ -224,6 +228,16 @@ impl Evidence {
             stdin_input: false,
             minimized_from: None,
             run_extra_args: Vec::new(),
+            file_qualified: false,
+        }
+    }
+
+    /// The name of the workspace the run lives in.
+    fn selector(&self) -> &'static str {
+        if self.file_qualified {
+            "parser.c::parse_packet"
+        } else {
+            "parse_packet"
         }
     }
 
@@ -305,7 +319,7 @@ async fn fixture_of(
     // approved binary in the target's workspace.
     let mut harness = evidence.harness(
         target.id,
-        hf_service::workspace_dir(project.path(), "parse_packet").join("fuzz_parse_packet"),
+        hf_service::workspace_dir(project.path(), evidence.selector()).join("fuzz_parse_packet"),
     );
     store.upsert_harness(&harness).await.unwrap();
     harness.status = HarnessStatus::Promoted;
@@ -329,7 +343,11 @@ async fn fixture_of(
             duration: Some(std::time::Duration::from_secs(60)),
             max_mem_mb: 2048,
             max_cpus: 1,
-            seed_corpus: None,
+            // A run records the corpus of its workspace, which is how the
+            // workspace of a file-qualified target is found again.
+            seed_corpus: evidence.file_qualified.then(|| {
+                hf_service::workspace_dir(project.path(), evidence.selector()).join("corpus")
+            }),
             sanitizer: Sanitizer::Address,
             env: Vec::new(),
             extra_args: evidence.run_extra_args.clone(),
@@ -368,8 +386,9 @@ async fn fixture_of(
         .await
         .unwrap();
 
-    let target_workspace = hf_service::workspace_dir(project.path(), "parse_packet");
+    let target_workspace = hf_service::workspace_dir(project.path(), evidence.selector());
     let run_root = target_workspace.join("runs").join(run.id.to_string());
+    std::fs::create_dir_all(target_workspace.join("corpus")).unwrap();
     std::fs::create_dir_all(run_root.join("input")).unwrap();
     std::fs::create_dir_all(run_root.join("corpus")).unwrap();
     std::fs::create_dir_all(run_root.join("out")).unwrap();
@@ -660,6 +679,39 @@ async fn a_build_tree_is_not_made_in_a_directory_a_linked_artifact_directory_nam
 }
 
 #[cfg(unix)]
+/// The finding record names its target by the symbol alone, while the run of
+/// a target selected with its file lives in the workspace named after both.
+/// Verification looked for the run under the symbol, found no binary there
+/// and ended before it had replayed anything.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_fix_for_a_file_qualified_target_is_verified_in_that_targets_workspace() {
+    let evidence = Evidence {
+        file_qualified: true,
+        ..Evidence::stand_in()
+    };
+    let runtime = Arc::new(VerificationRuntime::default());
+    let (container, project, run_id, finding_id) = fixture_of(&evidence, runtime).await;
+
+    let terminal = verify_to_completion(&container, run_id, finding_id).await;
+
+    assert_eq!(
+        terminal.status,
+        RemediationOperationStatus::Verified,
+        "{terminal:?}"
+    );
+    assert!(
+        hf_service::workspace_dir(project.path(), "parser.c::parse_packet")
+            .join("remediation")
+            .is_dir(),
+        "the artifacts are kept in the workspace of the run"
+    );
+    assert!(
+        !hf_service::workspace_dir(project.path(), "parse_packet").exists(),
+        "nothing is made in a workspace named after the symbol alone"
+    );
+}
+
 #[tokio::test]
 async fn approved_patch_runs_all_required_stages_and_persists_verified_evidence() {
     let (container, runtime, _project, run_id, finding_id) = fixture().await;
@@ -1123,6 +1175,7 @@ async fn live_a_fix_behind_an_afl_loop_harness_of_a_leaking_target_is_verified()
         stdin_input: true,
         minimized_from: None,
         run_extra_args: Vec::new(),
+        file_qualified: false,
     };
     let build = live_build(&runtime, &mut evidence).await;
 
@@ -1207,6 +1260,7 @@ async fn live_a_fix_that_makes_another_input_hang_is_not_verified() {
         stdin_input: false,
         minimized_from: None,
         run_extra_args: Vec::new(),
+        file_qualified: false,
     };
     live_build(&runtime, &mut evidence).await;
 
@@ -1394,6 +1448,7 @@ async fn live_a_fix_of_an_out_of_memory_finding_is_verified() {
         stdin_input: false,
         minimized_from: Some("oom-5e8625d4e1924be1b084e02b15da173bf675ad5c"),
         run_extra_args: Vec::new(),
+        file_qualified: false,
     };
     live_build(&runtime, &mut evidence).await;
 
@@ -1458,6 +1513,7 @@ async fn live_a_fix_that_uses_more_memory_than_the_run_allowed_is_rejected() {
         stdin_input: false,
         minimized_from: Some("oom-5e8625d4e1924be1b084e02b15da173bf675ad5c"),
         run_extra_args: vec!["-rss_limit_mb=384".to_owned()],
+        file_qualified: false,
     };
     live_build(&runtime, &mut evidence).await;
 

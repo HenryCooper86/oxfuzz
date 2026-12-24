@@ -1110,8 +1110,26 @@ async fn load_verification_context(
             ))
         })?;
 
+    // The record names its target by the symbol alone. The run of a target
+    // selected with its file lives in the workspace named after both, so the
+    // workspace is found the way the draft found the reproducer: from what
+    // the run retained.
+    let target = store
+        .list_targets(&run.project_root)
+        .await
+        .map_err(|error| ClassifiedError::Storage(error.to_string()))?
+        .into_iter()
+        .find(|candidate| candidate.id == harness.target_id)
+        .ok_or_else(|| {
+            ClassifiedError::Validation(format!(
+                "target {} referenced by harness was not found",
+                harness.target_id
+            ))
+        })?;
+    let target_selector =
+        crate::container::project_identity::retained_run_target_selector(&run, &target)?;
     let project_root = PathBuf::from(&record.project_root);
-    let target_workspace = crate::container::workspace_dir(&project_root, &record.target);
+    let target_workspace = crate::container::workspace_dir(&project_root, &target_selector);
     let run_root = target_workspace
         .join("runs")
         .join(record.run_id.to_string());
