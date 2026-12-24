@@ -139,35 +139,53 @@ pub fn detects_leaks(cfg: &FuzzRunConfig) -> bool {
 /// the input shows an allocation only under a limit no higher than this one.
 #[must_use]
 pub fn allocation_limit_mb(cfg: &FuzzRunConfig) -> Option<u64> {
-    let given = |flag: &str| {
-        cfg.extra_args
-            .iter()
-            .rev()
-            .find_map(|arg| arg.strip_prefix(flag))
-    };
-    // libFuzzer reads a value it cannot parse as 0.
-    let megabytes = |value: &str| value.parse::<u64>().unwrap_or(0);
-    // Fork mode is libFuzzer's own; a launcher runs one process.
-    let processes = if cfg.engine == EngineKind::LibFuzzer {
-        cfg.max_cpus
-    } else {
-        1
-    };
     let checks_single_allocations =
-        given("-detect_leaks=").map_or(processes <= 1, |value| value != "0");
-    let per_allocation = given("-malloc_limit_mb=")
+        last_given(cfg, "-detect_leaks=").map_or(run_processes(cfg) <= 1, |value| value != "0");
+    last_given(cfg, "-malloc_limit_mb=")
         .map(megabytes)
-        .filter(|limit| checks_single_allocations && *limit != 0);
-    if per_allocation.is_some() {
-        return per_allocation;
-    }
-    given("-rss_limit_mb=")
+        .filter(|limit| checks_single_allocations && *limit != 0)
+        .or_else(|| memory_limit_mb(cfg))
+}
+
+/// The memory limit, in MiB, a run of `cfg` holds each of its processes to
+/// (`-rss_limit_mb`), as [`build_run_args`] and the launchers start it: the
+/// caller's own flag, or the one derived from the sandbox allocation. `None`
+/// when the run has no memory limit (`-rss_limit_mb=0`), or the service gave
+/// it none and libFuzzer's default applied. libFuzzer saves an input as
+/// `oom-` when the memory in use goes above it.
+#[must_use]
+pub fn memory_limit_mb(cfg: &FuzzRunConfig) -> Option<u64> {
+    last_given(cfg, "-rss_limit_mb=")
         .map(megabytes)
         .or_else(|| {
-            crate::honggfuzz::process_memory_share_mb(cfg.max_mem_mb, processes)
+            crate::honggfuzz::process_memory_share_mb(cfg.max_mem_mb, run_processes(cfg))
                 .map(|share| (share * 3 / 4).max(1))
         })
         .filter(|limit| *limit != 0)
+}
+
+/// The value of the last `flag` among the caller's own arguments, which is
+/// the one libFuzzer applies.
+fn last_given<'a>(cfg: &'a FuzzRunConfig, flag: &str) -> Option<&'a str> {
+    cfg.extra_args
+        .iter()
+        .rev()
+        .find_map(|arg| arg.strip_prefix(flag))
+}
+
+/// A size flag's value in MiB. libFuzzer reads one it cannot parse as 0.
+fn megabytes(value: &str) -> u64 {
+    value.parse().unwrap_or(0)
+}
+
+/// How many processes share the memory of a run of `cfg`. Fork mode is
+/// libFuzzer's own; a launcher runs one process.
+fn run_processes(cfg: &FuzzRunConfig) -> u32 {
+    if cfg.engine == EngineKind::LibFuzzer {
+        cfg.max_cpus
+    } else {
+        1
+    }
 }
 
 /// `-rss_limit_mb=<n>` keeping each of `processes` libFuzzer processes below

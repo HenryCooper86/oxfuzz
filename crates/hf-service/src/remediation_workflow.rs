@@ -1675,6 +1675,45 @@ fn follow_up_plan(
                 format!("-max_total_time={}", spec.follow_up_fuzz_seconds),
                 format!("-seed={}", hf_engine::seed::engine_seed(spec.seed)),
             ];
+            // libFuzzer's default memory limit is the default sandbox limit,
+            // whatever the run was held to: a patched target that used more
+            // memory than the run allowed would pass, and one above the
+            // sandbox limit would be killed there with no report. The
+            // follow-up is one process, so it is held to the limit one
+            // process of the run's configuration gets (the caller's own
+            // `-rss_limit_mb`, or the one derived from the run's whole
+            // sandbox), and never to more than its own sandbox leaves room
+            // for. The share a run in fork mode gave each child is not used:
+            // one long-lived process holding the whole retained corpus would
+            // end a correct change there. A run without a memory limit gets
+            // no flag, and libFuzzer's default applies as it did.
+            let own_limit =
+                hf_engine::libfuzzer::memory_limit_mb(&follow_up_config(spec.engine, false));
+            let as_one_process = run.map(|run| FuzzRunConfig {
+                max_cpus: 1,
+                ..run.clone()
+            });
+            let memory_limit = match as_one_process.as_ref() {
+                Some(run) => hf_engine::libfuzzer::memory_limit_mb(run)
+                    .map(|limit| own_limit.map_or(limit, |own| own.min(limit))),
+                None => own_limit,
+            };
+            if let Some(limit) = memory_limit {
+                command.push(format!("-rss_limit_mb={limit}"));
+            }
+            // libFuzzer holds one allocation to its memory limit unless the
+            // run gave another. It applies either only with its leak
+            // detection on, which is when it installs its allocation hook
+            // (`allocation_limit_mb`); a follow-up started without it could
+            // not apply the flag.
+            let per_allocation = as_one_process
+                .as_ref()
+                .filter(|_| !leaks_off)
+                .and_then(hf_engine::libfuzzer::allocation_limit_mb)
+                .filter(|allocation| memory_limit.is_none_or(|limit| *allocation < limit));
+            if let Some(allocation) = per_allocation {
+                command.push(format!("-malloc_limit_mb={allocation}"));
+            }
             let mut env = HashMap::new();
             if leaks_off {
                 command.push("-detect_leaks=0".to_owned());
@@ -2206,7 +2245,7 @@ mod follow_up_tests {
         .unwrap()
         .unwrap();
         assert_eq!(
-            plan.command[3..],
+            plan.command[plan.command.len() - 2..],
             ["/work/corpus".to_owned(), "/evidence/corpus".to_owned()]
         );
         assert_eq!(plan.findings, FollowUpFindings::ExitStatus);
@@ -2251,6 +2290,66 @@ mod follow_up_tests {
         );
     }
 
+    /// libFuzzer's own memory limit is 2048 MiB by default, whatever the run
+    /// was held to. A follow-up without the flag let a patched target use
+    /// more memory than the run allowed and pass, and one above the sandbox
+    /// limit was killed there, which is inconclusive. The follow-up is one
+    /// process, held to the limit one process of the run's configuration
+    /// gets, and never to more than its own sandbox leaves room for. The
+    /// share a run in fork mode gave each of its children is not that limit:
+    /// the follow-up loads the whole retained corpus into one process that
+    /// lives as long as the step, and would end a correct change there.
+    #[test]
+    fn a_libfuzzer_follow_up_runs_under_the_memory_limit_of_the_run() {
+        let harness = harness(EngineKind::LibFuzzer, "");
+        let memory_flags = |run: Option<&hf_core::engine::FuzzRunConfig>| -> Vec<String> {
+            follow_up_plan(
+                &spec(EngineKind::LibFuzzer),
+                &harness,
+                run,
+                "/patched/fuzz_parse",
+                "/evidence/corpus",
+            )
+            .unwrap()
+            .unwrap()
+            .command
+            .into_iter()
+            .filter(|arg| arg.contains("_limit_mb="))
+            .collect()
+        };
+        // Three quarters of the 512 MiB the follow-up sandbox gets.
+        assert_eq!(memory_flags(None), ["-rss_limit_mb=384"]);
+        let mut run = run_config(EngineKind::LibFuzzer);
+        run.max_mem_mb = 4096;
+        assert_eq!(memory_flags(Some(&run)), ["-rss_limit_mb=384"]);
+        // Four processes of the run shared its memory; the follow-up is one.
+        run.max_mem_mb = 512;
+        run.max_cpus = 4;
+        assert_eq!(memory_flags(Some(&run)), ["-rss_limit_mb=384"]);
+        // A run in fork mode applies no limit on one allocation, and its
+        // follow-up, started without leak detection as the run was, could
+        // not either.
+        run.extra_args = vec!["-malloc_limit_mb=100".to_owned()];
+        assert_eq!(memory_flags(Some(&run)), ["-rss_limit_mb=384"]);
+        // The run's own limit on one allocation, where the run applied one.
+        run.max_cpus = 1;
+        assert_eq!(
+            memory_flags(Some(&run)),
+            ["-rss_limit_mb=384", "-malloc_limit_mb=100"]
+        );
+        // The caller's own memory limit of the run.
+        run.extra_args = vec!["-rss_limit_mb=200".to_owned()];
+        assert_eq!(memory_flags(Some(&run)), ["-rss_limit_mb=200"]);
+        // A run without a memory limit gets no flag, and libFuzzer's default
+        // applies as it did. Its limit on one allocation still holds.
+        run.extra_args = vec!["-rss_limit_mb=0".to_owned()];
+        assert!(memory_flags(Some(&run)).is_empty());
+        run.extra_args = ["-rss_limit_mb=0", "-malloc_limit_mb=100"]
+            .map(str::to_owned)
+            .to_vec();
+        assert_eq!(memory_flags(Some(&run)), ["-malloc_limit_mb=100"]);
+    }
+
     /// The follow-up of a libFuzzer finding is one libFuzzer process, which
     /// looks for leaks by default. For a run that did not (fork mode), a
     /// patched target that leaks ended the follow-up with exit 77 and a
@@ -2293,6 +2392,7 @@ mod follow_up_tests {
             [
                 "-max_total_time=60".to_owned(),
                 format!("-seed={}", hf_engine::seed::engine_seed(7)),
+                "-rss_limit_mb=384".to_owned(),
                 "-detect_leaks=0".to_owned(),
                 "/work/corpus".to_owned(),
                 "/evidence/corpus".to_owned(),

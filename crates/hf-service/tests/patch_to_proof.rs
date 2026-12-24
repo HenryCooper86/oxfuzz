@@ -202,6 +202,8 @@ struct Evidence {
     /// minimized input triage made from it (`<crash id>.min`). `None` leaves
     /// the reproducer under a plain crash name.
     minimized_from: Option<&'static str>,
+    /// The engine arguments the run was started with besides the service's.
+    run_extra_args: Vec<String>,
 }
 
 impl Evidence {
@@ -221,6 +223,7 @@ impl Evidence {
             sandbox_image_sha256: "f".repeat(64),
             stdin_input: false,
             minimized_from: None,
+            run_extra_args: Vec::new(),
         }
     }
 
@@ -329,7 +332,7 @@ async fn fixture_of(
             seed_corpus: None,
             sanitizer: Sanitizer::Address,
             env: Vec::new(),
-            extra_args: Vec::new(),
+            extra_args: evidence.run_extra_args.clone(),
             seed: Some(7),
             replay_of: None,
             input_manifest_sha256: None,
@@ -1082,6 +1085,7 @@ async fn live_a_fix_behind_an_afl_loop_harness_of_a_leaking_target_is_verified()
         sandbox_image_sha256: image_sha256,
         stdin_input: true,
         minimized_from: None,
+        run_extra_args: Vec::new(),
     };
     let build = live_build(&runtime, &mut evidence).await;
 
@@ -1276,6 +1280,7 @@ async fn live_a_fix_of_an_out_of_memory_finding_is_verified() {
         sandbox_image_sha256: image_sha256,
         stdin_input: false,
         minimized_from: Some("oom-5e8625d4e1924be1b084e02b15da173bf675ad5c"),
+        run_extra_args: Vec::new(),
     };
     live_build(&runtime, &mut evidence).await;
 
@@ -1288,4 +1293,89 @@ async fn live_a_fix_of_an_out_of_memory_finding_is_verified() {
     )
     .await;
     assert_verified(&terminal);
+}
+
+/// A change that bounds the record but keeps 512 MiB of its own, in pieces of
+/// 16 MiB: no single allocation is above a limit, the memory in use is.
+#[cfg(unix)]
+const BOUNDED_LENGTH_WITH_A_TABLE_PATCH: &str = "--- a/parser.c\n\
++++ b/parser.c\n\
+@@ -1,8 +1,16 @@\n\
+\x20#include <stdlib.h>\n\
+\x20#include <string.h>\n\
++static char *table[32];\n\
+\x20int parse_packet(const unsigned char *data, long len) {\n\
++  if (!table[0]) {\n\
++    for (int i = 0; i < 32; i++) {\n\
++      table[i] = malloc((size_t)16 << 20);\n\
++      if (table[i]) memset(table[i], 1, (size_t)16 << 20);\n\
++    }\n\
++  }\n\
+\x20  if (len >= 3 && data[0] == 'O') {\n\
+\x20    size_t n = ((size_t)data[1] | ((size_t)data[2] << 8)) << 20;\n\
++    if (n > ((size_t)64 << 20)) return 0;\n\
+\x20    char *p = malloc(n);\n\
+\x20    if (p) { memset(p, 1, n > 4096 ? 4096 : n); free(p); }\n\
+\x20  }\n";
+
+/// The follow-up fuzzing of fix verification, against the real sandbox, for
+/// a run that held its target to 384 MiB. The patched target keeps 512 MiB
+/// in use in pieces no allocation limit sees, so both replays of the
+/// reproducer and the corpus replays are clean. The follow-up was started
+/// without a memory limit, under libFuzzer's default of 2048 MiB, and the
+/// change ended verified. Under the limit of the run libFuzzer reports the
+/// memory in use, and the change is rejected.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires a local Docker daemon and the pinned sandbox image"]
+async fn live_a_fix_that_uses_more_memory_than_the_run_allowed_is_rejected() {
+    let (runtime, image_sha256) = live_runtime().await;
+    let mut evidence = Evidence {
+        engine: EngineKind::LibFuzzer,
+        harness_source: ENTRY_POINT_HARNESS.to_owned(),
+        compiler: "clang",
+        build_args: ["-g", "-O0", "-fsanitize=fuzzer,address"]
+            .map(str::to_owned)
+            .to_vec(),
+        project_source: TRUSTING_PARSER.as_bytes().to_vec(),
+        original_binary: Vec::new(),
+        // Record type `O`, 1100 MiB.
+        reproducer: vec![b'O', 0x4c, 0x04],
+        sandbox_image_sha256: image_sha256,
+        stdin_input: false,
+        minimized_from: Some("oom-5e8625d4e1924be1b084e02b15da173bf675ad5c"),
+        run_extra_args: vec!["-rss_limit_mb=384".to_owned()],
+    };
+    live_build(&runtime, &mut evidence).await;
+
+    let (container, _project, run_id, finding_id) = fixture_of(&evidence, runtime).await;
+    let terminal = verify_patch(
+        &container,
+        (run_id, finding_id),
+        BOUNDED_LENGTH_WITH_A_TABLE_PATCH,
+        (10, std::time::Duration::from_secs(600)),
+    )
+    .await;
+    let stages = terminal
+        .verification
+        .clone()
+        .expect("terminal sandbox evidence");
+    assert_eq!(
+        stages.original_replay.detail_code, "original_reproduced",
+        "{terminal:?}"
+    );
+    assert_eq!(
+        stages.patched_replay.detail_code, "patched_replay_clean",
+        "{terminal:?}"
+    );
+    assert_eq!(stages.regression.failures, 0, "{terminal:?}");
+    assert_eq!(
+        stages.follow_up_fuzz.detail_code, "follow_up_crashed",
+        "{terminal:?}"
+    );
+    assert_eq!(
+        terminal.status,
+        RemediationOperationStatus::Rejected,
+        "{terminal:?}"
+    );
 }

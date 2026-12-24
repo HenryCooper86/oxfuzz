@@ -1427,6 +1427,18 @@ fn libfuzzer_allocation_limit_follows_the_run_arguments() {
     assert_eq!(limit(&single), Some(100));
     single.extra_args.push("-detect_leaks=0".to_owned());
     assert_eq!(limit(&single), Some(512));
+
+    // The memory limit of a run does not depend on its limit on one
+    // allocation.
+    let memory = hf_engine::libfuzzer::memory_limit_mb;
+    single.extra_args = both.to_vec();
+    assert_eq!(memory(&single), Some(512));
+    single.extra_args = vec!["-malloc_limit_mb=100".to_owned()];
+    assert_eq!(memory(&single), Some(1536));
+    single.max_cpus = 4;
+    assert_eq!(memory(&single), Some(384));
+    single.extra_args = vec!["-rss_limit_mb=0".to_owned()];
+    assert_eq!(memory(&single), None);
     // `-malloc_limit_mb=0` is libFuzzer's "same as the memory limit".
     run.extra_args = ["-malloc_limit_mb=0", "-rss_limit_mb=512"]
         .map(str::to_owned)
