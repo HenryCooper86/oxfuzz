@@ -408,6 +408,12 @@ impl ServiceContainer {
     /// exists, otherwise measure and retain it. A run whose staged corpus or
     /// binary is gone skips (the evidence is permanently unavailable); a
     /// measurement failure is recorded failed and retried by a later closeout.
+    ///
+    /// The measurement replays the run's corpus through its harness in the
+    /// sandbox, so it is put to the approval gate as the on-demand capture
+    /// is ([`Self::capture_run_edge_set`]), once it is known that there is
+    /// something to measure. A refusal is a failed step: a later closeout
+    /// that is allowed measures it.
     pub(in crate::container) async fn closeout_edge_set(
         &self,
         run_id: Uuid,
@@ -468,6 +474,21 @@ impl ServiceContainer {
                     };
                 }
             };
+        if let Err(error) = self
+            .authorize_recorded(
+                Action::RunFuzzer {
+                    engine: "AFL++ showmap".to_owned(),
+                    duration_secs: resolved.duration_secs,
+                },
+                "closeout_edge_set",
+                Some(Path::new(&run.project_root)),
+            )
+            .await
+        {
+            return StepOutcome::Failed {
+                error: error.to_string(),
+            };
+        }
         let _workspace_operation = match self.acquire_workspace_operation().await {
             Ok(lease) => lease,
             Err(error) => {

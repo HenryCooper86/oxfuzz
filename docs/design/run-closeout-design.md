@@ -10,7 +10,12 @@ a trust report. The steps compose existing service operations. The edge-set step
 covered AFL map offsets by replaying its retained run-local corpus through
 `afl-showmap` against its staged binary; it consumes no other step's output,
 reuses a set retained at run end or on demand, and skips runs whose binaries
-carry no AFL map.
+carry no AFL map. When it has to measure, the replay is put to the approval
+gate as the on-demand capture is (`RunFuzzer`, "AFL++ showmap"), after the
+checks that need no execution; a refusal is a failed step, which a later
+closeout retries. The desktop command and the REST route of a
+token-authenticated server carry the operator's consent for that one action,
+as the capture's own command and route do.
 
 Closeout runs that chain once per run, records what each step did, and can be
 resumed.

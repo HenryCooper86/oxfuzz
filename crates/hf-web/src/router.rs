@@ -1831,8 +1831,11 @@ async fn run_closeout(
         .await
         .map_err(classified_api_error)?;
     let _approved_owner = approved_project(&state, &owner)?;
-    let report = state
-        .container
+    // The edge-set step replays the run's corpus through its harness and
+    // asks for that as the on-demand capture does: the request to close the
+    // run out is the operator's consent to it, on a server that can tell
+    // the operator from another local process.
+    let report = workflow_container(&state, ExplicitAction::RunFuzzer)
         .close_out_run(id)
         .await
         .map_err(classified_api_error)?;

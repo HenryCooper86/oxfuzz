@@ -717,6 +717,12 @@ minimize, corpus absorb, edge set, disposition, and trust report. Closeout no
 longer has coverage or blockers steps: exact run-bound source coverage is not
 available at closeout, so coverage and blocker analysis stay separate
 operations on the current workspace.
+The edge set step replays the run's corpus through its harness in the sandbox
+when no set is retained yet, and asks for approval as `runs capture-edges`
+does; the other steps ask as their own commands do. A step that is refused is
+recorded as failed and runs at the next closeout that is allowed. In the
+desktop app and on a token-authenticated server the request to close the run
+out is that approval.
 Opening Run History in the desktop app is read-only; the CLI command itself is
 the explicit execution request.
 

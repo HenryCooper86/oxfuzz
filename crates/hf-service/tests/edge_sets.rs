@@ -539,6 +539,69 @@ async fn closeout_captures_the_edge_set_and_a_second_pass_reuses_it() {
     );
 }
 
+/// The edge-set step replays the run's corpus through its harness in the
+/// sandbox. Capturing the same set on demand asks for that; the closeout
+/// step ran it without asking anything.
+#[tokio::test]
+async fn closeout_does_not_measure_an_edge_set_the_approval_gate_refuses() {
+    isolate_workspace();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let store = Arc::new(
+        Store::connect(dir.path().join("closeout-denied.db"))
+            .await
+            .unwrap(),
+    );
+    let runtime = showmap_runtime(&[("a", "10:1\n")]);
+    let refusing = ServiceContainer::new(runtime.clone(), None)
+        .with_store(store.clone())
+        .with_guardrails(hf_guardrails::Guardrails::new(
+            hf_guardrails::GuardrailPolicy::default(),
+            Arc::new(hf_guardrails::DenyAll),
+        ));
+    let target = seed_target(&store, &project, "parse_closeout_denied").await;
+    let run = seed_run(
+        &store,
+        &project,
+        &target,
+        EngineKind::AflPlusPlus,
+        b"afl binary",
+        &[("a", b"x")],
+    )
+    .await;
+
+    let report = refusing.close_out_run(run.run_id).await.unwrap();
+
+    let record = report
+        .steps
+        .iter()
+        .find(|record| record.step == CloseoutStep::EdgeSet)
+        .expect("the ladder covers the edge-set step");
+    assert!(
+        matches!(&record.outcome, StepOutcome::Failed { .. }),
+        "a refused measurement is a failed step, to be retried: {:?}",
+        record.outcome
+    );
+    assert_eq!(runtime.showmap_calls.load(Ordering::SeqCst), 0);
+    assert!(store.run_edge_set(run.run_id).await.unwrap().is_none());
+
+    // A later closeout that is allowed measures it.
+    let allowed = ServiceContainer::new(runtime.clone(), None).with_store(store.clone());
+    let report = allowed.close_out_run(run.run_id).await.unwrap();
+    let record = report
+        .steps
+        .iter()
+        .find(|record| record.step == CloseoutStep::EdgeSet)
+        .unwrap();
+    assert!(
+        matches!(&record.outcome, StepOutcome::Completed { .. }),
+        "{:?}",
+        record.outcome
+    );
+    assert_eq!(runtime.showmap_calls.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn closeout_reuses_an_edge_set_captured_before_it_ran() {
     isolate_workspace();

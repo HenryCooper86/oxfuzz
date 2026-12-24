@@ -70,6 +70,11 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- The edge set step of a closeout asks for approval before it replays the
+  run's corpus through its harness, as `runs capture-edges` does. It ran that
+  replay without asking anything. A refused step is recorded as failed and is
+  retried by the next closeout; in the desktop app and on a token-authenticated
+  server the request to close the run out is the approval.
 - The REST server refuses a change to the DefectDojo compose project name, as
   it does for the compose files. Start and stop act on the compose project of
   that name and, with no compose files configured, take the files from its
