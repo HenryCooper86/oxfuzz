@@ -43,9 +43,10 @@ use hf_core::target::TargetLanguage;
 use hf_guardrails::Guardrails;
 use hf_scheduler::dispatcher::{DispatchError, DispatchResult, WorkflowDispatcher};
 use hf_scheduler::{
-    OneTimeAcknowledgement, OneTimeOccurrence, OneTimeOccurrenceState, OneTimeOccurrenceTransition,
-    OneTimeReservation, OneTimeRuntimeStatus, OneTimeTransitionResult, PersistenceError, Schedule,
-    ScheduleExecution, SchedulerManager, SchedulerPersistence, TriggerConfig,
+    EventFilter, OneTimeAcknowledgement, OneTimeOccurrence, OneTimeOccurrenceState,
+    OneTimeOccurrenceTransition, OneTimeReservation, OneTimeRuntimeStatus, OneTimeTransitionResult,
+    PersistenceError, Schedule, ScheduleExecution, SchedulePolicies, SchedulerManager,
+    SchedulerPersistence, TriggerConfig,
 };
 use hf_storage::{
     NewScheduleOccurrence, ScheduleExecutionRecord, ScheduleOccurrenceAcknowledgement,
@@ -1338,6 +1339,12 @@ pub struct CampaignView {
     pub enabled: bool,
     /// Human-readable trigger summary (e.g. "every 3600s", "cron: 0 2 * * *").
     pub trigger: String,
+    /// Debounce of an event trigger, if set.
+    pub debounce_secs: Option<u64>,
+    /// Payload filter of an event trigger, if set.
+    pub filter: Option<EventFilter>,
+    /// Fires admitted per rolling hour; `None` = unlimited.
+    pub max_executions_per_hour: Option<u32>,
     pub project: String,
     /// `None` = a portfolio campaign rotating through all promoted targets.
     pub target: Option<String>,
@@ -1501,11 +1508,26 @@ fn view_of(
         TriggerConfig::OneTime { at } => format!("once at {}", at.to_rfc3339()),
         TriggerConfig::Event { event_type, .. } => format!("on {event_type}"),
     };
+    let (debounce_secs, filter) = match &schedule.trigger {
+        TriggerConfig::Event {
+            debounce_secs,
+            filter,
+            ..
+        } => (
+            Some(*debounce_secs).filter(|secs| *secs > 0),
+            filter.clone(),
+        ),
+        _ => (None, None),
+    };
     CampaignView {
         id: schedule.id.clone(),
         name: schedule.name.clone(),
         enabled: schedule.enabled,
         trigger,
+        debounce_secs,
+        filter,
+        max_executions_per_hour: Some(schedule.policies.max_executions_per_hour)
+            .filter(|limit| *limit > 0),
         project: params.project,
         target: params.target,
         engine: params.engine,
@@ -1606,6 +1628,71 @@ pub fn parse_trigger(kind: &str, value: &str) -> Result<TriggerConfig, String> {
             })
         }
         other => Err(format!("unknown trigger kind: {other}")),
+    }
+}
+
+/// Longest debounce an event schedule accepts: one day, far above any burst of
+/// events, so a mistyped value cannot silence a schedule indefinitely.
+pub const MAX_EVENT_DEBOUNCE_SECS: u64 = 86_400;
+
+/// Optional settings of a new schedule, beyond its trigger and parameters.
+#[derive(Debug, Clone, Default)]
+pub struct ScheduleOptions {
+    /// Event triggers only: ignore events arriving this soon after a fire.
+    pub debounce_secs: Option<u64>,
+    /// Event triggers only: dot path below `payload`, such as
+    /// `payload.target`. Given together with `filter_pattern`.
+    pub filter_field: Option<String>,
+    /// Event triggers only: glob the field's value must match.
+    pub filter_pattern: Option<String>,
+    /// Any trigger: fires admitted per rolling hour (absent or 0 = unlimited).
+    pub max_executions_per_hour: Option<u32>,
+}
+
+impl ScheduleOptions {
+    /// Resolve these settings into the trigger and policies a schedule stores.
+    /// The resulting event settings are validated whether they came from the
+    /// options or were already on the trigger.
+    fn resolve(
+        &self,
+        mut trigger: TriggerConfig,
+    ) -> Result<(TriggerConfig, SchedulePolicies), String> {
+        let filter = match (&self.filter_field, &self.filter_pattern) {
+            (Some(field), Some(pattern)) => Some(EventFilter {
+                field: field.clone(),
+                pattern: pattern.clone(),
+            }),
+            (None, None) => None,
+            _ => return Err("filter field and filter pattern must be given together".to_owned()),
+        };
+        if let TriggerConfig::Event {
+            debounce_secs,
+            filter: stored_filter,
+            ..
+        } = &mut trigger
+        {
+            if let Some(secs) = self.debounce_secs {
+                *debounce_secs = secs;
+            }
+            if filter.is_some() {
+                *stored_filter = filter;
+            }
+            if *debounce_secs > MAX_EVENT_DEBOUNCE_SECS {
+                return Err(format!(
+                    "debounce must be at most {MAX_EVENT_DEBOUNCE_SECS} seconds: {debounce_secs}"
+                ));
+            }
+            if let Some(filter) = stored_filter {
+                filter.validate()?;
+            }
+        } else if self.debounce_secs.is_some() || filter.is_some() {
+            return Err("debounce and filter are only valid on an event trigger".to_owned());
+        }
+        let policies = SchedulePolicies {
+            max_executions_per_hour: self.max_executions_per_hour.unwrap_or(0),
+            ..SchedulePolicies::default()
+        };
+        Ok((trigger, policies))
     }
 }
 
@@ -3622,6 +3709,25 @@ impl CampaignScheduler {
         params: &CampaignParams,
         trigger: TriggerConfig,
     ) -> Result<Schedule, CampaignSchedulerError> {
+        self.try_create_with_options(name, params, trigger, &ScheduleOptions::default())
+            .await
+    }
+
+    /// [`Self::try_create`] with the optional event and rate settings.
+    ///
+    /// # Errors
+    /// Returns a validation error for a setting that does not fit the trigger
+    /// or could never take effect, and the errors of [`Self::try_create`].
+    pub async fn try_create_with_options(
+        &self,
+        name: &str,
+        params: &CampaignParams,
+        trigger: TriggerConfig,
+        options: &ScheduleOptions,
+    ) -> Result<Schedule, CampaignSchedulerError> {
+        let (trigger, policies) = options
+            .resolve(trigger)
+            .map_err(CampaignSchedulerError::Validation)?;
         if let TriggerConfig::Interval { interval_secs } = &trigger {
             hf_scheduler::interval::IntervalSchedule::new(*interval_secs)
                 .validate()
@@ -3643,7 +3749,9 @@ impl CampaignScheduler {
                 "campaign parameters cannot be serialized: {error}"
             ))
         })?;
-        let schedule = Schedule::new(id, name, trigger, CAMPAIGN_KIND).with_params(params_value);
+        let mut schedule =
+            Schedule::new(id, name, trigger, CAMPAIGN_KIND).with_params(params_value);
+        schedule.policies = policies;
         self.register_new_schedule(schedule).await
     }
 
