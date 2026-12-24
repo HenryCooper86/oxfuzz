@@ -5543,6 +5543,65 @@ mod exact_qualification_tests {
             .unwrap();
     }
 
+    /// A campaign gives its target back when its run ends and triages the run
+    /// next. Another oxfuzz process that takes the target in between, for a
+    /// build or a coverage export, made that triage fail, and the finished
+    /// campaign was reported as failed. The campaign's own triage waits for
+    /// the other process; a triage someone asks for is still told at once
+    /// that the target is busy.
+    #[tokio::test]
+    async fn a_campaigns_own_triage_waits_for_a_target_another_process_holds() {
+        let _gate = qualification_test_gate().lock().await;
+        let (project, _store, container, _runtime, promoted) = promoted_fixture().await;
+        let workspace = workspace_dir(project.path(), TARGET);
+        let (run, _, _) = super::qualification_evidence(&promoted).unwrap();
+        let output = workspace.join("runs").join(run.to_string()).join("out");
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("crash-input"), b"input").unwrap();
+        let other_process = super::super::workspace::target_revision_lock_file(
+            &std::fs::canonicalize(&workspace).unwrap(),
+        )
+        .unwrap();
+        other_process.try_lock().unwrap();
+
+        let asked = container
+            .triage_run(project.path(), TARGET, run, crate::AiPolicy::Off)
+            .await
+            .unwrap_err();
+        assert!(
+            asked
+                .to_string()
+                .contains(super::super::TARGET_REVISION_BUSY_MESSAGE),
+            "{asked}"
+        );
+
+        let worker = container.clone();
+        let project_path = project.path().to_path_buf();
+        let mut triage = tokio::spawn(async move {
+            worker
+                .triage_run_waiting(
+                    &project_path,
+                    TARGET,
+                    run,
+                    crate::AiPolicy::Off,
+                    super::super::triage::TargetWait::UntilFree,
+                )
+                .await
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(400), &mut triage)
+                .await
+                .is_err(),
+            "the campaign's triage ended while the target was held"
+        );
+        drop(other_process);
+        tokio::time::timeout(std::time::Duration::from_secs(5), triage)
+            .await
+            .expect("the triage goes on once the other process is done")
+            .unwrap()
+            .unwrap();
+    }
+
     /// A bisection replays the promoted harness on a crash input, and takes
     /// both from the target's workspace along with the list of units the
     /// build linked. It asked for the harness under the target's revision

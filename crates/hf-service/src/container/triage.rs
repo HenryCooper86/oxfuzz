@@ -84,6 +84,17 @@ pub(super) fn go_failing_input(workspace: &Path, input: &Path) -> Option<GoFaili
     })
 }
 
+/// What a triage pass does when another oxfuzz process holds its target.
+/// Within one process it always waits.
+#[derive(Clone, Copy)]
+pub(crate) enum TargetWait {
+    /// Say so at once: someone asked for this pass and can ask again.
+    RefuseWhenAnotherProcessHolds,
+    /// Wait: the pass belongs to a campaign that has already run, and
+    /// refusing it would report the campaign as failed.
+    UntilFree,
+}
+
 /// What one triage pass holds; see `acquire_triage_leases`. Fields drop in
 /// declaration order, the reverse of the order they were taken in.
 struct TriageLeases {
@@ -307,10 +318,13 @@ impl ServiceContainer {
         target: &str,
         run: RunRecord,
         policy: AiPolicy,
+        wait: TargetWait,
     ) -> Result<Vec<hf_core::crash::Crash>, ClassifiedError> {
         // The wait for the leases is not triage work: a pass queued behind
         // a campaign of the target has spent none of its budget.
-        let _leases = self.acquire_triage_leases(project, target, run.id).await?;
+        let _leases = self
+            .acquire_triage_leases(project, target, run.id, wait)
+            .await?;
         if self.scan_control.is_some() {
             return self
                 .triage_run_record_locked(project, target, run, AiPolicy::Off, None)
@@ -351,6 +365,7 @@ impl ServiceContainer {
         project: &Path,
         target: &str,
         run_id: Uuid,
+        wait: TargetWait,
     ) -> Result<TriageLeases, ClassifiedError> {
         let cancelled = async {
             match &self.scan_control {
@@ -367,7 +382,14 @@ impl ServiceContainer {
         let target_revision = tokio::select! {
             biased;
             () = &mut cancelled => return Err(ClassifiedError::Cancelled),
-            lease = self.acquire_target_revision(project, target) => lease?,
+            lease = async {
+                match wait {
+                    TargetWait::RefuseWhenAnotherProcessHolds => {
+                        self.acquire_target_revision(project, target).await
+                    }
+                    TargetWait::UntilFree => self.wait_for_target_revision(project, target).await,
+                }
+            } => lease?,
         };
         // The workspace lease is shared, so it does not keep two triages of
         // one run apart; this does. It is taken last: a pass waiting for the
@@ -1818,7 +1840,14 @@ impl ServiceContainer {
                 Utc::now(),
             ),
         };
-        self.triage_run_record(project, target, run, policy).await
+        self.triage_run_record(
+            project,
+            target,
+            run,
+            policy,
+            TargetWait::RefuseWhenAnotherProcessHolds,
+        )
+        .await
     }
 
     /// Triage the evidence owned by one exact persisted run.
@@ -1835,6 +1864,26 @@ impl ServiceContainer {
         target: &str,
         run_id: Uuid,
         policy: AiPolicy,
+    ) -> Result<Vec<hf_core::crash::Crash>, ClassifiedError> {
+        self.triage_run_waiting(
+            project,
+            target,
+            run_id,
+            policy,
+            TargetWait::RefuseWhenAnotherProcessHolds,
+        )
+        .await
+    }
+
+    /// [`Self::triage_run`], with the caller's choice of what to do when
+    /// another oxfuzz process holds the target.
+    pub(crate) async fn triage_run_waiting(
+        &self,
+        project: &Path,
+        target: &str,
+        run_id: Uuid,
+        policy: AiPolicy,
+        wait: TargetWait,
     ) -> Result<Vec<hf_core::crash::Crash>, ClassifiedError> {
         let project_root = canonical_project_root(project)?;
         let project = project_root.as_path();
@@ -1871,7 +1920,8 @@ impl ServiceContainer {
                 "run {run_id} does not own terminal evidence for target '{target}'"
             )));
         }
-        self.triage_run_record(project, target, run, policy).await
+        self.triage_run_record(project, target, run, policy, wait)
+            .await
     }
 
     /// Triage a syzkaller campaign's retained kernel evidence.

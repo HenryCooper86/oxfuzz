@@ -2390,8 +2390,17 @@ impl ServiceContainer {
                 break;
             }
 
+            // The run gave the target back when it ended. Another process
+            // that takes it for a moment must not turn a finished campaign
+            // into a failed one, so this triage waits for it.
             let triaged = self
-                .triage_run(project, &target, summary.run_id, AiPolicy::Auto)
+                .triage_run_waiting(
+                    project,
+                    &target,
+                    summary.run_id,
+                    AiPolicy::Auto,
+                    super::triage::TargetWait::UntilFree,
+                )
                 .await
                 .map_err(|error| CampaignFailure {
                     error,
