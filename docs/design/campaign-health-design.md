@@ -256,7 +256,9 @@ executor is not. Unknown closeout rows remain errors. A standalone
   plateau, a slow climb emits none per level, and a full series that spans
   seconds emits none; a full live series of one count keeps its first
   measurement.
-- Flat edges whose newest window shows no throughput emit no plateau.
+- Flat edges whose newest window shows no throughput emit no plateau; the
+  oldest measurement of a full series, which may be the kept start of the
+  stretch, is not counted as evidence of execution.
 - Samples `100` then `25` report current `25`, whole-run arithmetic mean `62.5`,
   and peak `100`, even after deque eviction.
 - Identical concurrent and restarted assessments insert and deliver once;

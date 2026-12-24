@@ -323,6 +323,29 @@ fn flat_coverage_of_a_campaign_that_stopped_executing_is_not_a_plateau() {
     assert_eq!(plateau_of(stopped, &settings), None);
 }
 
+/// A full series may begin with the measurement its flat stretch began
+/// with, kept when the series was trimmed. That one says when the count was
+/// reached and nothing about now, so with a window as large as the series it
+/// is not the evidence that execution continues.
+#[test]
+fn the_kept_start_of_a_stretch_is_not_evidence_that_execution_continues() {
+    let settings = CampaignHealthSettings {
+        plateau_window: 3,
+        plateau_min_secs: 60,
+        max_live_samples: 3,
+        ..settings()
+    };
+    let sample = |t: f64, execs: f64| CoverageSample {
+        t,
+        edges: 100,
+        execs,
+    };
+    let stopped = vec![sample(0.0, 800.0), sample(118.0, 0.0), sample(120.0, 0.0)];
+    assert_eq!(plateau_of(stopped, &settings), None);
+    let running = vec![sample(0.0, 800.0), sample(118.0, 0.0), sample(120.0, 700.0)];
+    assert!(plateau_of(running, &settings).is_some());
+}
+
 #[test]
 fn with_no_retained_series_the_plateau_check_is_unavailable_not_negative() {
     let mut input = healthy();

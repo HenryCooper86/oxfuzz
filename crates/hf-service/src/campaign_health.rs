@@ -343,7 +343,7 @@ pub fn undelivered<S: std::hash::BuildHasher>(
 /// positive throughput and is learning nothing. Execution is still evidence:
 /// a plateau requires at least one positive throughput sample among the
 /// newest `plateau_window` measurements, however long the edges were flat
-/// before them.
+/// before them. The oldest measurement of a full series is not among them.
 fn evaluate_plateau(
     input: &CampaignHealthInput,
     settings: &CampaignHealthSettings,
@@ -372,11 +372,20 @@ fn evaluate_plateau(
         .take_while(|sample| sample.edges == edges)
         .count();
     let flat = &series[series.len() - held..];
-    let executing = flat[held.saturating_sub(window)..]
-        .iter()
-        .any(|sample| sample.execs > 0.0);
     // The live series keeps the first measurement of a flat stretch when it
     // trims, so a full series still spans the time the stretch has lasted.
+    // That measurement says when the count was reached and nothing about
+    // now: with a window as large as the series it is left out of the
+    // evidence that execution continues.
+    let recent = &flat[held.saturating_sub(window)..];
+    let begins_with_kept_start =
+        held == series.len() && held >= settings.max_live_samples && recent.len() == held;
+    let recent = if begins_with_kept_start && held > 1 {
+        &recent[1..]
+    } else {
+        recent
+    };
+    let executing = recent.iter().any(|sample| sample.execs > 0.0);
     let held_secs = std::time::Duration::try_from_secs_f64(flat[held - 1].t - flat[0].t)
         .map_or(0, |span| span.as_secs());
 

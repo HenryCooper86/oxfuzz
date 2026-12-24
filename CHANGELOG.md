@@ -70,6 +70,9 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- A plateau is not reported for a campaign that has stopped executing when
+  `plateau_window` is as large as `max_live_samples`: the measurement kept
+  from the start of the stretch counted as recent execution.
 - A concolic pass refuses a promoted harness that is not C. The build
   compiles `harness.c`, so for a promoted C++ harness a `harness.c` left in
   the workspace was instrumented and run in its place.
