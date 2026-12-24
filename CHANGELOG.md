@@ -24,6 +24,15 @@ retain only the current release; older entries remain here as the record.
 
 ### Changed
 
+- The campaign trust report rules on three gates it used to leave
+  "unavailable": whether the fuzzer had starting inputs (counted from the
+  run's sealed input manifest, which is verified first; empty files do not
+  count), whether coverage was measured, and whether target code was reached
+  (both from the function coverage the run itself retained, C and C++ only).
+  A finished campaign that was always "Unqualified" can now be "Qualified" or
+  "Trusted"; a gate that still cannot be ruled on says why. A run without
+  crashes still cannot be "Trusted". Opening the report hashes the run's
+  retained inputs again, which takes time for a large corpus.
 - A request to a model provider waits when every matching provider is at its
   `max_concurrency`, and takes the first slot that frees. It used to fail at
   once with "no provider available matching tags". The wait is limited by the
