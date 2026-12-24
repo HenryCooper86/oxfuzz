@@ -83,9 +83,11 @@ retain only the current release; older entries remain here as the record.
   overwritten with the driver source. The file is now replaced.
 - The Dashboard's report list does not show the reports of a project that was
   just left. A slower answer for the earlier project, or the reload after a
-  save that finished there, replaced the open project's list. After a switch
-  the editor opens a report of the new project, unless the open one has words
-  not saved yet.
+  save that finished there, replaced the open project's list, and a reload
+  or a delete that answered late put the earlier project's workbench or
+  report on screen. After a switch the editor opens the first report of the
+  new project, or a blank draft of it; it keeps what was open only when that
+  has text that differs from what it was opened with.
 - The Dashboard still asks for a scan of a campaign's crashes after a clean
   rebuild. Its count of crashes waiting for a scan read the smoke run of the
   rebuild as the target's newest run, found nothing in it, and dropped the
