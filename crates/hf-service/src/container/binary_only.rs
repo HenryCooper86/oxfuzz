@@ -1340,7 +1340,16 @@ impl SessionRun<'_> {
             let _ = std::fs::remove_file(&saved);
             return Ok(None);
         };
-        std::fs::write(&saved, &data).map_err(|error| {
+        // The minimizer ran the target with this directory writable, so the
+        // name may hold a link the target left: the file is replaced, never
+        // written through to what a link names.
+        super::workspace_file::replace_workspace_file(
+            self.root,
+            &Path::new(MINIMIZED_DIR).join(name),
+            std::io::Cursor::new(&data),
+            None,
+        )
+        .map_err(|error| {
             ClassifiedError::Internal(format!("write {}: {error}", saved.display()))
         })?;
         Ok(Some(MinimizedInput {
@@ -2721,6 +2730,9 @@ mod tests {
     /// fault exactly then, and the minimizer's output is scripted.
     struct MessageServer {
         minimizer_output: Vec<u8>,
+        /// A file the target, run by the minimizer, links its output name to
+        /// in place of an output.
+        planted_link: Option<PathBuf>,
         replays: std::sync::Mutex<Vec<Vec<u8>>>,
     }
 
@@ -2765,7 +2777,11 @@ mod tests {
             if cmd[0] == "afl-tmin" {
                 let output = cmd[cmd.iter().position(|arg| arg == "-o").unwrap() + 1]
                     .trim_start_matches("/work/");
-                std::fs::write(cwd.join(output), &self.minimizer_output).unwrap();
+                match &self.planted_link {
+                    #[cfg(unix)]
+                    Some(names) => std::os::unix::fs::symlink(names, cwd.join(output)).unwrap(),
+                    _ => std::fs::write(cwd.join(output), &self.minimizer_output).unwrap(),
+                }
                 return Ok(result(0, ""));
             }
             let data = opts.stdin.clone().unwrap_or_default();
@@ -2795,6 +2811,14 @@ mod tests {
         input: BinaryInput,
         minimizer_output: Vec<u8>,
     ) -> (Option<Vec<u8>>, Vec<Vec<u8>>) {
+        minimized_message_input_with(input, minimizer_output, None).await
+    }
+
+    async fn minimized_message_input_with(
+        input: BinaryInput,
+        minimizer_output: Vec<u8>,
+        planted_link: Option<PathBuf>,
+    ) -> (Option<Vec<u8>>, Vec<Vec<u8>>) {
         let root = tempfile::tempdir().unwrap();
         for directory in [FINDINGS_DIR, MINIMIZED_DIR] {
             std::fs::create_dir_all(root.path().join(directory)).unwrap();
@@ -2804,6 +2828,7 @@ mod tests {
         std::fs::write(&input_path, &original).unwrap();
         let runtime = MessageServer {
             minimizer_output,
+            planted_link,
             replays: std::sync::Mutex::new(Vec::new()),
         };
         let run = SessionRun {
@@ -2840,6 +2865,28 @@ mod tests {
             minimized_message_input(BinaryInput::SocketMessages, from_minimizer).await;
         assert_eq!(kept.unwrap(), joined_messages(&[b"LOGIN", b"\xfd0000"]));
         assert!(replays.len() <= 1 + MAX_MESSAGE_TRIALS, "{}", replays.len());
+    }
+
+    /// The minimizer runs the target with the `minimized` directory
+    /// writable, so the target can leave a link at the output name. The
+    /// message pass still reduces the original input, and its result must
+    /// replace the link, not be written to the file the link names.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reduced_sequence_is_not_written_through_a_link_the_target_left() {
+        let outside = tempfile::tempdir().unwrap();
+        let names = outside.path().join("a-file-of-the-user");
+        std::fs::write(&names, "kept").unwrap();
+
+        let (kept, _) = minimized_message_input_with(
+            BinaryInput::SocketMessages,
+            Vec::new(),
+            Some(names.clone()),
+        )
+        .await;
+
+        assert_eq!(std::fs::read(&names).unwrap(), b"kept");
+        assert_eq!(kept.unwrap(), joined_messages(&[b"LOGIN", b"\x98rash"]));
     }
 
     #[tokio::test]
