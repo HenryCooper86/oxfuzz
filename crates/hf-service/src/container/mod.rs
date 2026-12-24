@@ -160,6 +160,7 @@ pub use harness_workspace::{
     copy_project_sources, generate_target_seeds, stage_generated_build_inputs,
 };
 pub(crate) use workspace::ensure_workspace_directory;
+#[cfg(feature = "patch-to-proof")]
 pub(crate) use workspace_file::replace_workspace_file;
 
 /// Whether a later approval replaced `harness_id` as the active harness of
