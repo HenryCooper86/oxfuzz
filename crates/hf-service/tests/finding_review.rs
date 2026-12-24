@@ -1602,9 +1602,12 @@ async fn a_java_bundle_starts_jazzer_on_the_compiled_class() {
         reproduce.contains("--target_class=OxfuzzFuzzTarget"),
         "{reproduce}"
     );
-    assert!(reproduce.contains("javac -nowarn"), "{reproduce}");
     assert!(
-        !reproduce.contains("javac -nowarn -encoding UTF-8 OxfuzzFuzzTarget.java"),
+        reproduce.contains("javac -proc:none -nowarn"),
+        "{reproduce}"
+    );
+    assert!(
+        !reproduce.contains("javac -proc:none -nowarn -encoding UTF-8 OxfuzzFuzzTarget.java"),
         "{reproduce}"
     );
     assert!(reproduce.contains("not the project"), "{reproduce}");

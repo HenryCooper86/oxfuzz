@@ -26,6 +26,13 @@ Gradle class path are refused or out of scope; a Maven or Gradle project
 copies its dependency jars into `lib/` first. Discovery's lexical name is not proof that
 the project compiles.
 
+Every compile runs with `-proc:none`. The vendored jars are on the class
+path, and `javac` 21 loads an annotation processor a jar names in its
+`META-INF/services` and runs it during the compile: that would be project
+code before the smoke approval, with the workspace writable. Measured in the
+sandbox image: a processor on the class path ran by default and did not with
+the flag. The reproduction bundle's compile line carries the flag too.
+
 ## Evidence
 
 Probes in `oxfuzz/fuzz-sandbox:0.2.3` (linux/arm64, OpenJDK 21, Jazzer

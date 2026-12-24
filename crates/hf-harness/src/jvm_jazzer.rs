@@ -904,6 +904,13 @@ pub fn build_command(source: &str, output_name: &str) -> Result<BuildCommand, Cl
 /// own classes are compiled last and so replace a vendored class of the same
 /// name.
 ///
+/// Both compiles pass `-proc:none`. A vendored jar can name an annotation
+/// processor in its `META-INF/services`, which `javac` 21 loads from the
+/// class path and runs during the compile (measured in the sandbox image):
+/// project code, run before the smoke approval and with the workspace
+/// writable. The flag is in the script, not in the recorded command, so a
+/// harness recorded before it builds the same way.
+///
 /// A class with a `@MethodHook` is one of Jazzer's custom hooks. It goes into a
 /// jar of its own inside the artifact, named in that jar's manifest, as the
 /// engine's own examples ship it.
@@ -952,14 +959,14 @@ pub fn build_script(build: &BuildCommand) -> Result<String, ClassifiedError> {
          \x20 if grep -q '^[[:space:]]*@MethodHook' \"$f\"; then printf '%s\\n' \"$f\" \
          >> {dir}/hooks; fi\n\
          done\n\
-         if ! javac {flags} -cp {dir}/classes:{api} -d {dir}/classes @{dir}/sources \
+         if ! javac -proc:none {flags} -cp {dir}/classes:{api} -d {dir}/classes @{dir}/sources \
          2> {dir}/all.log; then\n\
          \x20 tr -d '\"' < {dir}/sources | while IFS= read -r f; do\n\
          \x20   p=$(sed -n 's/^[[:space:]]*package[[:space:]]\\{{1,\\}}\\([A-Za-z0-9_.]*\\).*/\\1/p' \"$f\" \
          | head -n 1 | tr . /)\n\
          \x20   r=$(dirname \"$f\"); echo \"${{r%/$p}}\"\n\
          \x20 done | LC_ALL=C sort -u | paste -s -d : - > {dir}/roots\n\
-         \x20 javac {flags} -implicit:class -cp {dir}/classes:{api} \
+         \x20 javac -proc:none {flags} -implicit:class -cp {dir}/classes:{api} \
          -sourcepath \"$(cat {dir}/roots)\" -d {dir}/classes /work/{harness} $(cat {dir}/hooks)\n\
          fi\n\
          mkdir -p {dir}/hookclasses\n\
@@ -1421,8 +1428,16 @@ mod tests {
         assert!(script.contains("-not -path '*/test/*'"));
         assert!(script.contains("-not -path '/work/runs/*'"));
         assert!(script.contains("-not -name module-info.java"));
+        // A vendored jar can name an annotation processor, which `javac`
+        // would load and run during the compile: project code, before the
+        // smoke approval, with the workspace writable. No compile runs one.
+        assert_eq!(
+            script.matches("javac ").count(),
+            script.matches("javac -proc:none ").count(),
+            "{script}"
+        );
         assert!(script.contains(
-            "javac -nowarn -encoding UTF-8 \
+            "javac -proc:none -nowarn -encoding UTF-8 \
              -cp /tmp/oxfuzz-jvm/classes:/opt/jazzer/jazzer_standalone.jar \
              -d /tmp/oxfuzz-jvm/classes @/tmp/oxfuzz-jvm/sources \
              2> /tmp/oxfuzz-jvm/all.log; then\n"
