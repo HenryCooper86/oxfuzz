@@ -165,10 +165,18 @@ async fn revert_from_a_run_restores_the_qualified_targets_workspace() {
     assert_eq!(std::fs::read(&binary).unwrap(), b"approved binary");
 }
 
-/// A restore whose qualification evidence fails the final check must leave the
-/// workspace as it was, not with the restored binary active.
-#[tokio::test]
-async fn a_revert_that_fails_its_final_verification_restores_the_active_binary() {
+/// A workspace whose revert passes every check before the restore and fails
+/// the verification after it.
+struct FailingRevert {
+    _dir: tempfile::TempDir,
+    container: ServiceContainer,
+    project: std::path::PathBuf,
+    workspace: std::path::PathBuf,
+    binary: std::path::PathBuf,
+    run_id: String,
+}
+
+async fn failing_revert() -> FailingRevert {
     common::install_managed_workspace("oxfuzz_qualified_revert_rollback_it");
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("rollback-project");
@@ -239,14 +247,55 @@ async fn a_revert_that_fails_its_final_verification_restores_the_active_binary()
         .await
         .unwrap();
 
-    let result = container
-        .revert_harness_from_run(&summary.run_id.to_string())
-        .await;
+    FailingRevert {
+        _dir: dir,
+        container,
+        project,
+        workspace,
+        binary,
+        run_id: summary.run_id.to_string(),
+    }
+}
+
+/// A restore whose qualification evidence fails the final check must leave the
+/// workspace as it was, not with the restored binary active.
+#[tokio::test]
+async fn a_revert_that_fails_its_final_verification_restores_the_active_binary() {
+    let setup = failing_revert().await;
+
+    let result = setup.container.revert_harness_from_run(&setup.run_id).await;
 
     assert!(result.is_err(), "the final verification must fail");
     assert_eq!(
-        std::fs::read(&binary).unwrap(),
+        std::fs::read(&setup.binary).unwrap(),
         b"a later binary",
         "a failed restore must put the active binary back"
     );
+}
+
+/// The roll back puts the workspace's markers back as they were read. The
+/// workspace is writable by every sandbox build, so a marker may be a link:
+/// read through, a file of the user's became the workspace's
+/// `harness.source`, where the sandbox and every reader of the harness
+/// source see it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_rolled_back_revert_does_not_carry_a_linked_file_into_the_workspace() {
+    let setup = failing_revert().await;
+    let names = setup.project.join("a-file-of-the-user");
+    std::fs::write(&names, "private words").unwrap();
+    for marker in ["harness.source", "harness.active"] {
+        let marker = setup.workspace.join(marker);
+        std::fs::remove_file(&marker).unwrap();
+        std::os::unix::fs::symlink(&names, &marker).unwrap();
+    }
+
+    let result = setup.container.revert_harness_from_run(&setup.run_id).await;
+
+    assert!(result.is_err(), "the final verification must fail");
+    assert_eq!(std::fs::read_to_string(&names).unwrap(), "private words");
+    for marker in ["harness.source", "harness.active"] {
+        let held = std::fs::read_to_string(setup.workspace.join(marker)).unwrap_or_default();
+        assert_ne!(held, "private words", "{marker}");
+    }
 }
