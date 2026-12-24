@@ -228,6 +228,22 @@ show: libFuzzer has no allocation hook without a sanitizer runtime, and a
 replay of a 1100 MiB allocation exits 0 with `-malloc_limit_mb` as without it
 (measured 2026-12-24, fuzz-sandbox 0.2.4).
 
+The same holds for Jazzer and Jazzer.js, measured the same day in the same
+image with a harness that allocates 1100 MiB on one input: the replay exits 0
+with `-malloc_limit_mb=1024`, with `-rss_limit_mb=1024` and with neither.
+What these two engines do report about memory is not libFuzzer's:
+
+- Jazzer starts the JVM with a heap of its own size (1600 MiB, in a 2 GiB and
+  in a 4 GiB container alike). An input that exhausts it is a finding of the
+  ordinary kind: `FuzzerSecurityIssueLow: Out of memory`, exit 77 and a
+  `crash-` artifact, never an `oom-` one. Its replay shows the same exception
+  with or without the flag, so it is confirmed as any other Jazzer finding.
+- Jazzer.js has no such report. An input that exhausts the V8 heap aborts
+  Node (`FATAL ERROR: Reached heap limit`, exit 134) and no artifact is
+  written, in a replay and in a fuzz run alike. The run ends as a failed run
+  whose log holds that line; no finding is recorded, because no input is
+  named.
+
 A harness that owns its honggfuzz loop cannot be started by itself: it stops
 in `HonggfuzzFetchData` with exit 1 before it reads an argument or standard
 input (measured 2026-12-22, fuzz-sandbox 0.2.4). The replays of its crashes
