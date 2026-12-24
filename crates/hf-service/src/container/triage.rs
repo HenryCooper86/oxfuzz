@@ -84,6 +84,14 @@ pub(super) fn go_failing_input(workspace: &Path, input: &Path) -> Option<GoFaili
     })
 }
 
+/// What one triage pass holds; see `acquire_triage_leases`. Fields drop in
+/// declaration order, the reverse of the order they were taken in.
+struct TriageLeases {
+    _run_triage: tokio::sync::OwnedMutexGuard<()>,
+    _target_revision: super::TargetRevisionLease,
+    _workspace_operation: super::WorkspaceOperationLease,
+}
+
 /// Put a crash back on the minimized input an earlier pass confirmed, when this
 /// pass could not test it again.
 ///
@@ -300,9 +308,12 @@ impl ServiceContainer {
         run: RunRecord,
         policy: AiPolicy,
     ) -> Result<Vec<hf_core::crash::Crash>, ClassifiedError> {
+        // The wait for the leases is not triage work: a pass queued behind
+        // a campaign of the target has spent none of its budget.
+        let _leases = self.acquire_triage_leases(project, target, run.id).await?;
         if self.scan_control.is_some() {
             return self
-                .triage_run_record_inner(project, target, run, AiPolicy::Off, None)
+                .triage_run_record_locked(project, target, run, AiPolicy::Off, None)
                 .await;
         }
         // The budget bounds the optional enrichment (minimization, bug
@@ -313,7 +324,7 @@ impl ServiceContainer {
         let deadline = tokio::time::Instant::now() + TRIAGE_BUDGET;
         tokio::time::timeout(
             TRIAGE_BUDGET + TRIAGE_HARD_LIMIT_GRACE,
-            self.triage_run_record_inner(project, target, run, policy, Some(deadline)),
+            self.triage_run_record_locked(project, target, run, policy, Some(deadline)),
         )
         .await
         .map_err(|_| {
@@ -324,11 +335,66 @@ impl ServiceContainer {
         })?
     }
 
-    /// Triage one run's evidence. `policy` governs the LLM bug-report phase:
-    /// `Off` ingests and persists the crashes with no drafts and no dispatch,
-    /// `Require` errors the triage operation when the pool or the store that
-    /// retention needs is missing, and `Auto` drafts whenever both exist.
-    async fn triage_run_record_inner(
+    /// The leases one triage pass works under, taken in the order every
+    /// operation uses: the workspace, the target's revision, then the run.
+    ///
+    /// The target's revision is what a harness build holds while it has the
+    /// workspace mounted writable. A triage resolves directories there and
+    /// then writes into them, so it holds the same lease: a build cannot put
+    /// a link in between the look and the write. A campaign of the target
+    /// holds it too, so a pass asked for meanwhile waits for the campaign.
+    ///
+    /// A scan waiting on any of the three is still queued, and can be
+    /// stopped without touching whoever holds them.
+    async fn acquire_triage_leases(
+        &self,
+        project: &Path,
+        target: &str,
+        run_id: Uuid,
+    ) -> Result<TriageLeases, ClassifiedError> {
+        let cancelled = async {
+            match &self.scan_control {
+                Some(control) => control.cancel.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(cancelled);
+        let workspace_operation = tokio::select! {
+            biased;
+            () = &mut cancelled => return Err(ClassifiedError::Cancelled),
+            lease = self.acquire_workspace_operation() => lease?,
+        };
+        let target_revision = tokio::select! {
+            biased;
+            () = &mut cancelled => return Err(ClassifiedError::Cancelled),
+            lease = self.acquire_target_revision(project, target) => lease?,
+        };
+        // The workspace lease is shared, so it does not keep two triages of
+        // one run apart; this does. It is taken last: a pass waiting for the
+        // target must not hold the run against a review of its findings.
+        let run_lock = self.triage_run_lock(run_id);
+        let run_triage = tokio::select! {
+            biased;
+            () = &mut cancelled => return Err(ClassifiedError::Cancelled),
+            guard = run_lock.lock_owned() => guard,
+        };
+        if let Some(control) = &self.scan_control {
+            control.left_the_queue();
+        }
+        Ok(TriageLeases {
+            _run_triage: run_triage,
+            _target_revision: target_revision,
+            _workspace_operation: workspace_operation,
+        })
+    }
+
+    /// Triage one run's evidence while the caller holds the leases of
+    /// [`Self::acquire_triage_leases`]. `policy` governs the LLM bug-report
+    /// phase: `Off` ingests and persists the crashes with no drafts and no
+    /// dispatch, `Require` errors the triage operation when the pool or the
+    /// store that retention needs is missing, and `Auto` drafts whenever
+    /// both exist.
+    async fn triage_run_record_locked(
         &self,
         project: &Path,
         target: &str,
@@ -341,29 +407,6 @@ impl ServiceContainer {
         /// calls. Crashes beyond the cap are still ingested and persisted, just
         /// without a drafted report.
         const MAX_BUG_REPORT_DRAFTS: usize = 20;
-        let _workspace_operation = if let Some(control) = &self.scan_control {
-            tokio::select! {
-                biased;
-                () = control.cancel.cancelled() => return Err(ClassifiedError::Cancelled),
-                lease = self.acquire_workspace_operation() => lease?,
-            }
-        } else {
-            self.acquire_workspace_operation().await?
-        };
-        // The workspace lease is shared, so it does not keep two triages of
-        // one run apart; this does. A scan waiting here is still Queued and
-        // can be stopped without touching the scan that holds the lock.
-        let run_lock = self.triage_run_lock(run.id);
-        let _run_triage = if let Some(control) = &self.scan_control {
-            tokio::select! {
-                biased;
-                () = control.cancel.cancelled() => return Err(ClassifiedError::Cancelled),
-                guard = run_lock.lock_owned() => guard,
-            }
-        } else {
-            run_lock.lock_owned().await
-        };
-
         self.authorize_recorded(Action::Triage, "triage_run", Some(project))
             .await?;
         let workspace = workspace_dir(project, target);

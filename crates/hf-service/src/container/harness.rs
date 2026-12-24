@@ -5494,6 +5494,55 @@ mod exact_qualification_tests {
         assert_ne!(reverted.harness_id, active.id);
     }
 
+    /// A crash triage checks its directories in the target's workspace and
+    /// then writes into them. A build of the same target mounts that
+    /// workspace writable, so the two must not run at once: the triage
+    /// waits for whoever holds the target's revision, and starts nothing in
+    /// the sandbox until then.
+    #[tokio::test]
+    async fn crash_triage_waits_for_the_revision_lease() {
+        let _gate = qualification_test_gate().lock().await;
+        let (project, _store, container, runtime, promoted) = promoted_fixture().await;
+        let workspace = workspace_dir(project.path(), TARGET);
+        let (run, _, _) = super::qualification_evidence(&promoted).unwrap();
+        let output = workspace.join("runs").join(run.to_string()).join("out");
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("crash-input"), b"input").unwrap();
+
+        let workspace_operation = container.acquire_workspace_operation().await.unwrap();
+        let revision = container
+            .acquire_target_revision(project.path(), TARGET)
+            .await
+            .unwrap();
+        let before = runtime.calls.load(Ordering::SeqCst);
+        let project_path = project.path().to_path_buf();
+        let worker = container.clone();
+        let mut triage = tokio::spawn(async move {
+            worker
+                .triage_run(&project_path, TARGET, run, crate::AiPolicy::Off)
+                .await
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut triage)
+                .await
+                .is_err(),
+            "the triage ran while the revision was held"
+        );
+        assert_eq!(
+            runtime.calls.load(Ordering::SeqCst),
+            before,
+            "the triage reached the sandbox while the revision was held"
+        );
+
+        drop(revision);
+        drop(workspace_operation);
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut triage)
+            .await
+            .expect("the triage goes on once the revision is free")
+            .unwrap()
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn regression_replay_holds_the_revision_lease_through_adapter_dispatch() {
         let _gate = qualification_test_gate().lock().await;
