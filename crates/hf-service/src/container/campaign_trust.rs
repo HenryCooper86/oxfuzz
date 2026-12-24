@@ -95,13 +95,17 @@ impl ServiceContainer {
 
         // The run retains a corpus digest but not its starting entry count.
         // Current target rows and run-local files can change after the run.
-        let corpus_evidence = CorpusEvidence::Unavailable;
+        let corpus_evidence = CorpusEvidence::Unavailable {
+            reason: "The starting entry count of this run is not retained.".to_owned(),
+        };
 
         // Aggregate run edges do not identify covered project functions, and
         // the current workspace cache is not evidence for this exact run.
         // Until source coverage is retained with the run, the audit must stay
         // unavailable and must not build or replay anything on demand.
-        let coverage_evidence = CoverageEvidence::Unavailable;
+        let coverage_evidence = CoverageEvidence::Unavailable {
+            reason: "No coverage measurement completed for this harness and corpus.".to_owned(),
+        };
 
         let closeout = store
             .closeout_steps(run_id)

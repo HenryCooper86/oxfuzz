@@ -110,11 +110,17 @@ pub enum HarnessEvidence {
 /// What is retained about the corpus a run worked from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CorpusEvidence {
-    /// No corpus record is retained.
-    Unavailable,
-    /// A corpus is retained.
+    /// The starting corpus of the run is not established.
+    Unavailable {
+        /// Why it is not.
+        reason: String,
+    },
+    /// The run's sealed input manifest verified and lists its starting corpus.
     Retained {
-        /// How many entries it holds.
+        /// SHA-256 digest of the manifest, as the run record retains it.
+        manifest_sha256: String,
+        /// Starting inputs that hold at least one byte. An engine has nothing
+        /// to mutate in an empty file, so those are not counted.
         entries: usize,
     },
 }
@@ -140,7 +146,10 @@ pub enum RunEvidence {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoverageEvidence {
     /// No coverage measurement completed.
-    Unavailable,
+    Unavailable {
+        /// Why the run has none.
+        reason: String,
+    },
     /// A measurement is retained.
     Retained {
         /// The measurement record.
@@ -344,22 +353,30 @@ fn harness_gate(evidence: &HarnessEvidence) -> TrustGate {
 
 fn corpus_gate(evidence: &CorpusEvidence) -> TrustGate {
     let claim = TrustClaim::FuzzerHadInputs;
-    let CorpusEvidence::Retained { entries } = evidence else {
-        return unavailable(claim, "No corpus record is retained for this run.");
+    let (manifest_sha256, entries) = match evidence {
+        CorpusEvidence::Unavailable { reason } => return unavailable(claim, reason),
+        CorpusEvidence::Retained {
+            manifest_sha256,
+            entries,
+        } => (manifest_sha256, *entries),
     };
-    if *entries == 0 {
+    let cited = vec![FindingEvidenceReference {
+        kind: FindingEvidenceKind::ExecutionInputManifest,
+        record_id: manifest_sha256.clone(),
+    }];
+    if entries == 0 {
         return gate(
             claim,
             GateVerdict::Refuted,
-            "The corpus is empty, so the fuzzer started from nothing.",
-            Vec::new(),
+            "The run's starting corpus holds no non-empty input, so the fuzzer started from nothing.",
+            cited,
         );
     }
     gate(
         claim,
         GateVerdict::Supported,
-        "The corpus holds inputs the fuzzer could mutate.",
-        Vec::new(),
+        &format!("Non-empty inputs in the run's starting corpus: {entries}."),
+        cited,
     )
 }
 
@@ -415,16 +432,18 @@ fn run_gate(evidence: &RunEvidence) -> TrustGate {
 
 fn coverage_measured_gate(evidence: &CoverageEvidence) -> TrustGate {
     let claim = TrustClaim::CoverageMeasured;
-    let CoverageEvidence::Retained { record_id, .. } = evidence else {
-        return unavailable(
-            claim,
-            "No coverage measurement completed for this harness and corpus.",
-        );
+    let (record_id, covered_functions) = match evidence {
+        CoverageEvidence::Unavailable { reason } => return unavailable(claim, reason),
+        CoverageEvidence::Retained {
+            record_id,
+            covered_functions,
+            ..
+        } => (record_id, covered_functions),
     };
     gate(
         claim,
         GateVerdict::Supported,
-        "A coverage measurement is retained for this run.",
+        &format!("A coverage measurement is retained for this run. Functions it recorded as covered: {covered_functions}."),
         reference(FindingEvidenceKind::CoverageMeasurement, *record_id),
     )
 }
@@ -462,7 +481,9 @@ fn coverage_reach_gate(evidence: &CoverageEvidence) -> TrustGate {
     gate(
         claim,
         GateVerdict::Supported,
-        "The measurement attributes covered functions to project sources.",
+        &format!(
+            "Covered functions the measurement attributes to project sources: {target_attributed_functions} of {covered_functions}."
+        ),
         cited,
     )
 }

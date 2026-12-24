@@ -30,6 +30,9 @@ pub enum FindingEvidenceKind {
     HarnessRecord,
     /// A retained coverage measurement, cited by a campaign trust gate.
     CoverageMeasurement,
+    /// A run's sealed execution-input manifest, named by its SHA-256 digest and
+    /// cited by a campaign trust gate for the starting corpus it lists.
+    ExecutionInputManifest,
 }
 
 /// One stable reference to retained evidence.
