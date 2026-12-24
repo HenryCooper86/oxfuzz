@@ -118,8 +118,15 @@ but is not the lifecycle lock. An absent root is a successful no-op.
   provider is called.
 - Fuzzer run: the same hardened profile with cooperative cancellation and a
   unique container name for reliable teardown.
-- Crash triage: the hardened profile plus the minimum ptrace capability needed
-  by CASR.
+- Crash triage: the hardened profile with `SYS_PTRACE` added back and the
+  seccomp filter off (`seccomp=unconfined`), for the CASR command only. CASR
+  calls `personality(ADDR_NO_RANDOMIZE)` before each input, which Docker's
+  default seccomp profile refuses, and under that profile it writes no report
+  (measured 2026-12-21, Docker 29.8.2, sandbox image 0.2.4). Every other
+  capability stays dropped, networking stays off and the workspace is
+  read-only. The narrower grant, Docker's default profile plus that one
+  personality value, is not shipped: it has to be measured on both
+  architectures, and a profile that is wrong fails without a sign.
 - Patch verification: fixed patch application, harness compilation, original
   and patched replay, bounded corpus regression, and bounded follow-up fuzzing
   in operation-owned directories. Networking is disabled; original run inputs
