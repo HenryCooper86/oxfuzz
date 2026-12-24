@@ -160,6 +160,24 @@ function AppInner() {
       setActiveView("workflow");
     });
   };
+  // The setup wizard replaces the whole window, and with it the view that
+  // holds the unsaved work.
+  const resumeSetup = () => {
+    void confirmLeave().then((leave) => {
+      if (leave) setSetupDone(false);
+    });
+  };
+
+  // Ask before the project changes, not after: declining must leave the
+  // user where they were, in the project they were in.
+  const reviewRecoveredRun = (run: { project: string; run_id: string }) => {
+    void confirmLeave().then((leave) => {
+      if (!leave) return;
+      setActiveProject(run.project);
+      setFocusedRun({ project: run.project, id: run.run_id });
+      showView("runs");
+    });
+  };
   const [observationPanel, setObservationPanel] = useState<"diagnostics" | "providers" | "info" | null>(null);
   const showDiag = observationPanel === "diagnostics";
   const showObs = observationPanel === "providers";
@@ -255,9 +273,9 @@ function AppInner() {
               <main className="flex-1 min-w-0 overflow-hidden flex flex-col">
                 {setupDeferred && <div className="flex flex-wrap items-center gap-3 border-b border-border bg-surface-secondary px-4 py-3">
                   <p className="m-0 flex-1 text-sm text-text-secondary">{t("setup.deferred")}</p>
-                  <Button variant="outline" size="sm" onClick={() => setSetupDone(false)}>{t("setup.resume")}</Button>
+                  <Button variant="outline" size="sm" onClick={resumeSetup}>{t("setup.resume")}</Button>
                 </div>}
-                <RecoveryBanner onReview={run => { setActiveProject(run.project); setFocusedRun({ project: run.project, id: run.run_id }); navigate("runs"); }} />
+                <RecoveryBanner onReview={reviewRecoveredRun} />
                 <ErrorBoundary resetKey={activeView}>
                 <Suspense fallback={<LoadingState />}>
                 {activeView === "chat" && (
