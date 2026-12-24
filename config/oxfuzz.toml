@@ -66,6 +66,9 @@ allow_unreviewed_smoke = false
 # coverage deque remains bounded independently.
 [campaign_health]
 plateau_window = 3
+# Seconds those measurements must span before a plateau is reported; 0 judges
+# by the count alone.
+plateau_min_secs = 60
 stale_progress_secs = 180
 disk_floor_bytes = 3221225472
 assessment_interval_secs = 30

@@ -358,21 +358,36 @@ fn evaluate_plateau(
         };
     }
 
-    let tail = &input.coverage_series[input.coverage_series.len() - window..];
-    let edges_flat = tail.iter().all(|sample| sample.edges == tail[0].edges);
-    let executing = tail.iter().any(|sample| sample.execs > 0.0);
+    // The measurements at the end of the series that share its last edge
+    // count. The window counts measurements, and an engine reports several
+    // within seconds, so they must also span `plateau_min_secs`: without
+    // that, every edge level of a slow campaign was a plateau of its own.
+    let series = &input.coverage_series;
+    let edges = series[series.len() - 1].edges;
+    let held = series
+        .iter()
+        .rev()
+        .take_while(|sample| sample.edges == edges)
+        .count();
+    let flat = &series[series.len() - held..];
+    let executing = flat.iter().any(|sample| sample.execs > 0.0);
+    let held_secs = std::time::Duration::try_from_secs_f64(flat[held - 1].t - flat[0].t)
+        .map_or(0, |span| span.as_secs());
+    // The retained series is bounded. One that is full and flat from end to
+    // end is as flat as can be observed, whatever time it spans.
+    let all_retained = held == series.len() && held >= settings.max_live_samples;
+    let long_enough = held_secs >= settings.plateau_min_secs || all_retained;
 
-    if edges_flat && executing {
+    if held >= window && long_enough && executing {
         events.push(event(
             input,
             settings,
             HealthCondition::CoveragePlateau,
             HealthSeverity::Warning,
-            &format!("{}edges{window}", tail[0].edges),
+            &format!("{edges}edges{window}"),
             &format!(
-                "Coverage held at {} edges across the last {window} measurements while \
-                 execution continued.",
-                tail[0].edges
+                "Coverage held at {edges} edges for {held_secs} s, across the last {held} \
+                 measurements, while execution continued."
             ),
         ));
     }

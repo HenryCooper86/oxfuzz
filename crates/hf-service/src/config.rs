@@ -243,6 +243,13 @@ pub struct CampaignHealthSettings {
     /// Consecutive coverage measurements that must show no growth before a
     /// plateau is reported.
     pub plateau_window: usize,
+    /// Seconds those measurements must span. An engine reports several
+    /// measurements within seconds, so the count alone called every edge
+    /// level of a slow campaign a plateau. A retained series that is full
+    /// and flat from end to end is a plateau whatever time it spans, so no
+    /// value can keep one from ever being reported. `0` judges by the count
+    /// alone.
+    pub plateau_min_secs: u64,
     /// Seconds an engine progress record may go unchanged while a run is
     /// active.
     pub stale_progress_secs: u64,
@@ -263,6 +270,7 @@ impl Default for CampaignHealthSettings {
     fn default() -> Self {
         Self {
             plateau_window: 3,
+            plateau_min_secs: 60,
             stale_progress_secs: 180,
             disk_floor_bytes: 3 * 1024 * 1024 * 1024,
             assessment_interval_secs: 30,

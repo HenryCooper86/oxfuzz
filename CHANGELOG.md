@@ -70,6 +70,11 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- A slow campaign no longer gets a coverage plateau warning for every edge
+  level. The plateau window counted measurements, and an engine reports
+  several within seconds, so three status lines with the same edge count were
+  a plateau. The measurements must now also span `plateau_min_secs` (new in
+  `[campaign_health]`, 60 by default; `0` keeps the old rule).
 - A finding of honggfuzz, Go, Atheris, Jazzer, Jazzer.js or syzkaller is no
   longer queued as "Minimization pending". Only AFL++ and libFuzzer inputs
   are minimized, so such a finding waited for a step no triage could take.
