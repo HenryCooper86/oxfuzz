@@ -70,6 +70,11 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- The desktop app no longer reads `HF_AUTO_APPROVE` and `HF_GUARDRAILS`, as
+  its documentation says. Started from a shell that exported either for the
+  CLI, it approved gated actions without its dialogs, in the app, in its
+  scheduler and in its embedded REST server. It removes both from its own
+  environment at startup and says so on standard error.
 - The edge set step of a closeout asks for approval before it replays the
   run's corpus through its harness, as `runs capture-edges` does. It ran that
   replay without asking anything. A refused step is recorded as failed and is

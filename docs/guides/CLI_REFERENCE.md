@@ -135,7 +135,9 @@ export HF_AUTO_APPROVE=1
 trail; reserve it for trusted local loops. `oxfuzz serve` always uses the
 environment policy: a server's approvals cannot come from its own terminal.
 The desktop app asks for approval through an interactive dialog and does not
-read these variables. See `.env.example` for the full variable reference and
+read these variables: it removes both from its own environment at startup, so
+neither its scheduler nor its embedded REST server sees a value exported in
+the shell it was started from. See `.env.example` for the full variable reference and
 the [Safety Model](SAFETY_MODEL.md) for the reasoning.
 
 ### 4. Qualify and review a retained harness
@@ -949,7 +951,7 @@ errors only).
 | `HF_WORKSPACE_DIR` | Root of the managed per-project workspaces (harness builds, corpora, crash artifacts, run output). | `<per-user app dir>/workspaces`. |
 | `HF_REPORTS_DIR` | Directory for saved reports. | `<per-user app dir>/reports`. |
 | `HF_USE_DOCKER` | `0` or `false` forces the non-executing stub runtime, so every build and fuzz run fails closed. No value runs a harness on the host. | Docker sandbox when the daemon is reachable. |
-| `HF_GUARDRAILS` | `permissive` auto-approves every action with an audit trail; any other value (including `strict`) selects the default approval-required policy. | Approval required. |
+| `HF_GUARDRAILS` | `permissive` auto-approves every action with an audit trail; any other value (including `strict`) selects the default approval-required policy (CLI and `serve`; the desktop app does not read it). | Approval required. |
 | `HF_AUTO_APPROVE` | `1`, `true`, `yes`, or `on` approves high-risk actions without prompting (CLI and `serve`; the desktop app does not read it). | Unset: a terminal prompts, a headless run denies. |
 | `HF_PROVIDER_API_KEY` | API key for the single-provider, OpenAI-compatible fallback, used only when `providers.toml` yields no usable provider. | Unset. |
 | `HF_PROVIDER_MODEL` | Model for that fallback provider. | `gpt-4o`. |

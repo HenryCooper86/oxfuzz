@@ -574,6 +574,27 @@ fn with_rest_server<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bui
     builder.manage(rest_server::RestServerState::default())
 }
 
+/// The variables that answer an approval from the environment, for the CLI
+/// and for a headless server.
+const APPROVAL_ENVIRONMENT: [&str; 2] = ["HF_AUTO_APPROVE", "HF_GUARDRAILS"];
+
+/// Remove `names` from the process environment, returning those that were set.
+///
+/// The desktop app asks for approval in its own dialogs, and its scheduler
+/// runs only what the operator authorized there. The service, the scheduler
+/// and the embedded REST server each read the approval variables on their
+/// own; a value exported for the CLI in the shell the app was started from
+/// would answer for the operator in all three. Dropping them once, here,
+/// leaves no reader that sees them.
+fn drop_environment<'n>(names: &[&'n str]) -> Vec<&'n str> {
+    names
+        .iter()
+        .copied()
+        .filter(|name| std::env::var_os(name).is_some())
+        .inspect(|name| std::env::remove_var(name))
+        .collect()
+}
+
 /// A build without the REST server has no state for it.
 #[cfg(not(feature = "rest-server"))]
 fn with_rest_server<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
@@ -585,6 +606,13 @@ fn with_rest_server<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bui
 /// the `HF_DB_PATH` persistence store -- the same construction the CLI and web
 /// API use.
 fn build_app_state() -> Result<AppState, String> {
+    // Before the service starts and before any thread of the app reads the
+    // environment.
+    for name in drop_environment(&APPROVAL_ENVIRONMENT) {
+        eprintln!(
+            "{name} is set and ignored: the desktop app asks for approval in its own dialogs"
+        );
+    }
     pin_user_data_dirs()?;
     tauri::async_runtime::block_on(async {
         let container = hf_service::ServiceContainer::bootstrap().await;
@@ -669,7 +697,25 @@ fn seed_user_provider_config(
 
 #[cfg(test)]
 mod tests {
-    use super::{commands, seed_user_provider_config};
+    use super::{commands, drop_environment, seed_user_provider_config, APPROVAL_ENVIRONMENT};
+
+    /// The approvals of the desktop app come from its dialogs. A variable
+    /// exported for the CLI in the shell the app was started from must not
+    /// answer them.
+    #[test]
+    fn the_approval_variables_are_dropped_before_the_service_starts() {
+        assert_eq!(APPROVAL_ENVIRONMENT, ["HF_AUTO_APPROVE", "HF_GUARDRAILS"]);
+
+        // A name of this test's own: other tests read the real ones.
+        let name = "OXFUZZ_TEST_VARIABLE_THE_DESKTOP_DROPS";
+        std::env::set_var(name, "1");
+        assert_eq!(
+            drop_environment(&[name, "OXFUZZ_TEST_VARIABLE_NEVER_SET"]),
+            [name]
+        );
+        assert!(std::env::var_os(name).is_none());
+        assert!(drop_environment(&[name]).is_empty());
+    }
 
     #[cfg(not(feature = "campaign-health"))]
     #[test]
