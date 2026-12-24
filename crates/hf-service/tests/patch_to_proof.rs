@@ -622,6 +622,43 @@ async fn a_patch_or_build_the_sandbox_did_not_finish_is_inconclusive_not_rejecte
     }
 }
 
+/// An operation's artifacts go under `remediation/` in the target's
+/// workspace, which every sandbox build of the target can write. With a link
+/// there, the build tree (a copy of the project's sources and the patch) was
+/// made in the directory the link named.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_build_tree_is_not_made_in_a_directory_a_linked_artifact_directory_names() {
+    let (container, _runtime, project, run_id, finding_id) = fixture().await;
+    let elsewhere = project.path().join("a-directory-of-the-user");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let artifacts = hf_service::workspace_dir(project.path(), "parse_packet").join("remediation");
+    assert!(
+        std::fs::symlink_metadata(&artifacts).is_err(),
+        "the fixture has made no operation yet"
+    );
+    std::os::unix::fs::symlink(&elsewhere, &artifacts).unwrap();
+
+    let terminal = verify_patch(
+        &container,
+        (run_id, finding_id),
+        "--- a/parser.c\n+++ b/parser.c\n@@ -1 +1 @@\n-unsafe();\n+safe();\n",
+        (1, std::time::Duration::from_secs(30)),
+    )
+    .await;
+
+    assert_ne!(
+        terminal.status,
+        RemediationOperationStatus::Verified,
+        "{terminal:?}"
+    );
+    assert_eq!(
+        std::fs::read_dir(&elsewhere).unwrap().count(),
+        0,
+        "nothing is made in the directory the link names"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn approved_patch_runs_all_required_stages_and_persists_verified_evidence() {

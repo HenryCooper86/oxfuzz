@@ -1033,6 +1033,8 @@ struct VerificationContext {
     original_binary: PathBuf,
     reproducer: PathBuf,
     corpus_dir: PathBuf,
+    /// The target's workspace, which holds the operation's artifacts.
+    target_workspace: PathBuf,
     build_dir: PathBuf,
     follow_up_dir: PathBuf,
     /// The finding is a kill at the sandbox memory limit, so such a kill is
@@ -1125,6 +1127,7 @@ async fn load_verification_context(
         reproducer: crash.input_path,
         corpus_dir: run_root.join("corpus"),
         build_dir: artifact_root.join("build"),
+        target_workspace,
         follow_up_dir: artifact_root.join("follow_up"),
         run_root,
         project_root,
@@ -1139,6 +1142,19 @@ async fn stage_build_tree(
     container: &crate::container::ServiceContainer,
     context: &VerificationContext,
 ) -> Result<(), ClassifiedError> {
+    // The artifacts go in the target's workspace, which every sandbox build
+    // of the target can write: with a link where a directory on the way to
+    // the build tree belongs, the tree was made in whatever the link named.
+    // Each of those components must be a directory before anything is staged.
+    let build_relative = context
+        .build_dir
+        .strip_prefix(&context.target_workspace)
+        .map_err(|_| {
+            ClassifiedError::Internal(
+                "remediation build directory lies outside the target workspace".to_owned(),
+            )
+        })?;
+    crate::container::ensure_workspace_directory(&context.target_workspace, build_relative)?;
     // Stage generated build inputs first so the patched rebuild compiles the
     // same tree the original run did; the source-revision digest below then
     // covers authored sources and generated inputs identically.
