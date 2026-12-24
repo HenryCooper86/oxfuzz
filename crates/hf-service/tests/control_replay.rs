@@ -758,8 +758,10 @@ async fn controls_describe_the_minimized_input_an_earlier_pass_confirmed() {
         .await;
     assert!(first.minimized);
 
+    // The scan's own replay runs in the run's image too, then the three
+    // replays of the original input and the three of the minimized one.
     let runtime = ControlRuntime::new(Controls::Clean);
-    *runtime.failing_replays.lock().unwrap() = 6;
+    *runtime.failing_replays.lock().unwrap() = 7;
     let again = fixture.triage(Arc::new(runtime)).await;
 
     assert!(again.minimized);
