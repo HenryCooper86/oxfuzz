@@ -1,6 +1,6 @@
 # Campaign Trust Report
 
-Status: **planned**. Owner: `hf-service`, over retained target, run, harness,
+Status: **implemented**. Owner: `hf-service`, over retained target, run, harness,
 corpus, coverage, and crash state.
 
 ## 1. Goal
@@ -31,20 +31,33 @@ qualify claims:
 - **"A harness exercises the target."** The run's exact retained source and
   executable digests have a durable human approval. Mutable current harness
   status is not historical evidence.
-- **"The fuzzer had inputs to work from."** An exact starting-corpus inventory
-  is retained for the run. The current implementation retains only a digest,
-  not the entry count, so this gate is `Unavailable`.
+- **"The fuzzer had inputs to work from."** The run's sealed input manifest
+  (`execution-inputs.json`) lists the starting corpus. The manifest must match
+  the digest in the run record, and every retained input must match the
+  manifest. The gate then counts the starting inputs that hold at least one
+  byte and cites the manifest by its digest: one or more is `Supported`, none is
+  `Refuted`. A run without a manifest, or one that does not verify, is
+  `Unavailable` with the reason.
 - **"The fuzzer ran."** A run record exists and reached a terminal state; the
   engine reported execution progress.
-- **"Coverage was measured."** An exact run-bound durable source-coverage
-  measurement exists. The current implementation does not retain one, so this
-  gate is `Unavailable`.
-- **"Coverage reached target code."** The measurement attributes covered lines
-  to project sources rather than only to the generated harness.
+- **"Coverage was measured."** The run has a row in `run_function_coverage`: the
+  LLVM function export of the campaign's own binary, stored with the run. Only
+  instrumented C and C++ runs produce one. Any other run is `Unavailable`, and
+  the reason says whether the language, the instrumentation, or the retained
+  measurement was missing. Retained evidence that is corrupt fails the audit.
+- **"Coverage reached target code."** The measurement attributes covered
+  functions to project sources rather than only to the generated harness. A
+  function is covered when its counter is positive, and it belongs to the file
+  that defines it, which LLVM lists first. A file under the sandbox workspace
+  that is neither the harness nor runtime code, by the rule crash triage uses,
+  is a project source. The measurement is per function, so the gate counts
+  functions and not lines.
 - **"Crashes were triaged."** Every retained crash for the run carries an
   attributed origin and a disposition.
 - **"The findings are worth reporting."** At least one crash reaches a
-  disposition of `ReachabilityUnproven` or better.
+  disposition of `ReachabilityUnproven` or better. A run without crashes has
+  nothing to report, so this gate is `Unsupported` and the run is at best
+  `Qualified`, never `Trusted`.
 
 ## 4. Gate Verdicts
 
@@ -66,7 +79,7 @@ actions and the report must not merge them.
 
 Every gate carries a `FindingEvidenceReference` list -- the same evidence
 vocabulary the proof card uses, extended with the record kinds a campaign gate
-cites (harness, corpus, coverage measurement). A gate with no evidence is
+cites (harness, sealed input manifest, coverage measurement). A gate with no evidence is
 `Unavailable` by construction; it cannot be `Supported`.
 
 ## 5. Overall Determination
@@ -91,15 +104,18 @@ coverage-informed completeness that no measurement supports.
 
 Per target and per run. The audit reads retained records only and never creates
 a cache entry, builds a coverage harness, replays a corpus, or calls a provider.
-Current-workspace coverage cannot support a claim about a historical run; until
-run-bound source coverage is persisted, both source-coverage gates remain
+Current-workspace coverage cannot support a claim about a historical run. A run
+without its own retained function measurement leaves both source-coverage gates
 `Unavailable` even when aggregate run edge totals exist.
 
 The run, harness, and target must resolve to the same retained project before
 the audit reads target evidence. Crash reportability is derived through the
 shared finding-review view so completed remediation can lower a finding's
 current disposition. A project corpus or mutable run-local corpus is never used
-as the run's starting inventory.
+as the run's starting inventory. Verifying the sealed inputs reads and hashes
+them under the size limits that apply when they are sealed, refuses links, and
+takes no lock: the inputs do not change after the run starts, and a run removed
+during the audit fails verification.
 
 The crash set is evidence only when ingestion is known to have completed. A
 successful retained triage closeout establishes that fact, as does a retained
@@ -135,6 +151,9 @@ list of its run reports, not a merge of them.
 
 - A gate with no cited evidence is always `Unavailable`.
 - A missing coverage measurement yields `Unavailable`, never `Unsupported`.
+- A manifest that is missing or does not verify yields `Unavailable`, never
+  `Supported` or `Refuted`.
+- A function of the generated harness is never counted as target code.
 - A refuted harness gate forces `Untrustworthy` regardless of other gates.
 - A report names the run it audits, and two runs of one target produce two
   reports.
