@@ -69,7 +69,7 @@ fn names_target(function: &str, target: &str) -> bool {
 
 /// Counters are decimal strings so a browser client keeps the full LLVM range;
 /// an unparseable value is not a positive observation.
-fn counter_is_positive(count: &str) -> bool {
+pub(super) fn counter_is_positive(count: &str) -> bool {
     count.trim().parse::<u128>().is_ok_and(|value| value > 0)
 }
 
@@ -242,7 +242,7 @@ mod collection {
     ///
     /// The directory differs between a campaign and a qualification run, so this
     /// matches on the owned directory rather than on one exact path.
-    pub(super) fn requested(config: &FuzzRunConfig) -> bool {
+    pub(in crate::container) fn requested(config: &FuzzRunConfig) -> bool {
         config
             .env
             .iter()
@@ -512,6 +512,8 @@ mod collection {
     }
 }
 
+#[cfg(all(feature = "proof-carrying", feature = "campaign-trust"))]
+pub(super) use collection::requested;
 #[cfg(feature = "proof-carrying")]
 pub(super) use collection::{
     configure, prepare, relocate_profiles_to_run_output, stage_input_workspace,

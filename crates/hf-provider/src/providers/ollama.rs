@@ -52,6 +52,8 @@ pub struct OllamaProvider {
     response_stream_limits: hf_core::provider::ResponseStreamLimits,
     base_url: String,
     custom_headers: reqwest::header::HeaderMap,
+    /// Context size requested from the server; `None` leaves its own default.
+    num_ctx: Option<u32>,
     metadata: ProviderMetadata,
 }
 
@@ -73,6 +75,14 @@ impl OllamaProvider {
         limits: hf_core::provider::ResponseStreamLimits,
     ) -> Self {
         self.response_stream_limits = limits;
+        self
+    }
+
+    /// Set the context size, in tokens, sent as `options.num_ctx` with every
+    /// chat request. `None` sends nothing, so the server applies its default.
+    #[must_use]
+    pub fn with_num_ctx(mut self, num_ctx: Option<u32>) -> Self {
+        self.num_ctx = num_ctx;
         self
     }
 
@@ -161,6 +171,7 @@ impl OllamaProvider {
             client,
             base_url,
             custom_headers,
+            num_ctx: None,
             metadata: ProviderMetadata {
                 id: ProviderId::from_string(id),
                 provider_type: ProviderType::Ollama,
@@ -262,6 +273,7 @@ impl OllamaProvider {
             } else {
                 Some(request.stop.clone())
             },
+            num_ctx: self.num_ctx,
         };
 
         OllamaRequest {
@@ -618,6 +630,8 @@ struct OllamaOptions {
     num_predict: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stop: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    num_ctx: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -827,6 +841,7 @@ mod tests {
                 top_p: None,
                 num_predict: Some(100),
                 stop: None,
+                num_ctx: None,
             }),
         };
 
@@ -841,6 +856,43 @@ mod tests {
             "temperature should be ~0.7, got {temp}"
         );
         assert_eq!(json["options"]["num_predict"], 100);
+
+        let provider = |num_ctx| {
+            OllamaProvider::new(
+                "local",
+                "llama3.1:8b",
+                String::new(),
+                None,
+                None,
+                vec![],
+                vec![],
+                3,
+                32_768,
+                ToolCallingMode::default(),
+            )
+            .unwrap()
+            .with_num_ctx(num_ctx)
+        };
+        let mut request = ChatRequest::from_messages(vec![hf_core::types::Message::user("Hello")]);
+        request.max_tokens = Some(100);
+        for stream in [false, true] {
+            let body = |num_ctx| {
+                serde_json::to_string(&provider(num_ctx).build_request_body(&request, stream))
+                    .expect("serialize")
+            };
+            // Unset, the request is exactly what it was before the setting.
+            assert_eq!(
+                body(None),
+                format!(
+                    r#"{{"model":"llama3.1:8b","messages":[{{"role":"user","content":"Hello"}}],"stream":{stream},"options":{{"num_predict":100}}}}"#
+                )
+            );
+            let set: serde_json::Value = serde_json::from_str(&body(Some(40_960))).unwrap();
+            assert_eq!(
+                set["options"],
+                serde_json::json!({"num_predict": 100, "num_ctx": 40_960})
+            );
+        }
     }
 
     #[test]

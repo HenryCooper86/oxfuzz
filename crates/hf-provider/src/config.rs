@@ -63,6 +63,21 @@ pub struct ProviderPoolConfig {
     /// `None` means no global limit (only per-provider limits apply).
     #[serde(default)]
     pub max_global_concurrency: Option<usize>,
+
+    /// Longest time, in seconds, that a request not pinned to a provider may
+    /// queue for a free slot when every provider able to serve it is at its
+    /// `max_concurrency`. After that it fails with an error saying the
+    /// providers were busy.
+    ///
+    /// It does not limit a pinned request waiting for its provider, or any
+    /// request waiting for `max_global_concurrency`.
+    ///
+    /// The default of 120 lets a request outlast an ordinary completion ahead
+    /// of it, while a call that hangs (provider calls have no overall time
+    /// limit) still cannot hold up the queue without an error. Raise it for a
+    /// slow local server; `0` means do not wait.
+    #[serde(default = "default_max_queue_wait_secs")]
+    pub max_queue_wait_secs: u64,
 }
 
 /// Configuration for a single LLM provider.
@@ -107,6 +122,17 @@ pub struct ProviderConfig {
     /// Context window size in tokens.
     #[serde(default = "default_context_window")]
     pub context_window: usize,
+
+    /// Context size, in tokens, that an Ollama server is asked to allocate
+    /// (`options.num_ctx`), for provider types `ollama` and `ollama-cloud`.
+    ///
+    /// `None` sends nothing and the server keeps its own default, which is
+    /// often far below `context_window`; it then truncates longer prompts
+    /// without reporting it. `context_window` is deliberately not sent in its
+    /// place: its default of 128000 would make a local server allocate memory
+    /// for a context nobody asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_ctx: Option<u32>,
 
     /// Cost per 1000 input tokens.
     #[serde(default)]
@@ -448,6 +474,10 @@ fn default_health_check_interval_secs() -> u64 {
     60
 }
 
+fn default_max_queue_wait_secs() -> u64 {
+    120
+}
+
 fn default_max_concurrency() -> usize {
     5
 }
@@ -468,6 +498,7 @@ impl Default for ProviderPoolConfig {
             health_check_interval_secs: default_health_check_interval_secs(),
             selection_strategy: SelectionStrategy::default(),
             max_global_concurrency: None,
+            max_queue_wait_secs: default_max_queue_wait_secs(),
         }
     }
 }
@@ -560,6 +591,7 @@ impl ProviderPoolConfig {
                     ),
                 });
             }
+            p.validate_num_ctx()?;
             if p.provider_type == "azure" && p.base_url.is_none() && p.azure_resource_name.is_none()
             {
                 return Err(ProviderPoolError::Config {
@@ -706,6 +738,35 @@ impl ProviderPoolConfig {
 }
 
 impl ProviderConfig {
+    /// Reject a `num_ctx` that the adapter would not send, or that is smaller
+    /// than the prompts `context_window` allows.
+    fn validate_num_ctx(&self) -> Result<(), ProviderPoolError> {
+        let Some(num_ctx) = self.num_ctx else {
+            return Ok(());
+        };
+        let problem = if !matches!(self.provider_type.as_str(), "ollama" | "ollama-cloud") {
+            format!(
+                "num_ctx applies only to provider types ollama and ollama-cloud; \
+                 '{}' would ignore it",
+                self.provider_type
+            )
+        } else if num_ctx == 0 {
+            "num_ctx must be at least 1".to_owned()
+        } else if usize::try_from(num_ctx).is_ok_and(|held| self.context_window > held) {
+            format!(
+                "context_window {} is larger than num_ctx {num_ctx}: the prompt budget \
+                 exceeds what the server is told to hold, so it would truncate long \
+                 prompts; lower context_window or raise num_ctx",
+                self.context_window
+            )
+        } else {
+            return Ok(());
+        };
+        Err(ProviderPoolError::Config {
+            message: format!("provider '{}' {problem}", self.id),
+        })
+    }
+
     /// Resolve the API key.
     ///
     /// Priority: `api_key` (direct) > `api_key_env` (environment variable).
@@ -926,6 +987,47 @@ mod tests {
         );
     }
 
+    /// `num_ctx` reaches only the native Ollama API, so an entry that could
+    /// not honor it is refused instead of being ignored.
+    #[test]
+    fn num_ctx_is_validated_against_the_provider_type_and_the_prompt_budget() {
+        let check = |provider_type: &str, settings: &str| {
+            let raw = format!(
+                "[[providers]]\nid = \"local\"\nprovider_type = \"{provider_type}\"\n\
+                 model = \"m\"\n{settings}\n"
+            );
+            toml::from_str::<ProviderPoolConfig>(&raw)
+                .expect("parse")
+                .validate()
+                .map_err(|error| error.to_string())
+        };
+
+        for accepted in [
+            "context_window = 32768",
+            "context_window = 32768\nnum_ctx = 32768",
+            "context_window = 8192\nnum_ctx = 32768",
+        ] {
+            assert_eq!(check("ollama", accepted), Ok(()), "{accepted}");
+            assert_eq!(check("ollama-cloud", accepted), Ok(()), "{accepted}");
+        }
+
+        let zero = check("ollama", "context_window = 1\nnum_ctx = 0").unwrap_err();
+        assert!(zero.contains("num_ctx must be at least 1"), "{zero}");
+
+        let over = check("ollama", "context_window = 32769\nnum_ctx = 32768").unwrap_err();
+        assert!(over.contains("'local'"), "{over}");
+        assert!(over.contains("prompt budget"), "{over}");
+        assert!(over.contains("32769") && over.contains("32768"), "{over}");
+        // The default window is larger than a typical local context.
+        assert!(check("ollama", "num_ctx = 32768").is_err());
+
+        for other in ["openai", "openai-compat", "anthropic"] {
+            let ignored = check(other, "context_window = 1\nnum_ctx = 32768").unwrap_err();
+            assert!(ignored.contains("num_ctx"), "{ignored}");
+            assert!(ignored.contains(other), "{ignored}");
+        }
+    }
+
     #[test]
     fn test_config_deserialize_from_toml() {
         let toml_str = r#"
@@ -953,6 +1055,9 @@ mod tests {
         assert_eq!(config.providers[0].tags, vec!["reasoning", "general"]);
         assert_eq!(config.providers[1].model, "claude-3-opus");
         assert_eq!(config.default_freeze_duration_secs, 60);
+        assert_eq!(config.max_queue_wait_secs, 120, "default");
+        let set: ProviderPoolConfig = toml::from_str("max_queue_wait_secs = 900").unwrap();
+        assert_eq!(set.max_queue_wait_secs, 900);
     }
 
     #[test]
@@ -973,6 +1078,7 @@ mod tests {
                     capabilities: vec![],
                     max_concurrency: 5,
                     context_window: 128_000,
+                    num_ctx: None,
                     cost_per_1k_input: 0.0,
                     cost_per_1k_output: 0.0,
                     api_key: None,
@@ -1000,6 +1106,7 @@ mod tests {
                     capabilities: vec![],
                     max_concurrency: 5,
                     context_window: 200_000,
+                    num_ctx: None,
                     cost_per_1k_input: 0.0,
                     cost_per_1k_output: 0.0,
                     api_key: None,
@@ -1205,6 +1312,7 @@ mod tests {
             capabilities: vec![],
             max_concurrency: 5,
             context_window: 128_000,
+            num_ctx: None,
             cost_per_1k_input: 0.0,
             cost_per_1k_output: 0.0,
             api_key: None,
@@ -1248,6 +1356,7 @@ mod tests {
             capabilities: vec![],
             max_concurrency: 5,
             context_window: 128_000,
+            num_ctx: None,
             cost_per_1k_input: 0.0,
             cost_per_1k_output: 0.0,
             api_key: Some("sk-direct-key".into()),
@@ -1646,6 +1755,7 @@ mod tests {
             capabilities: vec![],
             max_concurrency: 5,
             context_window: 128_000,
+            num_ctx: None,
             cost_per_1k_input: 0.0,
             cost_per_1k_output: 0.0,
             api_key: None,

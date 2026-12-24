@@ -21,6 +21,11 @@ way, and the report says so.
 - The harness: the active promoted harness source, language, build command and
   sanitizer for the target and engine. Bisection never drafts, repairs or
   promotes a harness, and never changes the target workspace.
+  The harness, the crash input and the list of units the promoted build
+  linked are read under one hold of the target's revision lease, so they
+  belong to one state of the workspace. The lease is released before the
+  first revision is built: the builds work in a root of their own, and a
+  campaign of the target does not wait for a whole bisection.
 - The revisions: `good` and `bad`, validated against a conservative grammar
   (hex ids, branch and tag names, `~N` and `^N` suffixes; no leading `-`, no
   `..`, no whitespace or shell metacharacters) before they reach `git`.

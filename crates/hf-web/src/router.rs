@@ -4980,6 +4980,16 @@ struct ScheduleCreateRequest {
     /// Budget: stop after this much cumulative fuzz time (seconds).
     #[serde(default)]
     max_total_secs: Option<u64>,
+    /// Event triggers only; validated by the service.
+    #[serde(default)]
+    debounce_secs: Option<u64>,
+    #[serde(default)]
+    filter_field: Option<String>,
+    #[serde(default)]
+    filter_pattern: Option<String>,
+    /// Any trigger; absent or 0 = unlimited.
+    #[serde(default)]
+    max_executions_per_hour: Option<u32>,
 }
 
 fn default_campaign_lang() -> String {
@@ -5008,8 +5018,14 @@ async fn schedule_create(
         max_total_secs: req.max_total_secs,
         schedule_id: String::new(),
     };
+    let options = hf_service::scheduler::ScheduleOptions {
+        debounce_secs: req.debounce_secs,
+        filter_field: req.filter_field,
+        filter_pattern: req.filter_pattern,
+        max_executions_per_hour: req.max_executions_per_hour,
+    };
     scheduler
-        .try_create(&req.name, &params, trigger)
+        .try_create_with_options(&req.name, &params, trigger, &options)
         .await
         .map_err(scheduler_api_error)?;
     let views = scheduler
@@ -5750,8 +5766,19 @@ async fn automotive_execute_replay(
     Json(request): Json<AutomotiveExecuteReplayRequest>,
 ) -> ApiResult<hf_service::automotive::AutomotiveOperationOutcome> {
     let project_root = approved_project(&state, &request.project_root)?;
-    state
-        .container
+    // A replay on a private virtual bus is the operator's decision, as a scan
+    // and a monitor of one are. Every other mode keeps the server's own
+    // gate: a request never approves a transmission on a physical bench,
+    // which also needs keyed single-use evidence.
+    let container = if matches!(
+        request.mode,
+        hf_service::automotive::ModeConfig::VirtualCan { .. }
+    ) {
+        workflow_container(&state, ExplicitAction::AutomotiveVirtualCan)
+    } else {
+        state.container.clone()
+    };
+    container
         .execute_automotive(hf_service::automotive::AutomotiveOperationRequest {
             project_root,
             command: hf_service::automotive::AutomotiveCommand::ExecuteReplay {
@@ -5781,11 +5808,26 @@ struct AutomotiveApprovalMintRouteRequest {
 /// Mint keyed physical-bench approval evidence for one exact replay scope
 /// (the operator flow). The returned evidence feeds `/automotive/replay` as
 /// its `approval` field; replay verification is unchanged.
+///
+/// Refused on a server without a bearer token, as answering an approval
+/// prompt is: such a server cannot tell the operator from any other local
+/// process, and this evidence is an operator's approval.
 #[cfg(feature = "automotive-scapy")]
 async fn automotive_mint_approval(
     State(state): State<AppState>,
     Json(request): Json<AutomotiveApprovalMintRouteRequest>,
 ) -> ApiResult<hf_service::automotive::AutomotiveApprovalEvidence> {
+    if !interactive_approval_enabled(&state) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "physical-bench approval evidence is made only on a server with \
+                        HF_WEB_TOKEN set; an open-access server cannot tell the operator from \
+                        another local process"
+                    .to_owned(),
+            }),
+        ));
+    }
     state
         .container
         .mint_automotive_physical_bench_approval(

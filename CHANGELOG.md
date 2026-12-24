@@ -12,11 +12,79 @@ retain only the current release; older entries remain here as the record.
 
 ### Added
 
+- A schedule can be created with three settings the scheduler already
+  honoured but nothing could set: a debounce for an event trigger (at most
+  one day), an event filter (a field below `payload.` and a glob pattern),
+  and a limit on runs per hour. They are on `POST /schedules`, the desktop
+  form, and `oxfuzz schedule create` (`--debounce-secs`, `--filter-field`,
+  `--filter-pattern`, `--max-executions-per-hour`), and are shown with the
+  schedule. A filter that could never match, a malformed pattern, and a
+  debounce or filter on a cron or interval trigger are refused.
+- An Ollama provider entry can set `num_ctx`, the context size the server
+  loads the model with. It is sent with every request; without it Ollama
+  keeps its own small default and cuts a long prompt without saying so.
+  `context_window` only budgets prompts and is not sent in its place. Set
+  both: an entry whose `num_ctx` is smaller than its `context_window` is
+  refused. Settings shows the field on Ollama entries.
 - A Go project's own fuzz tests (`func FuzzXxx(f *testing.F)`) are listed as
   targets and run as written, with their seeds and checks, when the fuzz
   callback takes one `[]byte` or `string`.
 
 ### Changed
+
+- The campaign trust report rules on three gates it used to leave
+  "unavailable": whether the fuzzer had starting inputs (counted from the
+  run's sealed input manifest, which is verified first; empty files do not
+  count), whether coverage was measured, and whether target code was reached
+  (both from the function coverage the run itself retained, C and C++ only).
+  A finished campaign that was always "Unqualified" can now be "Qualified" or
+  "Trusted"; a gate that still cannot be ruled on says why. A run without
+  crashes still cannot be "Trusted". Opening the report hashes the run's
+  retained inputs again, which takes time for a large corpus.
+- A request to a model provider waits when every matching provider is at its
+  `max_concurrency`, and takes the first slot that frees. It used to fail at
+  once with "no provider available matching tags". The wait is limited by the
+  new `max_queue_wait_secs` in `providers.toml` (default 120, `0` for the old
+  behaviour); after it the error names the busy providers and the setting. A
+  request pinned to one provider and the wait for `max_global_concurrency`
+  have no limit, as before.
+- The dashboard asks before unsaved report edits are dropped: when another
+  report, a blank one or a generated one would replace them, and when the
+  dashboard or the open project is left. The browser asks before the page is
+  closed or reloaded. Deleting a report no longer replaces a different report
+  that is open in the editor.
+
+- A crash scan, a fix verification and a bisection no longer work on a target
+  while a build or a campaign of that target is running: they wait for it,
+  and go on when it has finished. The wait does not use up the time a scan or
+  a triage pass is allowed, and a waiting scan can be stopped. When another
+  oxfuzz process holds the target, the operation is refused with a message
+  that says so; a fix verification that is already started and a campaign's
+  own triage wait for the other process instead.
+
+- On a web server with a token, filing a binary finding and replaying on a
+  private virtual CAN bus are the operator's decision for that one request,
+  as the matching desktop buttons, `/issues/file` and the virtual CAN scan
+  already were. They used to be refused unless the whole server ran with
+  `HF_AUTO_APPROVE`. A physical-bench replay is unchanged: it still needs the
+  server's own gate and keyed single-use evidence.
+- `POST /automotive/approval/mint` is refused with `403` on a web server
+  without a token, and every mint of physical-bench approval evidence is
+  written to the policy audit trail.
+
+- A fuzz harness the project ships, used unchanged, is no longer advised to
+  add `__AFL_FUZZ_INIT()` when it owns an `__AFL_LOOP` loop that reads its
+  input its own way, and the note about its file-scope state says what that
+  means for reproducing a finding instead of asking for a rewrite.
+
+- A network capture for the automotive section may be as large as
+  `automotive.limits.max_input_bytes`. It used to be held to
+  `max_payload_bytes` (1 MiB by default), which is the budget for what a
+  replay or a scan may send and says nothing about a recording. The capture
+  is hashed and staged in pieces and is refused if the staged copy differs.
+  A capture with more packets than `max_packets` is still refused. The Scapy
+  sidecar image has to be rebuilt (`./scripts/build-scapy-sidecar.sh`): an
+  image built earlier refuses a capture over `max_payload_bytes`.
 
 - The guardrails layer no longer carries its deny guards, advisors and
   callback gate. Nothing installed them, so every action was already decided
@@ -70,6 +138,10 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- A fix for a finding of a target that was selected with its file
+  (`parser.c::parse`) is verified. Verification looked for the run in the
+  workspace named after the symbol alone and ended inconclusive before it
+  had replayed anything.
 - A Java harness is compiled with annotation processing off. The project's
   vendored jars are on the class path, and `javac` loads and runs an
   annotation processor a jar names: project code ran during the build,

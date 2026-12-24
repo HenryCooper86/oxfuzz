@@ -1606,6 +1606,10 @@ pub async fn schedule_create(
     trigger_value: String,
     max_runs: Option<u32>,
     max_total_secs: Option<u64>,
+    debounce_secs: Option<u64>,
+    filter_field: Option<String>,
+    filter_pattern: Option<String>,
+    max_executions_per_hour: Option<u32>,
 ) -> Result<Vec<hf_service::scheduler::CampaignView>, String> {
     let trigger = hf_service::scheduler::parse_trigger(&trigger_kind, &trigger_value)?;
     let params = hf_service::scheduler::CampaignParams {
@@ -1618,9 +1622,15 @@ pub async fn schedule_create(
         max_total_secs,
         schedule_id: String::new(),
     };
+    let options = hf_service::scheduler::ScheduleOptions {
+        debounce_secs,
+        filter_field,
+        filter_pattern,
+        max_executions_per_hour,
+    };
     state
         .scheduler
-        .try_create(&name, &params, trigger)
+        .try_create_with_options(&name, &params, trigger, &options)
         .await
         .map_err(|error| error.to_string())?;
     state

@@ -3260,6 +3260,9 @@ fn render_provider(body: &mut String, provider: &ProviderConfig) {
     }
     let _ = writeln!(body, "max_concurrency = {}", provider.max_concurrency);
     let _ = writeln!(body, "context_window = {}", provider.context_window);
+    if let Some(value) = provider.num_ctx {
+        let _ = writeln!(body, "num_ctx = {value}");
+    }
     if provider.cost_per_1k_input > 0.0 {
         let _ = writeln!(body, "cost_per_1k_input = {}", provider.cost_per_1k_input);
     }
@@ -5802,6 +5805,22 @@ default_duration_secs = 22
             .is_err()
         );
     }
+    #[test]
+    fn provider_edits_keep_the_ollama_context_size() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = "[[providers]]\nid = \"local\"\nprovider_type = \"ollama\"\n\
+                      model = \"before\"\ncontext_window = 32768\nnum_ctx = 40960\n";
+        std::fs::write(directory.path().join("providers.toml"), source).unwrap();
+        let mut providers = parse_provider_config(source).unwrap();
+        providers[0].model = "after".to_owned();
+
+        set_providers_at(directory.path(), &providers).unwrap();
+
+        let saved = std::fs::read_to_string(directory.path().join("providers.toml")).unwrap();
+        assert!(saved.contains("model = \"after\""), "{saved}");
+        assert!(saved.contains("num_ctx = 40960"), "{saved}");
+    }
+
     #[test]
     fn provider_edits_preserve_pool_tables_after_provider_entries() {
         for header in ["[[providers]]", "[[ providers ]]"] {

@@ -31,6 +31,7 @@ import { useToast } from "../components/ui/toastContext";
 import { useConfirm } from "../providers/confirm";
 import { getTransport, onDataChanged, emitDataChanged, useDefectDojo, usesHttpBackend } from "../lib";
 import { useLeaveGuard } from "../hooks/useLeaveGuard";
+import { useUnsavedWork } from "../providers/unsavedWork";
 import {
   dashboardActionDestination,
   isDashboardActionInteractive,
@@ -175,8 +176,18 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
   const savePending = useRef(false);
   const [savingReport, setSavingReport] = useState(false);
   const [composingReport, setComposingReport] = useState(false);
+  // Text in the editor that no saved report holds. It lives only in this
+  // view: another report, a blank one, a generated one, another view or
+  // another project would replace it, so each of them asks first.
+  const unsaved = editorHoldsUnsavedText(editor);
+  useUnsavedWork(unsaved);
+  // The editor as it is now, for a decision taken after a request returns.
+  const latestEditor = useRef(editor);
+  useEffect(() => {
+    latestEditor.current = editor;
+  }, [editor]);
   // A report being written exists only in this request until it reaches the editor.
-  useLeaveGuard(composingReport);
+  useLeaveGuard(composingReport || unsaved);
   const [system, setSystem] = useState<SystemStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
@@ -271,7 +282,7 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
     setDashboard(nextDashboard);
     setSystem(nextSystem);
     if (!editor.content && nextReports.length > 0) {
-      selectReport(nextReports[0]);
+      showReport(nextReports[0]);
     }
     setLoading(false);
   }, [activeProject, editor.content, loadDashboard, reloadReports]);
@@ -323,14 +334,32 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
     // here adds no run of this effect.
   }, [activeProject, loadDashboard, reloadReports, target, t]);
 
-  function selectReport(report: ReportDraft) {
+  function showReport(report: ReportDraft) {
     editorSession.current += 1;
     setEditor(editorFromReport(report));
     setNotice(null);
     setError(null);
   }
 
-  function startBlankReport() {
+  /** True when the editor holds nothing unsaved, or the user drops it. */
+  async function mayReplaceEditor(): Promise<boolean> {
+    return !editorHoldsUnsavedText(latestEditor.current) || confirm({
+      title: t("unsaved.discardTitle"),
+      message: t("unsaved.discardMessage"),
+      danger: true,
+      confirmLabel: t("unsaved.discardConfirm"),
+    });
+  }
+
+  /** Open a saved report at the user's request; false when they kept their edits. */
+  async function selectReport(report: ReportDraft): Promise<boolean> {
+    if (!(await mayReplaceEditor())) return false;
+    showReport(report);
+    return true;
+  }
+
+  async function startBlankReport() {
+    if (!(await mayReplaceEditor())) return;
     editorSession.current += 1;
     setEditor(emptyEditor(activeProject, target, t));
     setNotice(null);
@@ -346,6 +375,8 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
       setTab("reports");
       return;
     }
+    if (!(await mayReplaceEditor())) return;
+    const asked = latestEditor.current;
     setComposingReport(true);
     try {
       const content = await getTransport().invoke<string>("generate_report", {
@@ -353,6 +384,9 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
         target,
         language: locale,
       });
+      // The editor stays usable while the report is written. Text typed in
+      // the meantime was not there when the question above was asked.
+      if (latestEditor.current !== asked && !(await mayReplaceEditor())) return;
       editorSession.current += 1;
       setEditor({
         id: null,
@@ -421,8 +455,13 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
       // The list is of the project the delete was asked in; after a switch
       // the open project has loaded its own report.
       if (openProject.current !== asked) return;
-      editorSession.current += 1;
-      setEditor(next[0] ? editorFromReport(next[0]) : emptyEditor(activeProject, target, t));
+      // Only the deleted report leaves the editor: another one open there,
+      // with or without unsaved edits, stays.
+      setEditor((current) => {
+        if (current.id !== report.id) return current;
+        editorSession.current += 1;
+        return next[0] ? editorFromReport(next[0]) : emptyEditor(activeProject, target, t);
+      });
       setNotice(t("dashboard.reportDeleted"));
     } catch (e) {
       setError(t("dashboard.deleteFailed", { error: String(e) }));
@@ -561,8 +600,8 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
               editor={editor}
               saving={savingReport}
               onEditor={setEditor}
-              onSelect={selectReport}
-              onBlank={startBlankReport}
+              onSelect={(report) => void selectReport(report)}
+              onBlank={() => void startBlankReport()}
               onGenerate={() => void generateActiveReport()}
               onSave={() => void saveDraft()}
               onDelete={(report) => void deleteDraft(report)}
@@ -581,8 +620,9 @@ export function DashboardView({ onNavigate }: { onNavigate?: (view: ViewType) =>
               crashes={dashboard.crash_reviews}
               harnesses={dashboard.harness_reviews}
               onOpenReport={(r) => {
-                selectReport(r);
-                setTab("reports");
+                void selectReport(r).then((opened) => {
+                  if (opened) setTab("reports");
+                });
               }}
               onOpenHarnesses={() => onNavigate?.("harness")}
               onOpenCrash={openCrash}
@@ -1495,6 +1535,11 @@ function editorFromReport(report: ReportDraft): ReportEditorState {
     content: report.content,
   };
   return { ...fields, id: report.id, projectEdited: false, opened: fields };
+}
+
+/** Whether the editor holds text that no saved report holds. */
+function editorHoldsUnsavedText(editor: ReportEditorState): boolean {
+  return editor.content !== "" && !editorIsAsOpened(editor);
 }
 
 function editorIsAsOpened(editor: ReportEditorState): boolean {

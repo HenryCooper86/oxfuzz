@@ -406,6 +406,18 @@ impl ServiceContainer {
         // whole-root cleanup must not delete that tree mid-verification.
         let _workspace_operation = self.acquire_workspace_operation().await?;
         let context = load_verification_context(&store, operation_id).await?;
+        // And the target's revision, for as long: every stage checks the
+        // directories it then writes into, and a harness build of the target
+        // has the same workspace mounted writable. Holding what a build
+        // holds keeps one from putting a link in between the look and the
+        // write. A campaign of the target holds it too, so a verification
+        // started meanwhile waits for the campaign, in this process or in
+        // another: the operation is already claimed and cannot be started a
+        // second time, so being refused here would spend the approval on
+        // nothing.
+        let _target_revision = self
+            .wait_for_target_revision(&context.project_root, &context.target_selector)
+            .await?;
 
         // Pre-flight: stage the patched build tree and revalidate every
         // immutable binding digest. Any mismatch fails closed before a single
@@ -1033,6 +1045,9 @@ struct VerificationContext {
     original_binary: PathBuf,
     reproducer: PathBuf,
     corpus_dir: PathBuf,
+    /// The name of the workspace the run lives in: the target's symbol, or
+    /// its file and symbol for a target that was selected with its file.
+    target_selector: String,
     /// The target's workspace, which holds the operation's artifacts.
     target_workspace: PathBuf,
     build_dir: PathBuf,
@@ -1110,8 +1125,26 @@ async fn load_verification_context(
             ))
         })?;
 
+    // The record names its target by the symbol alone. The run of a target
+    // selected with its file lives in the workspace named after both, so the
+    // workspace is found the way the draft found the reproducer: from what
+    // the run retained.
+    let target = store
+        .list_targets(&run.project_root)
+        .await
+        .map_err(|error| ClassifiedError::Storage(error.to_string()))?
+        .into_iter()
+        .find(|candidate| candidate.id == harness.target_id)
+        .ok_or_else(|| {
+            ClassifiedError::Validation(format!(
+                "target {} referenced by harness was not found",
+                harness.target_id
+            ))
+        })?;
+    let target_selector =
+        crate::container::project_identity::retained_run_target_selector(&run, &target)?;
     let project_root = PathBuf::from(&record.project_root);
-    let target_workspace = crate::container::workspace_dir(&project_root, &record.target);
+    let target_workspace = crate::container::workspace_dir(&project_root, &target_selector);
     let run_root = target_workspace
         .join("runs")
         .join(record.run_id.to_string());
@@ -1127,6 +1160,7 @@ async fn load_verification_context(
         reproducer: crash.input_path,
         corpus_dir: run_root.join("corpus"),
         build_dir: artifact_root.join("build"),
+        target_selector,
         target_workspace,
         follow_up_dir: artifact_root.join("follow_up"),
         run_root,

@@ -40,8 +40,9 @@ gets its answer immediately.
 
 Explicit workflow routes carry scoped approval on a token-authenticated server.
 A request to a route that selects one gated operation (harness smoke test,
-harness approval, fuzz run or replay start, engine-backed corpus operations,
-triage and crash scan, issue filing, DefectDojo publication, project build,
+harness approval, fuzz run or replay start, engine-backed corpus operations
+including concolic enrichment, triage and crash scan, issue filing for a
+source or a binary finding, DefectDojo publication, project build,
 change-comparison publication, remediation verification, work-order
 qualification and promotion) is the operator's decision for that operation,
 exactly as the corresponding desktop click is. The route runs on a clone of the
@@ -50,8 +51,15 @@ container whose gate approves only that `Action`
 inherits it, a hard policy denial (`deny_at`) still applies, and the decision
 is recorded in the policy audit trail. This grants the token holder nothing
 new: the same principal already answers every chat approval prompt. An
-open-access server keeps the environment gate for these routes, and automotive
-routes keep it on every web server.
+open-access server keeps the environment gate for these routes.
+
+Automotive routes follow the same rule for a private virtual bus only: a
+virtual CAN scan, live monitor or replay is the operator's decision for that
+one operation. A physical-bench replay keeps the environment gate on every
+web server and also needs keyed single-use approval evidence, so a request
+alone never sends a frame to hardware. `POST /automotive/approval/mint`, which
+makes that evidence, is refused with `403` on an open-access server and writes
+each mint to the policy audit trail.
 
 Browser cross-origin access is denied except for exact origins in
 `HF_WEB_CORS_ORIGINS`. The default allowlist contains only the standard local

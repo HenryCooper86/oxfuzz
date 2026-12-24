@@ -300,7 +300,7 @@ def _analyze_capture(
         path,
         {
             "max_events": limits["max_events"],
-            "max_payload_bytes": limits["max_payload_bytes"],
+            "max_file_bytes": capture["size_bytes"],
         },
         decoder=decoder,
     )

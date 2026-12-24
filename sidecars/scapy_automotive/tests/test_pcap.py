@@ -4,7 +4,10 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from oxfuzz_scapy_automotive.artifacts import FilesystemArtifactStore
+from oxfuzz_scapy_automotive.contract import process_request
 from oxfuzz_scapy_automotive.errors import SidecarError
+from oxfuzz_scapy_automotive.hashing import sha256_bytes
 from oxfuzz_scapy_automotive.pcap import ScapyPcapDecoder, decode_pcap
 
 
@@ -31,7 +34,7 @@ class PcapTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "capture.pcap"
             path.write_bytes(b"fixture-pcap")
-            limits = {"max_events": 5, "max_payload_bytes": 1_024}
+            limits = {"max_events": 5, "max_file_bytes": 1_024}
 
             first = decode_pcap(path, limits, decoder=decoder)
             second = decode_pcap(path, limits, decoder=decoder)
@@ -47,7 +50,7 @@ class PcapTests(unittest.TestCase):
             path = Path(directory) / "large.pcap"
             path.write_bytes(b"12345")
             with self.assertRaises(SidecarError):
-                decode_pcap(path, {"max_events": 1, "max_payload_bytes": 4}, decoder=FakeDecoder())
+                decode_pcap(path, {"max_events": 1, "max_file_bytes": 4}, decoder=FakeDecoder())
 
         class TooManyDecoder:
             def decode(self, path: Path, max_events: int) -> list[dict[str, Any]]:
@@ -59,7 +62,7 @@ class PcapTests(unittest.TestCase):
             with self.assertRaises(SidecarError):
                 decode_pcap(
                     path,
-                    {"max_events": 1, "max_payload_bytes": 64},
+                    {"max_events": 1, "max_file_bytes": 64},
                     decoder=TooManyDecoder(),
                 )
 
@@ -87,7 +90,7 @@ class PcapTests(unittest.TestCase):
 
             result = decode_pcap(
                 path,
-                {"max_events": 2, "max_payload_bytes": 64 * 1_024},
+                {"max_events": 2, "max_file_bytes": 64 * 1_024},
                 decoder=ScapyPcapDecoder(),
             )
 
@@ -106,11 +109,68 @@ class PcapTests(unittest.TestCase):
             with self.assertRaises(SidecarError) as caught:
                 decode_pcap(
                     path,
-                    {"max_events": 2, "max_payload_bytes": 64 * 1_024},
+                    {"max_events": 2, "max_file_bytes": 64 * 1_024},
                     decoder=ScapyPcapDecoder(),
                 )
         self.assertEqual(caught.exception.code, "pcap_decode_error")
         self.assertIn("PCAP", caught.exception.message)
+
+
+class CaptureSizeTests(unittest.TestCase):
+    """A capture file is bounded by its declared size, not the payload budget."""
+
+    PAYLOAD_BUDGET = 1_024
+
+    def analyze(self, **declared: Any) -> dict[str, Any]:
+        data = b"\xa5" * (200 * 1_024)
+        reference = {
+            "artifact_id": "capture.pcap",
+            "sha256": sha256_bytes(data),
+            "media_type": "application/vnd.tcpdump.pcap",
+            "size_bytes": len(data),
+        }
+        reference.update(declared)
+        with tempfile.TemporaryDirectory() as directory:
+            inputs = Path(directory) / "inputs"
+            outputs = Path(directory) / "outputs"
+            inputs.mkdir()
+            outputs.mkdir()
+            (inputs / "capture.pcap").write_bytes(data)
+            return process_request(
+                {
+                    "schema_version": 1,
+                    "request_id": "analysis-1",
+                    "operation": "analyze_capture",
+                    "payload": {
+                        "protocol": "uds",
+                        "capture": reference,
+                        "limits": {
+                            "max_events": 5,
+                            "max_payload_bytes": self.PAYLOAD_BUDGET,
+                            "max_duration_ms": 10_000,
+                            "max_rate_per_second": 20,
+                        },
+                    },
+                },
+                artifact_store=FilesystemArtifactStore(inputs, outputs),
+                decoder=FakeDecoder(),
+            )
+
+    def test_a_capture_larger_than_the_payload_budget_is_analysed(self) -> None:
+        response = self.analyze()
+        self.assertTrue(response["ok"], response)
+        self.assertEqual(response["result"]["data"]["event_count"], 1)
+
+    def test_a_capture_that_differs_from_its_declaration_is_refused(self) -> None:
+        for declared, field in (
+            ({"size_bytes": 200 * 1_024 - 1}, "artifact.size_bytes"),
+            ({"size_bytes": 200 * 1_024 + 1}, "artifact.size_bytes"),
+            ({"sha256": "0" * 64}, "artifact.sha256"),
+        ):
+            with self.subTest(declared=declared):
+                response = self.analyze(**declared)
+                self.assertFalse(response["ok"], response)
+                self.assertEqual(response["error"]["field"], field, response)
 
 
 if __name__ == "__main__":

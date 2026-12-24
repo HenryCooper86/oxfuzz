@@ -253,9 +253,26 @@ emit_event` -> `EventBridge` -> the normal trigger queue, so event fires get
 `last_fire`, history, and policy enforcement exactly like cron fires. Errors
 before a run becomes durable are rejections and emit nothing. An optional
 payload `filter` (glob on a payload field, e.g. `payload.target` = `parse_*`)
-and `debounce_secs` narrow and collapse fires. Creation goes through
+and `debounce_secs` narrow and collapse fires. The trigger itself comes from
 `parse_trigger("event", "<type>")`; unknown event types are rejected so a typo
 can never arm a schedule that can never fire.
+
+## Optional schedule settings
+
+`CampaignScheduler::try_create_with_options` takes `ScheduleOptions` alongside
+the trigger; every surface forwards its fields unchanged.
+
+| setting | applies to | validation at creation |
+|---------|------------|------------------------|
+| `debounce_secs` | event triggers | at most `MAX_EVENT_DEBOUNCE_SECS` (86400) |
+| `filter_field` | event triggers | given with `filter_pattern`; a dot path below `payload` |
+| `filter_pattern` | event triggers | given with `filter_field`; compiles with the same glob builder that matching uses |
+| `max_executions_per_hour` | every trigger | absent or 0 means unlimited |
+
+Debounce or a filter on any other trigger is a validation error rather than
+being ignored. A filter that could never match is an error too, because at run
+time it would only look like a schedule that never fires. Schedules already in
+`schedules.json` load unchanged. `CampaignView` returns the stored values.
 
 ## Layering (ENGINEERING_PROTOCOL.md 2.9 -- all logic in hf-service)
 
@@ -264,10 +281,10 @@ can never arm a schedule that can never fire.
 | State + gate | `hf-service/src/campaign_state.rs` |
 | Campaign logic | `hf-service/src/scheduler.rs` (`CampaignParams`, dispatcher, `CampaignScheduler`) |
 | Target set | `container.rs::schedulable_targets` (`SchedulableTarget` gains `fit_score`) |
-| CLI | `hf-cli`: `schedule create --target ""` (empty = portfolio), `--max-runs`, `--max-total-secs` |
-| Web | `hf-web`: `POST /schedule` (target optional + budget), `GET/POST /schedule/concurrency`, `GET /schedule/concurrency/limits` |
-| Tauri | `commands.rs`: `schedule_create` (target `Option`, budget), `schedule_concurrency_get/set/limits`; notifier bound in `lib.rs` setup |
-| GUI | Automation view: folder picker, scope toggle (all/single), budget inputs, editable active-campaign cap plus read-only dispatch/effective limits, per-campaign progress; `campaign:crash` toaster in `App.tsx` |
+| CLI | `hf-cli`: `schedule create --target ""` (empty = portfolio), `--max-runs`, `--max-total-secs`, `--debounce-secs`, `--filter-field`, `--filter-pattern`, `--max-executions-per-hour` |
+| Web | `hf-web`: `POST /schedule` (target optional + budget + optional schedule settings), `GET/POST /schedule/concurrency`, `GET /schedule/concurrency/limits` |
+| Tauri | `commands.rs`: `schedule_create` (target `Option`, budget, optional schedule settings), `schedule_concurrency_get/set/limits`; notifier bound in `lib.rs` setup |
+| GUI | Automation view: folder picker, scope toggle (all/single), budget inputs, hourly limit, event debounce and filter, editable active-campaign cap plus read-only dispatch/effective limits, per-campaign progress; `campaign:crash` toaster in `App.tsx` |
 
 ## Non-goals
 

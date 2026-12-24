@@ -1,15 +1,40 @@
 //! Provider pool implementation — the main `ProviderPool` trait impl.
+//!
+//! # Queueing for a busy provider
+//!
+//! A request holds one slot of its provider (`max_concurrency`) and, if
+//! `max_global_concurrency` is set, one pool-wide slot, until it completes or
+//! its stream ends. When every matching provider is full, a normal or critical
+//! request queues on all of them and uses the first slot that frees; a pinned
+//! request queues on its provider only. An idle request is refused.
+//!
+//! - Each provider's queue is served in arrival order.
+//! - The provider's slot is taken before the pool-wide one, so a request queued
+//!   on a full provider does not use up the pool-wide limit.
+//! - `max_queue_wait_secs` limits the time a request that is not pinned queues
+//!   for a provider's slot, in total and failover included. After that it fails
+//!   with `ProviderError::ProvidersBusy`.
+//! - Two waits have no limit and do not count towards that one: a pinned request
+//!   waiting for its provider, and any request waiting for the pool-wide slot.
+//!   The second includes a request that finds a provider's slots held by others
+//!   waiting for the pool-wide slot rather than by running calls.
+//! - A provider that froze while the request queued is not called; the request
+//!   is routed again.
+//! - Dropping the request's future gives up its place and any slot it holds.
+//! - The provider is not called before the slots are held, so accounting that
+//!   wraps a provider, such as a model budget, reserves nothing while queueing.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::instrument;
 
 use hf_core::provider::{
     ChatRequest, ChatResponse, ChatStreamResponse, LlmProvider, ProviderError, ProviderMetadata,
-    ProviderPool, ProviderStatus, RouteRequest,
+    ProviderPool, ProviderStatus, RoutePriority, RouteRequest,
 };
 use hf_core::types::ProviderId;
 
@@ -36,6 +61,22 @@ pub struct ProviderPoolImpl {
     health_check_interval: Duration,
     /// Global concurrency semaphore (across all providers).
     global_semaphore: Option<Arc<tokio::sync::Semaphore>>,
+    /// Longest total time a request that is not pinned may queue for a
+    /// provider's slot.
+    max_queue_wait: Duration,
+}
+
+/// The slots of one in-flight request, released on drop.
+struct RequestSlot {
+    _provider: ProviderSlot,
+    _global: Option<OwnedSemaphorePermit>,
+}
+
+/// One slot of a provider, released on drop.
+struct ProviderSlot {
+    /// Held by requests that must leave the critical reserve free.
+    _normal: Option<OwnedSemaphorePermit>,
+    _any: OwnedSemaphorePermit,
 }
 
 /// An entry in the pool combining provider, freeze state, semaphore, and metrics.
@@ -43,6 +84,11 @@ struct ProviderEntry {
     provider: Arc<dyn LlmProvider>,
     freeze_manager: Arc<FreezeManager>,
     semaphore: Arc<tokio::sync::Semaphore>,
+    /// Slots open to requests of normal priority: all but the share the router
+    /// reserves for critical ones. A normal request holds one of these and one
+    /// permit of `semaphore`, so a queue of normal requests cannot take the
+    /// reserve.
+    normal_slots: Arc<tokio::sync::Semaphore>,
     max_concurrency: usize,
     default_temperature: Option<f64>,
     default_top_p: Option<f64>,
@@ -52,6 +98,46 @@ struct ProviderEntry {
     /// permit are held (via the stream wrapper) until the stream is fully
     /// consumed or dropped, then released together.
     active_requests: Arc<AtomicUsize>,
+}
+
+impl ProviderEntry {
+    /// Take a slot if one is free right now.
+    fn try_slot(&self, leave_reserve: bool) -> Option<ProviderSlot> {
+        // A closed semaphore is impossible here: nothing in the pool closes one.
+        let take = |slots: &Arc<Semaphore>| Arc::clone(slots).try_acquire_owned().ok();
+        let normal = if leave_reserve {
+            Some(take(&self.normal_slots)?)
+        } else {
+            None
+        };
+        Some(ProviderSlot {
+            _normal: normal,
+            _any: take(&self.semaphore)?,
+        })
+    }
+
+    /// Queue for a slot.
+    async fn slot(&self, leave_reserve: bool) -> Result<ProviderSlot, ProviderError> {
+        let normal = if leave_reserve {
+            Some(queue_for(&self.normal_slots).await?)
+        } else {
+            None
+        };
+        Ok(ProviderSlot {
+            _normal: normal,
+            _any: queue_for(&self.semaphore).await?,
+        })
+    }
+}
+
+/// Queue for one permit, in arrival order.
+async fn queue_for(slots: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ProviderError> {
+    Arc::clone(slots)
+        .acquire_owned()
+        .await
+        .map_err(|_| ProviderError::Other {
+            message: "provider pool semaphore closed".into(),
+        })
 }
 
 /// Delegating provider whose metadata includes operator-configured pricing.
@@ -121,11 +207,7 @@ impl Drop for ActiveRequestGuard {
 struct StreamMetricsState {
     stream: hf_core::provider::ChatStream,
     // State ownership releases permits at EOF as well as on stream drop.
-    _keepalive: (
-        ActiveRequestGuard,
-        tokio::sync::OwnedSemaphorePermit,
-        Option<tokio::sync::OwnedSemaphorePermit>,
-    ),
+    _keepalive: (ActiveRequestGuard, RequestSlot),
     freeze_manager: Arc<FreezeManager>,
     metrics: crate::metrics::SharedMetrics,
     pid: ProviderId,
@@ -166,6 +248,9 @@ impl ProviderPoolImpl {
                         config.max_freeze_duration_secs,
                     )),
                     semaphore: Arc::new(tokio::sync::Semaphore::new(max_conc)),
+                    normal_slots: Arc::new(tokio::sync::Semaphore::new(
+                        max_conc - crate::router::critical_reserve(max_conc),
+                    )),
                     max_concurrency: max_conc,
                     default_temperature,
                     default_top_p,
@@ -188,6 +273,7 @@ impl ProviderPoolImpl {
             health_checker: HealthChecker::new(Duration::from_secs(10)),
             health_check_interval: Duration::from_secs(config.health_check_interval_secs.max(1)),
             global_semaphore,
+            max_queue_wait: Duration::from_secs(config.max_queue_wait_secs),
         }
     }
 
@@ -283,7 +369,7 @@ pub fn build_providers(
 
         // Macro to reduce per-variant boilerplate.
         macro_rules! make_provider {
-            ($ty:ty, $base:expr) => {
+            ($ty:ty, $base:expr $(, $setter:ident($value:expr))?) => {
                 Arc::new(
                     <$ty>::with_headers(
                         &cfg.id,
@@ -300,7 +386,8 @@ pub fn build_providers(
                         cfg.http_protocol,
                     )?
                     .with_response_body_limits(response_body_limits)
-                    .with_response_stream_limits(response_stream_limits),
+                    .with_response_stream_limits(response_stream_limits)
+                    $(.$setter($value))?,
                 ) as Arc<dyn LlmProvider>
             };
         }
@@ -392,11 +479,13 @@ pub fn build_providers(
             )),
             "ollama" => Some(make_provider!(
                 crate::providers::ollama::OllamaProvider,
-                cfg.base_url.clone()
+                cfg.base_url.clone(),
+                with_num_ctx(cfg.num_ctx)
             )),
             "ollama-cloud" => Some(make_provider!(
                 crate::providers::ollama::OllamaProvider,
-                base_url_for_ollama_cloud()
+                base_url_for_ollama_cloud(),
+                with_num_ctx(cfg.num_ctx)
             )),
             "azure" => Some(make_azure()?),
             "deepseek" => Some(make_openai(base_url_for_deepseek())?),
@@ -533,6 +622,135 @@ fn in_call_backoff(attempt: usize, class: &error_classifier::StandardError) -> O
 }
 
 impl ProviderPoolImpl {
+    /// Choose a provider for the route and take the slots a call to it needs,
+    /// waiting for them when they are all in use. `tried` providers are left
+    /// out; `queued` adds up the time this request has spent in waits that
+    /// `max_queue_wait_secs` limits.
+    async fn admit(
+        &self,
+        route: &RouteRequest,
+        tried: &[usize],
+        queued: &mut Duration,
+    ) -> Result<(usize, RequestSlot), ProviderError> {
+        let unavailable = || ProviderError::NoProviderAvailable {
+            tags: route.required_tags.clone(),
+        };
+        let pinned = route.pinned_provider_id.is_some();
+        let leave_reserve = !pinned && route.priority == RoutePriority::Normal;
+        loop {
+            let providers = self.routable_providers();
+            let chosen = self.router.select(&providers, route)?;
+            // A concurrent thaw made a provider that already failed this
+            // request selectable again.
+            if tried.contains(&chosen) {
+                return Err(unavailable());
+            }
+            let mut waited = true;
+
+            let (idx, provider_slot) =
+                if let Some(slot) = self.providers[chosen].try_slot(leave_reserve) {
+                    waited = false;
+                    (chosen, slot)
+                } else if pinned {
+                    (chosen, self.providers[chosen].slot(leave_reserve).await?)
+                } else if route.priority == RoutePriority::Idle {
+                    // The slot the router saw was taken in the meantime.
+                    return Err(unavailable());
+                } else {
+                    // The router's choice first: it wins when several are free.
+                    let mut full = vec![chosen];
+                    full.extend(
+                        TagBasedRouter::matching(&providers, route)
+                            .into_iter()
+                            .filter(|idx| *idx != chosen && !tried.contains(idx)),
+                    );
+                    let first_free = futures::future::select_all(full.iter().map(|&idx| {
+                        Box::pin(async move {
+                            let slot = self.providers[idx].slot(leave_reserve).await?;
+                            Ok((idx, slot))
+                        })
+                    }));
+                    let first_free = async { first_free.await.0 };
+                    if self.held_up_by_global_limit(&full, leave_reserve) {
+                        first_free.await?
+                    } else {
+                        self.within_queue_wait(queued, first_free, &full).await?
+                    }
+                };
+
+            let global = match &self.global_semaphore {
+                None => None,
+                Some(slots) => {
+                    if let Ok(permit) = Arc::clone(slots).try_acquire_owned() {
+                        Some(permit)
+                    } else {
+                        waited = true;
+                        Some(queue_for(slots).await?)
+                    }
+                }
+            };
+
+            // The call ahead may have failed and frozen this provider.
+            if waited && self.providers[idx].freeze_manager.is_frozen() {
+                continue;
+            }
+            let slot = RequestSlot {
+                _provider: provider_slot,
+                _global: global,
+            };
+            return Ok((idx, slot));
+        }
+    }
+
+    /// Whether one of these full providers is running fewer calls than it may.
+    /// The rest of its slots are then held by requests waiting for the
+    /// pool-wide limit, so that limit is what holds up a request queueing here.
+    fn held_up_by_global_limit(&self, full: &[usize], leave_reserve: bool) -> bool {
+        self.global_semaphore.is_some()
+            && full.iter().any(|&idx| {
+                let entry = &self.providers[idx];
+                let reserve = if leave_reserve {
+                    crate::router::critical_reserve(entry.max_concurrency)
+                } else {
+                    0
+                };
+                entry.active_requests.load(Ordering::Relaxed) < entry.max_concurrency - reserve
+            })
+    }
+
+    /// Wait for `slot`, one of the slots of the providers at `full`, for what
+    /// is left of the request's queue wait.
+    async fn within_queue_wait<T>(
+        &self,
+        queued: &mut Duration,
+        slot: impl std::future::Future<Output = Result<T, ProviderError>>,
+        full: &[usize],
+    ) -> Result<T, ProviderError> {
+        let began = tokio::time::Instant::now();
+        let left = self.max_queue_wait.saturating_sub(*queued);
+        let result = tokio::time::timeout(left, slot).await;
+        *queued += began.elapsed();
+        result.unwrap_or_else(|_| {
+            Err(ProviderError::ProvidersBusy {
+                waited_secs: queued.as_secs(),
+                detail: format!(
+                    "in use: {}; `max_queue_wait_secs` = {} in providers.toml limits the wait",
+                    self.provider_slots(full),
+                    self.max_queue_wait.as_secs()
+                ),
+            })
+        })
+    }
+
+    /// Name the slots of the providers at `indexes`.
+    fn provider_slots(&self, indexes: &[usize]) -> String {
+        let ids: Vec<String> = indexes
+            .iter()
+            .map(|&idx| self.providers[idx].provider.metadata().id.to_string())
+            .collect();
+        format!("every `max_concurrency` slot of {}", ids.join(", "))
+    }
+
     /// Run `call` on the provider the route selects, moving to the next one
     /// while the failure froze the provider it ran on. A failure that froze
     /// nothing (a budget denial, a refused prompt, an oversized request) is the
@@ -544,23 +762,20 @@ impl ProviderPoolImpl {
         call: F,
     ) -> Result<T, ProviderError>
     where
-        F: Fn(usize) -> Fut,
+        F: Fn(usize, RequestSlot) -> Fut,
         Fut: std::future::Future<Output = Result<T, ProviderError>>,
     {
         let mut tried = Vec::new();
         let mut last_error: Option<ProviderError> = None;
+        let mut queued = Duration::ZERO;
         loop {
-            let idx = match (
-                self.router.select(&self.routable_providers(), route),
-                last_error.take(),
-            ) {
-                (Ok(idx), None) => idx,
-                (Ok(idx), Some(_)) if !tried.contains(&idx) => idx,
-                // Nothing is left to try, or a concurrent thaw made a provider
-                // this call already used selectable again.
-                (_, Some(error)) | (Err(error), None) => return Err(error),
+            let (idx, slot) = match self.admit(route, &tried, &mut queued).await {
+                Ok(admitted) => admitted,
+                // With nothing left to try, the failure of the provider that
+                // did run says more than the lack of another one.
+                Err(error) => return Err(last_error.unwrap_or(error)),
             };
-            let error = match call(idx).await {
+            let error = match call(idx, slot).await {
                 Ok(value) => return Ok(value),
                 Err(error) => error,
             };
@@ -578,31 +793,15 @@ impl ProviderPoolImpl {
         }
     }
 
-    /// Run one completion on the provider at `idx`, retrying it in place.
+    /// Run one completion on the provider at `idx`, retrying it in place. The
+    /// slot is held until the call is over, retries included.
     async fn complete_on(
         &self,
         idx: usize,
+        _slot: RequestSlot,
         request: &ChatRequest,
     ) -> Result<ChatResponse, ProviderError> {
         let entry = &self.providers[idx];
-
-        // Acquire global semaphore permit if configured.
-        let _global_permit = if let Some(ref sem) = self.global_semaphore {
-            Some(sem.acquire().await.map_err(|_| ProviderError::Other {
-                message: "global semaphore closed".into(),
-            })?)
-        } else {
-            None
-        };
-
-        // Acquire per-provider semaphore permit for concurrency control.
-        let _permit = entry
-            .semaphore
-            .acquire()
-            .await
-            .map_err(|_| ProviderError::Other {
-                message: "semaphore closed".into(),
-            })?;
 
         // Track active request for observability. Use the RAII guard (not a
         // manual fetch_sub) so the counter is decremented even if this future is
@@ -617,7 +816,7 @@ impl ProviderPoolImpl {
         // unknown) is retried on the selected provider with backoff before the
         // call gives up, so a single blip does not fail the whole turn. The
         // provider is frozen (so the call fails over) only once the in-call
-        // retries are spent, or immediately for a non-transient error. Permits and
+        // retries are spent, or immediately for a non-transient error. The slot and
         // the active-request guard are held across the retries -- this is one
         // logical in-flight call.
         let mut attempt = 0usize;
@@ -652,37 +851,15 @@ impl ProviderPoolImpl {
         Err(error)
     }
 
-    /// Start one stream on the provider at `idx`.
+    /// Start one stream on the provider at `idx`. The slot moves into the
+    /// returned stream and is released when that ends or is dropped.
     async fn stream_on(
         &self,
         idx: usize,
+        slot: RequestSlot,
         request: &ChatRequest,
     ) -> Result<ChatStreamResponse, ProviderError> {
         let entry = &self.providers[idx];
-
-        // Acquire OWNED permits: a streaming response outlives this function, so
-        // a borrowed permit would drop here (before the stream is consumed) and
-        // stop enforcing the concurrency limit. Owned permits are moved into the
-        // stream wrapper below and released only when the stream ends or drops.
-        let global_permit = if let Some(ref sem) = self.global_semaphore {
-            Some(
-                Arc::clone(sem)
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| ProviderError::Other {
-                        message: "global semaphore closed".into(),
-                    })?,
-            )
-        } else {
-            None
-        };
-
-        let permit = Arc::clone(&entry.semaphore)
-            .acquire_owned()
-            .await
-            .map_err(|_| ProviderError::Other {
-                message: "semaphore closed".into(),
-            })?;
 
         // Track active request for observability (decremented when stream is
         // fully consumed or dropped, via ActiveRequestGuard).
@@ -719,7 +896,7 @@ impl ProviderPoolImpl {
                 stream_response.stream = Box::pin(futures::stream::unfold(
                     StreamMetricsState {
                         stream: stream_response.stream,
-                        _keepalive: (guard, permit, global_permit),
+                        _keepalive: (guard, slot),
                         freeze_manager: Arc::clone(&entry.freeze_manager),
                         metrics: Arc::clone(&entry.metrics),
                         pid: meta.id.clone(),
@@ -796,7 +973,7 @@ impl ProviderPoolImpl {
             Err(e) => {
                 entry.metrics.record_error();
                 self.report_error(&meta.id, &e);
-                // guard + permits drop here, releasing the slot
+                // guard + slot drop here, releasing the slot
                 Err(e)
             }
         }
@@ -811,7 +988,7 @@ impl ProviderPool for ProviderPoolImpl {
         request: &ChatRequest,
         route: &RouteRequest,
     ) -> Result<ChatResponse, ProviderError> {
-        self.with_failover(route, |idx| self.complete_on(idx, request))
+        self.with_failover(route, |idx, slot| self.complete_on(idx, slot, request))
             .await
     }
 
@@ -821,7 +998,7 @@ impl ProviderPool for ProviderPoolImpl {
         request: &ChatRequest,
         route: &RouteRequest,
     ) -> Result<ChatStreamResponse, ProviderError> {
-        self.with_failover(route, |idx| self.stream_on(idx, request))
+        self.with_failover(route, |idx, slot| self.stream_on(idx, slot, request))
             .await
     }
 
@@ -1090,6 +1267,7 @@ mod tests {
             health_check_interval_secs: 60,
             selection_strategy: crate::router::SelectionStrategy::default(),
             max_global_concurrency: None,
+            max_queue_wait_secs: 120,
         }
     }
 
@@ -1104,6 +1282,7 @@ mod tests {
                 capabilities: vec![],
                 max_concurrency: 5,
                 context_window: 128_000,
+                num_ctx: None,
                 cost_per_1k_input: 0.0,
                 cost_per_1k_output: 0.0,
                 api_key: None,
@@ -1817,6 +1996,451 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Queueing for a busy provider
+    // -----------------------------------------------------------------------
+
+    /// Holds every completion until the test opens the gate once for it.
+    struct GatedProvider {
+        inner: Arc<dyn LlmProvider>,
+        meta: ProviderMetadata,
+        gate: tokio::sync::Semaphore,
+        started: std::sync::Mutex<Vec<String>>,
+        /// Fail with a permanent error, which freezes the provider.
+        fails: bool,
+    }
+
+    impl GatedProvider {
+        fn new(id: &str, max_concurrency: usize) -> Arc<Self> {
+            Self::with_outcome(id, max_concurrency, false)
+        }
+
+        fn with_outcome(id: &str, max_concurrency: usize, fails: bool) -> Arc<Self> {
+            let inner = MockProvider::ok(id, vec!["gen"]);
+            let mut meta = inner.metadata().clone();
+            meta.max_concurrency = max_concurrency;
+            Arc::new(Self {
+                inner,
+                meta,
+                gate: tokio::sync::Semaphore::new(0),
+                started: std::sync::Mutex::new(Vec::new()),
+                fails,
+            })
+        }
+
+        fn started(&self) -> Vec<String> {
+            self.started.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for GatedProvider {
+        async fn chat_completion(
+            &self,
+            request: &ChatRequest,
+        ) -> Result<ChatResponse, ProviderError> {
+            self.started
+                .lock()
+                .unwrap()
+                .push(request.messages[0].content.clone());
+            self.gate.acquire().await.unwrap().forget();
+            if self.fails {
+                return Err(ProviderError::KeyInvalid {
+                    provider: self.meta.id.to_string(),
+                    message: "revoked".into(),
+                });
+            }
+            self.inner.chat_completion(request).await
+        }
+
+        async fn chat_completion_stream(
+            &self,
+            request: &ChatRequest,
+        ) -> Result<ChatStreamResponse, ProviderError> {
+            self.inner.chat_completion_stream(request).await
+        }
+
+        fn metadata(&self) -> &ProviderMetadata {
+            &self.meta
+        }
+    }
+
+    fn queueing_pool(providers: &[&Arc<GatedProvider>], wait_secs: u64) -> Arc<ProviderPoolImpl> {
+        let providers = providers
+            .iter()
+            .map(|provider| Arc::clone(provider) as Arc<dyn LlmProvider>)
+            .collect();
+        Arc::new(ProviderPoolImpl::from_providers(
+            providers,
+            &ProviderPoolConfig {
+                max_queue_wait_secs: wait_secs,
+                ..test_config()
+            },
+        ))
+    }
+
+    fn route_with(priority: RoutePriority) -> RouteRequest {
+        RouteRequest {
+            required_tags: vec!["gen".into()],
+            priority,
+            ..Default::default()
+        }
+    }
+
+    type Call = tokio::task::JoinHandle<Result<ChatResponse, ProviderError>>;
+
+    /// Start a call and let every task run until it waits.
+    async fn start(pool: &Arc<ProviderPoolImpl>, name: &str, route: RouteRequest) -> Call {
+        let pool = Arc::clone(pool);
+        let mut request = test_request();
+        request.messages[0].content = name.into();
+        let call = tokio::spawn(async move { pool.chat_completion(&request, &route).await });
+        idle().await;
+        call
+    }
+
+    /// With paused time this returns only once no other task can run.
+    async fn idle() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    async fn served_by(call: Call) -> String {
+        call.await
+            .unwrap()
+            .unwrap()
+            .provider_id
+            .unwrap()
+            .to_string()
+    }
+
+    fn normal() -> RouteRequest {
+        route_with(RoutePriority::Normal)
+    }
+
+    fn assert_all_slots_free(pool: &ProviderPoolImpl) {
+        for entry in &pool.providers {
+            assert_eq!(entry.semaphore.available_permits(), entry.max_concurrency);
+            assert_eq!(
+                entry.normal_slots.available_permits(),
+                entry.max_concurrency - entry.max_concurrency / 5
+            );
+            assert_eq!(entry.active_requests.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_queue_in_arrival_order_for_a_full_provider() {
+        let p1 = GatedProvider::new("p1", 1);
+        let pool = queueing_pool(&[&p1], 120);
+        let mut calls = Vec::new();
+        for name in ["a", "b", "c"] {
+            calls.push(start(&pool, name, normal()).await);
+        }
+        // The provider -- and any budget accounting wrapped around it -- has
+        // not seen the requests that are still queued.
+        assert_eq!(p1.started(), ["a"]);
+
+        p1.gate.add_permits(1);
+        idle().await;
+        assert_eq!(p1.started(), ["a", "b"]);
+        p1.gate.add_permits(2);
+        for call in calls {
+            assert_eq!(served_by(call).await, "p1");
+        }
+        assert_eq!(p1.started(), ["a", "b", "c"]);
+        assert_all_slots_free(&pool);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_request_fails_as_busy_after_the_configured_wait() {
+        let p1 = GatedProvider::new("p1", 1);
+        let pool = queueing_pool(&[&p1], 7);
+        let _running = start(&pool, "a", normal()).await;
+        for route in [normal(), route_with(RoutePriority::Critical)] {
+            let began = tokio::time::Instant::now();
+            let error = pool
+                .chat_completion(&test_request(), &route)
+                .await
+                .unwrap_err();
+            assert_eq!(began.elapsed().as_secs(), 7);
+            assert!(
+                matches!(error, ProviderError::ProvidersBusy { waited_secs: 7, .. }),
+                "{error}"
+            );
+            let message = error.to_string();
+            for part in ["busy", "7s", "p1", "max_queue_wait_secs"] {
+                assert!(message.contains(part), "{part}: {message}");
+            }
+        }
+        assert!(!pool.providers[0].freeze_manager.is_frozen());
+        assert_eq!(p1.started().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_free_provider_is_used_without_waiting() {
+        let (p1, p2) = (GatedProvider::new("p1", 1), GatedProvider::new("p2", 1));
+        let pool = queueing_pool(&[&p1, &p2], 0);
+        let _running = start(&pool, "a", normal()).await;
+        let second = start(&pool, "b", normal()).await;
+        assert_eq!(p2.started(), ["b"]);
+        p2.gate.add_permits(1);
+        assert_eq!(served_by(second).await, "p2");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_request_takes_whichever_provider_frees_first() {
+        let (p1, p2) = (GatedProvider::new("p1", 1), GatedProvider::new("p2", 1));
+        let pool = queueing_pool(&[&p1, &p2], 120);
+        let first = start(&pool, "a", normal()).await;
+        let second = start(&pool, "b", normal()).await;
+        let queued = start(&pool, "c", normal()).await;
+        p2.gate.add_permits(2);
+        assert_eq!(served_by(second).await, "p2");
+        assert_eq!(served_by(queued).await, "p2");
+        // Its place in p1's queue is gone too.
+        p1.gate.add_permits(1);
+        assert_eq!(served_by(first).await, "p1");
+        assert_all_slots_free(&pool);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_nothing_could_serve_still_fail_at_once() {
+        let p1 = GatedProvider::new("p1", 1);
+        let pool = queueing_pool(&[&p1], 120);
+        let _running = start(&pool, "a", normal()).await;
+        let unknown = RouteRequest {
+            required_tags: vec!["vision".into()],
+            ..Default::default()
+        };
+        let began = tokio::time::Instant::now();
+        for route in [unknown, route_with(RoutePriority::Idle)] {
+            let error = pool
+                .chat_completion(&test_request(), &route)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, ProviderError::NoProviderAvailable { .. }),
+                "{error}"
+            );
+        }
+        pool.providers[0].freeze_manager.freeze("test".into(), None);
+        let error = pool
+            .chat_completion(&test_request(), &normal())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ProviderError::NoProviderAvailable { .. }),
+            "{error}"
+        );
+        assert_eq!(began.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_waiter_leaves_the_queue() {
+        let p1 = GatedProvider::new("p1", 1);
+        let pool = queueing_pool(&[&p1], 120);
+        let running = start(&pool, "a", normal()).await;
+        let cancelled = start(&pool, "b", normal()).await;
+        let behind = start(&pool, "c", normal()).await;
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+
+        p1.gate.add_permits(2);
+        served_by(running).await;
+        served_by(behind).await;
+        assert_eq!(p1.started(), ["a", "c"]);
+        assert_all_slots_free(&pool);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_normal_requests_leave_the_critical_reserve_free() {
+        let p1 = GatedProvider::new("p1", 5);
+        let pool = queueing_pool(&[&p1], 120);
+        let mut calls = Vec::new();
+        for name in ["a", "b", "c", "d", "queued"] {
+            calls.push(start(&pool, name, normal()).await);
+        }
+        assert_eq!(p1.started(), ["a", "b", "c", "d"]);
+        calls.push(start(&pool, "critical", route_with(RoutePriority::Critical)).await);
+        assert_eq!(p1.started(), ["a", "b", "c", "d", "critical"]);
+        p1.gate.add_permits(6);
+        for call in calls {
+            served_by(call).await;
+        }
+        assert_all_slots_free(&pool);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_that_freezes_is_not_called_by_its_queue() {
+        let p1 = GatedProvider::with_outcome("p1", 1, true);
+        let pool = queueing_pool(&[&p1], 120);
+        let failing = start(&pool, "a", normal()).await;
+        let queued = start(&pool, "b", normal()).await;
+        p1.gate.add_permits(1);
+        assert!(failing.await.unwrap().is_err());
+        assert!(matches!(
+            queued.await.unwrap(),
+            Err(ProviderError::NoProviderAvailable { .. })
+        ));
+        assert_eq!(p1.started(), ["a"]);
+        assert_all_slots_free(&pool);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failover_queues_for_a_busy_provider_and_keeps_the_first_failure() {
+        for frees in [true, false] {
+            let p1 = GatedProvider::with_outcome("p1", 1, true);
+            let p2 = GatedProvider::new("p2", 1);
+            let pool = queueing_pool(&[&p1, &p2], 5);
+            let failing = start(&pool, "a", normal()).await;
+            let running = start(&pool, "b", normal()).await;
+            p1.gate.add_permits(1);
+            idle().await;
+            if frees {
+                p2.gate.add_permits(2);
+                served_by(running).await;
+                assert_eq!(served_by(failing).await, "p2");
+            } else {
+                // What went wrong is p1's failure, not that p2 had no room.
+                assert!(matches!(
+                    failing.await.unwrap(),
+                    Err(ProviderError::KeyInvalid { .. })
+                ));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_queues_until_the_one_before_it_is_dropped() {
+        let p1 = GatedProvider::new("p1", 1);
+        let pool = queueing_pool(&[&p1], 5);
+        let request = test_request();
+        let route = normal();
+        let first = pool.chat_completion_stream(&request, &route).await.unwrap();
+        assert!(matches!(
+            pool.chat_completion_stream(&request, &route).await,
+            Err(ProviderError::ProvidersBusy { waited_secs: 5, .. })
+        ));
+        let (second, ()) = tokio::join!(pool.chat_completion_stream(&request, &route), async {
+            idle().await;
+            drop(first);
+        });
+        drop(second.unwrap());
+        assert_all_slots_free(&pool);
+    }
+
+    fn pinned_to(id: &str) -> RouteRequest {
+        RouteRequest {
+            pinned_provider_id: Some(ProviderId::from_string(id)),
+            ..Default::default()
+        }
+    }
+
+    /// Far beyond the queue wait of every pool in these tests.
+    async fn much_later() {
+        tokio::time::sleep(Duration::from_hours(1)).await;
+    }
+
+    fn pool_with_global_limit(
+        providers: &[&Arc<GatedProvider>],
+        limit: usize,
+    ) -> Arc<ProviderPoolImpl> {
+        let providers = providers
+            .iter()
+            .map(|provider| Arc::clone(provider) as Arc<dyn LlmProvider>)
+            .collect();
+        let config = ProviderPoolConfig {
+            max_global_concurrency: Some(limit),
+            max_queue_wait_secs: 5,
+            ..test_config()
+        };
+        Arc::new(ProviderPoolImpl::from_providers(providers, &config))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pinned_request_waits_for_its_provider_without_a_limit() {
+        let p1 = GatedProvider::new("p1", 1);
+        let pool = queueing_pool(&[&p1], 5);
+        let running = start(&pool, "a", normal()).await;
+        let waiting = start(&pool, "b", pinned_to("p1")).await;
+        much_later().await;
+        assert!(!waiting.is_finished());
+        assert_eq!(p1.started(), ["a"]);
+
+        p1.gate.add_permits(2);
+        served_by(running).await;
+        assert_eq!(served_by(waiting).await, "p1");
+        assert_all_slots_free(&pool);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_pool_wide_limit_is_waited_for_last_and_without_a_limit() {
+        let (p1, p2) = (GatedProvider::new("p1", 1), GatedProvider::new("p2", 1));
+        let pool = pool_with_global_limit(&[&p1, &p2], 2);
+        let _running = start(&pool, "a", pinned_to("p1")).await;
+        let _queued = start(&pool, "b", pinned_to("p1")).await;
+        // The request queued on p1 does not use up the pool-wide limit.
+        let served = start(&pool, "c", pinned_to("p2")).await;
+        assert_eq!(p2.started(), ["c"]);
+        p2.gate.add_permits(1);
+        served_by(served).await;
+
+        let slots = Arc::clone(pool.global_semaphore.as_ref().unwrap());
+        let held = slots.try_acquire().unwrap();
+        let waiting = start(&pool, "d", normal()).await;
+        much_later().await;
+        assert!(!waiting.is_finished());
+        assert_eq!(p2.started(), ["c"]);
+        drop(held);
+        p2.gate.add_permits(1);
+        assert_eq!(served_by(waiting).await, "p2");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slots_held_by_requests_waiting_for_the_pool_wide_limit_start_no_deadline() {
+        let p1 = GatedProvider::new("p1", 2);
+        let pool = pool_with_global_limit(&[&p1], 1);
+        let mut calls = Vec::new();
+        // "b" has p1's second slot but may not run yet, so "c" and "d" are
+        // held up by the pool-wide limit and not by p1.
+        for name in ["a", "b", "c", "d"] {
+            calls.push(start(&pool, name, normal()).await);
+        }
+        much_later().await;
+        assert!(calls.iter().all(|call| !call.is_finished()));
+        assert_eq!(p1.started(), ["a"]);
+
+        p1.gate.add_permits(4);
+        for call in calls {
+            assert_eq!(served_by(call).await, "p1");
+        }
+        assert_eq!(p1.started(), ["a", "b", "c", "d"]);
+        assert_all_slots_free(&pool);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unlimited_wait_does_not_use_up_the_queue_wait() {
+        let (p1, p2) = (GatedProvider::new("p1", 1), GatedProvider::new("p2", 1));
+        let pool = pool_with_global_limit(&[&p1, &p2], 2);
+        let _running = start(&pool, "a", pinned_to("p2")).await;
+        let slots = Arc::clone(pool.global_semaphore.as_ref().unwrap());
+        let held = slots.try_acquire().unwrap();
+        let waiting = start(&pool, "b", normal()).await;
+        much_later().await;
+
+        // p1 froze meanwhile, so the request is routed again and queues for p2.
+        pool.providers[0].freeze_manager.freeze("test".into(), None);
+        drop(held);
+        let began = tokio::time::Instant::now();
+        let error = waiting.await.unwrap().unwrap_err();
+        assert_eq!(began.elapsed().as_secs(), 5);
+        assert!(
+            matches!(error, ProviderError::ProvidersBusy { waited_secs: 5, .. }),
+            "{error}"
+        );
+        assert!(p1.started().is_empty());
+    }
+
+    // -----------------------------------------------------------------------
     // from_config() tests
     // -----------------------------------------------------------------------
 
@@ -1835,6 +2459,7 @@ mod tests {
                     capabilities: vec![],
                     max_concurrency: 3,
                     context_window: 128_000,
+                    num_ctx: None,
                     cost_per_1k_input: 0.005,
                     cost_per_1k_output: 0.015,
                     api_key: Some("sk-test".into()),
@@ -1862,6 +2487,7 @@ mod tests {
                     capabilities: vec![],
                     max_concurrency: 3,
                     context_window: 200_000,
+                    num_ctx: None,
                     cost_per_1k_input: 0.015,
                     cost_per_1k_output: 0.075,
                     api_key: Some("sk-ant-test".into()),
@@ -1889,6 +2515,7 @@ mod tests {
                     capabilities: vec![],
                     max_concurrency: 5,
                     context_window: 1_000_000,
+                    num_ctx: None,
                     cost_per_1k_input: 0.0,
                     cost_per_1k_output: 0.0,
                     api_key: Some("AIza-test".into()),
@@ -1916,6 +2543,7 @@ mod tests {
                     capabilities: vec![],
                     max_concurrency: 3,
                     context_window: 32_768,
+                    num_ctx: None,
                     cost_per_1k_input: 0.0,
                     cost_per_1k_output: 0.0,
                     api_key: Some("ollama-key".into()),
@@ -1943,6 +2571,7 @@ mod tests {
                     capabilities: vec![],
                     max_concurrency: 5,
                     context_window: 128_000,
+                    num_ctx: None,
                     cost_per_1k_input: 0.005,
                     cost_per_1k_output: 0.015,
                     api_key: Some("azure-key".into()),
@@ -2034,6 +2663,7 @@ model = "fixture"
                 capabilities: vec![],
                 max_concurrency: 5,
                 context_window: 128_000,
+                num_ctx: None,
                 cost_per_1k_input: 0.0,
                 cost_per_1k_output: 0.0,
                 api_key: Some("fixture-key".to_owned()),

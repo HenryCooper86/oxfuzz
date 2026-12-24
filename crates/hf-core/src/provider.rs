@@ -376,6 +376,11 @@ pub enum ProviderError {
     #[error("no provider available matching tags {tags:?}")]
     NoProviderAvailable { tags: Vec<String> },
 
+    /// Providers that could serve the request exist, but none had a free
+    /// request slot for as long as the request was allowed to queue.
+    #[error("providers busy: no request slot became free in {waited_secs}s ({detail})")]
+    ProvidersBusy { waited_secs: u64, detail: String },
+
     /// A durable workflow budget denied this upstream attempt.
     #[error("model budget {scope_id}: {reason}")]
     ModelBudgetDenied { scope_id: String, reason: String },
@@ -486,13 +491,17 @@ impl RouteRequest {
 }
 
 /// Request priority for provider selection.
+///
+/// When every matching provider is at its concurrency limit, critical and
+/// normal requests queue for a slot, up to the pool's `max_queue_wait_secs`
+/// unless they are pinned to a provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RoutePriority {
-    /// Reserve 20% of concurrency budget for critical requests.
+    /// May use every slot, including the 20% that normal requests leave free.
     Critical,
     #[default]
     Normal,
-    /// Lowest priority, may be queued.
+    /// Lowest priority: never queued, refused when no slot is free.
     Idle,
 }
 

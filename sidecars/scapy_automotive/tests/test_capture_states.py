@@ -10,7 +10,7 @@ from oxfuzz_scapy_automotive.errors import SidecarError
 from oxfuzz_scapy_automotive.pcap import capture_events, decode_pcap
 from oxfuzz_scapy_automotive.state import _IsoTpReceiver, uds_state_signatures
 
-LIMITS = {"max_events": 64, "max_payload_bytes": 64 * 1_024}
+LIMITS = {"max_events": 64, "max_file_bytes": 64 * 1_024}
 
 
 def can_frame(identifier: int, data: bytes, flags: int = 0) -> bytes:

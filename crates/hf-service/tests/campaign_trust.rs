@@ -12,6 +12,13 @@ use hf_service::campaign_trust::{
 use hf_storage::{HarnessApprovalKind, RunStatus};
 use uuid::Uuid;
 
+fn starting_corpus(entries: usize) -> CorpusEvidence {
+    CorpusEvidence::Retained {
+        manifest_sha256: "c".repeat(64),
+        entries,
+    }
+}
+
 fn healthy() -> CampaignTrustInput {
     CampaignTrustInput {
         run_id: Uuid::from_u128(1),
@@ -23,7 +30,7 @@ fn healthy() -> CampaignTrustInput {
             blocking_lint_findings: 0,
             approval_kind: HarnessApprovalKind::CleanSmoke,
         },
-        corpus: CorpusEvidence::Retained { entries: 12 },
+        corpus: starting_corpus(12),
         run: RunEvidence::Retained {
             record_id: Uuid::from_u128(4),
             status: RunStatus::Done,
@@ -80,7 +87,9 @@ fn every_claim_gets_exactly_one_gate() {
 #[test]
 fn a_missing_measurement_is_unavailable_and_never_unsupported() {
     let mut input = healthy();
-    input.coverage = CoverageEvidence::Unavailable;
+    input.coverage = CoverageEvidence::Unavailable {
+        reason: "not measured".to_owned(),
+    };
 
     let report = assess_campaign_trust(&input);
 
@@ -202,7 +211,7 @@ fn a_failed_run_makes_the_whole_campaign_untrustworthy() {
 #[test]
 fn an_empty_corpus_is_refuted_but_does_not_invalidate_the_campaign() {
     let mut input = healthy();
-    input.corpus = CorpusEvidence::Retained { entries: 0 };
+    input.corpus = starting_corpus(0);
 
     let report = assess_campaign_trust(&input);
 
@@ -225,8 +234,10 @@ fn an_unmeasured_gate_outranks_a_refuted_one_in_the_determination() {
     // Unmeasured could itself turn out to be a refutation, so it is reported
     // first rather than being hidden behind a known-bad non-core gate.
     let mut input = healthy();
-    input.corpus = CorpusEvidence::Retained { entries: 0 };
-    input.coverage = CoverageEvidence::Unavailable;
+    input.corpus = starting_corpus(0);
+    input.coverage = CoverageEvidence::Unavailable {
+        reason: "not measured".to_owned(),
+    };
 
     let report = assess_campaign_trust(&input);
 
@@ -277,9 +288,13 @@ fn a_run_with_no_crashes_has_nothing_untriaged_and_nothing_to_report() {
 fn a_gate_with_no_cited_evidence_is_always_unavailable() {
     let input = CampaignTrustInput {
         harness: HarnessEvidence::Unavailable,
-        corpus: CorpusEvidence::Unavailable,
+        corpus: CorpusEvidence::Unavailable {
+            reason: "no manifest".to_owned(),
+        },
         run: RunEvidence::Unavailable,
-        coverage: CoverageEvidence::Unavailable,
+        coverage: CoverageEvidence::Unavailable {
+            reason: "not measured".to_owned(),
+        },
         ..healthy()
     };
 
@@ -295,6 +310,65 @@ fn a_gate_with_no_cited_evidence_is_always_unavailable() {
                 gate.verdict
             );
         }
+    }
+}
+
+#[test]
+fn every_ruling_on_retained_evidence_cites_a_record() {
+    for entries in [0, 12] {
+        let mut input = healthy();
+        input.corpus = starting_corpus(entries);
+
+        for gate in assess_campaign_trust(&input).gates {
+            assert_ne!(gate.verdict, GateVerdict::Unavailable);
+            assert!(
+                !gate.evidence.is_empty(),
+                "{:?} claims {:?} and cites nothing",
+                gate.claim,
+                gate.verdict
+            );
+        }
+    }
+}
+
+#[test]
+fn the_corpus_gate_cites_the_sealed_manifest_by_digest() {
+    let report = assess_campaign_trust(&healthy());
+    let gate = report
+        .gates
+        .iter()
+        .find(|gate| gate.claim == TrustClaim::FuzzerHadInputs)
+        .unwrap();
+
+    assert_eq!(gate.verdict, GateVerdict::Supported);
+    assert_eq!(
+        serde_json::to_value(&gate.evidence).unwrap(),
+        serde_json::json!([{
+            "kind": "execution_input_manifest",
+            "record_id": "c".repeat(64),
+        }])
+    );
+    assert!(gate.detail.contains("12"), "{}", gate.detail);
+}
+
+#[test]
+fn an_unmeasured_gate_says_why_nothing_was_measured() {
+    let mut input = healthy();
+    input.corpus = CorpusEvidence::Unavailable {
+        reason: "no manifest".to_owned(),
+    };
+    input.coverage = CoverageEvidence::Unavailable {
+        reason: "not instrumented".to_owned(),
+    };
+
+    let report = assess_campaign_trust(&input);
+
+    for (claim, reason) in [
+        (TrustClaim::FuzzerHadInputs, "no manifest"),
+        (TrustClaim::CoverageMeasured, "not instrumented"),
+    ] {
+        let gate = report.gates.iter().find(|gate| gate.claim == claim);
+        assert_eq!(gate.unwrap().detail, reason);
     }
 }
 

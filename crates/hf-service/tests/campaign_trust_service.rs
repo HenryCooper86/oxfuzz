@@ -403,3 +403,51 @@ async fn run_harness_target_project_mismatch_is_rejected() {
 
     assert!(error.to_string().contains("project does not match"));
 }
+
+#[tokio::test]
+async fn a_retained_run_measurement_reaches_both_coverage_gates() {
+    use sha2::{Digest as _, Sha256};
+
+    let (container, _dir) = container().await;
+    let store = container.store().unwrap().clone();
+    let target = target();
+    store.upsert_target(&target, Utc::now()).await.unwrap();
+    let harness = harness(target.id, HarnessStatus::SmokePassed, true);
+    store.upsert_harness(&harness).await.unwrap();
+
+    // The second export entered only the harness: measured, and no target code.
+    for (entered, reached) in [(3, GateVerdict::Supported), (0, GateVerdict::Unsupported)] {
+        let mut record = run(harness.id, RunStatus::Done);
+        record.sandbox_rev = Some("image".to_owned());
+        store.insert_run(&record).await.unwrap();
+        let export_json = serde_json::json!({"data": [{"functions": [
+            {"name": "LLVMFuzzerTestOneInput", "count": 9, "filenames": ["/work/harness.c"]},
+            {"name": "parse_packet", "count": entered, "filenames": ["/work/src/parser.c"]},
+        ]}]})
+        .to_string();
+        store
+            .record_run_function_coverage(&hf_storage::RunFunctionCoverageRecord {
+                run_id: record.id,
+                binary_sha256: "b".repeat(64),
+                sandbox_rev: "image".to_owned(),
+                profile_sha256: "c".repeat(64),
+                export_sha256: format!("{:x}", Sha256::digest(export_json.as_bytes())),
+                export_json,
+                collected_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+
+        let report = container.campaign_trust_report(record.id).await.unwrap();
+
+        for (claim, verdict) in [
+            (TrustClaim::CoverageMeasured, GateVerdict::Supported),
+            (TrustClaim::CoverageReachedTargetCode, reached),
+        ] {
+            let gate = report.gates.iter().find(|gate| gate.claim == claim);
+            let gate = gate.unwrap();
+            assert_eq!(gate.verdict, verdict, "{}", gate.detail);
+            assert_eq!(gate.evidence[0].record_id, record.id.to_string());
+        }
+    }
+}

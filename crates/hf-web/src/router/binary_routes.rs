@@ -308,8 +308,9 @@ async fn file_issue(
     Json(request): Json<ReportFindingRequest>,
 ) -> ApiResult<serde_json::Value> {
     let project = approved_project(&state, &request.project)?;
-    let created = state
-        .container
+    // Publishing is the operator's decision on a token server, as it is for
+    // `/issues/file` and for the desktop button.
+    let created = workflow_container(&state, ExplicitAction::PublishFindings)
         .binary_file_issue(&project, &request.report, &request.finding)
         .await
         .map_err(classified_api_error)?;

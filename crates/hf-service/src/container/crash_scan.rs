@@ -47,13 +47,31 @@ pub struct ScanProgress {
 
 pub(super) struct ScanControl {
     pub(super) cancel: CancellationToken,
+    /// Signalled once, when the scan holds its leases and its work begins.
+    working: tokio::sync::Notify,
     started: Instant,
     progress: Mutex<ScanProgress>,
     listener: Arc<dyn Fn(ScanProgress) + Send + Sync>,
     failure: Mutex<Option<String>>,
 }
 
+/// How long a scan may work before it is cut off.
+const SCAN_BUDGET: std::time::Duration = std::time::Duration::from_mins(5);
+
+/// Resolves when a scan has worked for `budget`. The time it waits in the
+/// queue, behind another operation on its target, is not work and does not
+/// count: until `working` is signalled this never resolves.
+async fn scan_budget(working: &tokio::sync::Notify, budget: std::time::Duration) {
+    working.notified().await;
+    tokio::time::sleep(budget).await;
+}
+
 impl ScanControl {
+    /// The scan holds its leases: its budget starts now.
+    pub(super) fn left_the_queue(&self) {
+        self.working.notify_one();
+    }
+
     pub(super) fn fail(&self, detail: String) {
         *self
             .failure
@@ -120,6 +138,7 @@ impl ServiceContainer {
         let mut registration = self.crash_scans.register_for(scan_id, project)?;
         let control = Arc::new(ScanControl {
             cancel: registration.token().clone(),
+            working: tokio::sync::Notify::new(),
             started: Instant::now(),
             progress: Mutex::new(ScanProgress {
                 scan_id,
@@ -141,14 +160,17 @@ impl ServiceContainer {
         control.update(|_| {});
         let work = scoped.triage(project, target, AiPolicy::Off);
         tokio::pin!(work);
-        let deadline = tokio::time::sleep(std::time::Duration::from_mins(5));
+        let deadline = scan_budget(&control.working, SCAN_BUDGET);
         tokio::pin!(deadline);
         let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(1));
         let result = loop {
             tokio::select! {
                 result = &mut work => break result,
                 () = &mut deadline => {
-                    control.fail("crash scan exceeded its 300 second budget; completed findings were retained".to_owned());
+                    control.fail(format!(
+                        "crash scan exceeded its {} second budget; completed findings were retained",
+                        SCAN_BUDGET.as_secs()
+                    ));
                     // Await runtime teardown and retention of completed classifications.
                     break work.await;
                 }
@@ -222,5 +244,39 @@ impl ServiceContainer {
         self.runtime
             .run_command_streaming_opts(cmd, workspace, limits, sandbox, &control.cancel, &on_line)
             .await
+    }
+}
+
+#[cfg(test)]
+mod scan_budget_tests {
+    use std::time::Duration;
+
+    use super::scan_budget;
+
+    /// A scan queued behind another operation on its target has done no
+    /// work: its budget must not run out while it waits.
+    #[tokio::test(start_paused = true)]
+    async fn the_budget_runs_from_when_the_scan_leaves_the_queue() {
+        let working = tokio::sync::Notify::new();
+        let budget = scan_budget(&working, Duration::from_mins(5));
+        tokio::pin!(budget);
+
+        assert!(
+            tokio::time::timeout(Duration::from_hours(2), &mut budget)
+                .await
+                .is_err(),
+            "the budget ran out while the scan was queued"
+        );
+
+        working.notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(299), &mut budget)
+                .await
+                .is_err(),
+            "the budget ran out early"
+        );
+        tokio::time::timeout(Duration::from_secs(2), &mut budget)
+            .await
+            .expect("the budget runs out five minutes after the work began");
     }
 }

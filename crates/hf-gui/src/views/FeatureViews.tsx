@@ -1207,6 +1207,11 @@ interface CampaignView {
   name: string;
   enabled: boolean;
   trigger: string;
+  /** Event-trigger settings; null when unset. */
+  debounce_secs: number | null;
+  filter: { field: string; pattern: string } | null;
+  /** null = unlimited. */
+  max_executions_per_hour: number | null;
   project: string;
   /** null = portfolio campaign rotating through all promoted targets. */
   target: string | null;
@@ -1229,6 +1234,13 @@ interface ExecutionView {
   triggered_at: string;
   status: string;
   summary: string;
+}
+
+/** A blank optional number is null; anything but a whole number >= `min` is undefined. */
+function optionalCount(text: string, min: number): number | null | undefined {
+  if (!text.trim()) return null;
+  const value = Number(text);
+  return Number.isSafeInteger(value) && value >= min ? value : undefined;
 }
 
 /**
@@ -1284,6 +1296,11 @@ export function AutomationView() {
   // Budget (both optional): stop after N runs, or after M minutes of fuzzing.
   const [maxRuns, setMaxRuns] = useState("");
   const [maxMinutes, setMaxMinutes] = useState("");
+  const [maxPerHour, setMaxPerHour] = useState("");
+  // Sent only for event triggers; the service validates the filter.
+  const [debounce, setDebounce] = useState("");
+  const [filterField, setFilterField] = useState("");
+  const [filterPattern, setFilterPattern] = useState("");
   // The live fuzz-campaign cap is editable. The independent scheduler
   // workflow-dispatch cap is fixed at process startup, so both must remain
   // visible along with their effective minimum.
@@ -1497,6 +1514,17 @@ export function AutomationView() {
       setError(t("automation.errTimeBudget"));
       return;
     }
+    const perHour = optionalCount(maxPerHour, 1);
+    if (perHour === undefined) {
+      setError(t("automation.errHourly"));
+      return;
+    }
+    const isEvent = triggerKind === "event";
+    const debounceSecs = isEvent ? optionalCount(debounce, 0) : null;
+    if (debounceSecs === undefined) {
+      setError(t("automation.errDebounce"));
+      return;
+    }
     const scopeLabel = scopeAll ? "all targets" : selected?.target ?? "";
     setBusy(true);
     setError(null);
@@ -1515,6 +1543,10 @@ export function AutomationView() {
         triggerValue,
         maxRuns: runs,
         maxTotalSecs: totalSecs,
+        debounceSecs,
+        filterField: (isEvent && filterField.trim()) || null,
+        filterPattern: isEvent && filterPattern.trim() ? filterPattern : null,
+        maxExecutionsPerHour: perHour,
       });
       setCampaigns(next);
       await refreshAutomation();
@@ -1789,6 +1821,17 @@ export function AutomationView() {
           />
         </div>
 
+        {triggerKind === "event" && (
+          <div className="flex flex-wrap items-center gap-2 text-xs text-text-muted">
+            <Input mono type="number" min={0} aria-label={t("automation.debounceLabel")} value={debounce}
+              placeholder={t("automation.debounceLabel")} onChange={(e) => setDebounce(e.target.value)} className="w-44" />
+            <Input mono aria-label={t("automation.filterField")} value={filterField}
+              placeholder={`${t("automation.filterField")}: payload.target`} onChange={(e) => setFilterField(e.target.value)} className="flex-1 min-w-[180px]" />
+            <Input mono aria-label={t("automation.filterPattern")} value={filterPattern}
+              placeholder={`${t("automation.filterPattern")}: parse_*`} onChange={(e) => setFilterPattern(e.target.value)} className="flex-1 min-w-[180px]" />
+          </div>
+        )}
+
         <Input
           aria-label={t("automation.campaignName")}
           value={campaignName}
@@ -1807,6 +1850,11 @@ export function AutomationView() {
           <label className="flex items-center gap-1">
             <Input mono type="number" min={1} value={maxMinutes} placeholder="∞" onChange={(e) => setMaxMinutes(e.target.value)} className="w-16" />
             {t("automation.minTotal")}
+          </label>
+          <label className="flex items-center gap-1">
+            <Input mono type="number" min={1} value={maxPerHour} placeholder="∞" aria-label={t("automation.maxPerHour")}
+              onChange={(e) => setMaxPerHour(e.target.value)} className="w-16" />
+            {t("automation.maxPerHour")}
           </label>
           <span className="opacity-70">{t("automation.blankUnbounded")}</span>
           <div className="flex-1" />
@@ -1831,6 +1879,9 @@ export function AutomationView() {
               <span className="text-xs text-text-muted font-mono">
                 {formatTriggerSummary(c.trigger)} · {c.target ?? t("automation.allTargets")} · {c.engine || c.lang} · {formatDuration(c.duration_secs)}
                 {c.max_runs != null ? ` · ${c.runs_done}/${c.max_runs} ${t("automation.runsUnit")}` : c.max_total_secs != null ? ` · ${formatDuration(c.secs_done)} / ${formatDuration(c.max_total_secs)}` : c.runs_done > 0 ? ` · ${c.runs_done} ${t("automation.runsUnit")}` : ""}
+                {c.debounce_secs != null ? ` · ${t("automation.summaryDebounce", { n: c.debounce_secs })}` : ""}
+                {c.filter ? ` · ${t("automation.summaryFilter", { field: c.filter.field, pattern: c.filter.pattern })}` : ""}
+                {c.max_executions_per_hour != null ? ` · ${t("automation.summaryPerHour", { n: c.max_executions_per_hour })}` : ""}
                 {c.last_fire ? ` · ${t("automation.lastFire", { time: new Date(c.last_fire).toLocaleString() })}` : ` · ${t("automation.neverRun")}`}
               </span>
               <Suspense fallback={<span className="text-xs text-text-muted">{t("common.loading")}</span>}>

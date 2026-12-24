@@ -10,6 +10,13 @@ max_freeze_duration_secs = 3600
 # including permanently frozen providers (invalid key, exhausted quota), which
 # have no automatic thaw. Values below 1 are clamped to 1.
 health_check_interval_secs = 30
+# When every provider that could serve a request is at its max_concurrency, the
+# request queues this long (seconds) for a free slot, then fails with an error
+# saying the providers were busy. Default 120; raise it for a slow local server
+# with a low max_concurrency. 0 fails at once instead of queueing. A request
+# pinned to one provider, and a request waiting for the optional
+# max_global_concurrency, wait without a limit.
+max_queue_wait_secs = 120
 
 # Maximum collected response bytes. Chat/image adapters and health probes use
 # these budgets; successful SSE/NDJSON responses use the stream budgets below.
@@ -74,6 +81,11 @@ api_key_env = "OPENAI_API_KEY"
 # tags = ["local", "fast", "free"]
 # max_concurrency = 3
 # context_window = 32768
+# # Context size the server is told to hold (`ollama` and `ollama-cloud` only).
+# # Without it the server uses its own default, often far smaller than
+# # context_window, and silently cuts longer prompts. It must be at least
+# # context_window; a larger value takes more memory on the server.
+# num_ctx = 32768
 # api_key = "not-needed"
 
 # Ollama Cloud -- the hosted Ollama service. Same native API as the local

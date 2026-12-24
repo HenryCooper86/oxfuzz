@@ -793,9 +793,10 @@ impl ServiceContainer {
                 "finding {id} does not belong to target '{target}'"
             )));
         }
-        let harness = self.active_harness(project, target, run.engine).await?;
-        require_bisectable(&harness)?;
-        let input = read_crash_input(&crash.input_path)?;
+        // Refuse what cannot be bisected before anyone is asked to approve
+        // it. What the bisection works with is read again below, once.
+        require_bisectable(&self.active_harness(project, target, run.engine).await?)?;
+        check_crash_input(&crash.input_path)?;
 
         let good = resolve_commit(project, good).await?;
         let bad = resolve_commit(project, bad.unwrap_or("HEAD")).await?;
@@ -811,6 +812,9 @@ impl ServiceContainer {
             &prepare_configured_workspace_root()?,
             &bisection_root(project, id),
         )?;
+        // Removed however the bisection ends, also when it stops before its
+        // first build.
+        let _root = BisectionRoot(root.clone());
         // Stage the configured build's generated inputs once, outside the
         // per-commit directories, for every revision to fill its gaps from.
         let generated_dir = root.join(GENERATED_INPUTS_DIR);
@@ -819,6 +823,62 @@ impl ServiceContainer {
         })?;
         self.stage_generated_build_inputs_for_project(project, &generated_dir)
             .await?;
+        let (harness, input) = self
+            .bisection_evidence(
+                project,
+                target,
+                run.engine,
+                &crash.input_path,
+                &generated_dir,
+            )
+            .await?;
+        let mut tester = SandboxTester {
+            runtime: self.runtime.as_ref(),
+            project,
+            harness: &harness,
+            run: run.config.as_ref(),
+            artifact: super::triage::engine_artifact(&crash),
+            input: &input,
+            root: root.clone(),
+            generated: Some(generated_dir),
+        };
+        let mut steps = Vec::new();
+        let outcome = run_bisection(project, &good, &bad, &commits, &mut tester, &mut steps).await;
+        Ok(BisectOutcome {
+            good,
+            bad,
+            candidates: commits.len(),
+            result: outcome?,
+            steps,
+        })
+    }
+}
+
+impl ServiceContainer {
+    /// What a bisection takes from the target's workspace: the promoted
+    /// harness, the crash input, and the list of units the promoted build
+    /// linked, which is copied into `generated_dir`.
+    ///
+    /// All three are read under one hold of the target's revision, the lease
+    /// a harness build holds while it has the workspace mounted writable, so
+    /// they belong to one state of the workspace. The lease is given back
+    /// before the first revision is built: the builds work in a root of
+    /// their own and read nothing more from the target, and a bisection can
+    /// take long enough that a campaign should not have to wait for it.
+    ///
+    /// The caller holds the workspace operation lease.
+    pub(super) async fn bisection_evidence(
+        &self,
+        project: &Path,
+        target: &str,
+        engine: hf_core::engine::EngineKind,
+        crash_input: &Path,
+        generated_dir: &Path,
+    ) -> Result<(Harness, Vec<u8>), ClassifiedError> {
+        let _target_revision = self.acquire_target_revision(project, target).await?;
+        let harness = self.active_harness_locked(project, target, engine).await?;
+        require_bisectable(&harness)?;
+        let input = read_crash_input(crash_input)?;
         // The units the promoted build linked, as the harness workspace
         // recorded them from the compile database. Without the list every
         // `.c` file of a revision is linked, including units the configured
@@ -838,31 +898,22 @@ impl ServiceContainer {
                     ClassifiedError::Internal(format!("stage the recorded link units: {error}"))
                 })?;
         }
-        let mut tester = SandboxTester {
-            runtime: self.runtime.as_ref(),
-            project,
-            harness: &harness,
-            run: run.config.as_ref(),
-            artifact: super::triage::engine_artifact(&crash),
-            input: &input,
-            root: root.clone(),
-            generated: Some(generated_dir),
-        };
-        let mut steps = Vec::new();
-        let outcome = run_bisection(project, &good, &bad, &commits, &mut tester, &mut steps).await;
-        if let Err(error) = std::fs::remove_dir_all(&root) {
+        Ok((harness, input))
+    }
+}
+
+/// The directory one bisection stages and builds in, removed when the
+/// bisection ends, whichever way it ends.
+struct BisectionRoot(PathBuf);
+
+impl Drop for BisectionRoot {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
             tracing::warn!(%error, "could not remove the bisection root");
         }
         // Swallowed: the finding's directory goes with its last bisection;
         // one another bisection still works in is not empty and stays.
-        let _ = root.parent().map(std::fs::remove_dir);
-        Ok(BisectOutcome {
-            good,
-            bad,
-            candidates: commits.len(),
-            result: outcome?,
-            steps,
-        })
+        let _ = self.0.parent().map(std::fs::remove_dir);
     }
 }
 
@@ -939,7 +990,8 @@ fn require_bisectable(harness: &Harness) -> Result<(), ClassifiedError> {
     Ok(())
 }
 
-fn read_crash_input(path: &Path) -> Result<Vec<u8>, ClassifiedError> {
+/// Whether the crash input is a regular file a bisection can afford to read.
+fn check_crash_input(path: &Path) -> Result<(), ClassifiedError> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| invalid(format!("the crash input is not available: {error}")))?;
     if !metadata.is_file() {
@@ -950,6 +1002,11 @@ fn read_crash_input(path: &Path) -> Result<Vec<u8>, ClassifiedError> {
             "the crash input is larger than the 64 MiB bisection limit",
         ));
     }
+    Ok(())
+}
+
+fn read_crash_input(path: &Path) -> Result<Vec<u8>, ClassifiedError> {
+    check_crash_input(path)?;
     std::fs::read(path).map_err(|error| invalid(format!("cannot read the crash input: {error}")))
 }
 
@@ -980,6 +1037,31 @@ mod tests {
     /// Two bisections of one finding ran in the same directories: the one
     /// that finished first removed the other's, and each now starts a
     /// revision by removing what stands at its name.
+    /// A bisection that stopped before its first build (a busy target, a
+    /// harness changed since it was checked, inputs that could not be
+    /// staged) left its directory behind, with the staged files in it.
+    #[test]
+    fn a_bisection_root_is_removed_however_the_bisection_ends() {
+        let workspace = tempfile::tempdir().unwrap();
+        let finding = workspace.path().join(".bisect").join("finding");
+        let root = finding.join("one");
+        std::fs::create_dir_all(root.join("generated")).unwrap();
+        std::fs::write(root.join("generated/units"), b"a.c").unwrap();
+        let other = finding.join("two");
+        std::fs::create_dir_all(&other).unwrap();
+
+        let stopped_early = || -> Result<(), ClassifiedError> {
+            let _root = super::BisectionRoot(root.clone());
+            Err(invalid("the target is busy"))
+        };
+        stopped_early().unwrap_err();
+        assert!(!root.exists(), "the root of a stopped bisection stayed");
+        assert!(other.exists(), "another bisection's root was removed");
+
+        drop(super::BisectionRoot(other));
+        assert!(!finding.exists(), "the finding's directory stayed empty");
+    }
+
     #[test]
     fn every_bisection_of_a_finding_has_a_root_of_its_own() {
         let project = std::path::Path::new("/projects/demo");

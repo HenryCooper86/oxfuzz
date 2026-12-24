@@ -34,7 +34,15 @@ struct VerificationRuntime {
     /// The patched replay overwrites the patched binary in its writable
     /// working directory, as an input-driven program can.
     patched_replay_rewrites_binary: bool,
+    /// The first command reports that it has started and then waits to be
+    /// let go.
+    pause: Mutex<Option<Pause>>,
 }
+
+type Pause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 #[derive(Clone, Copy, Debug)]
 enum Unfinished {
@@ -66,6 +74,11 @@ impl RuntimeAdapter for VerificationRuntime {
         _limits: &ResourceLimits,
     ) -> Result<CommandResult, ClassifiedError> {
         self.calls.lock().unwrap().push(cmd.to_vec());
+        let pause = self.pause.lock().unwrap().take();
+        if let Some((started, release)) = pause {
+            started.send(()).unwrap();
+            release.await.unwrap();
+        }
         if let Some((program, unfinished)) = self.unfinished {
             if cmd.first().is_some_and(|first| first == program) {
                 let (exit_code, termination) = match unfinished {
@@ -204,6 +217,10 @@ struct Evidence {
     minimized_from: Option<&'static str>,
     /// The engine arguments the run was started with besides the service's.
     run_extra_args: Vec<String>,
+    /// The workspace the run lives in is named after the file and the
+    /// symbol (`parser.c::parse_packet`), as it is for a target selected
+    /// with its file, and not after the symbol alone.
+    file_qualified: bool,
 }
 
 impl Evidence {
@@ -224,6 +241,16 @@ impl Evidence {
             stdin_input: false,
             minimized_from: None,
             run_extra_args: Vec::new(),
+            file_qualified: false,
+        }
+    }
+
+    /// The name of the workspace the run lives in.
+    fn selector(&self) -> &'static str {
+        if self.file_qualified {
+            "parser.c::parse_packet"
+        } else {
+            "parse_packet"
         }
     }
 
@@ -305,7 +332,7 @@ async fn fixture_of(
     // approved binary in the target's workspace.
     let mut harness = evidence.harness(
         target.id,
-        hf_service::workspace_dir(project.path(), "parse_packet").join("fuzz_parse_packet"),
+        hf_service::workspace_dir(project.path(), evidence.selector()).join("fuzz_parse_packet"),
     );
     store.upsert_harness(&harness).await.unwrap();
     harness.status = HarnessStatus::Promoted;
@@ -329,7 +356,11 @@ async fn fixture_of(
             duration: Some(std::time::Duration::from_secs(60)),
             max_mem_mb: 2048,
             max_cpus: 1,
-            seed_corpus: None,
+            // A run records the corpus of its workspace, which is how the
+            // workspace of a file-qualified target is found again.
+            seed_corpus: evidence.file_qualified.then(|| {
+                hf_service::workspace_dir(project.path(), evidence.selector()).join("corpus")
+            }),
             sanitizer: Sanitizer::Address,
             env: Vec::new(),
             extra_args: evidence.run_extra_args.clone(),
@@ -368,8 +399,9 @@ async fn fixture_of(
         .await
         .unwrap();
 
-    let target_workspace = hf_service::workspace_dir(project.path(), "parse_packet");
+    let target_workspace = hf_service::workspace_dir(project.path(), evidence.selector());
     let run_root = target_workspace.join("runs").join(run.id.to_string());
+    std::fs::create_dir_all(target_workspace.join("corpus")).unwrap();
     std::fs::create_dir_all(run_root.join("input")).unwrap();
     std::fs::create_dir_all(run_root.join("corpus")).unwrap();
     std::fs::create_dir_all(run_root.join("out")).unwrap();
@@ -660,6 +692,137 @@ async fn a_build_tree_is_not_made_in_a_directory_a_linked_artifact_directory_nam
 }
 
 #[cfg(unix)]
+/// The finding record names its target by the symbol alone, while the run of
+/// a target selected with its file lives in the workspace named after both.
+/// Verification looked for the run under the symbol, found no binary there
+/// and ended before it had replayed anything.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_fix_for_a_file_qualified_target_is_verified_in_that_targets_workspace() {
+    let evidence = Evidence {
+        file_qualified: true,
+        ..Evidence::stand_in()
+    };
+    let runtime = Arc::new(VerificationRuntime::default());
+    let (container, project, run_id, finding_id) = fixture_of(&evidence, runtime).await;
+
+    let terminal = verify_to_completion(&container, run_id, finding_id).await;
+
+    assert_eq!(
+        terminal.status,
+        RemediationOperationStatus::Verified,
+        "{terminal:?}"
+    );
+    assert!(
+        hf_service::workspace_dir(project.path(), "parser.c::parse_packet")
+            .join("remediation")
+            .is_dir(),
+        "the artifacts are kept in the workspace of the run"
+    );
+    assert!(
+        !hf_service::workspace_dir(project.path(), "parse_packet").exists(),
+        "nothing is made in a workspace named after the symbol alone"
+    );
+}
+
+/// Verification builds and replays in the target's workspace, where it has
+/// checked each directory it then writes into. A harness build of the target
+/// has that workspace mounted writable, so nothing else may work on the
+/// target while a verification does: it holds the target's revision from its
+/// first stage to its last.
+#[cfg(unix)]
+#[tokio::test]
+async fn verification_holds_the_targets_revision_while_its_stages_run() {
+    let (started, has_started) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let (container, _runtime, project, run_id, finding_id) = fixture_with(VerificationRuntime {
+        pause: Mutex::new(Some((started, released))),
+        ..VerificationRuntime::default()
+    })
+    .await;
+    let verifying = container.clone();
+    let verification =
+        tokio::spawn(async move { verify_to_completion(&verifying, run_id, finding_id).await });
+    has_started.await.unwrap();
+
+    // Anything that needs the target's revision will do: this check takes it
+    // before it looks at the harness.
+    let other = container.clone();
+    let project_path = project.path().to_path_buf();
+    let mut other_operation = tokio::spawn(async move {
+        let _ = other
+            .check_run_harness(&project_path, "parse_packet", EngineKind::LibFuzzer)
+            .await;
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut other_operation)
+            .await
+            .is_err(),
+        "another operation on the target ran during a verification stage"
+    );
+
+    release.send(()).unwrap();
+    let terminal = verification.await.unwrap();
+    assert_eq!(
+        terminal.status,
+        RemediationOperationStatus::Verified,
+        "{terminal:?}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), other_operation)
+        .await
+        .expect("the other operation goes on once the verification has finished")
+        .unwrap();
+}
+
+/// Lock the revision file of `target` and nothing else, which is all this
+/// process sees of another one that holds the target. The file is named as
+/// the service names it: after the digest of the resolved workspace path.
+#[cfg(unix)]
+fn hold_target_as_another_process(project: &Path, target: &str) -> std::fs::File {
+    let workspace = std::fs::canonicalize(hf_service::workspace_dir(project, target)).unwrap();
+    let digest = Sha256::digest(workspace.as_os_str().as_encoded_bytes());
+    let locks = hf_service::init::user_app_dir().join("locks");
+    std::fs::create_dir_all(&locks).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(locks.join(format!("harness-revision-{digest:x}.lock")))
+        .unwrap();
+    file.try_lock().expect("nothing else holds the target");
+    file
+}
+
+/// A verification is claimed before it runs, and a claimed one cannot be
+/// started again. When another oxfuzz process held the target at that
+/// moment, the claimed verification ended inconclusive without a single
+/// stage, and the approved patch needed a new draft and a new approval. It
+/// waits for the other process as it waits for a campaign in its own.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_verification_waits_for_a_target_another_process_holds() {
+    let (container, runtime, project, run_id, finding_id) = fixture().await;
+    let other_process = hold_target_as_another_process(project.path(), "parse_packet");
+    let verifying = container.clone();
+    let verification =
+        tokio::spawn(async move { verify_to_completion(&verifying, run_id, finding_id).await });
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(
+        !verification.is_finished(),
+        "the verification ended while the target was held"
+    );
+    assert!(runtime.calls().is_empty(), "a stage ran on a held target");
+
+    drop(other_process);
+    let terminal = verification.await.unwrap();
+    assert_eq!(
+        terminal.status,
+        RemediationOperationStatus::Verified,
+        "{terminal:?}"
+    );
+}
+
 #[tokio::test]
 async fn approved_patch_runs_all_required_stages_and_persists_verified_evidence() {
     let (container, runtime, _project, run_id, finding_id) = fixture().await;
@@ -1123,6 +1286,7 @@ async fn live_a_fix_behind_an_afl_loop_harness_of_a_leaking_target_is_verified()
         stdin_input: true,
         minimized_from: None,
         run_extra_args: Vec::new(),
+        file_qualified: false,
     };
     let build = live_build(&runtime, &mut evidence).await;
 
@@ -1207,6 +1371,7 @@ async fn live_a_fix_that_makes_another_input_hang_is_not_verified() {
         stdin_input: false,
         minimized_from: None,
         run_extra_args: Vec::new(),
+        file_qualified: false,
     };
     live_build(&runtime, &mut evidence).await;
 
@@ -1394,6 +1559,7 @@ async fn live_a_fix_of_an_out_of_memory_finding_is_verified() {
         stdin_input: false,
         minimized_from: Some("oom-5e8625d4e1924be1b084e02b15da173bf675ad5c"),
         run_extra_args: Vec::new(),
+        file_qualified: false,
     };
     live_build(&runtime, &mut evidence).await;
 
@@ -1458,6 +1624,7 @@ async fn live_a_fix_that_uses_more_memory_than_the_run_allowed_is_rejected() {
         stdin_input: false,
         minimized_from: Some("oom-5e8625d4e1924be1b084e02b15da173bf675ad5c"),
         run_extra_args: vec!["-rss_limit_mb=384".to_owned()],
+        file_qualified: false,
     };
     live_build(&runtime, &mut evidence).await;
 

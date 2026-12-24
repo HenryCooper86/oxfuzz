@@ -244,6 +244,13 @@ const MAX_GUARDAIL_DETAIL_CHARS: usize = 256;
 const GUARDRAIL_DECISION_RETENTION: usize = 1000;
 pub(crate) const WORKSPACE_CLEANUP_BUSY_MESSAGE: &str =
     "workspace cannot be cleared while another workspace operation is active";
+/// What an operation is told when another process holds its target. Within
+/// one process an operation waits for the target instead.
+pub(crate) const TARGET_REVISION_BUSY_MESSAGE: &str =
+    "another oxfuzz process is working on this target; try again when it has finished";
+/// How often an operation that waits for another process looks again. The
+/// file lock two processes share has no queue to wait in.
+const TARGET_REVISION_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 pub(crate) use hf_core::runtime::EXACT_DOCKER_IMAGE_REV_PREFIX;
 
 // Fields drop in declaration order: close the advisory lock before releasing
@@ -1195,7 +1202,7 @@ impl ServiceContainer {
     /// Persist one guardrail decision, then prune the trail to its retention
     /// window. Failures are logged, never propagated: the audit write must not
     /// change the operation's outcome.
-    async fn record_guardrail_decision(&self, record: GuardrailDecisionRecord) {
+    pub(crate) async fn record_guardrail_decision(&self, record: GuardrailDecisionRecord) {
         let Some(store) = self.store.as_ref() else {
             return;
         };
@@ -1325,13 +1332,40 @@ impl ServiceContainer {
         let (workspace, gate) = target_revision_gate(&workspace)?;
         let process_guard = gate.lock_owned().await;
         let system_guard = target_revision_lock_file(&workspace)?;
-        system_guard
-            .try_lock()
-            .map_err(|error| workspace_lock_error(error, true))?;
+        system_guard.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => {
+                ClassifiedError::Validation(TARGET_REVISION_BUSY_MESSAGE.to_owned())
+            }
+            std::fs::TryLockError::Error(error) => {
+                ClassifiedError::Internal(format!("acquire harness revision lease: {error}"))
+            }
+        })?;
         Ok(TargetRevisionLease {
             _process_guard: process_guard,
             system_guard,
         })
+    }
+
+    /// Take the target's revision lease, waiting for another process that
+    /// holds the target as [`Self::acquire_target_revision`] waits for this
+    /// one. For work nobody is waiting on at a prompt and that has already
+    /// been started or claimed: failing it because another process had the
+    /// target for a moment would lose it.
+    pub(crate) async fn wait_for_target_revision(
+        &self,
+        project: &Path,
+        target: &str,
+    ) -> Result<TargetRevisionLease, ClassifiedError> {
+        loop {
+            match self.acquire_target_revision(project, target).await {
+                Err(ClassifiedError::Validation(message))
+                    if message == TARGET_REVISION_BUSY_MESSAGE =>
+                {
+                    tokio::time::sleep(TARGET_REVISION_RETRY).await;
+                }
+                lease => return lease,
+            }
+        }
     }
 
     /// Enter a synchronous workspace read without racing whole-root cleanup.
@@ -4925,5 +4959,53 @@ mod target_revision_workspace_tests {
             root.join(".oxfuzz-workspace.json").is_file(),
             "the workspace root carries its ownership manifest"
         );
+    }
+
+    /// Another process working on the target holds its revision file. The
+    /// refusal says so: it used to say the workspace could not be cleared,
+    /// which is what a whole-root cleanup is told.
+    #[tokio::test]
+    async fn a_target_held_by_another_process_is_named_as_busy() {
+        let _environment = ServiceContainer::workspace_environment_test_gate()
+            .lock()
+            .await;
+        let previous = std::env::var_os("HF_WORKSPACE_DIR");
+        let fresh = tempfile::tempdir().unwrap();
+        let root = fresh.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        std::env::set_var("HF_WORKSPACE_DIR", &root);
+        let project = tempfile::tempdir().unwrap();
+        let container = ServiceContainer::stubbed();
+
+        let outcome = async {
+            let _operation = container.acquire_workspace_operation().await?;
+            // Take and release the lease once so the workspace exists, then
+            // hold its file the way another process would.
+            drop(
+                container
+                    .acquire_target_revision(project.path(), "parse")
+                    .await?,
+            );
+            let workspace =
+                std::fs::canonicalize(super::workspace_dir(project.path(), "parse")).unwrap();
+            let other_process = super::workspace::target_revision_lock_file(&workspace)?;
+            other_process.try_lock().unwrap();
+            container
+                .acquire_target_revision(project.path(), "parse")
+                .await
+                .map(|_| ())
+        }
+        .await;
+
+        match previous {
+            Some(value) => std::env::set_var("HF_WORKSPACE_DIR", value),
+            None => std::env::remove_var("HF_WORKSPACE_DIR"),
+        }
+        match outcome {
+            Err(hf_core::error::ClassifiedError::Validation(message)) => {
+                assert_eq!(message, super::TARGET_REVISION_BUSY_MESSAGE);
+            }
+            other => panic!("expected the target to be refused as busy, got {other:?}"),
+        }
     }
 }

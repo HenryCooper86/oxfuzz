@@ -11,7 +11,36 @@ pub struct EventFilter {
     pub pattern: String,
 }
 
+/// The root key every filter path starts from: a filter only sees the payload.
+const PAYLOAD_PREFIX: &str = "payload.";
+
 impl EventFilter {
+    /// Check that this filter can match some payload.
+    ///
+    /// # Errors
+    /// Returns a message when `field` is not a dot path below `payload`, or
+    /// `pattern` is not a glob that [`Self::matches`] can compile.
+    pub fn validate(&self) -> Result<(), String> {
+        let path = self.field.strip_prefix(PAYLOAD_PREFIX);
+        if !path.is_some_and(|path| path.split('.').all(|part| !part.trim().is_empty())) {
+            return Err(format!(
+                "filter field must be a dot path below the payload, such as \
+                 payload.target: {:?}",
+                self.field
+            ));
+        }
+        self.compile()
+            .map(drop)
+            .map_err(|error| format!("invalid filter pattern: {error}"))
+    }
+
+    /// The one glob compilation, shared so validation and matching agree.
+    fn compile(&self) -> Result<globset::GlobMatcher, globset::Error> {
+        globset::GlobBuilder::new(&self.pattern)
+            .build()
+            .map(|glob| glob.compile_matcher())
+    }
+
     /// Whether the filter's glob matches the event payload.
     ///
     /// `field` is a dot-path resolved from the event root (so `payload.target`
@@ -33,9 +62,7 @@ impl EventFilter {
         };
         // Events are rare (crash found, run terminated), so compiling the glob
         // per match beats caching a compiled set per schedule.
-        globset::GlobBuilder::new(&self.pattern)
-            .build()
-            .is_ok_and(|glob| glob.compile_matcher().is_match(&text))
+        self.compile().is_ok_and(|matcher| matcher.is_match(&text))
     }
 }
 
@@ -84,5 +111,30 @@ mod tests {
         };
         let payload = serde_json::json!({"target": "parse_input"});
         assert!(!filter.matches(Some(&payload)));
+    }
+
+    fn filter(field: &str, pattern: &str) -> EventFilter {
+        EventFilter {
+            field: field.to_owned(),
+            pattern: pattern.to_owned(),
+        }
+    }
+
+    #[test]
+    fn validate_accepts_a_payload_path_with_a_glob() {
+        assert_eq!(filter("payload.target", "parse_*").validate(), Ok(()));
+        assert_eq!(filter("payload.a.b", "{x,y}").validate(), Ok(()));
+    }
+
+    #[test]
+    fn validate_rejects_filters_that_could_never_match() {
+        for field in ["", " ", "payload", "target", "payload.", "payload..a"] {
+            let error = filter(field, "*").validate().unwrap_err();
+            assert!(error.contains("field"), "{field:?}: {error}");
+        }
+        let error = filter("payload.target", "[unclosed")
+            .validate()
+            .unwrap_err();
+        assert!(error.contains("pattern"), "{error}");
     }
 }

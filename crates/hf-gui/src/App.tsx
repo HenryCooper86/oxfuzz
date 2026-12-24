@@ -6,6 +6,8 @@ import { StatusBar } from "./components/StatusBar";
 import { RecoveryBanner } from "./components/RecoveryBanner";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ConfirmProvider } from "./providers/ConfirmContext";
+import { UnsavedWorkProvider } from "./providers/UnsavedWorkContext";
+import { useConfirmLeave } from "./providers/unsavedWork";
 import { TooltipProvider } from "./components/ui/Tooltip";
 import { ToastProvider } from "./components/ui/Toast";
 import { useToast } from "./components/ui/toastContext";
@@ -115,12 +117,26 @@ function AppInner() {
 
   // Settings is a full-window editor. Preserve the originating workspace so
   // closing it never unexpectedly drops an operator into the chat surface.
-  const navigate = (view: ViewType) => {
+  const showView = (view: ViewType) => {
     if (view === "triage") setFindingRun(null);
     if (view === "settings") {
       setSettingsReturnView(activeView === "settings" ? settingsReturnView : activeView);
     }
     setActiveView(view);
+  };
+
+  // A view may hold work that exists only in its own state (report text not
+  // yet saved). Leaving the view, or the project it shows, drops that work,
+  // so both ask first.
+  const confirmLeave = useConfirmLeave();
+  const navigate = (view: ViewType) => {
+    if (view === activeView) {
+      showView(view);
+      return;
+    }
+    void confirmLeave().then((leave) => {
+      if (leave) showView(view);
+    });
   };
 
   // "New fuzzing target": pick a project folder, make it active, and land on
@@ -129,6 +145,7 @@ function AppInner() {
   const startNewTarget = async () => {
     const path = await pickFolder();
     if (!path) return;
+    if (!(await confirmLeave())) return;
     setActiveProject(path);
     setChatResetKey((k) => k + 1);
     setActiveView("workflow");
@@ -137,8 +154,29 @@ function AppInner() {
   // Switch the active fuzzing target to an existing project. Its per-target
   // pipeline/run state is retained, so its progress reappears as it was left.
   const selectTarget = (path: string) => {
-    setActiveProject(path);
-    setActiveView("workflow");
+    void confirmLeave().then((leave) => {
+      if (!leave) return;
+      setActiveProject(path);
+      setActiveView("workflow");
+    });
+  };
+  // The setup wizard replaces the whole window, and with it the view that
+  // holds the unsaved work.
+  const resumeSetup = () => {
+    void confirmLeave().then((leave) => {
+      if (leave) setSetupDone(false);
+    });
+  };
+
+  // Ask before the project changes, not after: declining must leave the
+  // user where they were, in the project they were in.
+  const reviewRecoveredRun = (run: { project: string; run_id: string }) => {
+    void confirmLeave().then((leave) => {
+      if (!leave) return;
+      setActiveProject(run.project);
+      setFocusedRun({ project: run.project, id: run.run_id });
+      showView("runs");
+    });
   };
   const [observationPanel, setObservationPanel] = useState<"diagnostics" | "providers" | "info" | null>(null);
   const showDiag = observationPanel === "diagnostics";
@@ -235,9 +273,9 @@ function AppInner() {
               <main className="flex-1 min-w-0 overflow-hidden flex flex-col">
                 {setupDeferred && <div className="flex flex-wrap items-center gap-3 border-b border-border bg-surface-secondary px-4 py-3">
                   <p className="m-0 flex-1 text-sm text-text-secondary">{t("setup.deferred")}</p>
-                  <Button variant="outline" size="sm" onClick={() => setSetupDone(false)}>{t("setup.resume")}</Button>
+                  <Button variant="outline" size="sm" onClick={resumeSetup}>{t("setup.resume")}</Button>
                 </div>}
-                <RecoveryBanner onReview={run => { setActiveProject(run.project); setFocusedRun({ project: run.project, id: run.run_id }); navigate("runs"); }} />
+                <RecoveryBanner onReview={reviewRecoveredRun} />
                 <ErrorBoundary resetKey={activeView}>
                 <Suspense fallback={<LoadingState />}>
                 {activeView === "chat" && (
@@ -447,7 +485,9 @@ export default function App() {
                 <ToastProvider>
                   <RunOutputProvider>
                     <ConfirmProvider>
-                      <AppInner />
+                      <UnsavedWorkProvider>
+                        <AppInner />
+                      </UnsavedWorkProvider>
                     </ConfirmProvider>
                   </RunOutputProvider>
                 </ToastProvider>

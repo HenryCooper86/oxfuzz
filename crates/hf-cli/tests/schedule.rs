@@ -198,3 +198,46 @@ fn schedule_mutation_without_an_owner_writes_the_schedules_file() {
         serde_json::from_slice(&read(&fixture.schedules_path()).unwrap()).unwrap();
     assert_eq!(schedules[0]["enabled"], false);
 }
+
+#[test]
+fn schedule_create_passes_event_and_rate_settings_to_the_service() {
+    let fixture = Fixture::new();
+    let project = fixture.path("project");
+    let create = |pattern: &str| {
+        fixture.oxfuzz(&[
+            "schedule",
+            "create",
+            "on-crash",
+            "--project",
+            project.to_str().unwrap(),
+            "--trigger-kind",
+            "event",
+            "--trigger-value",
+            "crash.found",
+            "--debounce-secs",
+            "30",
+            "--filter-field",
+            "payload.target",
+            "--filter-pattern",
+            pattern,
+            "--max-executions-per-hour",
+            "4",
+        ])
+    };
+
+    let refused = create("[unclosed");
+    assert!(!refused.status.success(), "{}", stdout(&refused));
+    assert!(
+        stderr(&refused).contains("filter pattern"),
+        "{}",
+        stderr(&refused)
+    );
+
+    assert_success(&create("parse_*"));
+    let listed = fixture.oxfuzz(&["schedule", "list"]);
+    assert_success(&listed);
+    let line = stdout(&listed);
+    for expected in ["debounce=30s", "filter=payload.target:parse_*", "max/h=4"] {
+        assert!(line.contains(expected), "{expected}: {line}");
+    }
+}

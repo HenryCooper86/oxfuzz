@@ -411,6 +411,35 @@ async fn coverage_summary_reads_without_asking_and_measures_on_request() {
     );
 }
 
+/// Filing a binary finding publishes it to the issue tracker. The desktop
+/// button and `/issues/file` treat the request as the operator's decision
+/// to publish; this route stopped at the environment gate, so on a token
+/// server it was refused unless the whole server ran with approvals off.
+#[cfg(feature = "binary-only-fuzzing")]
+#[tokio::test]
+async fn filing_a_binary_finding_is_the_operators_decision() {
+    let (_directory, project) = project_fixture();
+    let (app, gate, _container) = token_app_with_deny_gate(&project).await;
+    let (_status, answer) = post_as_operator(
+        &app,
+        "/binary/file-issue",
+        json!({ "project": project, "report": project.join("report.json"), "finding": "none" }),
+    )
+    .await;
+    assert!(
+        !answer["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("approval declined"),
+        "{answer}"
+    );
+    assert!(
+        gate.0.lock().unwrap().is_empty(),
+        "the environment gate was asked: {:?}",
+        gate.0.lock().unwrap()
+    );
+}
+
 /// Corpus maintenance buttons are explicit workflow clicks on the desktop
 /// (`with_user_approval`). On a token-authenticated server the request is the
 /// same decision, so none of them may stop at the environment gate, and each

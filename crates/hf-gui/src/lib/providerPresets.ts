@@ -1,4 +1,4 @@
-import type { Provider } from "../components/settings/providerTypes";
+import { usesNumCtx, type Provider } from "../components/settings/providerTypes";
 
 interface ProviderPreset {
   label: string;
@@ -55,6 +55,7 @@ export function applyProviderPreset(provider: Provider, selection: string): Prov
     provider_type: preset.providerType,
     base_url: preset.baseUrl || null,
     model: preset.model,
+    num_ctx: usesNumCtx(preset.providerType) ? provider.num_ctx : null,
     tool_calling_mode: preset.nativeToolCalling ? "native" : null,
     api_key: null,
     api_key_env: null,
