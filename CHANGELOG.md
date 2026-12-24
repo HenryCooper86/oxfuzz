@@ -70,6 +70,12 @@ retain only the current release; older entries remain here as the record.
 
 ### Fixed
 
+- The REST server lists only the report drafts of projects under its approved
+  roots, and drafts no project owns. It returned every draft on the machine
+  with the owner redacted, text and all.
+- The REST server checks the owner of a report draft before deleting it, as
+  it does before saving one. A request could delete the draft of any project
+  by id.
 - A crash scan replays a run's binary in the sandbox image the run was fuzzed
   in, while that image is still on the machine. CASR and the scan's own
   replays used whatever the configured tag named at the time of the scan, so

@@ -3808,11 +3808,25 @@ async fn defectdojo_stop(State(_): State<AppState>) -> ApiResult<hf_service::Def
         .map_err(map_err(StatusCode::BAD_REQUEST))
 }
 
+/// The saved report drafts a client of this server may see: those of a
+/// project under an approved root, and those no project owns.
+///
+/// The DTO redacts the owner, but a draft is its title, its target and the
+/// whole text of the report, so the drafts of every other project on the
+/// machine are left out, as a list keyed by project leaves out other
+/// projects' records.
 async fn list_report_drafts(State(state): State<AppState>) -> ApiResult<serde_json::Value> {
-    let reports = state
+    let mut reports = state
         .container
         .list_report_drafts()
         .map_err(classified_api_error)?;
+    reports.retain(|draft| {
+        draft.project.is_empty()
+            || state
+                .security
+                .approve_project(std::path::Path::new(&draft.project))
+                .is_ok()
+    });
     Ok(Json(public_value(reports)?))
 }
 
@@ -3907,10 +3921,22 @@ struct DeleteReportDraftRequest {
     id: String,
 }
 
+/// Delete one saved report draft by its stable id.
+///
+/// The saved owner is resolved server-side and authorized first, as an
+/// update by id does: a draft of a project outside the approved roots is not
+/// this server's to delete. A draft no project owns may be deleted, and an
+/// id with no draft stays a success. A stored draft that cannot be read has
+/// an owner nobody can check, so it is not deleted here.
 async fn delete_report_draft(
     State(state): State<AppState>,
     Json(req): Json<DeleteReportDraftRequest>,
 ) -> ApiResult<()> {
+    let stored =
+        hf_service::report_store::stored_report_draft(&req.id).map_err(classified_api_error)?;
+    if let Some(draft) = stored.filter(|draft| !draft.project.is_empty()) {
+        approved_project(&state, std::path::Path::new(&draft.project))?;
+    }
     state
         .container
         .delete_report_draft(&req.id)

@@ -186,17 +186,26 @@ pub fn delete_report_draft(id: &str) -> Result<(), ClassifiedError> {
 /// failures report bounded text only: serde's own detail can echo field
 /// literals from the stored file, and those carry the saved owner path.
 pub fn report_draft(id: &str) -> Result<ReportDraft, ClassifiedError> {
+    stored_report_draft(id)?
+        .ok_or_else(|| ClassifiedError::Validation(format!("report '{id}' not found")))
+}
+
+/// [`report_draft`], with `None` for an id no draft is stored under. A
+/// caller that authorizes an operation by the saved owner tells "nothing is
+/// stored" from "stored, and unreadable" with it: only the first has no
+/// owner to ask about.
+///
+/// # Errors
+/// Returns a validation error for an unsafe id, and a storage error when
+/// the stored draft cannot be read or decoded.
+pub fn stored_report_draft(id: &str) -> Result<Option<ReportDraft>, ClassifiedError> {
     let path = report_path(id)?;
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ClassifiedError::Validation(format!(
-                "report '{id}' not found"
-            )));
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(storage_err(&e)),
     };
-    serde_json::from_str(&text).map_err(|_| {
+    serde_json::from_str(&text).map(Some).map_err(|_| {
         ClassifiedError::Storage(format!("report drafts: report '{id}' could not be decoded"))
     })
 }

@@ -120,6 +120,15 @@ replacement against its configured project roots. A browser editor does not
 resubmit an unchanged project value from the redacted DTO. Explicit replacement
 uses an actual approved project path, never a public redaction marker.
 
+The report list and report deletion follow the same ownership. `GET /reports`
+returns the drafts of projects under the approved roots and the drafts no
+project owns: a draft is its title, target and whole text, so redacting the
+owner of another project's draft does not make it this server's to show.
+`POST /reports/delete` resolves the saved owner by id and authorizes it
+before deleting; an id with no draft stays a success, and a stored draft that
+cannot be decoded is refused, since its owner cannot be checked. The desktop
+app, a local client, lists and deletes the drafts of every project.
+
 Schedule definition lists and create/update/delete responses include only projects
 under the router's approved roots. Exact schedule deletion and enable/disable use
 service methods that check stored project ownership under the scheduler mutation
